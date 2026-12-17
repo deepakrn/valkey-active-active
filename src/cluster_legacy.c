@@ -8415,6 +8415,16 @@ unsigned int delKeysInSlot(unsigned int hashslot, int lazy, bool propagate_del, 
             }
             exitExecutionUnit();
             postExecutionUnitOperations();
+            if (server.aa_enabled && send_del_event) {
+                /* User CLUSTER FLUSHSLOT: record tombstone/slot flush epoch;
+                 * internal slot ownership cleanup (send_del_event==false) suppresses ICR_PEER. */
+                uint64_t fhlc = aaNextLocalHlc(NULL);
+                sds keystr = objectGetVal(key);
+                aaTombstoneRecord(db, keystr, sdslen(keystr), fhlc, (uint16_t)server.aa_origin_id, 0);
+                aaSetSlotFlushHlc(db, (int)hashslot, fhlc);
+                robj *sub[2] = {shared.del, key};
+                aaEmitFrame(AA_OP_TOMBSTONE, (uint16_t)db->id, 0, fhlc, (uint16_t)server.aa_origin_id, 0, 0, 0, sub, 2);
+            }
             decrRefCount(key);
             j++;
             server.dirty++;

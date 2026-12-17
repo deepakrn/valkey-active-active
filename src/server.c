@@ -1832,6 +1832,10 @@ long long serverCron(struct aeEventLoop *eventLoop, long long id, void *clientDa
         run_with_period(100) modulesCron();
     }
 
+    if (server.aa_enabled) {
+        run_with_period(100) aaCron();
+    }
+
     /* Fire the cron loop modules event. */
     ValkeyModuleCronLoopV1 ei = {VALKEYMODULE_CRON_LOOP_VERSION, server.hz};
     moduleFireServerEvent(VALKEYMODULE_EVENT_CRON_LOOP, 0, &ei);
@@ -3081,6 +3085,7 @@ serverDb *createDatabase(int id) {
     db->watched_keys = dictCreate(&keylistDictType);
     db->id = id;
 
+    aaInitDb(db);
     replyBlockingInitDatabase(db);
     resetDbExpiryState(db);
     return db;
@@ -3228,13 +3233,12 @@ void initServer(void) {
     server.created_db_count = 0;
     server.created_db_capacity = 0;
 
-    /* Set object metadata size before creating any database key objects */
+    /* Set object metadata size before creating any database key objects.
+     * aaInitServer() registers Slot 0 (12 B aaKeyMeta) when aa-enabled is yes,
+     * followed by Slot 1 (4 B BgIteration) when forkless-infrastructure-enabled is yes. */
+    aaInitServer();
     if (server.forkless_infrastructure_enabled) {
-        /* NOTE: At this time, there is only one reason for dbEntry metadata: bgIteration.  However,
-         * if/when new metadata options are added, we will need to compute the size of a variable
-         * size metadata, and provide appropriate accessors to access the specific portion of the
-         * metadata (each of which may/may not exist, based on immutable startup parameters).  */
-        objectSetMetadataSize(BGITERATION_ENTRY_METADATA_SIZE);
+        objectRegisterMetadataSlot(AA_META_SLOT_BGITER, BGITERATION_ENTRY_METADATA_SIZE);
     }
 
     createDatabaseIfNeeded(0); /* The default database should always exist */
@@ -3856,9 +3860,9 @@ int isReplicatedClient(client *c) {
     return c->flag.primary || (c->slot_migration_job && isImportSlotMigrationJob(c->slot_migration_job));
 }
 
-/* Commands arriving from the primary client or AOF client, should never be rejected. */
+/* Commands arriving from the primary client, AOF client, or ICR peer should bypass client redirects/RO checks. */
 int mustObeyClient(client *c) {
-    return c->id == CLIENT_ID_AOF || isReplicatedClient(c);
+    return c->id == CLIENT_ID_AOF || isReplicatedClient(c) || c->flag.icr_peer;
 }
 
 bool clientSupportStandAloneRedirect(client *c) {
@@ -4296,6 +4300,26 @@ void call(client *c, int flags) {
      * In that case, the module is in charge of propagation. */
 
     /* Call the command. */
+    uint8_t aa_crdt_id = 0;
+    aaCmdGateAction aa_act = AA_GATE_PASS_LOCAL_NO_AA;
+    if (server.aa_enabled && !c->flag.icr_peer && c->id != CLIENT_ID_AOF && !c->slot_migration_job) {
+        aa_act = aa_hooks.on_command_gate ? aa_hooks.on_command_gate(c, false, &aa_crdt_id) : AA_GATE_PASS_LOCAL_NO_AA;
+        if (aa_act == AA_GATE_REJECT_FAIL_CLOSED) {
+            if (!c->flag.reply_off) {
+                addReplyErrorFormat(c, "-ERR command '%s' is not convergent in active-active mode", c->cmd->fullname);
+            }
+            c->duration = 0;
+            c->cmd->rejected_calls++;
+            server.executing_client = prev_client;
+            server.in_call--;
+            return;
+        }
+    } else if (!server.aa_enabled && c->cmd->aa_crdt_read_id) {
+        aa_crdt_id = aaCrdtCheckNonAaModuleRead(c);
+        if (aa_crdt_id) aa_act = AA_GATE_DELEGATE_CRDT;
+    }
+    if (server.aa_enabled && aa_act != AA_GATE_DELEGATE_CRDT) aaBeforeCommandCall(c);
+
     dirty = server.dirty;
     long long old_primary_repl_offset = server.primary_repl_offset;
     incrCommandStatsOnError(NULL, 0);
@@ -4331,7 +4355,16 @@ void call(client *c, int flags) {
         }
     }
 
-    c->cmd->proc(c);
+    if (aa_act == AA_GATE_DELEGATE_CRDT) {
+        int crc = aaCrdtExecuteCommand(c, aa_crdt_id);
+        if (crc == AA_INTERCEPT_PASSTHROUGH) {
+            aa_act = AA_GATE_PASS_LOCAL_NO_AA;
+            if (server.aa_enabled) aaBeforeCommandCall(c);
+            c->cmd->proc(c);
+        }
+    } else {
+        c->cmd->proc(c);
+    }
 
     if (c->flag.argv_borrowed && server.enable_debug_assert) {
         robj **argv = c->original_argv ? c->original_argv : c->argv;
@@ -4456,7 +4489,7 @@ void call(client *c, int flags) {
      * propagated if needed (see propagatePendingCommands).
      * Also, module commands take care of themselves */
     if (flags & CMD_CALL_PROPAGATE && !c->flag.prevent_prop && c->cmd->proc != execCommand &&
-        !(c->cmd->flags & CMD_MODULE)) {
+        !(c->cmd->flags & CMD_MODULE) && aa_act != AA_GATE_DELEGATE_CRDT) {
         int propagate_flags = PROPAGATE_NONE;
 
         /* Check if the command operated changes in the data set. If so
@@ -4476,9 +4509,26 @@ void call(client *c, int flags) {
         if (c->flag.prevent_aof_prop || c->flag.module_prevent_aof_prop || !(flags & CMD_CALL_PROPAGATE_AOF))
             propagate_flags &= ~PROPAGATE_AOF;
 
+        if (server.aa_enabled) {
+            if (c->cmd->proc == pfcountCommand) {
+                propagate_flags = PROPAGATE_NONE;
+            } else {
+                aaAfterCommandCall(c, dirty, propagate_flags);
+                if (!c->flag.icr_peer && c->id != CLIENT_ID_AOF &&
+                    c->cmd->proc != aaframeCommand && c->cmd->proc != psyncAACommand &&
+                    c->cmd->proc != fullsyncAACommand && c->cmd->proc != aaCommand &&
+                    c->cmd->proc != aaFetchMissingCommand) {
+                    /* AA emits AAFRAME into AOF directly; suppress duplicate raw AOF entry */
+                    propagate_flags &= ~PROPAGATE_AOF;
+                }
+            }
+        }
+
         /* Call alsoPropagate() only if at least one of AOF / replication
          * propagation is needed. */
         if (propagate_flags != PROPAGATE_NONE) alsoPropagate(c->db->id, c->argv, c->argc, propagate_flags, c->slot);
+    } else if (server.aa_enabled && !c->flag.icr_peer && c->id != CLIENT_ID_AOF && aa_act != AA_GATE_DELEGATE_CRDT) {
+        aaAfterCommandCall(c, dirty, PROPAGATE_NONE);
     }
 
     /* Restore the old replication flags, since call() can be executed
@@ -4844,6 +4894,14 @@ int processCommand(client *c) {
 
     const int obey_client = mustObeyClient(c);
 
+    /* Fenced primary disconnects/pauses ICR_PEER and ASM import links via freeClientAsync
+     * (never emits -ERR onto c->flag.reply_off streams). */
+    if (server.aa_enabled && server.aa_sim_fenced && (c->flag.icr_peer || c->slot_migration_job != NULL)) {
+        server.aa_fenced_drops_total++;
+        freeClientAsync(c);
+        return C_ERR;
+    }
+
     if (c->flag.multi && c->cmd->flags & CMD_NO_MULTI) {
         sds nomulti_err =
             sdscatprintf(sdsempty(), "Command '%s' not allowed inside a transaction", c->cmd->fullname);
@@ -5138,6 +5196,15 @@ int processCommand(client *c) {
     if (c->flag.multi && c->cmd->proc != execCommand && c->cmd->proc != discardCommand &&
         c->cmd->proc != quitCommand &&
         c->cmd->proc != resetCommand) {
+        if (server.aa_enabled && !c->flag.icr_peer && c->id != CLIENT_ID_AOF) {
+            uint8_t aa_crdt_id = 0;
+            aaCmdGateAction aa_act =
+                aa_hooks.on_command_gate ? aa_hooks.on_command_gate(c, true, &aa_crdt_id) : AA_GATE_PASS_LOCAL_NO_AA;
+            if (aa_act == AA_GATE_REJECT_FAIL_CLOSED) {
+                rejectCommandFormat(c, 1, "-ERR command '%s' is not convergent in active-active mode", c->cmd->fullname);
+                return C_OK;
+            }
+        }
         queueMultiCommand(c, cmd_flags);
         addReply(c, shared.queued);
     } else {

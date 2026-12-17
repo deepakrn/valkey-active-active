@@ -1599,6 +1599,7 @@ static void processAofBioFlushResult(void) {
             server.aof_last_write_status = C_OK;
         }
         atomic_store_explicit(&server.aof_bio_flush_state, AOF_BIO_FLUSH_IDLE, memory_order_release);
+        aaOnDurableCommit();
         notifyReplyBlockingProgress();
         return;
     }
@@ -1734,6 +1735,7 @@ void flushAppendOnlyFile(int force) {
             if (!sync_in_progress && server.aof_fsync != AOF_FSYNC_NO)
                 atomic_store_explicit(&server.fsynced_reploff_pending, server.primary_repl_offset,
                                       memory_order_relaxed);
+            aaOnDurableCommit();
             return;
         }
     }
@@ -1793,7 +1795,7 @@ void flushAppendOnlyFile(int force) {
 
     size_t expected_len = sdslen(server.aof_buf);
     uint64_t checksum = 0;
-    char hdr[128];
+    char hdr[512];
     int hdr_len = 0;
     struct iovec iov[2];
     int iovcnt = 0;
@@ -1803,6 +1805,16 @@ void flushAppendOnlyFile(int force) {
         memcpy(p, "#HDR:v1;len:", 12);
         p += 12;
         p += ull2string(p, sizeof(hdr) - (p - hdr), (unsigned long long)sdslen(server.aof_buf));
+        if (server.aa_enabled) {
+            sds vrepl_str = aaFormatVReplString(0);
+            if (sdslen(vrepl_str) > 0 && sdslen(vrepl_str) + 32 < (size_t)(sizeof(hdr) - (p - hdr))) {
+                memcpy(p, ";vrepl:", 7);
+                p += 7;
+                memcpy(p, vrepl_str, sdslen(vrepl_str));
+                p += sdslen(vrepl_str);
+            }
+            sdsfree(vrepl_str);
+        }
         memcpy(p, ";checksum:", 10);
         p += 10;
 
@@ -1982,6 +1994,7 @@ try_fsync:
         server.aof_last_incr_fsync_offset = server.aof_last_incr_size;
         server.aof_last_fsync = server.mstime;
         atomic_store_explicit(&server.fsynced_reploff_pending, server.primary_repl_offset, memory_order_relaxed);
+        aaOnDurableCommit();
     } else if (server.aof_fsync == AOF_FSYNC_EVERYSEC && server.mstime - server.aof_last_fsync >= 1000) {
         if (!sync_in_progress) {
             aof_background_fsync(server.aof_fd);
@@ -2452,6 +2465,8 @@ int aofParseHeader(const char *line, size_t linelen, aofHeader *hdr, const char 
             hdr->has_checksum = 1;
             hdr->checksum_start = val - line;
             hdr->checksum_end = hdr->checksum_start + vallen;
+        } else if (keylen == 5 && !memcmp(key, "vrepl", 5)) {
+            if (server.aa_enabled) aaParseVReplHeaderField(val, vallen);
         }
     }
     if (!seen_len) {
@@ -3506,6 +3521,10 @@ int rewriteModuleObject(rio *r, robj *key, robj *o, int dbid) {
     ValkeyModuleIO io;
     moduleValue *mv = objectGetVal(o);
     moduleType *mt = mv->type;
+    if (!mt->aof_rewrite) {
+        serverLog(LL_WARNING, "Module type '%s' has no aof_rewrite callback", mt->name);
+        return 0;
+    }
     moduleInitIOContext(&io, mt, r, key, dbid);
     mt->aof_rewrite(&io, key, mv->value);
     if (io.ctx) {
@@ -3603,34 +3622,80 @@ int rewriteObjectRio(rio *aof, robj *o, int db_num) {
 int rewriteSlotToAppendOnlyFileRio(rio *aof, int db_num, int hashslot, size_t *key_count) {
     long long updated_time = 0;
 
-    if (dbHasNoKeys(db_num)) return C_OK;
-
     serverDb *db = server.db[db_num];
-    if (kvstoreHashtableSize(db->keys, hashslot) == 0) return C_OK;
+    if (db == NULL) return C_OK;
+    if (kvstoreHashtableSize(db->keys, hashslot) == 0 && !aaDbHasSlotData(db, hashslot)) return C_OK;
 
     /* SELECT the DB */
     if (rewriteSelectDbRio(aof, db_num) == C_ERR) return C_ERR;
 
-    kvstoreHashtableIterator *iter = kvstoreGetHashtableIterator(db->keys, hashslot, HASHTABLE_ITER_SAFE | HASHTABLE_ITER_PREFETCH_VALUES);
-    void *next;
-    while (kvstoreHashtableIteratorNext(iter, &next)) {
-        robj *o = next;
+    if (kvstoreHashtableSize(db->keys, hashslot) > 0) {
+        kvstoreHashtableIterator *iter = kvstoreGetHashtableIterator(db->keys, hashslot, HASHTABLE_ITER_SAFE | HASHTABLE_ITER_PREFETCH_VALUES);
+        void *next;
+        while (kvstoreHashtableIteratorNext(iter, &next)) {
+            robj *o = next;
 
-        /* Update info every 1 second (approximately).
-         * in order to avoid calling mstime() on each iteration, we will
-         * check the diff every 1024 keys */
-        if (key_count && ((*key_count)++ & 1023) == 0) {
-            long long now = mstime();
-            if (now - updated_time >= 1000) {
-                sendChildInfo(CHILD_INFO_TYPE_CURRENT_INFO, *key_count, "Slot migration");
-                updated_time = now;
+            /* Update info every 1 second (approximately).
+             * in order to avoid calling mstime() on each iteration, we will
+             * check the diff every 1024 keys */
+            if (key_count && ((*key_count)++ & 1023) == 0) {
+                long long now = mstime();
+                if (now - updated_time >= 1000) {
+                    sendChildInfo(CHILD_INFO_TYPE_CURRENT_INFO, *key_count, "Slot migration");
+                    updated_time = now;
+                }
+            }
+
+            if (server.aa_enabled && o->type == OBJ_STRING) {
+                aaKeyMeta *km = aaGetKeyMeta(o);
+                if (km && km->hlc != 0) {
+                    sds ksds = objectGetKey(o);
+                    robj kobj;
+                    initStaticStringObject(kobj, ksds);
+                    long long exp = objectGetExpire(o);
+                    sds frame = NULL;
+                    if (exp != EXPIRY_NONE) {
+                        robj *pxat = createStringObjectFromLongLong(exp);
+                        robj *sub[5] = {shared.set, &kobj, o, shared.pxat, pxat};
+                        frame = aaBuildFrameResp(AA_OP_LWW_BLIND, (uint16_t)db_num, 0, km->hlc, km->origin_id, 0, 0, 0, sub, 5);
+                        decrRefCount(pxat);
+                    } else {
+                        robj *sub[3] = {shared.set, &kobj, o};
+                        frame = aaBuildFrameResp(AA_OP_LWW_BLIND, (uint16_t)db_num, 0, km->hlc, km->origin_id, 0, 0, 0, sub, 3);
+                    }
+                    int ok = rioWrite(aof, frame, sdslen(frame));
+                    sdsfree(frame);
+                    if (!ok) {
+                        kvstoreReleaseHashtableIterator(iter);
+                        return C_ERR;
+                    }
+                    continue;
+                }
+            }
+
+            if (server.aa_enabled && o->type == OBJ_MODULE) {
+                sds frame = NULL;
+                if (aaCrdtBuildSlotMigrateFrame(o, db_num, &frame) == C_OK && frame != NULL) {
+                    int ok = rioWrite(aof, frame, sdslen(frame));
+                    sdsfree(frame);
+                    if (!ok) {
+                        kvstoreReleaseHashtableIterator(iter);
+                        return C_ERR;
+                    }
+                    continue;
+                }
+            }
+
+            if (rewriteObjectRio(aof, o, db_num) == C_ERR) {
+                kvstoreReleaseHashtableIterator(iter);
+                return C_ERR;
             }
         }
 
-        if (rewriteObjectRio(aof, o, db_num) == C_ERR) return C_ERR;
+        kvstoreReleaseHashtableIterator(iter);
     }
 
-    kvstoreReleaseHashtableIterator(iter);
+    if (server.aa_enabled && aaRewriteSlotExtrasRio(aof, db_num, hashslot, key_count) == C_ERR) return C_ERR;
     return C_OK;
 }
 

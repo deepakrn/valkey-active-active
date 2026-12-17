@@ -73,7 +73,7 @@ typedef enum {
  * In an RDB file/stream, we also check the magic string REDIS or VALKEY but in
  * the DUMP/RESTORE format, there is only the RDB version number and no magic
  * string. */
-#define RDB_VERSION 81
+#define RDB_VERSION 82
 
 /* Mapping between RDB version and the Valkey version where it was added. */
 static const int RDB_VERSION_MAP[][2] = {
@@ -81,6 +81,7 @@ static const int RDB_VERSION_MAP[][2] = {
     {11, 0x070200},
     {80, 0x090000},
     {81, 0x090200},
+    {82, 0x0a0000},
 };
 
 /* Reserved range for foreign (unsupported, non-OSS) RDB format. */
@@ -208,6 +209,7 @@ enum RdbType {
 #define RDBFLAGS_EMPTY_DATA (1 << 5)    /* Flush the database after validating magic and rdb version*/
 #define RDBFLAGS_FORKLESS_SAVE (1 << 6) /* Save is performed by forkless save (background thread). */
 #define RDBFLAGS_AOF_INTEGRITY (1 << 7) /* Load an AOF base written with integrity: a zero checksum is an error. */
+#define RDBFLAGS_AA_MERGE (1 << 8)      /* Non-destructive Active-Active merge load (no emptyData). */
 
 /* When rdbLoadObject() returns NULL, the err flag is
  * set to hold the type of error that occurred */

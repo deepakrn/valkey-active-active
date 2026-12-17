@@ -1437,6 +1437,51 @@ typedef struct ValkeyModuleReplyHandlersV1 {
 
 #define ValkeyModuleReplyHandlers ValkeyModuleReplyHandlersV1
 
+#ifndef VALKEYMODULE_AACRDT_VERSION
+#define VALKEYMODULE_AACRDT_VERSION 1
+
+#ifndef AA_INTERCEPT_PASSTHROUGH
+#define AA_INTERCEPT_PASSTHROUGH (-1)
+#define AA_INTERCEPT_HANDLED_NO_SYNC 0
+#define AA_INTERCEPT_EMIT_DELTA 1
+#define AA_INTERCEPT_EMIT_STATE 2
+#endif
+
+typedef struct ValkeyModuleAACRDTMethods {
+    uint64_t version;
+    uint8_t crdt_type_id; /* 1..255 matching aaKeyMeta.flags[7:0] */
+    const char *type_name;
+    int (*intercept_cmd)(ValkeyModuleCtx *ctx,
+                         ValkeyModuleKey *key,
+                         ValkeyModuleString **argv,
+                         int argc,
+                         uint64_t hlc,
+                         uint16_t origin_id,
+                         ValkeyModuleString **out_delta_frame);
+    int (*merge_delta)(ValkeyModuleCtx *ctx,
+                       ValkeyModuleKey *key,
+                       const char *delta,
+                       size_t delta_len,
+                       uint64_t remote_hlc,
+                       uint16_t remote_origin);
+    int (*merge_state)(ValkeyModuleCtx *ctx,
+                       ValkeyModuleKey *key,
+                       const char *state,
+                       size_t state_len,
+                       uint64_t remote_hlc,
+                       uint16_t remote_origin);
+    size_t (*gc_tombstones)(void *crdt_val, uint64_t stable_horizon_hlc);
+    void (*slot_export_meta)(ValkeyModuleIO *io, void *crdt_val);
+    int (*on_tombstone_reset)(ValkeyModuleCtx *ctx,
+                                ValkeyModuleKey *key,
+                                uint64_t del_hlc,
+                                uint16_t remote_origin);
+    int (*encode_state)(ValkeyModuleCtx *ctx,
+                        ValkeyModuleKey *key,
+                        ValkeyModuleString **out_state);
+} ValkeyModuleAACRDTMethodsV1;
+#endif /* VALKEYMODULE_AACRDT_VERSION */
+
 /* ------------------------- End of common defines ------------------------ */
 
 /* ----------- The rest of the defines are only for modules ----------------- */

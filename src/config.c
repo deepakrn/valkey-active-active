@@ -2917,6 +2917,18 @@ static int updateBioAofOffloadEnabled(const char **err) {
     return 1;
 }
 
+static int updateAaSimFenced(const char **err) {
+    UNUSED(err);
+    if (server.aa_sim_fenced) aaCheckFencedClients();
+    return 1;
+}
+
+static int updateAaSimFsyncHold(const char **err) {
+    UNUSED(err);
+    if (!server.aa_sim_fsync_hold) aaOnDurableCommit();
+    return 1;
+}
+
 /* applyBind affects both TCP and TLS (if enabled) together */
 static int applyBind(const char **err) {
     connListener *tcp_listener = listenerByType(CONN_TYPE_SOCKET);
@@ -3571,6 +3583,11 @@ standardConfig static_configs[] = {
     createBoolConfig("import-mode", NULL, DEBUG_CONFIG | MODIFIABLE_CONFIG, server.import_mode, 0, NULL, NULL),
     createBoolConfig("io-threads-always-active", NULL, MODIFIABLE_CONFIG | HIDDEN_CONFIG, server.io_threads_always_active, 0, NULL, NULL),
     createBoolConfig("bio-aof-offload-enabled", NULL, MODIFIABLE_CONFIG, server.bio_aof_offload_enabled, 0, NULL, updateBioAofOffloadEnabled),
+    createBoolConfig("aa-enabled", NULL, IMMUTABLE_CONFIG, server.aa_enabled, 0, NULL, NULL),
+    createBoolConfig("aa-lww-fallback-on-collections", NULL, MODIFIABLE_CONFIG, server.aa_lww_fallback_on_collections, 0, NULL, NULL),
+    createBoolConfig("aa-unsafe-nx-predicates", NULL, MODIFIABLE_CONFIG, server.aa_unsafe_nx_predicates, 0, NULL, NULL),
+    createBoolConfig("aa-sim-fenced", NULL, MODIFIABLE_CONFIG, server.aa_sim_fenced, 0, NULL, updateAaSimFenced),
+    createBoolConfig("aa-sim-fsync-hold", NULL, MODIFIABLE_CONFIG, server.aa_sim_fsync_hold, 0, NULL, updateAaSimFsyncHold),
 
     /* String Configs */
     createStringConfig("aclfile", NULL, IMMUTABLE_CONFIG, ALLOW_EMPTY_STRING, server.acl_filename, "", NULL, NULL),
@@ -3691,6 +3708,9 @@ standardConfig static_configs[] = {
     createIntConfig("hotkeys-sampling-percentage", NULL, MODIFIABLE_CONFIG, 1, 100, server.hotkeys_sampling_percentage, 1, INTEGER_CONFIG, NULL, hotkeysSamplingCallback),
     createIntConfig("hotkeys-top-k", NULL, MODIFIABLE_CONFIG, 0, 1000, server.hotkeys_top_k, 0, INTEGER_CONFIG, NULL, hotkeysTopKCallback),
     createIntConfig("hotkeys-window-seconds", NULL, MODIFIABLE_CONFIG, 1, 300, server.hotkeys_window_seconds, 1, INTEGER_CONFIG, NULL, hotkeysWindowCallback),
+    createIntConfig("aa-origin-id", NULL, IMMUTABLE_CONFIG, 0, 65534, server.aa_origin_id, 1, INTEGER_CONFIG, NULL, NULL),
+    createIntConfig("aa-hop-slot", NULL, IMMUTABLE_CONFIG, -1, 63, server.aa_hop_slot, -1, INTEGER_CONFIG, NULL, NULL),
+    createIntConfig("aa-embed-threshold-bytes", NULL, IMMUTABLE_CONFIG, 128, 144, server.aa_embed_threshold_bytes, 128, INTEGER_CONFIG, NULL, NULL),
 
     /* Unsigned int configs */
     createUIntConfig("maxclients", NULL, MODIFIABLE_CONFIG, 1, UINT_MAX, server.maxclients, 10000, INTEGER_CONFIG, NULL, updateMaxclients),
@@ -3726,10 +3746,16 @@ standardConfig static_configs[] = {
     createLongLongConfig("stream-node-max-entries", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.stream_node_max_entries, 100, INTEGER_CONFIG, NULL, NULL),
     createLongLongConfig("repl-backlog-size", NULL, MODIFIABLE_CONFIG, 1, LLONG_MAX, server.repl_backlog_size, 10 * 1024 * 1024, MEMORY_CONFIG, NULL, updateReplBacklogSize), /* Default: 10mb */
     createLongLongConfig("cluster-manual-failover-timeout", NULL, MODIFIABLE_CONFIG, 1, INT_MAX, server.cluster_mf_timeout, 5000, INTEGER_CONFIG, NULL, NULL),
+    createLongLongConfig("aa-max-hlc-borrow-ms", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.aa_max_hlc_borrow_ms, AA_MAX_BORROW_MS_DEFAULT, INTEGER_CONFIG, NULL, NULL),
+    createLongLongConfig("aa-max-clock-skew-ms", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.aa_max_clock_skew_ms, AA_MAX_SKEW_MS_DEFAULT, INTEGER_CONFIG, NULL, NULL),
+    createLongLongConfig("aa-peer-eject-timeout-ms", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.aa_peer_eject_timeout_ms, AA_PEER_EJECT_TIMEOUT_MS_DEFAULT, INTEGER_CONFIG, NULL, NULL),
+    createLongLongConfig("aa-expire-grace-ms", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.aa_expire_grace_ms, 10000, INTEGER_CONFIG, NULL, NULL),
 
     /* Unsigned Long Long configs */
     createULongLongConfig("maxmemory", NULL, MODIFIABLE_CONFIG, 0, ULLONG_MAX, server.maxmemory, 0, MEMORY_CONFIG, NULL, updateMaxmemory),
     createULongLongConfig("cluster-link-sendbuf-limit", NULL, MODIFIABLE_CONFIG, 0, ULLONG_MAX, server.cluster_link_msg_queue_limit_bytes, 0, MEMORY_CONFIG, NULL, NULL),
+    createULongLongConfig("aa-max-tombstone-bytes", NULL, MODIFIABLE_CONFIG, 0, ULLONG_MAX, server.aa_max_tombstone_bytes, 268435456ULL, MEMORY_CONFIG, NULL, NULL),
+    createULongLongConfig("aa-ttl-inline-value-bytes", NULL, MODIFIABLE_CONFIG, 0, ULLONG_MAX, server.aa_ttl_inline_value_bytes, AA_TTL_INLINE_VALUE_BYTES_DEFAULT, MEMORY_CONFIG, NULL, NULL),
 
     /* Size_t configs */
     createSizeTConfig("hash-max-listpack-entries", "hash-max-ziplist-entries", MODIFIABLE_CONFIG, 0, LONG_MAX, server.hash_max_listpack_entries, 512, INTEGER_CONFIG, NULL, NULL),

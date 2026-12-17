@@ -1940,6 +1940,19 @@ void freeClientReplicationData(client *c) {
 void replconfCommand(client *c) {
     int j;
 
+    if (c->argc >= 6 && !strcasecmp(objectGetVal(c->argv[1]), "aa-ack")) {
+        /* REPLCONF aa-ack <origin_id> <hop_slot> <acked_hlc> <v_repl> */
+        long long orig = 0, hop = 0;
+        unsigned long long acked = 0;
+        if (getLongLongFromObject(c->argv[2], &orig) == C_OK &&
+            getLongLongFromObject(c->argv[3], &hop) == C_OK &&
+            string2ull(objectGetVal(c->argv[4]), sdslen(objectGetVal(c->argv[4])), &acked)) {
+            aaRecordPeerAck((uint16_t)orig, (uint8_t)hop, (uint64_t)acked, objectGetVal(c->argv[5]));
+        }
+        if (!c->flag.reply_off) addReply(c, shared.ok);
+        return;
+    }
+
     if ((c->argc % 2) == 0) {
         /* Number of arguments must be odd to make sure that every
          * option has a corresponding value. */
@@ -2115,6 +2128,17 @@ void replconfCommand(client *c) {
 
             if (c->repl_data->replica_nodeid) sdsfree(c->repl_data->replica_nodeid);
             c->repl_data->replica_nodeid = sdsdup(objectGetVal(c->argv[j + 1]));
+        } else if (!strcasecmp(objectGetVal(c->argv[j]), "aa-peer")) {
+            long long orig = 0;
+            if (getLongLongFromObjectOrReply(c, c->argv[j + 1], &orig, NULL) != C_OK) return;
+            c->flag.icr_peer = 1;
+            c->aa_peer_origin_id = (uint16_t)orig;
+            aaRegisterPeerMeta(c->aa_peer_origin_id, c->aa_peer_hop_slot);
+        } else if (!strcasecmp(objectGetVal(c->argv[j]), "hop-slot")) {
+            long long slot = 0;
+            if (getLongLongFromObjectOrReply(c, c->argv[j + 1], &slot, NULL) != C_OK) return;
+            c->aa_peer_hop_slot = (uint8_t)slot;
+            aaRegisterPeerMeta(c->aa_peer_origin_id, c->aa_peer_hop_slot);
         } else {
             addReplyErrorFormat(c, "Unrecognized REPLCONF option: %s", (char *)objectGetVal(c->argv[j]));
             return;

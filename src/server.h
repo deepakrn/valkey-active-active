@@ -88,6 +88,8 @@
 #include "trace/trace.h"
 #include "entry.h"
 #include "lrulfu.h"
+#include "aa_contract.h"
+#include "hlc.h"
 
 /*
  * Sanity check: we require large-file support. If include order caused
@@ -1007,6 +1009,14 @@ typedef struct serverDb {
      * for consistent writes with reply-blocking */
     hashtable *uncommitted_keys; /* Map of dirty keys to the offset that must be durably committed */
     long long dirty_repl_offset; /* Replication offset for a dirty DB */
+
+    /* Active-Active (L1-L4) state */
+    kvstore *tombstones;         /* Slot-sharded active delete tombstones (aaTombstone) */
+    kvstore *ttl_meta;           /* Sparse standalone-TTL causal metadata (aaTtlMeta) */
+    uint64_t aa_db_epoch;        /* O(1) FLUSHDB/FLUSHALL epoch */
+    uint64_t aa_hlc_flush;       /* Latest HLC of database flush */
+    uint16_t aa_flush_origin;    /* Originating shard of database flush */
+    uint64_t *aa_slot_flush_hlc; /* Sparse CLUSTER_SLOTS array for CLUSTER FLUSHSLOT */
 } serverDb;
 
 /* forward declaration for functions ctx */
@@ -1309,6 +1319,7 @@ typedef struct ClientFlags {
     uint64_t priority_source : 1;          /* Client connection originated from priority-subnets */
     uint64_t forkless_managed : 1;         /* Client is owned by forkless save. Written only on the
                                             * main thread. The save thread only reads it */
+    uint64_t icr_peer : 1;                 /* Active-Active inter-cluster replication peer link */
 } ClientFlags;
 /* Ensure ClientFlags never silently grows beyond two uint64_t words.
  * If this fires, move a flag to a separate field or widen the limit. */
@@ -1552,6 +1563,11 @@ typedef struct client {
     clientReqResInfo reqres;
 #endif
     struct clientReplyBlockingState reply_blocking_state;
+    /* Active-Active ICR_PEER state */
+    uint16_t aa_peer_origin_id;
+    uint8_t aa_peer_hop_slot;
+    long long aa_prev_expire;
+    struct aaPeerLink *aa_peer_link;
 } client;
 
 /* Forward declaration */
@@ -2633,7 +2649,40 @@ struct valkeyServer {
     int hotkeys_top_k;               /* Number of top keys to track (Space-Saving K); 0 disables detection. */
     int hotkeys_window_seconds;      /* Length of the QPS accounting window in seconds. */
     struct spaceSavingManager *hotkeys_manager;
-};
+    /* Active-Active (AA) configuration and state */
+    int aa_enabled;
+    int aa_origin_id;
+    int aa_hop_slot;
+    long long aa_max_hlc_borrow_ms;
+    long long aa_max_clock_skew_ms;
+    long long aa_peer_eject_timeout_ms;
+    unsigned long long aa_max_tombstone_bytes;
+    unsigned long long aa_ttl_inline_value_bytes;
+    long long aa_expire_grace_ms;
+    int aa_embed_threshold_bytes;
+    int aa_lww_fallback_on_collections;
+    int aa_unsafe_nx_predicates;
+    int aa_sim_fenced;
+    int aa_sim_fsync_hold;
+    hlcClock aa_clock;
+    list *aa_origin_backlogs;
+    list *aa_v_repl;
+    list *aa_known_peers;
+    list *aa_peer_links;
+    list *aa_outbound_peers;
+    _Atomic(size_t) aa_tombstone_mem;
+    sds aa_outbound_hold_buf;
+    uint64_t aa_applied_hlc_watermark;
+    uint64_t aa_durable_hlc_watermark;
+    uint64_t aa_lww_remote_won_total;
+    uint64_t aa_lww_remote_lost_total;
+    uint64_t aa_frames_sent_total;
+    uint64_t aa_frames_recv_total;
+    uint64_t aa_fenced_drops_total;
+    uint64_t aa_unsafe_fallback_total;
+    uint64_t aa_pfcount_suppressed_total;
+    uint64_t aa_type_clash_total;
+} ;
 
 #define MAX_KEYS_BUFFER 256
 
@@ -3005,6 +3054,8 @@ struct serverCommand {
     struct serverCommand *parent;
     struct ValkeyModuleCommand *module_cmd; /* A pointer to the module command data (NULL if native command) */
     sds info_cache[RESP_CACHE_INDEX_MAX];   /* Cached COMMAND INFO response: [0]=RESP2, [1]=RESP3 */
+    uint8_t aa_crdt_write_id;               /* Registered AA CRDT writer type ID (0 = native/non-CRDT) */
+    uint8_t aa_crdt_read_id;                /* Registered AA CRDT reader type ID (0 = native/non-CRDT) */
 };
 
 struct serverError {
@@ -3513,9 +3564,11 @@ unsigned int objectGetRefcount(const robj *o);
 unsigned int objectGetLRU(const robj *o);
 void objectSetLRU(robj *o, unsigned int lru);
 /* Object metadata management */
+void objectRegisterMetadataSlot(int slot_id, size_t size);
 void objectSetMetadataSize(size_t size);
 size_t objectGetMetadataSize(const robj *o);
 void *objectGetMetadata(const robj *o);
+void *objectGetMetadataSlot(const robj *o, int slot_id);
 void objectCopyMetadata(robj *dst, const robj *src);
 
 /* Synchronous I/O with timeout */
@@ -4547,6 +4600,7 @@ void migrateCommand(client *c);
 void askingCommand(client *c);
 void readonlyCommand(client *c);
 void readwriteCommand(client *c);
+void createDumpPayload(rio *payload, robj *o, robj *key, int dbid);
 int verifyDumpPayload(unsigned char *p, size_t len, uint16_t *rdbver_ptr);
 void dumpCommand(client *c);
 void objectCommand(client *c);
@@ -4733,6 +4787,8 @@ void debugPauseProcess(void);
 
 void serverInitThreadAttribute(pthread_attr_t *attr);
 int iAmPrimary(void);
+
+#include "aa.h"
 
 #define STRINGIFY_(x) #x
 #define STRINGIFY(x) STRINGIFY_(x)

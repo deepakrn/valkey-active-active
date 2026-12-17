@@ -434,6 +434,10 @@ client *createClient(connection *conn) {
     c->io_last_written.data_len = 0;
     memset(&c->reply_blocking_state, 0, sizeof(c->reply_blocking_state));
     replyBlockingClientInit(c);
+    c->aa_peer_origin_id = 0;
+    c->aa_peer_hop_slot = 255;
+    c->aa_prev_expire = EXPIRY_NONE;
+    c->aa_peer_link = NULL;
 
     return c;
 }
@@ -2560,6 +2564,7 @@ int freeClient(client *c) {
      * places where active clients may be referenced. */
     unlinkClient(c);
 
+    aaPeerOnDisconnect(c);
     freeClientReplicationData(c);
 
     /* Remove client from memory usage buckets */

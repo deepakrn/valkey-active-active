@@ -1,0 +1,24 @@
+{
+    "AA_FETCH_MISSING": {
+        "summary": "Fetch full value and causal HLC metadata for a missing large key.",
+        "group": "server",
+        "since": "10.0.0",
+        "arity": 2,
+        "function": "aaFetchMissingCommand",
+        "doc_flags": [
+            "SYSCMD"
+        ],
+        "command_flags": [
+            "READONLY",
+            "ADMIN",
+            "STALE",
+            "NOSCRIPT"
+        ],
+        "acl_categories": [
+            "ADMIN",
+            "DANGEROUS",
+            "READ",
+            "SLOW"
+        ]
+    }
+}

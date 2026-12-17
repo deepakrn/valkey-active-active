@@ -782,6 +782,47 @@ int redis_check_rdb(char *rdbfilename, FILE *fp) {
             if (rdbLoadLen(rdb, NULL) == RDB_LENERR) goto eoferr;
             if (rdbLoadLen(rdb, NULL) == RDB_LENERR) goto eoferr;
             continue; /* Read type again. */
+        } else if (type == RDB_OPCODE_AA_KEY_META) {
+            uint8_t ver;
+            uint64_t mlen;
+            if (rioRead(rdb, &ver, 1) == 0 || (mlen = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto eoferr;
+            while (mlen--) {
+                uint8_t b;
+                if (rioRead(rdb, &b, 1) == 0) goto eoferr;
+            }
+            continue;
+        } else if (type == RDB_OPCODE_AA_TTL_META) {
+            char buf[11];
+            if (rioRead(rdb, buf, sizeof(buf)) == 0) goto eoferr;
+            continue;
+        } else if (type == RDB_OPCODE_AA_TOMBSTONE) {
+            robj *k = rdbLoadStringObject(rdb);
+            if (!k) goto eoferr;
+            decrRefCount(k);
+            char buf[11];
+            if (rioRead(rdb, buf, sizeof(buf)) == 0) goto eoferr;
+            continue;
+        } else if (type == RDB_OPCODE_AA_DB_EPOCH) {
+            uint64_t ep, hlc;
+            uint16_t orig;
+            uint32_t scnt = 0;
+            if (rioRead(rdb, &ep, 8) == 0 || rioRead(rdb, &hlc, 8) == 0 ||
+                rioRead(rdb, &orig, 2) == 0 || rioRead(rdb, &scnt, 4) == 0)
+                goto eoferr;
+            for (uint32_t i = 0; i < scnt; i++) {
+                char sb[12];
+                if (rioRead(rdb, sb, sizeof(sb)) == 0) goto eoferr;
+            }
+            continue;
+        } else if (type == RDB_OPCODE_AA_REPL_VECTOR) {
+            uint16_t lo;
+            uint32_t cnt = 0;
+            if (rioRead(rdb, &lo, 2) == 0 || rioRead(rdb, &cnt, 4) == 0) goto eoferr;
+            for (uint32_t i = 0; i < cnt; i++) {
+                char vb[10];
+                if (rioRead(rdb, vb, sizeof(vb)) == 0) goto eoferr;
+            }
+            continue;
         } else if (type == RDB_OPCODE_SLOT_IMPORT) {
             robj *job_name;
             if ((job_name = rdbLoadStringObject(rdb)) == NULL) goto eoferr;
