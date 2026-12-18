@@ -1,5 +1,6 @@
 #include "crdt_hash.h"
 
+/* Legacy read-only v1 delta opcodes: 1..8 (no delta_reset_origin) */
 #define HASH_DELTA_SET         1
 #define HASH_DELTA_DEL         2
 #define HASH_DELTA_PN_DELTA    3
@@ -8,8 +9,10 @@
 #define HASH_DELTA_TTL_PROMOTE 6
 #define HASH_DELTA_SET_TTL     7
 #define HASH_DELTA_SET_KEEPTTL 8
+/* Canonical v2 delta opcodes set bit 4 (0x11..0x18) so v1/v2 decode unambiguously */
+#define HASH_DELTA_V2_FLAG     0x10U
 
-#define HASH_STATE_VERSION 1
+#define HASH_STATE_VERSION 2
 
 /* crdtListpack entry flags */
 #define LPF_HAS_META (1U << 0)
@@ -358,6 +361,15 @@ aaHash *aaHashCreate(void) {
     return h;
 }
 
+aaHash *aaHashClone(const aaHash *src) {
+    if (!src) return NULL;
+    crdtBuf b;
+    if (!aaHashEncodeState(src, &b)) return NULL;
+    aaHash *copy = aaHashDecodeState((const char *)b.data, b.len);
+    crdtBufFree(&b);
+    return copy;
+}
+
 void aaHashFree(aaHash *h) {
     if (!h) return;
     if (h->is_dict) hashDictFree(h->u.dict);
@@ -541,15 +553,22 @@ static int hashDictMergeFieldStr(aaHash *h,
 
     int was_active = (f->kind != HF_TOMB);
     if (f->kind == HF_PN) {
-        /* Whole-field LWW vs Field PN-Counter */
-        if (aaHlcCompare(val_hlc, val_origin, f->val_hlc, f->val_origin) < 0) {
-            pnCounterOnReset(f->pn, val_hlc, val_origin);
+        /* Whole-field LWW vs Field PN-Counter (preserve HF_PN on equal HLC/origin tie) */
+        if (aaHlcCompare(val_hlc, val_origin, f->val_hlc, f->val_origin) <= 0) {
+            int changed = 0;
+            /* Self-base guard: ignore re-delivery of the exact string base that promoted this PN-Counter. */
+            if (!(f->pn && f->pn->has_base &&
+                  f->pn->base_hlc == val_hlc &&
+                  f->pn->base_origin == val_origin)) {
+                changed |= pnCounterOnReset(f->pn, val_hlc, val_origin);
+            }
             if (ttl_mode == 1 && aaHlcCompare(ttl_hlc, ttl_origin, f->ttl_hlc, f->ttl_origin) > 0) {
                 f->expire_at_ms = expire_at_ms;
                 f->ttl_hlc = ttl_hlc;
                 f->ttl_origin = ttl_origin;
+                changed = 1;
             }
-            return 1;
+            return changed;
         }
         pnCounterFree(f->pn);
         f->pn = NULL;
@@ -636,10 +655,6 @@ int aaHashLocalSet(aaHash *h,
                 lpParsedEntry old_e = {0};
                 int found = lpFind(h, fields[i], flens[i], &old_e);
                 int was_active = (found && !(old_e.flags & LPF_TOMB));
-                if (!was_active) {
-                    created_total++;
-                    h->u.lp->active_count++;
-                }
                 lpParsedEntry ne;
                 memset(&ne, 0, sizeof(ne));
                 ne.flags = 0;
@@ -658,6 +673,10 @@ int aaHashLocalSet(aaHash *h,
                     ne.ttl_origin = (was_active && old_e.ttl_hlc != 0) ? origin_id : 0;
                 }
                 if (!lpReplaceOrAppend(h, &ne, found, old_e.entry_offset, old_e.entry_bytes)) return 0;
+                if (!was_active) {
+                    created_total++;
+                    h->u.lp->active_count++;
+                }
                 if (h->u.lp->num_entries > CRDT_LP_MAX_FIELDS) {
                     aaHashUpgradeToDict(h);
                     /* remaining entries continue in dict branch */
@@ -691,15 +710,18 @@ int aaHashLocalSet(aaHash *h,
     if (out_delta) {
         crdtBufInit(out_delta);
         if (expire_at_ms >= 0) {
-            crdtBufPutU8(out_delta, HASH_DELTA_SET_TTL);
+            crdtBufPutU8(out_delta, (uint8_t)(HASH_DELTA_SET_TTL | HASH_DELTA_V2_FLAG));
             crdtBufPutU64(out_delta, h->reset_hlc);
+            crdtBufPutU16(out_delta, h->reset_origin);
             crdtBufPutI64(out_delta, expire_at_ms);
         } else if (expire_at_ms == -2) {
-            crdtBufPutU8(out_delta, HASH_DELTA_SET_KEEPTTL);
+            crdtBufPutU8(out_delta, (uint8_t)(HASH_DELTA_SET_KEEPTTL | HASH_DELTA_V2_FLAG));
             crdtBufPutU64(out_delta, h->reset_hlc);
+            crdtBufPutU16(out_delta, h->reset_origin);
         } else {
-            crdtBufPutU8(out_delta, HASH_DELTA_SET);
+            crdtBufPutU8(out_delta, (uint8_t)(HASH_DELTA_SET | HASH_DELTA_V2_FLAG));
             crdtBufPutU64(out_delta, h->reset_hlc);
+            crdtBufPutU16(out_delta, h->reset_origin);
         }
         crdtBufPutULEB128(out_delta, (uint64_t)n);
         for (size_t i = 0; i < n; i++) {
@@ -752,8 +774,9 @@ int aaHashLocalDel(aaHash *h,
 
     if (deleted > 0 && out_delta) {
         crdtBufInit(out_delta);
-        crdtBufPutU8(out_delta, HASH_DELTA_DEL);
+        crdtBufPutU8(out_delta, (uint8_t)(HASH_DELTA_DEL | HASH_DELTA_V2_FLAG));
         crdtBufPutU64(out_delta, h->reset_hlc);
+        crdtBufPutU16(out_delta, h->reset_origin);
         crdtBufPutULEB128(out_delta, (uint64_t)deleted);
         for (int i = 0; i < deleted; i++) {
             crdtBufPutLenBytes(out_delta, del_fields[i], del_flens[i]);
@@ -766,8 +789,9 @@ int aaHashLocalDel(aaHash *h,
 
 static void hashEncodeFieldPN(const aaHash *h, const char *field, size_t flen, uint8_t op, const crdtBuf *pn_payload, crdtBuf *out) {
     crdtBufInit(out);
-    crdtBufPutU8(out, op);
+    crdtBufPutU8(out, (uint8_t)(op | HASH_DELTA_V2_FLAG));
     crdtBufPutU64(out, h->reset_hlc);
+    crdtBufPutU16(out, h->reset_origin);
     crdtBufPutLenBytes(out, field, flen);
     crdtBufPutLenBytes(out, pn_payload->data, pn_payload->len);
 }
@@ -779,6 +803,8 @@ int aaHashLocalIncrBy(aaHash *h,
                       int64_t now_ms,
                       uint64_t hlc,
                       uint16_t origin_id,
+                      uint64_t writer_epoch,
+                      uint64_t replid_tag,
                       crdtBuf *out_delta,
                       char *out_buf,
                       size_t out_buf_sz,
@@ -822,7 +848,7 @@ int aaHashLocalIncrBy(aaHash *h,
 
     crdtBuf pn_delta;
     crdtBufInit(&pn_delta);
-    if (!pnCounterApplyInt(f->pn, delta, hlc, origin_id, &pn_delta, err_msg)) {
+    if (!pnCounterApplyInt(f->pn, delta, hlc, origin_id, writer_epoch, replid_tag, &pn_delta, err_msg)) {
         crdtBufFree(&pn_delta);
         return 0;
     }
@@ -851,6 +877,8 @@ int aaHashLocalIncrByFloat(aaHash *h,
                            int64_t now_ms,
                            uint64_t hlc,
                            uint16_t origin_id,
+                           uint64_t writer_epoch,
+                           uint64_t replid_tag,
                            crdtBuf *out_delta,
                            char *out_buf,
                            size_t out_buf_sz,
@@ -894,7 +922,7 @@ int aaHashLocalIncrByFloat(aaHash *h,
 
     crdtBuf pn_delta;
     crdtBufInit(&pn_delta);
-    if (!pnCounterApplyFloatStr(f->pn, incr_str, incr_len, hlc, origin_id, &pn_delta, err_msg)) {
+    if (!pnCounterApplyFloatStr(f->pn, incr_str, incr_len, hlc, origin_id, writer_epoch, replid_tag, &pn_delta, err_msg)) {
         crdtBufFree(&pn_delta);
         return 0;
     }
@@ -1005,8 +1033,9 @@ int aaHashLocalExpire(aaHash *h,
         /* Emit HASH_DELTA_TTL_PROMOTE carrying (val_hlc, val_origin, val) for <= 10 KiB string fields
          * so concurrent HPERSIST / TTL-extension never suffers missing-key divergence against remote lazy expiry. */
         crdtBufInit(out_delta);
-        crdtBufPutU8(out_delta, HASH_DELTA_TTL_PROMOTE);
+        crdtBufPutU8(out_delta, (uint8_t)(HASH_DELTA_TTL_PROMOTE | HASH_DELTA_V2_FLAG));
         crdtBufPutU64(out_delta, h->reset_hlc);
+        crdtBufPutU16(out_delta, h->reset_origin);
         crdtBufPutULEB128(out_delta, (uint64_t)nmut);
         for (size_t k = 0; k < nmut; k++) {
             size_t idx = mut_idxs[k];
@@ -1040,10 +1069,23 @@ int aaHashOnReset(aaHash *h, uint64_t reset_hlc, uint16_t reset_origin) {
             lpParsedEntry e;
             int need = 0;
             while (lpReadNext(h, &r, h->u.lp->buf, &e)) {
-                if (!(e.flags & LPF_TOMB) &&
-                    aaHlcCompare(e.val_hlc, e.val_origin, h->reset_hlc, h->reset_origin) <= 0) {
-                    need = 1;
-                    break;
+                if (e.flags & LPF_TOMB) {
+                    if (aaHlcCompare(e.tomb_hlc, e.tomb_origin, h->reset_hlc, h->reset_origin) <= 0) {
+                        need = 1;
+                        break;
+                    }
+                } else {
+                    uint64_t eff_hlc = e.val_hlc;
+                    uint16_t eff_orig = e.val_origin;
+                    if (aaHlcCompare(e.ttl_hlc, e.ttl_origin, eff_hlc, eff_orig) > 0) {
+                        eff_hlc = e.ttl_hlc;
+                        eff_orig = e.ttl_origin;
+                    }
+                    if (aaHlcCompare(eff_hlc, eff_orig, h->reset_hlc, h->reset_origin) <= 0 ||
+                        (e.ttl_hlc != 0 && aaHlcCompare(e.ttl_hlc, e.ttl_origin, h->reset_hlc, h->reset_origin) <= 0)) {
+                        need = 1;
+                        break;
+                    }
                 }
             }
             if (!need) return changed;
@@ -1065,6 +1107,8 @@ int aaHashOnReset(aaHash *h, uint64_t reset_hlc, uint16_t reset_origin) {
                     f->val = NULL;
                     f->val_len = 0;
                     f->expire_at_ms = -1;
+                    f->ttl_hlc = 0;
+                    f->ttl_origin = 0;
                     d->active_count--;
                     changed = 1;
                 }
@@ -1108,19 +1152,90 @@ size_t aaHashGcTombstones(aaHash *h, uint64_t stable_horizon_hlc) {
     return purged;
 }
 
+static int hashParseDeltaValidate(const char *delta,
+                                  size_t delta_len,
+                                  uint8_t *out_op,
+                                  uint64_t *out_reset,
+                                  uint16_t *out_reset_orig,
+                                  crdtReader *out_body) {
+    crdtReader r;
+    crdtReaderInit(&r, delta, delta_len);
+    uint8_t raw_op = 0;
+    uint64_t delta_reset = 0;
+    uint16_t delta_reset_orig = 0;
+    if (!crdtReadU8(&r, &raw_op) || !crdtReadU64(&r, &delta_reset)) return 0;
+
+    int is_v2 = ((raw_op & HASH_DELTA_V2_FLAG) != 0);
+    uint8_t op = (uint8_t)(raw_op & ~HASH_DELTA_V2_FLAG);
+    if (op < HASH_DELTA_SET || op > HASH_DELTA_SET_KEEPTTL) return 0;
+    if ((raw_op & ~(uint8_t)(HASH_DELTA_V2_FLAG | 0x0FU)) != 0) return 0;
+    if (is_v2 && !crdtReadU16(&r, &delta_reset_orig)) return 0;
+
+    crdtReader scan = r;
+    if (op == HASH_DELTA_SET || op == HASH_DELTA_SET_TTL || op == HASH_DELTA_SET_KEEPTTL) {
+        int64_t exp_ms = -1;
+        uint64_t n = 0;
+        if (op == HASH_DELTA_SET_TTL && !crdtReadI64(&scan, &exp_ms)) return 0;
+        if (!crdtReadULEB128(&scan, &n)) return 0;
+        for (uint64_t i = 0; i < n; i++) {
+            const char *fld = NULL, *val = NULL; size_t flen = 0, vlen = 0;
+            if (!crdtReadLenBytes(&scan, &fld, &flen) || !crdtReadLenBytes(&scan, &val, &vlen)) return 0;
+        }
+    } else if (op == HASH_DELTA_DEL) {
+        uint64_t n = 0;
+        if (!crdtReadULEB128(&scan, &n)) return 0;
+        for (uint64_t i = 0; i < n; i++) {
+            const char *fld = NULL; size_t flen = 0;
+            if (!crdtReadLenBytes(&scan, &fld, &flen)) return 0;
+        }
+    } else if (op == HASH_DELTA_PN_DELTA || op == HASH_DELTA_PN_STATE) {
+        const char *fld = NULL, *pbuf = NULL; size_t flen = 0, plen = 0;
+        if (!crdtReadLenBytes(&scan, &fld, &flen) || !crdtReadLenBytes(&scan, &pbuf, &plen)) return 0;
+    } else if (op == HASH_DELTA_TTL_PROMOTE || op == HASH_DELTA_TTL) {
+        uint64_t n = 0;
+        if (!crdtReadULEB128(&scan, &n)) return 0;
+        for (uint64_t i = 0; i < n; i++) {
+            const char *fld = NULL; size_t flen = 0;
+            uint8_t code = 0, has_val = 0; int64_t exp_ms = -1;
+            if (!crdtReadLenBytes(&scan, &fld, &flen) || !crdtReadU8(&scan, &code) ||
+                !crdtReadI64(&scan, &exp_ms) || !crdtReadU8(&scan, &has_val)) return 0;
+            if (has_val) {
+                const char *val = NULL; size_t vlen = 0;
+                uint64_t vhlc = 0; uint16_t vorig = 0;
+                if (!crdtReadU64(&scan, &vhlc) || !crdtReadU16(&scan, &vorig) ||
+                    !crdtReadLenBytes(&scan, &val, &vlen)) return 0;
+            }
+        }
+    } else {
+        return 0;
+    }
+    if (scan.p != scan.end) return 0;
+    *out_op = op;
+    *out_reset = delta_reset;
+    *out_reset_orig = delta_reset_orig;
+    *out_body = r;
+    return 1;
+}
+
 int aaHashMergeDelta(aaHash *h,
                      const char *delta,
                      size_t delta_len,
                      uint64_t remote_hlc,
-                     uint16_t remote_origin) {
+                     uint16_t remote_origin,
+                     uint64_t writer_epoch,
+                     uint64_t replid_tag) {
     crdtReader r;
-    crdtReaderInit(&r, delta, delta_len);
     uint8_t op = 0;
     uint64_t delta_reset = 0;
-    if (!crdtReadU8(&r, &op) || !crdtReadU64(&r, &delta_reset)) return -1;
+    uint16_t delta_reset_orig = 0;
+    if (!hashParseDeltaValidate(delta, delta_len, &op, &delta_reset, &delta_reset_orig, &r)) {
+        return -1;
+    }
 
     int changed = 0;
-    if (delta_reset > h->reset_hlc) changed |= aaHashOnReset(h, delta_reset, 0);
+    if (aaHlcCompare(delta_reset, delta_reset_orig, h->reset_hlc, h->reset_origin) > 0) {
+        changed |= aaHashOnReset(h, delta_reset, delta_reset_orig);
+    }
 
     if (op == HASH_DELTA_SET || op == HASH_DELTA_SET_TTL || op == HASH_DELTA_SET_KEEPTTL) {
         int64_t exp_ms = -1;
@@ -1153,7 +1268,6 @@ int aaHashMergeDelta(aaHash *h,
                         continue;
                     }
                     int was_active = (found && !(old_e.flags & LPF_TOMB));
-                    if (!was_active) h->u.lp->active_count++;
                     lpParsedEntry ne;
                     memset(&ne, 0, sizeof(ne));
                     ne.field = fld;
@@ -1179,7 +1293,8 @@ int aaHashMergeDelta(aaHash *h,
                             ne.ttl_origin = remote_origin;
                         }
                     }
-                    lpReplaceOrAppend(h, &ne, found, old_e.entry_offset, old_e.entry_bytes);
+                    if (!lpReplaceOrAppend(h, &ne, found, old_e.entry_offset, old_e.entry_bytes)) return -1;
+                    if (!was_active) h->u.lp->active_count++;
                     changed = 1;
                     continue;
                 }
@@ -1266,7 +1381,7 @@ int aaHashMergeDelta(aaHash *h,
             changed = 1;
         }
         int res = (op == HASH_DELTA_PN_DELTA)
-                      ? pnCounterMergeDelta(f->pn, pbuf, plen, remote_hlc, remote_origin)
+                      ? pnCounterMergeDelta(f->pn, pbuf, plen, remote_hlc, remote_origin, writer_epoch, replid_tag)
                       : pnCounterMergeState(f->pn, pbuf, plen, remote_hlc, remote_origin);
         if (res < 0) return -1;
         changed |= res;
@@ -1292,6 +1407,9 @@ int aaHashMergeDelta(aaHash *h,
                 if (!crdtReadU64(&r, &vhlc) || !crdtReadU16(&r, &vorig) ||
                     !crdtReadLenBytes(&r, &val, &vlen)) return -1;
             }
+            if (aaHlcCompare(remote_hlc, remote_origin, h->reset_hlc, h->reset_origin) <= 0) {
+                continue;
+            }
             aaHashField *f = hashDictFindOrCreate(h->u.dict, fld, flen, 1);
             if (code == 2) {
                 changed |= crdtMaxHlcUpdate(&f->tomb_hlc, &f->tomb_origin, remote_hlc, remote_origin);
@@ -1303,12 +1421,18 @@ int aaHashMergeDelta(aaHash *h,
                         crdt_free(f->val); f->val = NULL; f->val_len = 0;
                         if (f->pn) { pnCounterFree(f->pn); f->pn = NULL; }
                         f->expire_at_ms = -1;
+                        f->ttl_hlc = 0;
+                        f->ttl_origin = 0;
                         h->u.dict->active_count--;
                         changed = 1;
                     }
                 }
             } else {
-                if (has_val && aaHlcCompare(remote_hlc, remote_origin, f->tomb_hlc, f->tomb_origin) > 0) {
+                if (f->tomb_hlc != 0 &&
+                    aaHlcCompare(remote_hlc, remote_origin, f->tomb_hlc, f->tomb_origin) <= 0) {
+                    continue;
+                }
+                if (has_val) {
                     changed |= hashDictMergeFieldStr(h, f, val, vlen, vhlc, vorig,
                                                      1, exp_ms, remote_hlc, remote_origin, NULL);
                 } else if (f->kind != HF_TOMB &&
@@ -1389,7 +1513,7 @@ aaHash *aaHashDecodeState(const char *buf, size_t len) {
     crdtReader r;
     crdtReaderInit(&r, buf, len);
     uint8_t ver = 0;
-    if (!crdtReadU8(&r, &ver) || ver != HASH_STATE_VERSION) return NULL;
+    if (!crdtReadU8(&r, &ver) || (ver != 1 && ver != HASH_STATE_VERSION)) return NULL;
     aaHash *h = aaHashCreate();
     if (!crdtReadU64(&r, &h->reset_hlc) || !crdtReadU16(&r, &h->reset_origin)) goto err;
     uint64_t n = 0;
@@ -1403,6 +1527,7 @@ aaHash *aaHashDecodeState(const char *buf, size_t len) {
         int64_t exp = -1;
         if (!crdtReadLenBytes(&r, &fld, &flen) || !crdtReadU8(&r, &kind) ||
             !crdtReadU64(&r, &thlc) || !crdtReadU16(&r, &torig)) goto err;
+        if (kind > HF_PN) goto err;
         if (kind == HF_STR || kind == HF_PN) {
             if (!crdtReadU64(&r, &vhlc) || !crdtReadU16(&r, &vorig) ||
                 !crdtReadI64(&r, &exp) || !crdtReadU64(&r, &ttl_hlc) ||
@@ -1420,8 +1545,8 @@ aaHash *aaHashDecodeState(const char *buf, size_t len) {
             ne.val = val; ne.vlen = vlen;
             ne.val_hlc = vhlc; ne.val_origin = vorig;
             ne.expire_at_ms = -1;
+            if (!lpReplaceOrAppend(h, &ne, 0, 0, 0)) goto err;
             h->u.lp->active_count++;
-            lpReplaceOrAppend(h, &ne, 0, 0, 0);
             continue;
         }
         if (!h->is_dict) aaHashUpgradeToDict(h);
@@ -1439,6 +1564,7 @@ aaHash *aaHashDecodeState(const char *buf, size_t len) {
             h->u.dict->active_count++;
         }
     }
+    if (r.p != r.end) goto err;
     return h;
 err:
     aaHashFree(h);
@@ -1460,11 +1586,15 @@ int aaHashMergeObject(aaHash *dst, const aaHash *src) {
             aaHashField *df = hashDictFindOrCreate(dst->u.dict, e.field, e.flen, 1);
             if (e.flags & LPF_TOMB) {
                 changed |= crdtMaxHlcUpdate(&df->tomb_hlc, &df->tomb_origin, e.tomb_hlc, e.tomb_origin);
-                if (df->kind == HF_STR &&
-                    aaHlcCompare(df->val_hlc, df->val_origin, df->tomb_hlc, df->tomb_origin) <= 0) {
-                    df->kind = HF_TOMB; crdt_free(df->val); df->val = NULL; df->val_len = 0;
-                    dst->u.dict->active_count--;
-                    changed = 1;
+                if (df->kind == HF_STR) {
+                    uint64_t eff_hlc = 0; uint16_t eff_orig = 0;
+                    hashFieldEffectiveHlc(df, &eff_hlc, &eff_orig);
+                    if (aaHlcCompare(eff_hlc, eff_orig, df->tomb_hlc, df->tomb_origin) <= 0) {
+                        df->kind = HF_TOMB; crdt_free(df->val); df->val = NULL; df->val_len = 0;
+                        df->expire_at_ms = -1; df->ttl_hlc = 0; df->ttl_origin = 0;
+                        dst->u.dict->active_count--;
+                        changed = 1;
+                    }
                 }
             } else {
                 changed |= hashDictMergeFieldStr(dst, df, e.val, e.vlen, e.val_hlc, e.val_origin,
@@ -1480,12 +1610,15 @@ int aaHashMergeObject(aaHash *dst, const aaHash *src) {
             aaHashField *df = hashDictFindOrCreate(dst->u.dict, sf->field, sf->field_len, 1);
             if (sf->tomb_hlc > 0) {
                 changed |= crdtMaxHlcUpdate(&df->tomb_hlc, &df->tomb_origin, sf->tomb_hlc, sf->tomb_origin);
-                if (df->kind == HF_STR &&
-                    aaHlcCompare(df->val_hlc, df->val_origin, df->tomb_hlc, df->tomb_origin) <= 0) {
-                    df->kind = HF_TOMB; crdt_free(df->val); df->val = NULL; df->val_len = 0;
-                    df->expire_at_ms = -1;
-                    dst->u.dict->active_count--;
-                    changed = 1;
+                if (df->kind == HF_STR) {
+                    uint64_t eff_hlc = 0; uint16_t eff_orig = 0;
+                    hashFieldEffectiveHlc(df, &eff_hlc, &eff_orig);
+                    if (aaHlcCompare(eff_hlc, eff_orig, df->tomb_hlc, df->tomb_origin) <= 0) {
+                        df->kind = HF_TOMB; crdt_free(df->val); df->val = NULL; df->val_len = 0;
+                        df->expire_at_ms = -1; df->ttl_hlc = 0; df->ttl_origin = 0;
+                        dst->u.dict->active_count--;
+                        changed = 1;
+                    }
                 } else if (df->kind == HF_PN) {
                     changed |= pnCounterOnReset(df->pn, df->tomb_hlc, df->tomb_origin);
                 }

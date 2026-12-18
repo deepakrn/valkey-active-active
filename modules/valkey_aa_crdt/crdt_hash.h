@@ -68,6 +68,7 @@ typedef struct aaHashPair {
 } aaHashPair;
 
 aaHash *aaHashCreate(void);
+aaHash *aaHashClone(const aaHash *src);
 void aaHashFree(aaHash *h);
 size_t aaHashMemUsage(const aaHash *h);
 
@@ -113,6 +114,8 @@ int aaHashLocalIncrBy(aaHash *h,
                       int64_t now_ms,
                       uint64_t hlc,
                       uint16_t origin_id,
+                      uint64_t writer_epoch,
+                      uint64_t replid_tag,
                       crdtBuf *out_delta,
                       char *out_buf,
                       size_t out_buf_sz,
@@ -127,6 +130,8 @@ int aaHashLocalIncrByFloat(aaHash *h,
                            int64_t now_ms,
                            uint64_t hlc,
                            uint16_t origin_id,
+                           uint64_t writer_epoch,
+                           uint64_t replid_tag,
                            crdtBuf *out_delta,
                            char *out_buf,
                            size_t out_buf_sz,
@@ -152,7 +157,7 @@ int aaHashLocalExpire(aaHash *h,
                       int *out_results,
                       crdtBuf *out_delta);
 
-/* Binary state codec (RDB & OP_CRDT_STATE) */
+/* Binary state codec (RDB & OP_CRDT_STATE); always writes v2, decodes v1 & v2 */
 int aaHashEncodeState(const aaHash *h, crdtBuf *out);
 aaHash *aaHashDecodeState(const char *buf, size_t len);
 
@@ -161,7 +166,9 @@ int aaHashMergeDelta(aaHash *h,
                      const char *delta,
                      size_t delta_len,
                      uint64_t remote_hlc,
-                     uint16_t remote_origin);
+                     uint16_t remote_origin,
+                     uint64_t writer_epoch,
+                     uint64_t replid_tag);
 int aaHashMergeState(aaHash *h,
                      const char *state,
                      size_t state_len,

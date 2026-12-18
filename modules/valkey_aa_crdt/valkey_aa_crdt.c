@@ -16,7 +16,7 @@
 /* Core Active-Active CRDT ABI functions registered in src/module.c */
 static int (*AA_RegisterAACRDTType)(ValkeyModuleCtx *ctx,
                                     ValkeyModuleType *mt,
-                                    const ValkeyModuleAACRDTMethodsV1 *methods,
+                                    const ValkeyModuleAACRDTMethodsV2 *methods,
                                     const char *const *write_cmds,
                                     size_t num_write_cmds,
                                     const char *const *read_cmds,
@@ -70,35 +70,35 @@ static void stampCrdtMeta(ValkeyModuleKey *key, uint64_t hlc, uint16_t orig, uin
     AA_SetKeyAAMeta(key, hlc, orig, (uint16_t)(AA_KEY_FLAG_IS_CRDT | (crdt_id & AA_KEY_CRDT_TYPE_MASK)));
 }
 
-static uint64_t getActiveResetEpoch(ValkeyModuleCtx *ctx, ValkeyModuleString *key_name) {
+static uint64_t getActiveResetEpoch(ValkeyModuleCtx *ctx, ValkeyModuleString *key_name, uint16_t *out_orig) {
+    if (out_orig) *out_orig = 0;
     if (!AA_GetKeyAAMeta) return 0;
     aaKeyMeta meta;
     uint64_t tomb_hlc = 0;
     uint16_t tomb_orig = 0;
     int rc = AA_GetKeyAAMeta(ctx, key_name, &meta, &tomb_hlc, &tomb_orig);
-    if (rc == 2 || tomb_hlc > 0) return tomb_hlc;
+    if (rc == 2 || tomb_hlc > 0) {
+        if (out_orig) *out_orig = tomb_orig;
+        return tomb_hlc;
+    }
     return 0;
 }
 
-static void replicateLocalHA(ValkeyModuleCtx *ctx,
-                             uint8_t crdt_type_id,
-                             uint8_t op_type,
-                             uint64_t hlc,
-                             uint16_t origin_id,
-                             ValkeyModuleString *key_name,
-                             const char *payload,
-                             size_t payload_len) {
-    /* Deterministic local HA replica & AOF log command so local HA failover preserves exact HLC/dots. */
-    ValkeyModuleString *hlc_str = ValkeyModule_CreateStringFromULongLong(ctx, (unsigned long long)hlc);
-    ValkeyModule_Replicate(ctx, "AACRDT.REPLAY", "Allslsb",
-                           (long long)crdt_type_id,
-                           (long long)op_type,
-                           hlc_str,
-                           (long long)origin_id,
-                           key_name,
-                           payload ? payload : "",
-                           payload ? payload_len : 0);
-    ValkeyModule_FreeString(ctx, hlc_str);
+static int addExpireChecked(int64_t now_ms, long long t, int scale_sec, int is_rel, int64_t *out_ms) {
+    int64_t val = 0;
+    if (scale_sec) {
+        if (t > INT64_MAX / 1000LL || t < INT64_MIN / 1000LL) return 0;
+        val = (int64_t)t * 1000LL;
+    } else {
+        val = (int64_t)t;
+    }
+    if (is_rel) {
+        if ((val > 0 && now_ms > INT64_MAX - val) || (val < 0 && now_ms < INT64_MIN - val)) return 0;
+        *out_ms = now_ms + val;
+    } else {
+        *out_ms = val;
+    }
+    return 1;
 }
 
 /* ==================== Module Type Serialization Callbacks ================= */
@@ -136,10 +136,78 @@ static void crdtDeriveFallbackMeta(uint8_t crdt_id, const void *value, uint64_t 
         const aaORSet *s = (const aaORSet *)value;
         crdtMaxHlcUpdate(&h, &o, s->reset_hlc, s->reset_origin);
         crdtMaxHlcUpdate(&h, &o, s->base_hlc, s->base_origin);
+        if (s->is_hash && s->u.ht) {
+            const aaORHash *ht = s->u.ht;
+            for (size_t i = 0; i < ht->num_buckets; i++) {
+                for (const aaORHashEntry *e = ht->buckets[i]; e; e = e->next) {
+                    for (uint32_t d = 0; d < e->num_dots; d++) {
+                        crdtMaxHlcUpdate(&h, &o, e->dots[d].hlc, e->dots[d].origin_id);
+                    }
+                    for (uint32_t t = 0; t < e->num_tombs; t++) {
+                        crdtMaxHlcUpdate(&h, &o, e->tombs[t].del_hlc, e->tombs[t].del_origin);
+                        crdtMaxHlcUpdate(&h, &o, e->tombs[t].dot_hlc, e->tombs[t].dot_origin);
+                    }
+                }
+            }
+        } else if (!s->is_hash && s->u.is && s->u.is->delta_len > 0) {
+            /* Decode compact sparse tail via state codec to avoid duplicating internal layout */
+            crdtBuf sb;
+            if (orSetEncodeState(s, &sb)) {
+                aaORSet *tmp = orSetDecodeState((const char *)sb.data, sb.len);
+                crdtBufFree(&sb);
+                if (tmp) {
+                    if (tmp->is_hash && tmp->u.ht) {
+                        crdtDeriveFallbackMeta(CRDT_TYPE_ORSET, tmp, &h, &o);
+                    }
+                    orSetFree(tmp);
+                }
+            }
+        }
     } else if (crdt_id == CRDT_TYPE_HASH && value) {
         const aaHash *hs = (const aaHash *)value;
         crdtMaxHlcUpdate(&h, &o, hs->reset_hlc, hs->reset_origin);
         crdtMaxHlcUpdate(&h, &o, hs->base_hlc, hs->base_origin);
+        if (hs->is_dict && hs->u.dict) {
+            const aaHashDict *d = hs->u.dict;
+            for (size_t i = 0; i < d->num_buckets; i++) {
+                for (const aaHashField *f = d->buckets[i]; f; f = f->next) {
+                    crdtMaxHlcUpdate(&h, &o, f->tomb_hlc, f->tomb_origin);
+                    crdtMaxHlcUpdate(&h, &o, f->val_hlc, f->val_origin);
+                    crdtMaxHlcUpdate(&h, &o, f->ttl_hlc, f->ttl_origin);
+                    if (f->kind == HF_PN && f->pn) {
+                        uint64_t ph = 0; uint16_t po = 0;
+                        crdtDeriveFallbackMeta(CRDT_TYPE_PNCOUNTER, f->pn, &ph, &po);
+                        crdtMaxHlcUpdate(&h, &o, ph, po);
+                    }
+                }
+            }
+        } else if (!hs->is_dict && hs->u.lp && hs->u.lp->used > 0) {
+            crdtBuf sb;
+            if (aaHashEncodeState(hs, &sb)) {
+                crdtReader r;
+                crdtReaderInit(&r, sb.data, sb.len);
+                uint8_t ver = 0; uint64_t rh = 0, cnt = 0; uint16_t ro = 0;
+                if (crdtReadU8(&r, &ver) && crdtReadU64(&r, &rh) && crdtReadU16(&r, &ro) &&
+                    crdtReadULEB128(&r, &cnt)) {
+                    for (uint64_t i = 0; i < cnt; i++) {
+                        const char *fp = NULL, *vp = NULL; size_t fl = 0, vl = 0;
+                        uint8_t kind = 0; uint64_t th = 0, vh = 0, ttlh = 0;
+                        uint16_t to = 0, vo = 0, ttlo = 0; int64_t exp = -1;
+                        if (!crdtReadLenBytes(&r, &fp, &fl) || !crdtReadU8(&r, &kind) ||
+                            !crdtReadU64(&r, &th) || !crdtReadU16(&r, &to)) break;
+                        crdtMaxHlcUpdate(&h, &o, th, to);
+                        if (kind == HF_STR || kind == HF_PN) {
+                            if (!crdtReadU64(&r, &vh) || !crdtReadU16(&r, &vo) ||
+                                !crdtReadI64(&r, &exp) || !crdtReadU64(&r, &ttlh) ||
+                                !crdtReadU16(&r, &ttlo) || !crdtReadLenBytes(&r, &vp, &vl)) break;
+                            crdtMaxHlcUpdate(&h, &o, vh, vo);
+                            crdtMaxHlcUpdate(&h, &o, ttlh, ttlo);
+                        }
+                    }
+                }
+                crdtBufFree(&sb);
+            }
+        }
     }
     *out_hlc = h;
     *out_orig = o;
@@ -205,6 +273,15 @@ static void hashSlotExportMeta(ValkeyModuleIO *io, void *val) {
 
 static size_t pnMemUsage(const void *value) { return pnCounterMemUsage((const aaPNCounter *)value); }
 static void pnFree(void *value) { pnCounterFree((aaPNCounter *)value); }
+static void *pnCopy(ValkeyModuleString *fk, ValkeyModuleString *tk, const void *val) {
+    VALKEYMODULE_NOT_USED(fk);
+    VALKEYMODULE_NOT_USED(tk);
+    return pnCounterClone((const aaPNCounter *)val);
+}
+static void *pnCopy2(ValkeyModuleKeyOptCtx *ctx, const void *val) {
+    VALKEYMODULE_NOT_USED(ctx);
+    return pnCounterClone((const aaPNCounter *)val);
+}
 
 static void *orSetRdbLoad(ValkeyModuleIO *rdb, int encver) {
     if (encver != 0) return NULL;
@@ -226,6 +303,15 @@ static void orSetRdbSave(ValkeyModuleIO *rdb, void *value) {
 
 static size_t orSetMem(const void *value) { return orSetMemUsage((const aaORSet *)value); }
 static void orSetFreeWrap(void *value) { orSetFree((aaORSet *)value); }
+static void *orSetCopy(ValkeyModuleString *fk, ValkeyModuleString *tk, const void *val) {
+    VALKEYMODULE_NOT_USED(fk);
+    VALKEYMODULE_NOT_USED(tk);
+    return orSetClone((const aaORSet *)val);
+}
+static void *orSetCopy2(ValkeyModuleKeyOptCtx *ctx, const void *val) {
+    VALKEYMODULE_NOT_USED(ctx);
+    return orSetClone((const aaORSet *)val);
+}
 
 static void *hashRdbLoad(ValkeyModuleIO *rdb, int encver) {
     if (encver != 0) return NULL;
@@ -247,6 +333,15 @@ static void hashRdbSave(ValkeyModuleIO *rdb, void *value) {
 
 static size_t hashMem(const void *value) { return aaHashMemUsage((const aaHash *)value); }
 static void hashFreeWrap(void *value) { aaHashFree((aaHash *)value); }
+static void *hashCopy(ValkeyModuleString *fk, ValkeyModuleString *tk, const void *val) {
+    VALKEYMODULE_NOT_USED(fk);
+    VALKEYMODULE_NOT_USED(tk);
+    return aaHashClone((const aaHash *)val);
+}
+static void *hashCopy2(ValkeyModuleKeyOptCtx *ctx, const void *val) {
+    VALKEYMODULE_NOT_USED(ctx);
+    return aaHashClone((const aaHash *)val);
+}
 
 /* ======================== PN-Counter CRDT Handlers ======================== */
 
@@ -256,6 +351,8 @@ static int pnInterceptCmd(ValkeyModuleCtx *ctx,
                           int argc,
                           uint64_t hlc,
                           uint16_t origin_id,
+                          uint64_t failover_epoch,
+                          const char *origin_replid,
                           ValkeyModuleString **out_delta_frame) {
     *out_delta_frame = NULL;
     if (argc < 2) {
@@ -277,6 +374,10 @@ static int pnInterceptCmd(ValkeyModuleCtx *ctx,
         aaPNCounter *c = (aaPNCounter *)ValkeyModule_ModuleTypeGetValue(key);
         char buf[128];
         size_t len = pnCounterFormatValue(c, buf, sizeof(buf));
+        if (len == 0) {
+            ValkeyModule_ReplyWithError(ctx, "ERR increment or decrement would overflow");
+            return AA_INTERCEPT_HANDLED_NO_SYNC;
+        }
         ValkeyModule_ReplyWithStringBuffer(ctx, buf, len);
         return AA_INTERCEPT_HANDLED_NO_SYNC;
     }
@@ -322,11 +423,13 @@ static int pnInterceptCmd(ValkeyModuleCtx *ctx,
     aaPNCounter *c = NULL;
     int promoted_from_string = 0;
     mstime_t saved_exp = VALKEYMODULE_NO_EXPIRE;
-    uint64_t tomb_hlc = getActiveResetEpoch(ctx, argv[1]);
+    uint64_t replid_tag = crdtReplidTag64(origin_replid);
+    uint16_t tomb_orig = 0;
+    uint64_t tomb_hlc = getActiveResetEpoch(ctx, argv[1], &tomb_orig);
 
     if (ktype == VALKEYMODULE_KEYTYPE_EMPTY) {
         c = pnCounterCreate();
-        if (tomb_hlc > 0) pnCounterOnReset(c, tomb_hlc, 0);
+        if (tomb_hlc > 0) pnCounterOnReset(c, tomb_hlc, tomb_orig);
     } else if (ktype == VALKEYMODULE_KEYTYPE_STRING) {
         size_t slen = 0;
         const char *sptr = ValkeyModule_StringDMA(key, &slen, VALKEYMODULE_READ);
@@ -353,9 +456,9 @@ static int pnInterceptCmd(ValkeyModuleCtx *ctx,
     if (is_float) {
         size_t flen = 0;
         const char *fptr = ValkeyModule_StringPtrLen(argv[2], &flen);
-        ok = pnCounterApplyFloatStr(c, fptr, flen, hlc, origin_id, &delta_buf, &err_msg);
+        ok = pnCounterApplyFloatStr(c, fptr, flen, hlc, origin_id, failover_epoch, replid_tag, &delta_buf, &err_msg);
     } else {
-        ok = pnCounterApplyInt(c, (int64_t)delta_ll, hlc, origin_id, &delta_buf, &err_msg);
+        ok = pnCounterApplyInt(c, (int64_t)delta_ll, hlc, origin_id, failover_epoch, replid_tag, &delta_buf, &err_msg);
     }
 
     if (!ok) {
@@ -382,16 +485,13 @@ static int pnInterceptCmd(ValkeyModuleCtx *ctx,
         ValkeyModule_ReplyWithLongLong(ctx, (long long)iv);
     }
 
-    uint8_t op_type = promoted_from_string ? AA_OP_CRDT_STATE : AA_OP_CRDT_DELTA;
     if (promoted_from_string) {
         crdtBuf st;
         pnCounterEncodeState(c, &st);
         *out_delta_frame = ValkeyModule_CreateString(ctx, (const char *)st.data, st.len);
-        replicateLocalHA(ctx, CRDT_TYPE_PNCOUNTER, op_type, hlc, origin_id, argv[1], (const char *)st.data, st.len);
         crdtBufFree(&st);
     } else {
         *out_delta_frame = ValkeyModule_CreateString(ctx, (const char *)delta_buf.data, delta_buf.len);
-        replicateLocalHA(ctx, CRDT_TYPE_PNCOUNTER, op_type, hlc, origin_id, argv[1], (const char *)delta_buf.data, delta_buf.len);
     }
     crdtBufFree(&delta_buf);
     return promoted_from_string ? AA_INTERCEPT_EMIT_STATE : AA_INTERCEPT_EMIT_DELTA;
@@ -403,6 +503,8 @@ static int pnMergeImpl(ValkeyModuleCtx *ctx,
                        size_t payload_len,
                        uint64_t remote_hlc,
                        uint16_t remote_origin,
+                       uint64_t failover_epoch,
+                       const char *origin_replid,
                        int is_state) {
     int ktype = ValkeyModule_KeyType(key);
     ValkeyModuleString *key_name = (ValkeyModuleString *)ValkeyModule_GetKeyNameFromModuleKey(key);
@@ -469,8 +571,10 @@ static int pnMergeImpl(ValkeyModuleCtx *ctx,
         created_new = 1;
     }
 
+    uint64_t replid_tag = crdtReplidTag64(origin_replid);
     int changed = is_state ? pnCounterMergeState(c, payload, payload_len, remote_hlc, remote_origin)
-                           : pnCounterMergeDelta(c, payload, payload_len, remote_hlc, remote_origin);
+                           : pnCounterMergeDelta(c, payload, payload_len, remote_hlc, remote_origin,
+                                                 failover_epoch, replid_tag);
     if (changed < 0) {
         if (created_new) pnCounterFree(c);
         return VALKEYMODULE_ERR;
@@ -496,13 +600,18 @@ static int pnMergeImpl(ValkeyModuleCtx *ctx,
     return VALKEYMODULE_OK;
 }
 
-static int pnMergeDelta(ValkeyModuleCtx *ctx, ValkeyModuleKey *key, const char *d, size_t l, uint64_t h, uint16_t o) {
-    return pnMergeImpl(ctx, key, d, l, h, o, 0);
+static int pnMergeDelta(ValkeyModuleCtx *ctx, ValkeyModuleKey *key, const char *d, size_t l,
+                        uint64_t h, uint16_t o, uint64_t epoch, const char *replid) {
+    return pnMergeImpl(ctx, key, d, l, h, o, epoch, replid, 0);
 }
-static int pnMergeState(ValkeyModuleCtx *ctx, ValkeyModuleKey *key, const char *s, size_t l, uint64_t h, uint16_t o) {
-    return pnMergeImpl(ctx, key, s, l, h, o, 1);
+static int pnMergeState(ValkeyModuleCtx *ctx, ValkeyModuleKey *key, const char *s, size_t l,
+                        uint64_t h, uint16_t o, uint64_t epoch, const char *replid) {
+    return pnMergeImpl(ctx, key, s, l, h, o, epoch, replid, 1);
 }
-static int pnOnTombstoneReset(ValkeyModuleCtx *ctx, ValkeyModuleKey *key, uint64_t del_hlc, uint16_t remote_origin) {
+static int pnOnTombstoneReset(ValkeyModuleCtx *ctx, ValkeyModuleKey *key, uint64_t del_hlc,
+                              uint16_t remote_origin, uint64_t epoch, const char *replid) {
+    VALKEYMODULE_NOT_USED(epoch);
+    VALKEYMODULE_NOT_USED(replid);
     if (ValkeyModule_ModuleTypeGetType(key) != PNType) return VALKEYMODULE_OK;
     aaPNCounter *c = (aaPNCounter *)ValkeyModule_ModuleTypeGetValue(key);
     if (pnCounterOnReset(c, del_hlc, remote_origin)) {
@@ -532,8 +641,11 @@ static int orSetInterceptCmd(ValkeyModuleCtx *ctx,
                              int argc,
                              uint64_t hlc,
                              uint16_t origin_id,
+                             uint64_t failover_epoch,
+                             const char *origin_replid,
                              ValkeyModuleString **out_delta_frame) {
     *out_delta_frame = NULL;
+    uint64_t replid_tag = crdtReplidTag64(origin_replid);
     if (argc < 2) {
         ValkeyModule_WrongArity(ctx);
         return AA_INTERCEPT_HANDLED_NO_SYNC;
@@ -615,13 +727,14 @@ static int orSetInterceptCmd(ValkeyModuleCtx *ctx,
         int created_new = 0;
         if (!s) {
             s = orSetCreate();
-            uint64_t tomb_hlc = getActiveResetEpoch(ctx, argv[1]);
-            if (tomb_hlc > 0) orSetOnReset(s, tomb_hlc, 0);
+            uint16_t tomb_orig = 0;
+            uint64_t tomb_hlc = getActiveResetEpoch(ctx, argv[1], &tomb_orig);
+            if (tomb_hlc > 0) orSetOnReset(s, tomb_hlc, tomb_orig);
             created_new = 1;
         }
         crdtBuf delta;
         crdtBufInit(&delta);
-        int added = orSetLocalAdd(s, ptrs, lens, n, hlc, origin_id, &delta);
+        int added = orSetLocalAdd(s, ptrs, lens, n, hlc, origin_id, failover_epoch, replid_tag, &delta);
         ValkeyModule_Free(ptrs);
         ValkeyModule_Free(lens);
 
@@ -631,7 +744,6 @@ static int orSetInterceptCmd(ValkeyModuleCtx *ctx,
         ValkeyModule_ReplyWithLongLong(ctx, added);
 
         *out_delta_frame = ValkeyModule_CreateString(ctx, (const char *)delta.data, delta.len);
-        replicateLocalHA(ctx, CRDT_TYPE_ORSET, AA_OP_CRDT_DELTA, hlc, origin_id, argv[1], (const char *)delta.data, delta.len);
         crdtBufFree(&delta);
         return AA_INTERCEPT_EMIT_DELTA;
     }
@@ -648,7 +760,7 @@ static int orSetInterceptCmd(ValkeyModuleCtx *ctx,
         for (size_t i = 0; i < n; i++) ptrs[i] = ValkeyModule_StringPtrLen(argv[2 + i], &lens[i]);
         crdtBuf delta;
         crdtBufInit(&delta);
-        int rem = orSetLocalRem(s, ptrs, lens, n, hlc, origin_id, &delta);
+        int rem = orSetLocalRem(s, ptrs, lens, n, hlc, origin_id, failover_epoch, replid_tag, &delta);
         ValkeyModule_Free(ptrs);
         ValkeyModule_Free(lens);
 
@@ -657,7 +769,6 @@ static int orSetInterceptCmd(ValkeyModuleCtx *ctx,
             stampCrdtMeta(key, hlc, origin_id, CRDT_TYPE_ORSET);
             ValkeyModule_SignalModifiedKey(ctx, argv[1]);
             *out_delta_frame = ValkeyModule_CreateString(ctx, (const char *)delta.data, delta.len);
-            replicateLocalHA(ctx, CRDT_TYPE_ORSET, AA_OP_CRDT_DELTA, hlc, origin_id, argv[1], (const char *)delta.data, delta.len);
             crdtBufFree(&delta);
             return AA_INTERCEPT_EMIT_DELTA;
         }
@@ -682,7 +793,7 @@ static int orSetInterceptCmd(ValkeyModuleCtx *ctx,
         size_t pn = 0;
         crdtBuf delta;
         crdtBufInit(&delta);
-        orSetLocalPop(s, (size_t)cnt, hlc, origin_id, &popped, &pn, &delta);
+        orSetLocalPop(s, (size_t)cnt, hlc, origin_id, failover_epoch, replid_tag, &popped, &pn, &delta);
         if (!has_cnt) {
             if (pn == 0) ValkeyModule_ReplyWithNull(ctx);
             else ValkeyModule_ReplyWithStringBuffer(ctx, popped[0].ptr, popped[0].len);
@@ -697,7 +808,6 @@ static int orSetInterceptCmd(ValkeyModuleCtx *ctx,
             stampCrdtMeta(key, hlc, origin_id, CRDT_TYPE_ORSET);
             ValkeyModule_SignalModifiedKey(ctx, argv[1]);
             *out_delta_frame = ValkeyModule_CreateString(ctx, (const char *)delta.data, delta.len);
-            replicateLocalHA(ctx, CRDT_TYPE_ORSET, AA_OP_CRDT_DELTA, hlc, origin_id, argv[1], (const char *)delta.data, delta.len);
             crdtBufFree(&delta);
             return AA_INTERCEPT_EMIT_DELTA;
         }
@@ -714,6 +824,8 @@ static int orSetMergeImpl(ValkeyModuleCtx *ctx,
                           size_t payload_len,
                           uint64_t remote_hlc,
                           uint16_t remote_origin,
+                          uint64_t failover_epoch,
+                          const char *origin_replid,
                           int is_state) {
     int ktype = ValkeyModule_KeyType(key);
     ValkeyModuleString *key_name = (ValkeyModuleString *)ValkeyModule_GetKeyNameFromModuleKey(key);
@@ -744,8 +856,10 @@ static int orSetMergeImpl(ValkeyModuleCtx *ctx,
         created_new = 1;
     }
 
+    uint64_t replid_tag = crdtReplidTag64(origin_replid);
     int changed = is_state ? orSetMergeState(s, payload, payload_len, remote_hlc, remote_origin)
-                           : orSetMergeDelta(s, payload, payload_len, remote_hlc, remote_origin);
+                           : orSetMergeDelta(s, payload, payload_len, remote_hlc, remote_origin,
+                                             failover_epoch, replid_tag);
     if (changed < 0) {
         if (created_new) orSetFree(s);
         return VALKEYMODULE_ERR;
@@ -770,16 +884,21 @@ static int orSetMergeImpl(ValkeyModuleCtx *ctx,
     return VALKEYMODULE_OK;
 }
 
-static int orSetMergeDeltaCB(ValkeyModuleCtx *c, ValkeyModuleKey *k, const char *d, size_t l, uint64_t h, uint16_t o) {
-    return orSetMergeImpl(c, k, d, l, h, o, 0);
+static int orSetMergeDeltaCB(ValkeyModuleCtx *c, ValkeyModuleKey *k, const char *d, size_t l,
+                             uint64_t h, uint16_t o, uint64_t epoch, const char *replid) {
+    return orSetMergeImpl(c, k, d, l, h, o, epoch, replid, 0);
 }
-static int orSetMergeStateCB(ValkeyModuleCtx *c, ValkeyModuleKey *k, const char *s, size_t l, uint64_t h, uint16_t o) {
-    return orSetMergeImpl(c, k, s, l, h, o, 1);
+static int orSetMergeStateCB(ValkeyModuleCtx *c, ValkeyModuleKey *k, const char *s, size_t l,
+                             uint64_t h, uint16_t o, uint64_t epoch, const char *replid) {
+    return orSetMergeImpl(c, k, s, l, h, o, epoch, replid, 1);
 }
 static size_t orSetGcCB(void *val, uint64_t stable_hlc) {
     return orSetGcTombstones((aaORSet *)val, stable_hlc);
 }
-static int orSetOnTombstoneReset(ValkeyModuleCtx *ctx, ValkeyModuleKey *key, uint64_t del_hlc, uint16_t remote_origin) {
+static int orSetOnTombstoneReset(ValkeyModuleCtx *ctx, ValkeyModuleKey *key, uint64_t del_hlc,
+                                 uint16_t remote_origin, uint64_t epoch, const char *replid) {
+    VALKEYMODULE_NOT_USED(epoch);
+    VALKEYMODULE_NOT_USED(replid);
     if (ValkeyModule_ModuleTypeGetType(key) != ORSetType) return VALKEYMODULE_OK;
     aaORSet *s = (aaORSet *)ValkeyModule_ModuleTypeGetValue(key);
     if (orSetOnReset(s, del_hlc, remote_origin)) {
@@ -809,8 +928,11 @@ static int hashInterceptCmd(ValkeyModuleCtx *ctx,
                             int argc,
                             uint64_t hlc,
                             uint16_t origin_id,
+                            uint64_t failover_epoch,
+                            const char *origin_replid,
                             ValkeyModuleString **out_delta_frame) {
     *out_delta_frame = NULL;
+    uint64_t replid_tag = crdtReplidTag64(origin_replid);
     if (argc < 2) { ValkeyModule_WrongArity(ctx); return AA_INTERCEPT_HANDLED_NO_SYNC; }
 
     int ktype = ValkeyModule_KeyType(key);
@@ -916,8 +1038,9 @@ static int hashInterceptCmd(ValkeyModuleCtx *ctx,
         int created_new = 0;
         if (!h) {
             h = aaHashCreate();
-            uint64_t tomb_hlc = getActiveResetEpoch(ctx, argv[1]);
-            if (tomb_hlc > 0) aaHashOnReset(h, tomb_hlc, 0);
+            uint16_t tomb_orig = 0;
+            uint64_t tomb_hlc = getActiveResetEpoch(ctx, argv[1], &tomb_orig);
+            if (tomb_hlc > 0) aaHashOnReset(h, tomb_hlc, tomb_orig);
             created_new = 1;
         }
         crdtBuf delta; crdtBufInit(&delta);
@@ -932,7 +1055,6 @@ static int hashInterceptCmd(ValkeyModuleCtx *ctx,
         else ValkeyModule_ReplyWithLongLong(ctx, fields_created);
 
         *out_delta_frame = ValkeyModule_CreateString(ctx, (const char *)delta.data, delta.len);
-        replicateLocalHA(ctx, CRDT_TYPE_HASH, AA_OP_CRDT_DELTA, hlc, origin_id, argv[1], (const char *)delta.data, delta.len);
         crdtBufFree(&delta);
         return AA_INTERCEPT_EMIT_DELTA;
     }
@@ -952,10 +1074,15 @@ static int hashInterceptCmd(ValkeyModuleCtx *ctx,
                     ValkeyModule_ReplyWithError(ctx, "ERR invalid expire time");
                     return AA_INTERCEPT_HANDLED_NO_SYNC;
                 }
-                if (strEqCase(argv[idx], "EX")) exp_ms = now_ms + t * 1000LL;
-                else if (strEqCase(argv[idx], "PX")) exp_ms = now_ms + t;
-                else if (strEqCase(argv[idx], "EXAT")) exp_ms = t * 1000LL;
-                else exp_ms = t;
+                int ok_exp = 0;
+                if (strEqCase(argv[idx], "EX")) ok_exp = addExpireChecked(now_ms, t, 1, 1, &exp_ms);
+                else if (strEqCase(argv[idx], "PX")) ok_exp = addExpireChecked(now_ms, t, 0, 1, &exp_ms);
+                else if (strEqCase(argv[idx], "EXAT")) ok_exp = addExpireChecked(now_ms, t, 1, 0, &exp_ms);
+                else ok_exp = addExpireChecked(now_ms, t, 0, 0, &exp_ms);
+                if (!ok_exp) {
+                    ValkeyModule_ReplyWithError(ctx, "ERR invalid expire time");
+                    return AA_INTERCEPT_HANDLED_NO_SYNC;
+                }
                 idx += 2;
             } else if (strEqCase(argv[idx], "NX") || strEqCase(argv[idx], "XX") ||
                        strEqCase(argv[idx], "FNX") || strEqCase(argv[idx], "FXX")) {
@@ -988,8 +1115,9 @@ static int hashInterceptCmd(ValkeyModuleCtx *ctx,
         int created_new = 0;
         if (!h) {
             h = aaHashCreate();
-            uint64_t tomb_hlc = getActiveResetEpoch(ctx, argv[1]);
-            if (tomb_hlc > 0) aaHashOnReset(h, tomb_hlc, 0);
+            uint16_t tomb_orig = 0;
+            uint64_t tomb_hlc = getActiveResetEpoch(ctx, argv[1], &tomb_orig);
+            if (tomb_hlc > 0) aaHashOnReset(h, tomb_hlc, tomb_orig);
             created_new = 1;
         }
         crdtBuf delta; crdtBufInit(&delta);
@@ -1003,7 +1131,6 @@ static int hashInterceptCmd(ValkeyModuleCtx *ctx,
         ValkeyModule_ReplyWithLongLong(ctx, 1);
 
         *out_delta_frame = ValkeyModule_CreateString(ctx, (const char *)delta.data, delta.len);
-        replicateLocalHA(ctx, CRDT_TYPE_HASH, AA_OP_CRDT_DELTA, hlc, origin_id, argv[1], (const char *)delta.data, delta.len);
         crdtBufFree(&delta);
         return AA_INTERCEPT_EMIT_DELTA;
     }
@@ -1027,7 +1154,6 @@ static int hashInterceptCmd(ValkeyModuleCtx *ctx,
             stampCrdtMeta(key, hlc, origin_id, CRDT_TYPE_HASH);
             ValkeyModule_SignalModifiedKey(ctx, argv[1]);
             *out_delta_frame = ValkeyModule_CreateString(ctx, (const char *)delta.data, delta.len);
-            replicateLocalHA(ctx, CRDT_TYPE_HASH, AA_OP_CRDT_DELTA, hlc, origin_id, argv[1], (const char *)delta.data, delta.len);
             crdtBufFree(&delta);
             return AA_INTERCEPT_EMIT_DELTA;
         }
@@ -1046,8 +1172,9 @@ static int hashInterceptCmd(ValkeyModuleCtx *ctx,
         int created_new = 0;
         if (!h) {
             h = aaHashCreate();
-            uint64_t tomb_hlc = getActiveResetEpoch(ctx, argv[1]);
-            if (tomb_hlc > 0) aaHashOnReset(h, tomb_hlc, 0);
+            uint16_t tomb_orig = 0;
+            uint64_t tomb_hlc = getActiveResetEpoch(ctx, argv[1], &tomb_orig);
+            if (tomb_hlc > 0) aaHashOnReset(h, tomb_hlc, tomb_orig);
             created_new = 1;
         }
         size_t fl = 0; const char *fp = ValkeyModule_StringPtrLen(argv[2], &fl);
@@ -1057,9 +1184,11 @@ static int hashInterceptCmd(ValkeyModuleCtx *ctx,
         int ok = 0;
         if (is_float) {
             size_t il = 0; const char *ip = ValkeyModule_StringPtrLen(argv[3], &il);
-            ok = aaHashLocalIncrByFloat(h, fp, fl, ip, il, now_ms, hlc, origin_id, &delta, outbuf, sizeof(outbuf), &outlen, &err);
+            ok = aaHashLocalIncrByFloat(h, fp, fl, ip, il, now_ms, hlc, origin_id,
+                                        failover_epoch, replid_tag, &delta, outbuf, sizeof(outbuf), &outlen, &err);
         } else {
-            ok = aaHashLocalIncrBy(h, fp, fl, (int64_t)inc, now_ms, hlc, origin_id, &delta, outbuf, sizeof(outbuf), &outlen, &err);
+            ok = aaHashLocalIncrBy(h, fp, fl, (int64_t)inc, now_ms, hlc, origin_id,
+                                   failover_epoch, replid_tag, &delta, outbuf, sizeof(outbuf), &outlen, &err);
         }
         if (!ok) {
             crdtBufFree(&delta);
@@ -1077,7 +1206,6 @@ static int hashInterceptCmd(ValkeyModuleCtx *ctx,
             ValkeyModule_ReplyWithLongLong(ctx, (long long)iv);
         }
         *out_delta_frame = ValkeyModule_CreateString(ctx, (const char *)delta.data, delta.len);
-        replicateLocalHA(ctx, CRDT_TYPE_HASH, AA_OP_CRDT_DELTA, hlc, origin_id, argv[1], (const char *)delta.data, delta.len);
         crdtBufFree(&delta);
         return AA_INTERCEPT_EMIT_DELTA;
     }
@@ -1097,10 +1225,15 @@ static int hashInterceptCmd(ValkeyModuleCtx *ctx,
                 ValkeyModule_ReplyWithError(ctx, "ERR value is not an integer or out of range");
                 return AA_INTERCEPT_HANDLED_NO_SYNC;
             }
-            if (strEqCase(argv[0], "HEXPIRE")) abs_exp = now_ms + t * 1000LL;
-            else if (strEqCase(argv[0], "HPEXPIRE")) abs_exp = now_ms + t;
-            else if (strEqCase(argv[0], "HEXPIREAT")) abs_exp = t * 1000LL;
-            else abs_exp = t;
+            int ok_exp = 0;
+            if (strEqCase(argv[0], "HEXPIRE")) ok_exp = addExpireChecked(now_ms, t, 1, 1, &abs_exp);
+            else if (strEqCase(argv[0], "HPEXPIRE")) ok_exp = addExpireChecked(now_ms, t, 0, 1, &abs_exp);
+            else if (strEqCase(argv[0], "HEXPIREAT")) ok_exp = addExpireChecked(now_ms, t, 1, 0, &abs_exp);
+            else ok_exp = addExpireChecked(now_ms, t, 0, 0, &abs_exp);
+            if (!ok_exp) {
+                ValkeyModule_ReplyWithError(ctx, "ERR value is not an integer or out of range");
+                return AA_INTERCEPT_HANDLED_NO_SYNC;
+            }
             idx = 3;
             while (idx < argc && !strEqCase(argv[idx], "FIELDS")) {
                 if (strEqCase(argv[idx], "NX")) cond |= AA_HEXPIRE_NX;
@@ -1145,7 +1278,6 @@ static int hashInterceptCmd(ValkeyModuleCtx *ctx,
             stampCrdtMeta(key, hlc, origin_id, CRDT_TYPE_HASH);
             ValkeyModule_SignalModifiedKey(ctx, argv[1]);
             *out_delta_frame = ValkeyModule_CreateString(ctx, (const char *)delta.data, delta.len);
-            replicateLocalHA(ctx, CRDT_TYPE_HASH, AA_OP_CRDT_DELTA, hlc, origin_id, argv[1], (const char *)delta.data, delta.len);
             crdtBufFree(&delta);
             return AA_INTERCEPT_EMIT_DELTA;
         }
@@ -1162,6 +1294,8 @@ static int hashMergeImpl(ValkeyModuleCtx *ctx,
                          size_t payload_len,
                          uint64_t remote_hlc,
                          uint16_t remote_origin,
+                         uint64_t failover_epoch,
+                         const char *origin_replid,
                          int is_state) {
     int ktype = ValkeyModule_KeyType(key);
     ValkeyModuleString *key_name = (ValkeyModuleString *)ValkeyModule_GetKeyNameFromModuleKey(key);
@@ -1192,8 +1326,10 @@ static int hashMergeImpl(ValkeyModuleCtx *ctx,
         created_new = 1;
     }
 
+    uint64_t replid_tag = crdtReplidTag64(origin_replid);
     int changed = is_state ? aaHashMergeState(h, payload, payload_len, remote_hlc, remote_origin)
-                           : aaHashMergeDelta(h, payload, payload_len, remote_hlc, remote_origin);
+                           : aaHashMergeDelta(h, payload, payload_len, remote_hlc, remote_origin,
+                                              failover_epoch, replid_tag);
     if (changed < 0) {
         if (created_new) aaHashFree(h);
         return VALKEYMODULE_ERR;
@@ -1219,16 +1355,21 @@ static int hashMergeImpl(ValkeyModuleCtx *ctx,
     return VALKEYMODULE_OK;
 }
 
-static int hashMergeDeltaCB(ValkeyModuleCtx *c, ValkeyModuleKey *k, const char *d, size_t l, uint64_t h, uint16_t o) {
-    return hashMergeImpl(c, k, d, l, h, o, 0);
+static int hashMergeDeltaCB(ValkeyModuleCtx *c, ValkeyModuleKey *k, const char *d, size_t l,
+                            uint64_t h, uint16_t o, uint64_t epoch, const char *replid) {
+    return hashMergeImpl(c, k, d, l, h, o, epoch, replid, 0);
 }
-static int hashMergeStateCB(ValkeyModuleCtx *c, ValkeyModuleKey *k, const char *s, size_t l, uint64_t h, uint16_t o) {
-    return hashMergeImpl(c, k, s, l, h, o, 1);
+static int hashMergeStateCB(ValkeyModuleCtx *c, ValkeyModuleKey *k, const char *s, size_t l,
+                            uint64_t h, uint16_t o, uint64_t epoch, const char *replid) {
+    return hashMergeImpl(c, k, s, l, h, o, epoch, replid, 1);
 }
 static size_t hashGcCB(void *val, uint64_t stable_hlc) {
     return aaHashGcTombstones((aaHash *)val, stable_hlc);
 }
-static int hashOnTombstoneReset(ValkeyModuleCtx *ctx, ValkeyModuleKey *key, uint64_t del_hlc, uint16_t remote_origin) {
+static int hashOnTombstoneReset(ValkeyModuleCtx *ctx, ValkeyModuleKey *key, uint64_t del_hlc,
+                                uint16_t remote_origin, uint64_t epoch, const char *replid) {
+    VALKEYMODULE_NOT_USED(epoch);
+    VALKEYMODULE_NOT_USED(replid);
     if (ValkeyModule_ModuleTypeGetType(key) != HashType) return VALKEYMODULE_OK;
     aaHash *h = (aaHash *)ValkeyModule_ModuleTypeGetValue(key);
     if (aaHashOnReset(h, del_hlc, remote_origin)) {
@@ -1254,14 +1395,22 @@ static int hashEncodeStateCB(ValkeyModuleCtx *ctx, ValkeyModuleKey *key, ValkeyM
 /* ================= Local HA / AOF Deterministic Replay Command =========== */
 
 static int aacrdtReplayCommand(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
-    if (argc != 7) return ValkeyModule_WrongArity(ctx);
+    if (argc != 7 && argc != 9) return ValkeyModule_WrongArity(ctx);
     long long crdt_id = 0, op_type = 0, orig = 0;
     unsigned long long hlc = 0;
+    unsigned long long epoch = 0;
+    const char *replid = NULL;
     if (ValkeyModule_StringToLongLong(argv[1], &crdt_id) != VALKEYMODULE_OK ||
         ValkeyModule_StringToLongLong(argv[2], &op_type) != VALKEYMODULE_OK ||
         ValkeyModule_StringToULongLong(argv[3], &hlc) != VALKEYMODULE_OK ||
         ValkeyModule_StringToLongLong(argv[4], &orig) != VALKEYMODULE_OK) {
         return ValkeyModule_ReplyWithError(ctx, "ERR invalid AACRDT.REPLAY args");
+    }
+    if (argc == 9) {
+        if (ValkeyModule_StringToULongLong(argv[7], &epoch) != VALKEYMODULE_OK) {
+            return ValkeyModule_ReplyWithError(ctx, "ERR invalid AACRDT.REPLAY args");
+        }
+        replid = ValkeyModule_StringPtrLen(argv[8], NULL);
     }
     size_t plen = 0;
     const char *pptr = ValkeyModule_StringPtrLen(argv[6], &plen);
@@ -1269,11 +1418,11 @@ static int aacrdtReplayCommand(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, 
     int is_state = (op_type == AA_OP_CRDT_STATE);
     int rc = VALKEYMODULE_ERR;
     if (crdt_id == CRDT_TYPE_PNCOUNTER) {
-        rc = pnMergeImpl(ctx, key, pptr, plen, (uint64_t)hlc, (uint16_t)orig, is_state);
+        rc = pnMergeImpl(ctx, key, pptr, plen, (uint64_t)hlc, (uint16_t)orig, (uint64_t)epoch, replid, is_state);
     } else if (crdt_id == CRDT_TYPE_ORSET) {
-        rc = orSetMergeImpl(ctx, key, pptr, plen, (uint64_t)hlc, (uint16_t)orig, is_state);
+        rc = orSetMergeImpl(ctx, key, pptr, plen, (uint64_t)hlc, (uint16_t)orig, (uint64_t)epoch, replid, is_state);
     } else if (crdt_id == CRDT_TYPE_HASH) {
-        rc = hashMergeImpl(ctx, key, pptr, plen, (uint64_t)hlc, (uint16_t)orig, is_state);
+        rc = hashMergeImpl(ctx, key, pptr, plen, (uint64_t)hlc, (uint16_t)orig, (uint64_t)epoch, replid, is_state);
     }
     ValkeyModule_CloseKey(key);
     if (rc != VALKEYMODULE_OK) return ValkeyModule_ReplyWithError(ctx, "ERR AACRDT.REPLAY failed");
@@ -1302,6 +1451,8 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
         .aof_rewrite = pnAofRewrite,
         .mem_usage = pnMemUsage,
         .free = pnFree,
+        .copy = pnCopy,
+        .copy2 = pnCopy2,
     };
     PNType = ValkeyModule_CreateDataType(ctx, "aa_pncnt1", 0, &pn_tm);
 
@@ -1312,6 +1463,8 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
         .aof_rewrite = orSetAofRewrite,
         .mem_usage = orSetMem,
         .free = orSetFreeWrap,
+        .copy = orSetCopy,
+        .copy2 = orSetCopy2,
     };
     ORSetType = ValkeyModule_CreateDataType(ctx, "aa_orset1", 0, &set_tm);
 
@@ -1322,6 +1475,8 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
         .aof_rewrite = hashAofRewrite,
         .mem_usage = hashMem,
         .free = hashFreeWrap,
+        .copy = hashCopy,
+        .copy2 = hashCopy2,
     };
     HashType = ValkeyModule_CreateDataType(ctx, "aa_fhash1", 0, &hash_tm);
 
@@ -1341,7 +1496,7 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
     }
 
     static const char *pn_writes[] = {"INCR", "DECR", "INCRBY", "DECRBY", "INCRBYFLOAT"};
-    ValkeyModuleAACRDTMethodsV1 pn_m = {
+    ValkeyModuleAACRDTMethodsV2 pn_m = {
         .version = VALKEYMODULE_AACRDT_VERSION,
         .crdt_type_id = CRDT_TYPE_PNCOUNTER,
         .type_name = "string",
@@ -1357,7 +1512,7 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
 
     static const char *set_writes[] = {"SADD", "SREM", "SPOP"};
     static const char *set_reads[] = {"SMEMBERS", "SCARD", "SISMEMBER", "SMISMEMBER", "SRANDMEMBER"};
-    ValkeyModuleAACRDTMethodsV1 set_m = {
+    ValkeyModuleAACRDTMethodsV2 set_m = {
         .version = VALKEYMODULE_AACRDT_VERSION,
         .crdt_type_id = CRDT_TYPE_ORSET,
         .type_name = "set",
@@ -1378,7 +1533,7 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
     static const char *hash_reads[] = {
         "HGET", "HMGET", "HGETALL", "HKEYS", "HVALS", "HLEN", "HEXISTS", "HTTL", "HPTTL"
     };
-    ValkeyModuleAACRDTMethodsV1 hash_m = {
+    ValkeyModuleAACRDTMethodsV2 hash_m = {
         .version = VALKEYMODULE_AACRDT_VERSION,
         .crdt_type_id = CRDT_TYPE_HASH,
         .type_name = "hash",

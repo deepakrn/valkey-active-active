@@ -3,32 +3,72 @@
 #include <ctype.h>
 #include <stdio.h>
 
-#define PN_DELTA_OP_P_INT   1
-#define PN_DELTA_OP_N_INT   2
-#define PN_DELTA_OP_P_FP128 3
-#define PN_DELTA_OP_N_FP128 4
+/* Legacy read-only v1 opcodes */
+#define PN_DELTA_OP_P_INT      1  /* 18 B */
+#define PN_DELTA_OP_N_INT      2  /* 18 B */
+#define PN_DELTA_OP_P_FP128    3  /* 26 B */
+#define PN_DELTA_OP_N_FP128    4  /* 26 B */
+/* Canonical v2 opcodes (all 44 B LE) */
+#define PN_DELTA_OP_P_INT128   5
+#define PN_DELTA_OP_N_INT128   6
+/* Opcode 7 reserved for future archive folding */
+#define PN_DELTA_OP_P_FP128_V2 8
+#define PN_DELTA_OP_N_FP128_V2 9
 
 #define PN_DELTA_FLAG_HAS_RESET 0x01U
 
-#define PN_STATE_VERSION 1
+#define PN_STATE_VERSION       2
 #define PN_STATE_FLAG_FLOAT    0x01U
 #define PN_STATE_FLAG_HAS_BASE 0x02U
+
+#define CRDT_U128_MAX (~(crdt_u128)0)
+#define CRDT_I128_MAX ((crdt_i128)(CRDT_U128_MAX >> 1))
+#define CRDT_I128_MIN (-CRDT_I128_MAX - 1)
 
 /* Max safe scaled magnitude ~ 10^18 * 10^18 = 10^36 (< INT128_MAX ~ 1.701e38) */
 static crdt_i128 pnFpMaxMag(void) {
     return ((crdt_i128)1000000000000000000ULL) * ((crdt_i128)1000000000000000000ULL);
 }
 
-static crdt_i128 pnU128ToI128(crdt_u128 u) {
-    return (crdt_i128)u;
+static int pnU128ToI128(crdt_u128 u, crdt_i128 *out) {
+    if (u > (crdt_u128)CRDT_I128_MAX) return 0;
+    *out = (crdt_i128)u;
+    return 1;
 }
 
-static int pnAddI128Checked(crdt_i128 a, crdt_i128 b, crdt_i128 *out) {
+static int pnAddI128RawChecked(crdt_i128 a, crdt_i128 b, crdt_i128 *out) {
+#if defined(__GNUC__) || defined(__clang__)
+    return !__builtin_add_overflow(a, b, out);
+#else
+    if ((b > 0 && a > CRDT_I128_MAX - b) || (b < 0 && a < CRDT_I128_MIN - b)) return 0;
+    *out = a + b;
+    return 1;
+#endif
+}
+
+static int pnSubI128RawChecked(crdt_i128 a, crdt_i128 b, crdt_i128 *out) {
+#if defined(__GNUC__) || defined(__clang__)
+    return !__builtin_sub_overflow(a, b, out);
+#else
+    if ((b < 0 && a > CRDT_I128_MAX + b) || (b > 0 && a < CRDT_I128_MIN + b)) return 0;
+    *out = a - b;
+    return 1;
+#endif
+}
+
+static int pnAddU128CheckedInt(crdt_u128 a, crdt_u128 b, crdt_u128 *out) {
 #if defined(__GNUC__) || defined(__clang__)
     if (__builtin_add_overflow(a, b, out)) return 0;
 #else
+    if (a > (CRDT_U128_MAX - b)) return 0;
     *out = a + b;
 #endif
+    if (*out > (crdt_u128)CRDT_I128_MAX) return 0;
+    return 1;
+}
+
+static int pnAddI128Checked(crdt_i128 a, crdt_i128 b, crdt_i128 *out) {
+    if (!pnAddI128RawChecked(a, b, out)) return 0;
     crdt_i128 lim = pnFpMaxMag();
     if (*out > lim || *out < -lim) return 0;
     return 1;
@@ -72,6 +112,15 @@ static int pnReadU128(crdtReader *r, crdt_u128 *out) {
 
 aaPNCounter *pnCounterCreate(void) {
     return (aaPNCounter *)crdt_calloc(1, sizeof(aaPNCounter));
+}
+
+aaPNCounter *pnCounterClone(const aaPNCounter *src) {
+    if (!src) return NULL;
+    crdtBuf b;
+    if (!pnCounterEncodeState(src, &b)) return NULL;
+    aaPNCounter *copy = pnCounterDecodeState((const char *)b.data, b.len);
+    crdtBufFree(&b);
+    return copy;
 }
 
 void pnCounterFree(aaPNCounter *c) {
@@ -160,6 +209,8 @@ int pnParseFixed128(const char *s, size_t len, crdt_i128 *out_scaled) {
                     frac_part = frac_part * 10 + (uint64_t)(ch - '0');
                     frac_div *= 10;
                     frac_digits++;
+                } else if (ch != '0') {
+                    return 0; /* Reject silent precision loss past 18 fractional digits */
                 }
             }
             i++;
@@ -219,13 +270,24 @@ int pnParseFixed128(const char *s, size_t len, crdt_i128 *out_scaled) {
     return 1;
 }
 
-static aaPNSlot *pnFindOrAddSlot(aaPNCounter *c, uint16_t origin_id, int create) {
+static aaPNSlot *pnFindOrAddSlot(aaPNCounter *c,
+                                 uint16_t origin_id,
+                                 uint64_t writer_epoch,
+                                 uint64_t replid_tag,
+                                 int create) {
     for (uint16_t i = 0; i < c->num_slots; i++) {
-        if (c->slots[i].origin_id == origin_id) return &c->slots[i];
+        if (c->slots[i].origin_id == origin_id &&
+            c->slots[i].writer_epoch == writer_epoch &&
+            c->slots[i].replid_tag == replid_tag) {
+            return &c->slots[i];
+        }
     }
     if (!create) return NULL;
+    if (c->num_slots == UINT16_MAX) return NULL;
     if (c->num_slots == c->cap_slots) {
-        uint16_t ncap = c->cap_slots ? (uint16_t)(c->cap_slots * 2) : 4;
+        uint32_t ncap32 = c->cap_slots ? ((uint32_t)c->cap_slots * 2U) : 4U;
+        if (ncap32 > UINT16_MAX) ncap32 = UINT16_MAX;
+        uint16_t ncap = (uint16_t)ncap32;
         aaPNSlot *ns = (aaPNSlot *)crdt_realloc(c->slots, (size_t)ncap * sizeof(aaPNSlot));
         if (!ns) return NULL;
         c->slots = ns;
@@ -234,24 +296,33 @@ static aaPNSlot *pnFindOrAddSlot(aaPNCounter *c, uint16_t origin_id, int create)
     aaPNSlot *s = &c->slots[c->num_slots++];
     memset(s, 0, sizeof(*s));
     s->origin_id = origin_id;
+    s->writer_epoch = writer_epoch;
+    s->replid_tag = replid_tag;
     return s;
+}
+
+static int pnCanUpgradeToFloat(const aaPNCounter *c, crdt_i128 *out_new_base) {
+    if (!c) return 0;
+    if (c->is_float) {
+        if (out_new_base) *out_new_base = c->base_val;
+        return 1;
+    }
+    crdt_i128 new_base = 0;
+    if (c->has_base) {
+        if (!pnMulScaleChecked(c->base_val, &new_base)) return 0;
+    }
+    crdt_u128 max_unscaled = (crdt_u128)pnFpMaxMag() / PN_FP_SCALE;
+    for (uint16_t i = 0; i < c->num_slots; i++) {
+        if (c->slots[i].p_val > max_unscaled || c->slots[i].n_val > max_unscaled) return 0;
+    }
+    if (out_new_base) *out_new_base = new_base;
+    return 1;
 }
 
 static int pnUpgradeToFloat(aaPNCounter *c) {
     if (c->is_float) return 1;
     crdt_i128 new_base = 0;
-    if (c->has_base) {
-        if (!pnMulScaleChecked(c->base_val, &new_base)) return 0;
-    }
-    for (uint16_t i = 0; i < c->num_slots; i++) {
-        crdt_i128 sp = 0, sn = 0;
-        if (c->slots[i].p_val > (crdt_u128)pnFpMaxMag() / PN_FP_SCALE) return 0;
-        if (c->slots[i].n_val > (crdt_u128)pnFpMaxMag() / PN_FP_SCALE) return 0;
-        sp = (crdt_i128)c->slots[i].p_val * (crdt_i128)PN_FP_SCALE;
-        sn = (crdt_i128)c->slots[i].n_val * (crdt_i128)PN_FP_SCALE;
-        (void)sp;
-        (void)sn;
-    }
+    if (!pnCanUpgradeToFloat(c, &new_base)) return 0;
     c->base_val = new_base;
     for (uint16_t i = 0; i < c->num_slots; i++) {
         c->slots[i].p_val *= PN_FP_SCALE;
@@ -261,13 +332,39 @@ static int pnUpgradeToFloat(aaPNCounter *c) {
     return 1;
 }
 
-static crdt_i128 pnEvalRaw(const aaPNCounter *c) {
+static int pnSnapshotAlloc(const aaPNCounter *c, aaPNCounter *hdr_out, aaPNSlot **slots_out) {
+    *hdr_out = *c;
+    *slots_out = NULL;
+    if (c->num_slots > 0) {
+        *slots_out = (aaPNSlot *)crdt_malloc((size_t)c->num_slots * sizeof(aaPNSlot));
+        if (!*slots_out) return 0;
+        memcpy(*slots_out, c->slots, (size_t)c->num_slots * sizeof(aaPNSlot));
+    }
+    return 1;
+}
+
+static void pnSnapshotRestore(aaPNCounter *c, const aaPNCounter *hdr_bak, aaPNSlot *slots_bak) {
+    crdt_free(c->slots);
+    *c = *hdr_bak;
+    c->slots = slots_bak;
+    c->cap_slots = hdr_bak->num_slots;
+}
+
+static int pnEvalRawChecked(const aaPNCounter *c, crdt_i128 *out) {
     crdt_i128 total = c->has_base ? c->base_val : 0;
     for (uint16_t i = 0; i < c->num_slots; i++) {
-        total += pnU128ToI128(c->slots[i].p_val);
-        total -= pnU128ToI128(c->slots[i].n_val);
+        crdt_i128 pv = 0, nv = 0;
+        if (!pnU128ToI128(c->slots[i].p_val, &pv) ||
+            !pnU128ToI128(c->slots[i].n_val, &nv)) {
+            return 0;
+        }
+        if (!pnAddI128RawChecked(total, pv, &total) ||
+            !pnSubI128RawChecked(total, nv, &total)) {
+            return 0;
+        }
     }
-    return total;
+    *out = total;
+    return 1;
 }
 
 int pnCounterInitFromString(aaPNCounter *c,
@@ -294,10 +391,14 @@ int pnCounterInitFromString(aaPNCounter *c,
 }
 
 size_t pnCounterFormatValue(const aaPNCounter *c, char *buf, size_t buf_sz) {
-    crdt_i128 val = pnEvalRaw(c);
+    crdt_i128 val = 0;
+    if (!c || !pnEvalRawChecked(c, &val)) {
+        if (buf && buf_sz > 0) buf[0] = '\0';
+        return 0;
+    }
     if (!c->is_float) {
         int neg = val < 0;
-        crdt_u128 mag = neg ? (crdt_u128)(-val) : (crdt_u128)val;
+        crdt_u128 mag = neg ? ((crdt_u128)0 - (crdt_u128)val) : (crdt_u128)val;
         char tmp[64];
         size_t pos = sizeof(tmp);
         if (mag == 0) {
@@ -317,7 +418,7 @@ size_t pnCounterFormatValue(const aaPNCounter *c, char *buf, size_t buf_sz) {
     }
 
     int neg = val < 0;
-    crdt_u128 mag = neg ? (crdt_u128)(-val) : (crdt_u128)val;
+    crdt_u128 mag = neg ? ((crdt_u128)0 - (crdt_u128)val) : (crdt_u128)val;
     crdt_u128 whole = mag / PN_FP_SCALE;
     uint64_t frac = (uint64_t)(mag % PN_FP_SCALE);
 
@@ -355,28 +456,33 @@ size_t pnCounterFormatValue(const aaPNCounter *c, char *buf, size_t buf_sz) {
 
 static void pnEncodeDelta(const aaPNCounter *c, const aaPNSlot *slot, int is_neg, crdtBuf *out) {
     crdtBufInit(out);
-    if (!c->is_float) {
-        /* Exact 18-byte delta: [u8 op][u8 flags][u64 val][u64 reset_hlc] */
-        crdtBufPutU8(out, is_neg ? PN_DELTA_OP_N_INT : PN_DELTA_OP_P_INT);
-        crdtBufPutU8(out, c->reset_hlc ? PN_DELTA_FLAG_HAS_RESET : 0);
-        crdtBufPutU64(out, (uint64_t)(is_neg ? slot->n_val : slot->p_val));
-        crdtBufPutU64(out, c->reset_hlc);
-    } else {
-        /* 26-byte fp128 delta: [u8 op][u8 flags][u128 val][u64 reset_hlc] */
-        crdtBufPutU8(out, is_neg ? PN_DELTA_OP_N_FP128 : PN_DELTA_OP_P_FP128);
-        crdtBufPutU8(out, c->reset_hlc ? PN_DELTA_FLAG_HAS_RESET : 0);
-        pnPutU128(out, is_neg ? slot->n_val : slot->p_val);
-        crdtBufPutU64(out, c->reset_hlc);
-    }
+    /* Exact 44-byte v2 LE delta:
+     * [u8 op (5|6|8|9)][u8 flags][u128 val LE][u64 reset_hlc][u16 reset_origin][u64 writer_epoch][u64 replid_tag] */
+    uint8_t op;
+    if (!c->is_float) op = is_neg ? PN_DELTA_OP_N_INT128 : PN_DELTA_OP_P_INT128;
+    else op = is_neg ? PN_DELTA_OP_N_FP128_V2 : PN_DELTA_OP_P_FP128_V2;
+    crdtBufPutU8(out, op);
+    crdtBufPutU8(out, (c->reset_hlc || c->reset_origin) ? PN_DELTA_FLAG_HAS_RESET : 0);
+    pnPutU128(out, is_neg ? slot->n_val : slot->p_val);
+    crdtBufPutU64(out, c->reset_hlc);
+    crdtBufPutU16(out, c->reset_origin);
+    crdtBufPutU64(out, slot->writer_epoch);
+    crdtBufPutU64(out, slot->replid_tag);
 }
 
 int pnCounterApplyInt(aaPNCounter *c,
                       int64_t delta,
                       uint64_t hlc,
                       uint16_t origin_id,
+                      uint64_t writer_epoch,
+                      uint64_t replid_tag,
                       crdtBuf *out_delta,
                       const char **err_msg) {
-    crdt_i128 cur = pnEvalRaw(c);
+    crdt_i128 cur = 0;
+    if (!pnEvalRawChecked(c, &cur)) {
+        if (err_msg) *err_msg = "increment or decrement would overflow";
+        return 0;
+    }
     if (c->is_float) {
         if (cur % (crdt_i128)PN_FP_SCALE != 0) {
             if (err_msg) *err_msg = "value is not an integer or out of range";
@@ -387,19 +493,24 @@ int pnCounterApplyInt(aaPNCounter *c,
             if (err_msg) *err_msg = "value is not an integer or out of range";
             return 0;
         }
-        crdt_i128 next_int = cur_int + (crdt_i128)delta;
-        if (next_int < INT64_MIN || next_int > INT64_MAX) {
+        crdt_i128 next_int = 0;
+        if (!pnAddI128RawChecked(cur_int, (crdt_i128)delta, &next_int) ||
+            next_int < INT64_MIN || next_int > INT64_MAX) {
             if (err_msg) *err_msg = "increment or decrement would overflow";
             return 0;
         }
-        crdt_i128 scaled_delta = (crdt_i128)delta * (crdt_i128)PN_FP_SCALE;
-        aaPNSlot *slot = pnFindOrAddSlot(c, origin_id, 1);
+        crdt_i128 scaled_delta = 0;
+        if (!pnMulScaleChecked((crdt_i128)delta, &scaled_delta)) {
+            if (err_msg) *err_msg = "increment or decrement would overflow";
+            return 0;
+        }
+        aaPNSlot *slot = pnFindOrAddSlot(c, origin_id, writer_epoch, replid_tag, 1);
         if (!slot) {
             if (err_msg) *err_msg = "out of memory";
             return 0;
         }
         int is_neg = (scaled_delta < 0);
-        crdt_u128 mag = is_neg ? (crdt_u128)(-scaled_delta) : (crdt_u128)scaled_delta;
+        crdt_u128 mag = is_neg ? ((crdt_u128)0 - (crdt_u128)scaled_delta) : (crdt_u128)scaled_delta;
         crdt_u128 nv = 0;
         if (!pnAddU128Checked(is_neg ? slot->n_val : slot->p_val, mag, &nv)) {
             if (err_msg) *err_msg = "increment or decrement would overflow";
@@ -416,21 +527,20 @@ int pnCounterApplyInt(aaPNCounter *c,
         return 1;
     }
 
-    crdt_i128 next = cur + (crdt_i128)delta;
-    if (next < INT64_MIN || next > INT64_MAX) {
+    crdt_i128 next = 0;
+    if (!pnAddI128RawChecked(cur, (crdt_i128)delta, &next) || next < INT64_MIN || next > INT64_MAX) {
         if (err_msg) *err_msg = "increment or decrement would overflow";
         return 0;
     }
-    aaPNSlot *slot = pnFindOrAddSlot(c, origin_id, 1);
+    aaPNSlot *slot = pnFindOrAddSlot(c, origin_id, writer_epoch, replid_tag, 1);
     if (!slot) {
         if (err_msg) *err_msg = "out of memory";
         return 0;
     }
     int is_neg = (delta < 0);
-    crdt_u128 mag = is_neg ? (crdt_u128)(-(crdt_i128)delta) : (crdt_u128)delta;
-    crdt_u128 nv = (is_neg ? slot->n_val : slot->p_val) + mag;
-    if (nv > (crdt_u128)UINT64_MAX) {
-        /* Upgrade to float128 or reject overflow if counter accumulator exceeds 64-bit */
+    crdt_u128 mag = is_neg ? ((crdt_u128)0 - (crdt_u128)(crdt_i128)delta) : (crdt_u128)delta;
+    crdt_u128 nv = 0;
+    if (!pnAddU128CheckedInt(is_neg ? slot->n_val : slot->p_val, mag, &nv)) {
         if (err_msg) *err_msg = "increment or decrement would overflow";
         return 0;
     }
@@ -450,6 +560,8 @@ int pnCounterApplyFloatStr(aaPNCounter *c,
                            size_t incr_len,
                            uint64_t hlc,
                            uint16_t origin_id,
+                           uint64_t writer_epoch,
+                           uint64_t replid_tag,
                            crdtBuf *out_delta,
                            const char **err_msg) {
     crdt_i128 delta = 0;
@@ -457,25 +569,45 @@ int pnCounterApplyFloatStr(aaPNCounter *c,
         if (err_msg) *err_msg = "value is not a valid float";
         return 0;
     }
-    if (!pnUpgradeToFloat(c)) {
+    if (!pnCanUpgradeToFloat(c, NULL)) {
+        if (err_msg) *err_msg = "increment would overflow";
+        return 0;
+    }
+    crdt_i128 cur = 0;
+    if (!pnEvalRawChecked(c, &cur)) {
+        if (err_msg) *err_msg = "increment or decrement would overflow";
+        return 0;
+    }
+    crdt_i128 scaled_cur = cur;
+    if (!c->is_float && !pnMulScaleChecked(cur, &scaled_cur)) {
         if (err_msg) *err_msg = "increment would overflow";
         return 0;
     }
     crdt_i128 next = 0;
-    if (!pnAddI128Checked(pnEvalRaw(c), delta, &next)) {
+    if (!pnAddI128Checked(scaled_cur, delta, &next)) {
         if (err_msg) *err_msg = "increment would overflow";
-        return 0;
-    }
-    aaPNSlot *slot = pnFindOrAddSlot(c, origin_id, 1);
-    if (!slot) {
-        if (err_msg) *err_msg = "out of memory";
         return 0;
     }
     int is_neg = (delta < 0);
-    crdt_u128 mag = is_neg ? (crdt_u128)(-delta) : (crdt_u128)delta;
+    crdt_u128 mag = is_neg ? ((crdt_u128)0 - (crdt_u128)delta) : (crdt_u128)delta;
+    aaPNSlot *existing = pnFindOrAddSlot(c, origin_id, writer_epoch, replid_tag, 0);
+    crdt_u128 cur_acc = 0;
+    if (existing) {
+        cur_acc = is_neg ? existing->n_val : existing->p_val;
+        if (!c->is_float) cur_acc *= PN_FP_SCALE;
+    }
     crdt_u128 nv = 0;
-    if (!pnAddU128Checked(is_neg ? slot->n_val : slot->p_val, mag, &nv)) {
+    if (!pnAddU128Checked(cur_acc, mag, &nv)) {
         if (err_msg) *err_msg = "increment would overflow";
+        return 0;
+    }
+    if (!pnUpgradeToFloat(c)) {
+        if (err_msg) *err_msg = "increment would overflow";
+        return 0;
+    }
+    aaPNSlot *slot = pnFindOrAddSlot(c, origin_id, writer_epoch, replid_tag, 1);
+    if (!slot) {
+        if (err_msg) *err_msg = "out of memory";
         return 0;
     }
     if (is_neg) {
@@ -535,20 +667,11 @@ int pnCounterEncodeState(const aaPNCounter *c, crdtBuf *out) {
         return 0;
     }
     if (c->has_base) {
-        if (!crdtBufPutU64(out, c->base_hlc) || !crdtBufPutU16(out, c->base_origin)) {
+        if (!crdtBufPutU64(out, c->base_hlc) ||
+            !crdtBufPutU16(out, c->base_origin) ||
+            !pnPutU128(out, (crdt_u128)c->base_val)) {
             crdtBufFree(out);
             return 0;
-        }
-        if (c->is_float) {
-            if (!pnPutU128(out, (crdt_u128)c->base_val)) {
-                crdtBufFree(out);
-                return 0;
-            }
-        } else {
-            if (!crdtBufPutI64(out, (int64_t)c->base_val)) {
-                crdtBufFree(out);
-                return 0;
-            }
         }
     }
     if (!crdtBufPutU16(out, c->num_slots)) {
@@ -558,21 +681,14 @@ int pnCounterEncodeState(const aaPNCounter *c, crdtBuf *out) {
     for (uint16_t i = 0; i < c->num_slots; i++) {
         const aaPNSlot *s = &c->slots[i];
         if (!crdtBufPutU16(out, s->origin_id) ||
+            !crdtBufPutU64(out, s->writer_epoch) ||
+            !crdtBufPutU64(out, s->replid_tag) ||
             !crdtBufPutU64(out, s->p_hlc) ||
-            !crdtBufPutU64(out, s->n_hlc)) {
+            !crdtBufPutU64(out, s->n_hlc) ||
+            !pnPutU128(out, s->p_val) ||
+            !pnPutU128(out, s->n_val)) {
             crdtBufFree(out);
             return 0;
-        }
-        if (c->is_float) {
-            if (!pnPutU128(out, s->p_val) || !pnPutU128(out, s->n_val)) {
-                crdtBufFree(out);
-                return 0;
-            }
-        } else {
-            if (!crdtBufPutU64(out, (uint64_t)s->p_val) || !crdtBufPutU64(out, (uint64_t)s->n_val)) {
-                crdtBufFree(out);
-                return 0;
-            }
         }
     }
     return 1;
@@ -582,7 +698,9 @@ aaPNCounter *pnCounterDecodeState(const char *buf, size_t len) {
     crdtReader r;
     crdtReaderInit(&r, buf, len);
     uint8_t ver = 0, flags = 0;
-    if (!crdtReadU8(&r, &ver) || ver != PN_STATE_VERSION || !crdtReadU8(&r, &flags)) return NULL;
+    if (!crdtReadU8(&r, &ver) || (ver != 1 && ver != PN_STATE_VERSION) || !crdtReadU8(&r, &flags)) {
+        return NULL;
+    }
 
     aaPNCounter *c = pnCounterCreate();
     if (!c) return NULL;
@@ -592,7 +710,7 @@ aaPNCounter *pnCounterDecodeState(const char *buf, size_t len) {
     if (!crdtReadU64(&r, &c->reset_hlc) || !crdtReadU16(&r, &c->reset_origin)) goto err;
     if (c->has_base) {
         if (!crdtReadU64(&r, &c->base_hlc) || !crdtReadU16(&r, &c->base_origin)) goto err;
-        if (c->is_float) {
+        if (ver == 2 || c->is_float) {
             crdt_u128 bv = 0;
             if (!pnReadU128(&r, &bv)) goto err;
             c->base_val = (crdt_i128)bv;
@@ -606,10 +724,15 @@ aaPNCounter *pnCounterDecodeState(const char *buf, size_t len) {
     if (!crdtReadU16(&r, &n)) goto err;
     for (uint16_t i = 0; i < n; i++) {
         uint16_t oid = 0;
+        uint64_t wepoch = 0, rtag = 0;
         uint64_t ph = 0, nh = 0;
         crdt_u128 pv = 0, nv = 0;
-        if (!crdtReadU16(&r, &oid) || !crdtReadU64(&r, &ph) || !crdtReadU64(&r, &nh)) goto err;
-        if (c->is_float) {
+        if (!crdtReadU16(&r, &oid)) goto err;
+        if (ver == 2) {
+            if (!crdtReadU64(&r, &wepoch) || !crdtReadU64(&r, &rtag)) goto err;
+        }
+        if (!crdtReadU64(&r, &ph) || !crdtReadU64(&r, &nh)) goto err;
+        if (ver == 2 || c->is_float) {
             if (!pnReadU128(&r, &pv) || !pnReadU128(&r, &nv)) goto err;
         } else {
             uint64_t p64 = 0, n64 = 0;
@@ -617,13 +740,24 @@ aaPNCounter *pnCounterDecodeState(const char *buf, size_t len) {
             pv = p64;
             nv = n64;
         }
-        aaPNSlot *s = pnFindOrAddSlot(c, oid, 1);
+        aaPNSlot *s = pnFindOrAddSlot(c, oid, wepoch, rtag, 1);
         if (!s) goto err;
         s->p_hlc = ph;
         s->n_hlc = nh;
         s->p_val = pv;
         s->n_val = nv;
     }
+    if (c->has_base && c->is_float) {
+        crdt_i128 lim = pnFpMaxMag();
+        if (c->base_val > lim || c->base_val < -lim) goto err;
+    }
+    for (uint16_t i = 0; i < c->num_slots; i++) {
+        crdt_u128 lim = c->is_float ? (crdt_u128)pnFpMaxMag() : (crdt_u128)CRDT_I128_MAX;
+        if (c->slots[i].p_val > lim || c->slots[i].n_val > lim) goto err;
+    }
+    crdt_i128 check_total = 0;
+    if (!pnEvalRawChecked(c, &check_total)) goto err;
+    if (r.p != r.end) goto err;
     return c;
 err:
     pnCounterFree(c);
@@ -634,11 +768,16 @@ int pnCounterMergeDelta(aaPNCounter *c,
                         const char *delta,
                         size_t delta_len,
                         uint64_t remote_hlc,
-                        uint16_t remote_origin) {
+                        uint16_t remote_origin,
+                        uint64_t writer_epoch,
+                        uint64_t replid_tag) {
     crdtReader r;
     crdtReaderInit(&r, delta, delta_len);
     uint8_t op = 0, flags = 0;
     uint64_t delta_reset_hlc = 0;
+    uint16_t delta_reset_orig = 0;
+    uint64_t eff_epoch = writer_epoch;
+    uint64_t eff_tag = replid_tag;
     crdt_u128 incoming_val = 0;
     int incoming_float = 0;
     int is_neg = 0;
@@ -653,26 +792,61 @@ int pnCounterMergeDelta(aaPNCounter *c,
         if (!pnReadU128(&r, &incoming_val) || !crdtReadU64(&r, &delta_reset_hlc)) return -1;
         incoming_float = 1;
         is_neg = (op == PN_DELTA_OP_N_FP128);
+    } else if (op == PN_DELTA_OP_P_INT128 || op == PN_DELTA_OP_N_INT128) {
+        if (!pnReadU128(&r, &incoming_val) ||
+            !crdtReadU64(&r, &delta_reset_hlc) ||
+            !crdtReadU16(&r, &delta_reset_orig) ||
+            !crdtReadU64(&r, &eff_epoch) ||
+            !crdtReadU64(&r, &eff_tag)) {
+            return -1;
+        }
+        is_neg = (op == PN_DELTA_OP_N_INT128);
+    } else if (op == PN_DELTA_OP_P_FP128_V2 || op == PN_DELTA_OP_N_FP128_V2) {
+        if (!pnReadU128(&r, &incoming_val) ||
+            !crdtReadU64(&r, &delta_reset_hlc) ||
+            !crdtReadU16(&r, &delta_reset_orig) ||
+            !crdtReadU64(&r, &eff_epoch) ||
+            !crdtReadU64(&r, &eff_tag)) {
+            return -1;
+        }
+        incoming_float = 1;
+        is_neg = (op == PN_DELTA_OP_N_FP128_V2);
     } else {
         return -1;
     }
+    if (r.p != r.end) return -1;
+    if (incoming_val > (incoming_float ? (crdt_u128)pnFpMaxMag() : (crdt_u128)CRDT_I128_MAX)) return -1;
+    if (incoming_float && !c->is_float && !pnCanUpgradeToFloat(c, NULL)) return -1;
+    if (!incoming_float && c->is_float && incoming_val > (crdt_u128)pnFpMaxMag() / PN_FP_SCALE) return -1;
+
+    aaPNCounter hdr_bak;
+    aaPNSlot *slots_bak = NULL;
+    if (!pnSnapshotAlloc(c, &hdr_bak, &slots_bak)) return -1;
 
     int changed = 0;
-    if ((flags & PN_DELTA_FLAG_HAS_RESET) && delta_reset_hlc > c->reset_hlc) {
-        changed |= pnCounterOnReset(c, delta_reset_hlc, 0);
+    if ((flags & PN_DELTA_FLAG_HAS_RESET) &&
+        aaHlcCompare(delta_reset_hlc, delta_reset_orig, c->reset_hlc, c->reset_origin) > 0) {
+        changed |= pnCounterOnReset(c, delta_reset_hlc, delta_reset_orig);
     }
     if (aaHlcCompare(remote_hlc, remote_origin, c->reset_hlc, c->reset_origin) <= 0) {
+        crdt_free(slots_bak);
         return changed;
     }
     if (incoming_float && !c->is_float) {
-        if (!pnUpgradeToFloat(c)) return -1;
+        if (!pnUpgradeToFloat(c)) {
+            pnSnapshotRestore(c, &hdr_bak, slots_bak);
+            return -1;
+        }
         changed = 1;
     } else if (!incoming_float && c->is_float) {
         incoming_val *= PN_FP_SCALE;
     }
 
-    aaPNSlot *s = pnFindOrAddSlot(c, remote_origin, 1);
-    if (!s) return -1;
+    aaPNSlot *s = pnFindOrAddSlot(c, remote_origin, eff_epoch, eff_tag, 1);
+    if (!s) {
+        pnSnapshotRestore(c, &hdr_bak, slots_bak);
+        return -1;
+    }
 
     if (is_neg) {
         if (incoming_val > s->n_val || (incoming_val == s->n_val && remote_hlc > s->n_hlc)) {
@@ -687,24 +861,45 @@ int pnCounterMergeDelta(aaPNCounter *c,
             changed = 1;
         }
     }
+
+    crdt_i128 check_total = 0;
+    if (!pnEvalRawChecked(c, &check_total)) {
+        pnSnapshotRestore(c, &hdr_bak, slots_bak);
+        return -1;
+    }
+    crdt_free(slots_bak);
     return changed;
 }
 
 int pnCounterMergeObject(aaPNCounter *dst, const aaPNCounter *src) {
     if (!dst || !src) return -1;
+    if (src->is_float && !dst->is_float && !pnCanUpgradeToFloat(dst, NULL)) return -1;
+
+    aaPNCounter hdr_bak;
+    aaPNSlot *slots_bak = NULL;
+    if (!pnSnapshotAlloc(dst, &hdr_bak, &slots_bak)) return -1;
+
     int changed = 0;
     if (src->reset_hlc > 0) {
         changed |= pnCounterOnReset(dst, src->reset_hlc, src->reset_origin);
     }
     if (src->is_float && !dst->is_float) {
-        if (!pnUpgradeToFloat(dst)) return -1;
+        if (!pnUpgradeToFloat(dst)) {
+            pnSnapshotRestore(dst, &hdr_bak, slots_bak);
+            return -1;
+        }
         changed = 1;
     }
     /* Adopt base if surviving reset_hlc and dst doesn't have a newer base */
     if (src->has_base &&
         aaHlcCompare(src->base_hlc, src->base_origin, dst->reset_hlc, dst->reset_origin) > 0) {
         crdt_i128 sbv = src->base_val;
-        if (!src->is_float && dst->is_float) sbv *= (crdt_i128)PN_FP_SCALE;
+        if (!src->is_float && dst->is_float) {
+            if (!pnMulScaleChecked(sbv, &sbv)) {
+                pnSnapshotRestore(dst, &hdr_bak, slots_bak);
+                return -1;
+            }
+        }
         if (!dst->has_base ||
             aaHlcCompare(src->base_hlc, src->base_origin, dst->base_hlc, dst->base_origin) > 0) {
             dst->has_base = 1;
@@ -735,9 +930,18 @@ int pnCounterMergeObject(aaPNCounter *dst, const aaPNCounter *src) {
         if (ss->p_hlc != 0 &&
             aaHlcCompare(ss->p_hlc, ss->origin_id, floor_hlc, floor_orig) > 0) {
             crdt_u128 pv = ss->p_val;
-            if (!src->is_float && dst->is_float) pv *= PN_FP_SCALE;
-            aaPNSlot *ds = pnFindOrAddSlot(dst, ss->origin_id, 1);
-            if (!ds) return -1;
+            if (!src->is_float && dst->is_float) {
+                if (pv > (crdt_u128)pnFpMaxMag() / PN_FP_SCALE) {
+                    pnSnapshotRestore(dst, &hdr_bak, slots_bak);
+                    return -1;
+                }
+                pv *= PN_FP_SCALE;
+            }
+            aaPNSlot *ds = pnFindOrAddSlot(dst, ss->origin_id, ss->writer_epoch, ss->replid_tag, 1);
+            if (!ds) {
+                pnSnapshotRestore(dst, &hdr_bak, slots_bak);
+                return -1;
+            }
             if (pv > ds->p_val || (pv == ds->p_val && ss->p_hlc > ds->p_hlc)) {
                 ds->p_val = pv;
                 if (ss->p_hlc > ds->p_hlc) ds->p_hlc = ss->p_hlc;
@@ -747,9 +951,18 @@ int pnCounterMergeObject(aaPNCounter *dst, const aaPNCounter *src) {
         if (ss->n_hlc != 0 &&
             aaHlcCompare(ss->n_hlc, ss->origin_id, floor_hlc, floor_orig) > 0) {
             crdt_u128 nv = ss->n_val;
-            if (!src->is_float && dst->is_float) nv *= PN_FP_SCALE;
-            aaPNSlot *ds = pnFindOrAddSlot(dst, ss->origin_id, 1);
-            if (!ds) return -1;
+            if (!src->is_float && dst->is_float) {
+                if (nv > (crdt_u128)pnFpMaxMag() / PN_FP_SCALE) {
+                    pnSnapshotRestore(dst, &hdr_bak, slots_bak);
+                    return -1;
+                }
+                nv *= PN_FP_SCALE;
+            }
+            aaPNSlot *ds = pnFindOrAddSlot(dst, ss->origin_id, ss->writer_epoch, ss->replid_tag, 1);
+            if (!ds) {
+                pnSnapshotRestore(dst, &hdr_bak, slots_bak);
+                return -1;
+            }
             if (nv > ds->n_val || (nv == ds->n_val && ss->n_hlc > ds->n_hlc)) {
                 ds->n_val = nv;
                 if (ss->n_hlc > ds->n_hlc) ds->n_hlc = ss->n_hlc;
@@ -757,6 +970,12 @@ int pnCounterMergeObject(aaPNCounter *dst, const aaPNCounter *src) {
             }
         }
     }
+    crdt_i128 check_total = 0;
+    if (!pnEvalRawChecked(dst, &check_total)) {
+        pnSnapshotRestore(dst, &hdr_bak, slots_bak);
+        return -1;
+    }
+    crdt_free(slots_bak);
     return changed;
 }
 

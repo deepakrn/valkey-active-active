@@ -3,10 +3,14 @@
 
 #include <stdio.h>
 
-#define ORSET_DELTA_ADD 1
-#define ORSET_DELTA_REM 2
+/* Legacy read-only v1 delta opcodes (no reset_origin; REM omits dot epoch/replid_tag) */
+#define ORSET_DELTA_ADD    1
+#define ORSET_DELTA_REM    2
+/* Canonical v2 delta opcodes (carry reset_origin; REM_V2 carries full dot lineage) */
+#define ORSET_DELTA_ADD_V2 3
+#define ORSET_DELTA_REM_V2 4
 
-#define ORSET_STATE_VERSION 1
+#define ORSET_STATE_VERSION 2
 
 /* crdtIntset sparse LEB128 tail entry types */
 #define IS_REC_ADD  1
@@ -179,7 +183,12 @@ typedef struct isDotRec {
     int64_t val;
     uint64_t dot_hlc;
     uint16_t dot_origin;
+    uint64_t dot_epoch;
+    uint64_t dot_replid_tag;
     uint64_t del_hlc;
+    uint16_t del_origin;
+    uint64_t del_epoch;
+    uint64_t del_replid_tag;
 } isDotRec;
 
 static size_t intsetReadDeltas(const aaORSet *s, isDotRec **out_recs) {
@@ -197,8 +206,9 @@ static size_t intsetReadDeltas(const aaORSet *s, isDotRec **out_recs) {
         int64_t val = 0;
         uint64_t pos_u = 0;
         int64_t dhlc_s = 0;
-        uint64_t orig = 0;
+        uint64_t orig = 0, depoch = 0, dtag = 0;
         int64_t del_s = 0;
+        uint64_t del_orig = 0, del_epoch = 0, del_tag = 0;
         if (!crdtReadU8(&r, &kind)) break;
         if (kind == IS_REC_ADD) {
             if (!crdtReadULEB128(&r, &pos_u) || pos_u >= is->length) break;
@@ -206,8 +216,20 @@ static size_t intsetReadDeltas(const aaORSet *s, isDotRec **out_recs) {
         } else {
             if (!crdtReadSLEB128(&r, &val)) break;
         }
-        if (!crdtReadSLEB128(&r, &dhlc_s) || !crdtReadULEB128(&r, &orig)) break;
-        if (kind == IS_REC_TOMB && !crdtReadSLEB128(&r, &del_s)) break;
+        if (!crdtReadSLEB128(&r, &dhlc_s) ||
+            !crdtReadULEB128(&r, &orig) ||
+            !crdtReadULEB128(&r, &depoch) ||
+            !crdtReadULEB128(&r, &dtag)) {
+            break;
+        }
+        if (kind == IS_REC_TOMB) {
+            if (!crdtReadSLEB128(&r, &del_s) ||
+                !crdtReadULEB128(&r, &del_orig) ||
+                !crdtReadULEB128(&r, &del_epoch) ||
+                !crdtReadULEB128(&r, &del_tag)) {
+                break;
+            }
+        }
         if (cnt == cap) {
             cap *= 2;
             recs = (isDotRec *)crdt_realloc(recs, cap * sizeof(isDotRec));
@@ -216,7 +238,12 @@ static size_t intsetReadDeltas(const aaORSet *s, isDotRec **out_recs) {
         recs[cnt].val = val;
         recs[cnt].dot_hlc = crdtHlcApplyDelta(s->base_hlc, dhlc_s);
         recs[cnt].dot_origin = (uint16_t)orig;
+        recs[cnt].dot_epoch = depoch;
+        recs[cnt].dot_replid_tag = dtag;
         recs[cnt].del_hlc = (kind == IS_REC_TOMB) ? crdtHlcApplyDelta(s->base_hlc, del_s) : 0;
+        recs[cnt].del_origin = (kind == IS_REC_TOMB) ? (uint16_t)del_orig : 0;
+        recs[cnt].del_epoch = (kind == IS_REC_TOMB) ? del_epoch : 0;
+        recs[cnt].del_replid_tag = (kind == IS_REC_TOMB) ? del_tag : 0;
         cnt++;
     }
     *out_recs = recs;
@@ -238,8 +265,13 @@ static int intsetWriteDeltas(aaORSet *s, const isDotRec *recs, size_t cnt) {
         }
         crdtBufPutSLEB128(&b, crdtHlcDelta(recs[i].dot_hlc, s->base_hlc));
         crdtBufPutULEB128(&b, recs[i].dot_origin);
+        crdtBufPutULEB128(&b, recs[i].dot_epoch);
+        crdtBufPutULEB128(&b, recs[i].dot_replid_tag);
         if (recs[i].kind == IS_REC_TOMB) {
             crdtBufPutSLEB128(&b, crdtHlcDelta(recs[i].del_hlc, s->base_hlc));
+            crdtBufPutULEB128(&b, recs[i].del_origin);
+            crdtBufPutULEB128(&b, recs[i].del_epoch);
+            crdtBufPutULEB128(&b, recs[i].del_replid_tag);
         }
     }
     crdtIntset *is = s->u.is;
@@ -331,24 +363,58 @@ static aaORHashEntry *orHashFindOrCreate(aaORHash *ht, const char *mem, size_t l
     return e;
 }
 
-static int orEntryHasTomb(const aaORHashEntry *e, uint64_t hlc, uint16_t orig) {
+static int orEntryHasTomb(const aaORHashEntry *e,
+                          uint64_t hlc,
+                          uint16_t orig,
+                          uint64_t epoch,
+                          uint64_t tag) {
     for (uint32_t i = 0; i < e->num_tombs; i++) {
-        if (e->tombs[i].dot_hlc == hlc && e->tombs[i].dot_origin == orig) return 1;
+        if (e->tombs[i].dot_hlc == hlc &&
+            e->tombs[i].dot_origin == orig &&
+            e->tombs[i].dot_epoch == epoch &&
+            e->tombs[i].dot_replid_tag == tag) {
+            return 1;
+        }
     }
     return 0;
 }
 
-static int orEntryHasDot(const aaORHashEntry *e, uint64_t hlc, uint16_t orig) {
+static int orEntryHasDot(const aaORHashEntry *e,
+                         uint64_t hlc,
+                         uint16_t orig,
+                         uint64_t epoch,
+                         uint64_t tag) {
     for (uint32_t i = 0; i < e->num_dots; i++) {
-        if (e->dots[i].hlc == hlc && e->dots[i].origin_id == orig) return 1;
+        if (e->dots[i].hlc == hlc &&
+            e->dots[i].origin_id == orig &&
+            e->dots[i].writer_epoch == epoch &&
+            e->dots[i].replid_tag == tag) {
+            return 1;
+        }
     }
     return 0;
 }
 
-static void orEntryAddTomb(aaORHashEntry *e, uint64_t dot_hlc, uint16_t dot_orig, uint64_t del_hlc) {
+static void orEntryAddTomb(aaORHashEntry *e,
+                           uint64_t dot_hlc,
+                           uint16_t dot_orig,
+                           uint64_t dot_epoch,
+                           uint64_t dot_tag,
+                           uint64_t del_hlc,
+                           uint16_t del_orig,
+                           uint64_t del_epoch,
+                           uint64_t del_tag) {
     for (uint32_t i = 0; i < e->num_tombs; i++) {
-        if (e->tombs[i].dot_hlc == dot_hlc && e->tombs[i].dot_origin == dot_orig) {
-            if (del_hlc > e->tombs[i].del_hlc) e->tombs[i].del_hlc = del_hlc;
+        if (e->tombs[i].dot_hlc == dot_hlc &&
+            e->tombs[i].dot_origin == dot_orig &&
+            e->tombs[i].dot_epoch == dot_epoch &&
+            e->tombs[i].dot_replid_tag == dot_tag) {
+            if (aaHlcCompare(del_hlc, del_orig, e->tombs[i].del_hlc, e->tombs[i].del_origin) > 0) {
+                e->tombs[i].del_hlc = del_hlc;
+                e->tombs[i].del_origin = del_orig;
+                e->tombs[i].del_epoch = del_epoch;
+                e->tombs[i].del_replid_tag = del_tag;
+            }
             return;
         }
     }
@@ -357,35 +423,88 @@ static void orEntryAddTomb(aaORHashEntry *e, uint64_t dot_hlc, uint16_t dot_orig
         e->tombs = (aaORTombDot *)crdt_realloc(e->tombs, (size_t)ncap * sizeof(aaORTombDot));
         e->cap_tombs = ncap;
     }
-    e->tombs[e->num_tombs++] = (aaORTombDot){dot_hlc, dot_orig, del_hlc};
+    e->tombs[e->num_tombs++] = (aaORTombDot){
+        dot_hlc, dot_orig, dot_epoch, dot_tag,
+        del_hlc, del_orig, del_epoch, del_tag
+    };
 }
 
-static int orEntryAddDot(aaORHash *ht, aaORHashEntry *e, uint64_t hlc, uint16_t orig) {
-    if (orEntryHasTomb(e, hlc, orig) || orEntryHasDot(e, hlc, orig)) return 0;
+static int orEntryAddDot(aaORHash *ht,
+                         aaORHashEntry *e,
+                         uint64_t hlc,
+                         uint16_t orig,
+                         uint64_t epoch,
+                         uint64_t tag) {
+    if (orEntryHasTomb(e, hlc, orig, epoch, tag) || orEntryHasDot(e, hlc, orig, epoch, tag)) return 0;
     uint32_t was_empty = (e->num_dots == 0);
     if (e->num_dots == e->cap_dots) {
         uint32_t ncap = e->cap_dots ? (e->cap_dots * 2U) : 2U;
         e->dots = (aaORDot *)crdt_realloc(e->dots, (size_t)ncap * sizeof(aaORDot));
         e->cap_dots = ncap;
     }
-    e->dots[e->num_dots++] = (aaORDot){hlc, orig};
+    e->dots[e->num_dots++] = (aaORDot){hlc, orig, epoch, tag};
     if (was_empty) ht->active_count++;
     return 1;
 }
 
-static int orEntryRemoveDot(aaORHash *ht, aaORHashEntry *e, uint64_t dot_hlc, uint16_t dot_orig, uint64_t del_hlc) {
+static int orEntryRemoveDot(aaORHash *ht,
+                            aaORHashEntry *e,
+                            uint64_t dot_hlc,
+                            uint16_t dot_orig,
+                            uint64_t dot_epoch,
+                            uint64_t dot_tag,
+                            uint64_t del_hlc,
+                            uint16_t del_orig,
+                            uint64_t del_epoch,
+                            uint64_t del_tag) {
     int changed = 0;
     uint32_t old_dots = e->num_dots;
     for (uint32_t i = 0; i < e->num_dots; i++) {
-        if (e->dots[i].hlc == dot_hlc && e->dots[i].origin_id == dot_orig) {
+        if (e->dots[i].hlc == dot_hlc &&
+            e->dots[i].origin_id == dot_orig &&
+            e->dots[i].writer_epoch == dot_epoch &&
+            e->dots[i].replid_tag == dot_tag) {
             e->dots[i] = e->dots[--e->num_dots];
             changed = 1;
             break;
         }
     }
     if (old_dots > 0 && e->num_dots == 0) ht->active_count--;
-    if (!orEntryHasTomb(e, dot_hlc, dot_orig)) {
-        orEntryAddTomb(e, dot_hlc, dot_orig, del_hlc);
+    if (!orEntryHasTomb(e, dot_hlc, dot_orig, dot_epoch, dot_tag)) {
+        orEntryAddTomb(e, dot_hlc, dot_orig, dot_epoch, dot_tag, del_hlc, del_orig, del_epoch, del_tag);
+        changed = 1;
+    }
+    return changed;
+}
+
+/* Remove all dots matching (dot_hlc, dot_orig) when an ORSET_DELTA_REM arrives without dot epoch/tag. */
+static int orEntryRemoveDotByHlcOrig(aaORHash *ht,
+                                     aaORHashEntry *e,
+                                     uint64_t dot_hlc,
+                                     uint16_t dot_orig,
+                                     uint64_t del_hlc,
+                                     uint16_t del_orig,
+                                     uint64_t del_epoch,
+                                     uint64_t del_tag) {
+    int changed = 0;
+    int matched = 0;
+    uint32_t old_dots = e->num_dots;
+    uint32_t i = 0;
+    while (i < e->num_dots) {
+        if (e->dots[i].hlc == dot_hlc && e->dots[i].origin_id == dot_orig) {
+            uint64_t de = e->dots[i].writer_epoch;
+            uint64_t dt = e->dots[i].replid_tag;
+            e->dots[i] = e->dots[--e->num_dots];
+            orEntryAddTomb(e, dot_hlc, dot_orig, de, dt, del_hlc, del_orig, del_epoch, del_tag);
+            changed = 1;
+            matched = 1;
+            continue;
+        }
+        i++;
+    }
+    if (old_dots > 0 && e->num_dots == 0) ht->active_count--;
+    if (!matched && !orEntryHasTomb(e, dot_hlc, dot_orig, 0, 0)) {
+        orEntryAddTomb(e, dot_hlc, dot_orig, 0, 0, del_hlc, del_orig, del_epoch, del_tag);
         changed = 1;
     }
     return changed;
@@ -408,9 +527,13 @@ static int orSetUpgradeToHash(aaORSet *s) {
         size_t mlen = int64ToStr(recs[i].val, buf);
         aaORHashEntry *e = orHashFindOrCreate(ht, buf, mlen, 1);
         if (recs[i].kind == IS_REC_ADD) {
-            orEntryAddDot(ht, e, recs[i].dot_hlc, recs[i].dot_origin);
+            orEntryAddDot(ht, e, recs[i].dot_hlc, recs[i].dot_origin,
+                          recs[i].dot_epoch, recs[i].dot_replid_tag);
         } else {
-            orEntryAddTomb(e, recs[i].dot_hlc, recs[i].dot_origin, recs[i].del_hlc);
+            orEntryAddTomb(e, recs[i].dot_hlc, recs[i].dot_origin,
+                           recs[i].dot_epoch, recs[i].dot_replid_tag,
+                           recs[i].del_hlc, recs[i].del_origin,
+                           recs[i].del_epoch, recs[i].del_replid_tag);
         }
     }
     /* For every active int in contents[] that had no explicit ADD dot, assign container base dot */
@@ -421,7 +544,7 @@ static int orSetUpgradeToHash(aaORSet *s) {
             size_t mlen = int64ToStr(v, buf);
             aaORHashEntry *e = orHashFindOrCreate(ht, buf, mlen, 1);
             if (e->num_dots == 0) {
-                orEntryAddDot(ht, e, s->base_hlc, s->base_origin);
+                orEntryAddDot(ht, e, s->base_hlc, s->base_origin, s->base_epoch, s->base_replid_tag);
             }
         }
     }
@@ -439,6 +562,15 @@ aaORSet *orSetCreate(void) {
     s->is_hash = 0;
     s->u.is = intsetAlloc(2, 0, 0);
     return s;
+}
+
+aaORSet *orSetClone(const aaORSet *src) {
+    if (!src) return NULL;
+    crdtBuf b;
+    if (!orSetEncodeState(src, &b)) return NULL;
+    aaORSet *copy = orSetDecodeState((const char *)b.data, b.len);
+    crdtBufFree(&b);
+    return copy;
 }
 
 void orSetFree(aaORSet *s) {
@@ -550,13 +682,22 @@ void orSetFreeMembersList(aaORMemberSlice *list, size_t count) {
     crdt_free(list);
 }
 
-/* Helper: apply a single (member, dot_hlc, dot_origin) ADD on crdtIntset or upgrade. */
-static int intsetApplyAddDot(aaORSet *s, int64_t val, uint64_t hlc, uint16_t orig, int replace_existing, int *newly_active) {
+/* Helper: apply a single (member, dot_hlc, dot_origin, epoch, tag) ADD on crdtIntset or upgrade. */
+static int intsetApplyAddDot(aaORSet *s,
+                             int64_t val,
+                             uint64_t hlc,
+                             uint16_t orig,
+                             uint64_t epoch,
+                             uint64_t tag,
+                             int replace_existing,
+                             int *newly_active) {
     crdtIntset *is = s->u.is;
     int was_empty_container = (is->length == 0 && is->delta_len == 0 && s->base_hlc == 0);
     if (was_empty_container) {
         s->base_hlc = hlc;
         s->base_origin = orig;
+        s->base_epoch = epoch;
+        s->base_replid_tag = tag;
     }
 
     isDotRec *recs = NULL;
@@ -565,7 +706,8 @@ static int intsetApplyAddDot(aaORSet *s, int64_t val, uint64_t hlc, uint16_t ori
     /* Check tombstone */
     for (size_t i = 0; i < nrecs; i++) {
         if (recs[i].kind == IS_REC_TOMB && recs[i].val == val &&
-            recs[i].dot_hlc == hlc && recs[i].dot_origin == orig) {
+            recs[i].dot_hlc == hlc && recs[i].dot_origin == orig &&
+            recs[i].dot_epoch == epoch && recs[i].dot_replid_tag == tag) {
             crdt_free(recs);
             if (newly_active) *newly_active = 0;
             return 0;
@@ -574,11 +716,15 @@ static int intsetApplyAddDot(aaORSet *s, int64_t val, uint64_t hlc, uint16_t ori
 
     int present = intsetSearch(is, val, NULL);
     int has_explicit_add = 0;
-    int dot_already = (present && s->base_hlc == hlc && s->base_origin == orig);
+    int dot_already = (present && s->base_hlc == hlc && s->base_origin == orig &&
+                       s->base_epoch == epoch && s->base_replid_tag == tag);
     for (size_t i = 0; i < nrecs; i++) {
         if (recs[i].kind == IS_REC_ADD && recs[i].val == val) {
             has_explicit_add = 1;
-            if (recs[i].dot_hlc == hlc && recs[i].dot_origin == orig) dot_already = 1;
+            if (recs[i].dot_hlc == hlc && recs[i].dot_origin == orig &&
+                recs[i].dot_epoch == epoch && recs[i].dot_replid_tag == tag) {
+                dot_already = 1;
+            }
         }
     }
 
@@ -590,7 +736,8 @@ static int intsetApplyAddDot(aaORSet *s, int64_t val, uint64_t hlc, uint16_t ori
 
     /* If we match container base dot (bulk SADD!), zero delta records needed! */
     int inserted = 0;
-    if (hlc == s->base_hlc && orig == s->base_origin && !has_explicit_add) {
+    if (hlc == s->base_hlc && orig == s->base_origin &&
+        epoch == s->base_epoch && tag == s->base_replid_tag && !has_explicit_add) {
         s->u.is = intsetInsertVal(is, val, &inserted);
         crdt_free(recs);
         if (newly_active) *newly_active = inserted;
@@ -598,7 +745,7 @@ static int intsetApplyAddDot(aaORSet *s, int64_t val, uint64_t hlc, uint16_t ori
     }
 
     /* Check if sparse tail would exceed limits or upgrade needed */
-    size_t extra_delta_bytes = (present && !has_explicit_add && s->base_hlc != 0) ? 48U : 24U;
+    size_t extra_delta_bytes = (present && !has_explicit_add && s->base_hlc != 0) ? 96U : 48U;
     if (s->u.is->length + (!present ? 1U : 0U) > CRDT_INTSET_MAX_ELEMS ||
         s->u.is->delta_len + extra_delta_bytes > CRDT_IS_MAX_DELTA_BYTES) {
         crdt_free(recs);
@@ -607,26 +754,26 @@ static int intsetApplyAddDot(aaORSet *s, int64_t val, uint64_t hlc, uint16_t ori
         size_t mlen = int64ToStr(val, buf);
         aaORHashEntry *e = orHashFindOrCreate(s->u.ht, buf, mlen, 1);
         uint32_t was_active = (e->num_dots > 0);
-        int added = orEntryAddDot(s->u.ht, e, hlc, orig);
+        int added = orEntryAddDot(s->u.ht, e, hlc, orig, epoch, tag);
         if (newly_active) *newly_active = (!was_active && e->num_dots > 0) ? 1 : 0;
         return added;
     }
 
     s->u.is = intsetInsertVal(is, val, &inserted);
     int need_materialize_base = (present && !has_explicit_add && s->base_hlc != 0 &&
-                                 (hlc != s->base_hlc || orig != s->base_origin));
+                                 (hlc != s->base_hlc || orig != s->base_origin ||
+                                  epoch != s->base_epoch || tag != s->base_replid_tag));
     if (replace_existing) {
-        /* Only supersede prior dots from the same origin when not already exported or re-preserve others;
-         * keeping prior dots prevents un-tombstoned zombie dots on concurrent peers before SREM. */
         (void)replace_existing;
     }
     if (need_materialize_base) {
         recs = (isDotRec *)crdt_realloc(recs, (nrecs + 2) * sizeof(isDotRec));
-        recs[nrecs++] = (isDotRec){IS_REC_ADD, val, s->base_hlc, s->base_origin, 0};
-        recs[nrecs++] = (isDotRec){IS_REC_ADD, val, hlc, orig, 0};
+        recs[nrecs++] = (isDotRec){IS_REC_ADD, val, s->base_hlc, s->base_origin,
+                                   s->base_epoch, s->base_replid_tag, 0, 0, 0, 0};
+        recs[nrecs++] = (isDotRec){IS_REC_ADD, val, hlc, orig, epoch, tag, 0, 0, 0, 0};
     } else {
         recs = (isDotRec *)crdt_realloc(recs, (nrecs + 1) * sizeof(isDotRec));
-        recs[nrecs++] = (isDotRec){IS_REC_ADD, val, hlc, orig, 0};
+        recs[nrecs++] = (isDotRec){IS_REC_ADD, val, hlc, orig, epoch, tag, 0, 0, 0, 0};
     }
     intsetWriteDeltas(s, recs, nrecs);
     crdt_free(recs);
@@ -640,8 +787,9 @@ static void encodeAddDelta(const aaORSet *s,
                            size_t n,
                            crdtBuf *out) {
     crdtBufInit(out);
-    crdtBufPutU8(out, ORSET_DELTA_ADD);
+    crdtBufPutU8(out, ORSET_DELTA_ADD_V2);
     crdtBufPutU64(out, s->reset_hlc);
+    crdtBufPutU16(out, s->reset_origin);
     crdtBufPutULEB128(out, (uint64_t)n);
     for (size_t i = 0; i < n; i++) {
         crdtBufPutLenBytes(out, members[i], lens[i]);
@@ -654,6 +802,8 @@ int orSetLocalAdd(aaORSet *s,
                   size_t n,
                   uint64_t hlc,
                   uint16_t origin_id,
+                  uint64_t writer_epoch,
+                  uint64_t replid_tag,
                   crdtBuf *out_delta) {
     if (n == 0) return 0;
 
@@ -690,12 +840,12 @@ int orSetLocalAdd(aaORSet *s,
             int64_t v = 0;
             pnParseInt64(members[i], lens[i], &v);
             int na = 0;
-            intsetApplyAddDot(s, v, hlc, origin_id, 0, &na);
+            intsetApplyAddDot(s, v, hlc, origin_id, writer_epoch, replid_tag, 0, &na);
             newly_added += na;
         } else {
             aaORHashEntry *e = orHashFindOrCreate(s->u.ht, members[i], lens[i], 1);
             int was_active = (e->num_dots > 0);
-            orEntryAddDot(s->u.ht, e, hlc, origin_id);
+            orEntryAddDot(s->u.ht, e, hlc, origin_id, writer_epoch, replid_tag);
             if (!was_active && e->num_dots > 0) newly_added++;
         }
     }
@@ -712,8 +862,9 @@ typedef struct remObservedItem {
 
 static void encodeRemDelta(const aaORSet *s, const remObservedItem *items, size_t nitems, crdtBuf *out) {
     crdtBufInit(out);
-    crdtBufPutU8(out, ORSET_DELTA_REM);
+    crdtBufPutU8(out, ORSET_DELTA_REM_V2);
     crdtBufPutU64(out, s->reset_hlc);
+    crdtBufPutU16(out, s->reset_origin);
     crdtBufPutULEB128(out, (uint64_t)nitems);
     for (size_t i = 0; i < nitems; i++) {
         crdtBufPutLenBytes(out, items[i].mem, items[i].len);
@@ -721,6 +872,8 @@ static void encodeRemDelta(const aaORSet *s, const remObservedItem *items, size_
         for (size_t d = 0; d < items[i].ndots; d++) {
             crdtBufPutU64(out, items[i].dots[d].hlc);
             crdtBufPutU16(out, items[i].dots[d].origin_id);
+            crdtBufPutU64(out, items[i].dots[d].writer_epoch);
+            crdtBufPutU64(out, items[i].dots[d].replid_tag);
         }
     }
 }
@@ -731,8 +884,9 @@ int orSetLocalRem(aaORSet *s,
                   size_t n,
                   uint64_t hlc,
                   uint16_t origin_id,
+                  uint64_t writer_epoch,
+                  uint64_t replid_tag,
                   crdtBuf *out_delta) {
-    (void)origin_id;
     if (!s || n == 0) return 0;
 
     remObservedItem *obs = (remObservedItem *)crdt_calloc(n, sizeof(remObservedItem));
@@ -758,7 +912,8 @@ int orSetLocalRem(aaORSet *s,
                         cap_d = cap_d ? cap_d * 2 : 2;
                         dots = (aaORDot *)crdt_realloc(dots, cap_d * sizeof(aaORDot));
                     }
-                    dots[ndots++] = (aaORDot){recs[r].dot_hlc, recs[r].dot_origin};
+                    dots[ndots++] = (aaORDot){recs[r].dot_hlc, recs[r].dot_origin,
+                                              recs[r].dot_epoch, recs[r].dot_replid_tag};
                     continue; /* Drop ADD rec */
                 }
                 recs[w++] = recs[r];
@@ -766,21 +921,24 @@ int orSetLocalRem(aaORSet *s,
             nrecs = w;
             if (!found_explicit) {
                 dots = (aaORDot *)crdt_malloc(sizeof(aaORDot));
-                dots[0] = (aaORDot){s->base_hlc, s->base_origin};
+                dots[0] = (aaORDot){s->base_hlc, s->base_origin, s->base_epoch, s->base_replid_tag};
                 ndots = 1;
             }
             int dummy = 0;
             intsetRemoveVal(s->u.is, iv, &dummy);
             recs = (isDotRec *)crdt_realloc(recs, (nrecs + ndots) * sizeof(isDotRec));
             for (size_t d = 0; d < ndots; d++) {
-                recs[nrecs++] = (isDotRec){IS_REC_TOMB, iv, dots[d].hlc, dots[d].origin_id, hlc};
+                recs[nrecs++] = (isDotRec){
+                    IS_REC_TOMB, iv,
+                    dots[d].hlc, dots[d].origin_id, dots[d].writer_epoch, dots[d].replid_tag,
+                    hlc, origin_id, writer_epoch, replid_tag
+                };
             }
             obs[nobs++] = (remObservedItem){members[i], lens[i], dots, ndots};
             removed_count++;
         }
         if (removed_count > 0) {
-            if (s->u.is->delta_len + nobs * 24 > CRDT_IS_MAX_DELTA_BYTES) {
-                /* Still write first, then upgrade */
+            if (s->u.is->delta_len + nobs * 48 > CRDT_IS_MAX_DELTA_BYTES) {
                 intsetWriteDeltas(s, recs, nrecs);
                 orSetUpgradeToHash(s);
             } else {
@@ -796,7 +954,9 @@ int orSetLocalRem(aaORSet *s,
             aaORDot *dots = (aaORDot *)crdt_malloc(ndots * sizeof(aaORDot));
             memcpy(dots, e->dots, ndots * sizeof(aaORDot));
             for (size_t d = 0; d < ndots; d++) {
-                orEntryAddTomb(e, dots[d].hlc, dots[d].origin_id, hlc);
+                orEntryAddTomb(e, dots[d].hlc, dots[d].origin_id,
+                               dots[d].writer_epoch, dots[d].replid_tag,
+                               hlc, origin_id, writer_epoch, replid_tag);
             }
             e->num_dots = 0;
             s->u.ht->active_count--;
@@ -815,6 +975,8 @@ int orSetLocalPop(aaORSet *s,
                   size_t count,
                   uint64_t hlc,
                   uint16_t origin_id,
+                  uint64_t writer_epoch,
+                  uint64_t replid_tag,
                   aaORMemberSlice **out_popped,
                   size_t *out_popped_n,
                   crdtBuf *out_delta) {
@@ -840,9 +1002,16 @@ int orSetLocalPop(aaORSet *s,
     }
     orSetFreeMembersList(all, total);
 
-    int rem = orSetLocalRem(s, ptrs, lens, count, hlc, origin_id, out_delta);
+    int rem = orSetLocalRem(s, ptrs, lens, count, hlc, origin_id, writer_epoch, replid_tag, out_delta);
     crdt_free(ptrs);
     crdt_free(lens);
+    for (size_t i = (size_t)rem; i < count; i++) {
+        crdt_free(popped[i].ptr);
+    }
+    if (rem == 0) {
+        crdt_free(popped);
+        popped = NULL;
+    }
     *out_popped = popped;
     *out_popped_n = (size_t)rem;
     return rem;
@@ -853,10 +1022,30 @@ int orSetOnReset(aaORSet *s, uint64_t reset_hlc, uint16_t reset_origin) {
     int changed = crdtMaxHlcUpdate(&s->reset_hlc, &s->reset_origin, reset_hlc, reset_origin);
 
     if (!s->is_hash) {
+        int need_upgrade = 0;
         if (s->base_hlc != 0 &&
             aaHlcCompare(s->base_hlc, s->base_origin, s->reset_hlc, s->reset_origin) <= 0 &&
-            s->u.is && s->u.is->length > 0) {
-            /* Upgrade or prune base elements <= reset_hlc */
+            s->u.is && (s->u.is->length > 0 || s->u.is->delta_len > 0)) {
+            need_upgrade = 1;
+        } else if (s->u.is && s->u.is->delta_len > 0) {
+            isDotRec *recs = NULL;
+            size_t nrecs = intsetReadDeltas(s, &recs);
+            for (size_t i = 0; i < nrecs; i++) {
+                if (recs[i].kind == IS_REC_ADD) {
+                    if (aaHlcCompare(recs[i].dot_hlc, recs[i].dot_origin,
+                                     s->reset_hlc, s->reset_origin) <= 0) {
+                        need_upgrade = 1;
+                        break;
+                    }
+                } else if (aaHlcCompare(recs[i].del_hlc, recs[i].del_origin,
+                                        s->reset_hlc, s->reset_origin) <= 0) {
+                    need_upgrade = 1;
+                    break;
+                }
+            }
+            crdt_free(recs);
+        }
+        if (need_upgrade) {
             orSetUpgradeToHash(s);
             changed = 1;
         } else {
@@ -880,7 +1069,8 @@ int orSetOnReset(aaORSet *s, uint64_t reset_hlc, uint16_t reset_origin) {
                 if (old_dots > 0 && e->num_dots == 0) ht->active_count--;
                 uint32_t tw = 0;
                 for (uint32_t t = 0; t < e->num_tombs; t++) {
-                    if (aaHlcCompare(e->tombs[t].del_hlc, 0, s->reset_hlc, s->reset_origin) > 0) {
+                    if (aaHlcCompare(e->tombs[t].del_hlc, e->tombs[t].del_origin,
+                                     s->reset_hlc, s->reset_origin) > 0) {
                         e->tombs[tw++] = e->tombs[t];
                     }
                 }
@@ -943,24 +1133,75 @@ size_t orSetGcTombstones(aaORSet *s, uint64_t stable_horizon_hlc) {
     return purged;
 }
 
+static int orSetParseDeltaValidate(const char *delta,
+                                   size_t delta_len,
+                                   uint8_t *out_op,
+                                   int *out_is_v2,
+                                   uint64_t *out_reset,
+                                   uint16_t *out_reset_orig,
+                                   uint64_t *out_count,
+                                   crdtReader *out_body) {
+    crdtReader r;
+    crdtReaderInit(&r, delta, delta_len);
+    uint8_t op = 0;
+    uint64_t delta_reset = 0, count = 0;
+    uint16_t delta_reset_orig = 0;
+    if (!crdtReadU8(&r, &op) || !crdtReadU64(&r, &delta_reset)) return 0;
+
+    int is_v2 = (op == ORSET_DELTA_ADD_V2 || op == ORSET_DELTA_REM_V2);
+    if (!is_v2 && op != ORSET_DELTA_ADD && op != ORSET_DELTA_REM) return 0;
+    if (is_v2 && !crdtReadU16(&r, &delta_reset_orig)) return 0;
+    if (!crdtReadULEB128(&r, &count)) return 0;
+
+    crdtReader scan = r;
+    if (op == ORSET_DELTA_ADD || op == ORSET_DELTA_ADD_V2) {
+        for (uint64_t i = 0; i < count; i++) {
+            const char *m = NULL; size_t mlen = 0;
+            if (!crdtReadLenBytes(&scan, &m, &mlen)) return 0;
+        }
+    } else {
+        for (uint64_t i = 0; i < count; i++) {
+            const char *m = NULL; size_t mlen = 0; uint64_t ndots = 0;
+            if (!crdtReadLenBytes(&scan, &m, &mlen) || !crdtReadULEB128(&scan, &ndots)) return 0;
+            for (uint64_t d = 0; d < ndots; d++) {
+                uint64_t dhlc = 0, depoch = 0, dtag = 0; uint16_t dorig = 0;
+                if (!crdtReadU64(&scan, &dhlc) || !crdtReadU16(&scan, &dorig)) return 0;
+                if (is_v2 && (!crdtReadU64(&scan, &depoch) || !crdtReadU64(&scan, &dtag))) return 0;
+            }
+        }
+    }
+    if (scan.p != scan.end) return 0;
+    *out_op = op;
+    *out_is_v2 = is_v2;
+    *out_reset = delta_reset;
+    *out_reset_orig = delta_reset_orig;
+    *out_count = count;
+    *out_body = r;
+    return 1;
+}
+
 int orSetMergeDelta(aaORSet *s,
                     const char *delta,
                     size_t delta_len,
                     uint64_t remote_hlc,
-                    uint16_t remote_origin) {
+                    uint16_t remote_origin,
+                    uint64_t writer_epoch,
+                    uint64_t replid_tag) {
     crdtReader r;
-    crdtReaderInit(&r, delta, delta_len);
     uint8_t op = 0;
-    uint64_t delta_reset = 0;
-    uint64_t count = 0;
-    if (!crdtReadU8(&r, &op) || !crdtReadU64(&r, &delta_reset) || !crdtReadULEB128(&r, &count)) return -1;
-
-    int changed = 0;
-    if (delta_reset > s->reset_hlc) {
-        changed |= orSetOnReset(s, delta_reset, 0);
+    int is_v2 = 0;
+    uint64_t delta_reset = 0, count = 0;
+    uint16_t delta_reset_orig = 0;
+    if (!orSetParseDeltaValidate(delta, delta_len, &op, &is_v2, &delta_reset, &delta_reset_orig, &count, &r)) {
+        return -1;
     }
 
-    if (op == ORSET_DELTA_ADD) {
+    int changed = 0;
+    if (aaHlcCompare(delta_reset, delta_reset_orig, s->reset_hlc, s->reset_origin) > 0) {
+        changed |= orSetOnReset(s, delta_reset, delta_reset_orig);
+    }
+
+    if (op == ORSET_DELTA_ADD || op == ORSET_DELTA_ADD_V2) {
         if (aaHlcCompare(remote_hlc, remote_origin, s->reset_hlc, s->reset_origin) <= 0) {
             return changed;
         }
@@ -974,24 +1215,26 @@ int orSetMergeDelta(aaORSet *s,
                     orSetUpgradeToHash(s);
                 } else {
                     int na = 0;
-                    changed |= intsetApplyAddDot(s, iv, remote_hlc, remote_origin, 0, &na);
+                    changed |= intsetApplyAddDot(s, iv, remote_hlc, remote_origin,
+                                                 writer_epoch, replid_tag, 0, &na);
                     continue;
                 }
             }
             aaORHashEntry *e = orHashFindOrCreate(s->u.ht, m, mlen, 1);
-            changed |= orEntryAddDot(s->u.ht, e, remote_hlc, remote_origin);
+            changed |= orEntryAddDot(s->u.ht, e, remote_hlc, remote_origin, writer_epoch, replid_tag);
         }
         return changed;
-    } else if (op == ORSET_DELTA_REM) {
+    } else if (op == ORSET_DELTA_REM || op == ORSET_DELTA_REM_V2) {
         for (uint64_t i = 0; i < count; i++) {
             const char *m = NULL;
             size_t mlen = 0;
             uint64_t ndots = 0;
             if (!crdtReadLenBytes(&r, &m, &mlen) || !crdtReadULEB128(&r, &ndots)) return -1;
             for (uint64_t d = 0; d < ndots; d++) {
-                uint64_t dhlc = 0;
+                uint64_t dhlc = 0, depoch = 0, dtag = 0;
                 uint16_t dorig = 0;
                 if (!crdtReadU64(&r, &dhlc) || !crdtReadU16(&r, &dorig)) return -1;
+                if (is_v2 && (!crdtReadU64(&r, &depoch) || !crdtReadU64(&r, &dtag))) return -1;
                 if (!s->is_hash) {
                     int64_t iv = 0;
                     if (!pnParseInt64(m, mlen, &iv)) {
@@ -1003,11 +1246,17 @@ int orSetMergeDelta(aaORSet *s,
                         int has_explicit = 0;
                         int removed_explicit = 0;
                         int remaining_explicit = 0;
+                        uint64_t tomb_depoch = is_v2 ? depoch : 0;
+                        uint64_t tomb_dtag = is_v2 ? dtag : 0;
                         size_t w = 0;
                         for (size_t k = 0; k < nrecs; k++) {
                             if (recs[k].kind == IS_REC_ADD && recs[k].val == iv) {
                                 has_explicit = 1;
-                                if (recs[k].dot_hlc == dhlc && recs[k].dot_origin == dorig) {
+                                int match = (recs[k].dot_hlc == dhlc && recs[k].dot_origin == dorig) &&
+                                            (!is_v2 || (recs[k].dot_epoch == depoch && recs[k].dot_replid_tag == dtag));
+                                if (match) {
+                                    tomb_depoch = recs[k].dot_epoch;
+                                    tomb_dtag = recs[k].dot_replid_tag;
                                     removed_explicit = 1;
                                     continue;
                                 }
@@ -1016,7 +1265,12 @@ int orSetMergeDelta(aaORSet *s,
                             recs[w++] = recs[k];
                         }
                         nrecs = w;
-                        if (present && !has_explicit && s->base_hlc == dhlc && s->base_origin == dorig) {
+                        int base_match = present && !has_explicit &&
+                                         s->base_hlc == dhlc && s->base_origin == dorig &&
+                                         (!is_v2 || (s->base_epoch == depoch && s->base_replid_tag == dtag));
+                        if (base_match) {
+                            tomb_depoch = s->base_epoch;
+                            tomb_dtag = s->base_replid_tag;
                             int dummy = 0;
                             intsetRemoveVal(s->u.is, iv, &dummy);
                             changed = 1;
@@ -1028,15 +1282,25 @@ int orSetMergeDelta(aaORSet *s,
                         int has_tomb = 0;
                         for (size_t k = 0; k < nrecs; k++) {
                             if (recs[k].kind == IS_REC_TOMB && recs[k].val == iv &&
-                                recs[k].dot_hlc == dhlc && recs[k].dot_origin == dorig) {
-                                if (remote_hlc > recs[k].del_hlc) recs[k].del_hlc = remote_hlc;
+                                recs[k].dot_hlc == dhlc && recs[k].dot_origin == dorig &&
+                                recs[k].dot_epoch == tomb_depoch && recs[k].dot_replid_tag == tomb_dtag) {
+                                if (aaHlcCompare(remote_hlc, remote_origin,
+                                                 recs[k].del_hlc, recs[k].del_origin) > 0) {
+                                    recs[k].del_hlc = remote_hlc;
+                                    recs[k].del_origin = remote_origin;
+                                    recs[k].del_epoch = writer_epoch;
+                                    recs[k].del_replid_tag = replid_tag;
+                                }
                                 has_tomb = 1;
                                 break;
                             }
                         }
                         if (!has_tomb) {
                             recs = (isDotRec *)crdt_realloc(recs, (nrecs + 1) * sizeof(isDotRec));
-                            recs[nrecs++] = (isDotRec){IS_REC_TOMB, iv, dhlc, dorig, remote_hlc};
+                            recs[nrecs++] = (isDotRec){
+                                IS_REC_TOMB, iv, dhlc, dorig, tomb_depoch, tomb_dtag,
+                                remote_hlc, remote_origin, writer_epoch, replid_tag
+                            };
                             changed = 1;
                         }
                         intsetWriteDeltas(s, recs, nrecs);
@@ -1046,7 +1310,13 @@ int orSetMergeDelta(aaORSet *s,
                     }
                 }
                 aaORHashEntry *e = orHashFindOrCreate(s->u.ht, m, mlen, 1);
-                changed |= orEntryRemoveDot(s->u.ht, e, dhlc, dorig, remote_hlc);
+                if (is_v2) {
+                    changed |= orEntryRemoveDot(s->u.ht, e, dhlc, dorig, depoch, dtag,
+                                                remote_hlc, remote_origin, writer_epoch, replid_tag);
+                } else {
+                    changed |= orEntryRemoveDotByHlcOrig(s->u.ht, e, dhlc, dorig,
+                                                         remote_hlc, remote_origin, writer_epoch, replid_tag);
+                }
             }
         }
         return changed;
@@ -1059,6 +1329,7 @@ int orSetEncodeState(const aaORSet *s, crdtBuf *out) {
     crdtBufPutU8(out, ORSET_STATE_VERSION);
     crdtBufPutU64(out, s->reset_hlc);
     crdtBufPutU16(out, s->reset_origin);
+    crdtBufPutU8(out, s->is_hash ? 1 : 0);
 
     if (!s->is_hash) {
         isDotRec *recs = NULL;
@@ -1079,12 +1350,16 @@ int orSetEncodeState(const aaORSet *s, crdtBuf *out) {
                 crdtBufPutULEB128(out, 1);
                 crdtBufPutU64(out, s->base_hlc);
                 crdtBufPutU16(out, s->base_origin);
+                crdtBufPutU64(out, s->base_epoch);
+                crdtBufPutU64(out, s->base_replid_tag);
             } else {
                 crdtBufPutULEB128(out, nd);
                 for (size_t k = 0; k < nrecs; k++) {
                     if (recs[k].kind == IS_REC_ADD && recs[k].val == v) {
                         crdtBufPutU64(out, recs[k].dot_hlc);
                         crdtBufPutU16(out, recs[k].dot_origin);
+                        crdtBufPutU64(out, recs[k].dot_epoch);
+                        crdtBufPutU64(out, recs[k].dot_replid_tag);
                     }
                 }
             }
@@ -1098,7 +1373,12 @@ int orSetEncodeState(const aaORSet *s, crdtBuf *out) {
                 if (recs[k].kind == IS_REC_TOMB && recs[k].val == v) {
                     crdtBufPutU64(out, recs[k].dot_hlc);
                     crdtBufPutU16(out, recs[k].dot_origin);
+                    crdtBufPutU64(out, recs[k].dot_epoch);
+                    crdtBufPutU64(out, recs[k].dot_replid_tag);
                     crdtBufPutU64(out, recs[k].del_hlc);
+                    crdtBufPutU16(out, recs[k].del_origin);
+                    crdtBufPutU64(out, recs[k].del_epoch);
+                    crdtBufPutU64(out, recs[k].del_replid_tag);
                 }
             }
         }
@@ -1115,7 +1395,12 @@ int orSetEncodeState(const aaORSet *s, crdtBuf *out) {
                 crdtBufPutLenBytes(out, buf, mlen);
                 crdtBufPutU64(out, recs[k].dot_hlc);
                 crdtBufPutU16(out, recs[k].dot_origin);
+                crdtBufPutU64(out, recs[k].dot_epoch);
+                crdtBufPutU64(out, recs[k].dot_replid_tag);
                 crdtBufPutU64(out, recs[k].del_hlc);
+                crdtBufPutU16(out, recs[k].del_origin);
+                crdtBufPutU64(out, recs[k].del_epoch);
+                crdtBufPutU64(out, recs[k].del_replid_tag);
             }
         }
         crdt_free(recs);
@@ -1131,16 +1416,22 @@ int orSetEncodeState(const aaORSet *s, crdtBuf *out) {
             for (uint32_t d = 0; d < e->num_dots; d++) {
                 crdtBufPutU64(out, e->dots[d].hlc);
                 crdtBufPutU16(out, e->dots[d].origin_id);
+                crdtBufPutU64(out, e->dots[d].writer_epoch);
+                crdtBufPutU64(out, e->dots[d].replid_tag);
             }
             crdtBufPutULEB128(out, e->num_tombs);
             for (uint32_t t = 0; t < e->num_tombs; t++) {
                 crdtBufPutU64(out, e->tombs[t].dot_hlc);
                 crdtBufPutU16(out, e->tombs[t].dot_origin);
+                crdtBufPutU64(out, e->tombs[t].dot_epoch);
+                crdtBufPutU64(out, e->tombs[t].dot_replid_tag);
                 crdtBufPutU64(out, e->tombs[t].del_hlc);
+                crdtBufPutU16(out, e->tombs[t].del_origin);
+                crdtBufPutU64(out, e->tombs[t].del_epoch);
+                crdtBufPutU64(out, e->tombs[t].del_replid_tag);
             }
         }
     }
-    crdtBufPutULEB128(out, 0); /* extra_tombs = 0 */
     return 1;
 }
 
@@ -1148,9 +1439,14 @@ aaORSet *orSetDecodeState(const char *buf, size_t len) {
     crdtReader r;
     crdtReaderInit(&r, buf, len);
     uint8_t ver = 0;
-    if (!crdtReadU8(&r, &ver) || ver != ORSET_STATE_VERSION) return NULL;
+    if (!crdtReadU8(&r, &ver) || (ver != 1 && ver != ORSET_STATE_VERSION)) return NULL;
     aaORSet *s = orSetCreate();
     if (!crdtReadU64(&r, &s->reset_hlc) || !crdtReadU16(&r, &s->reset_origin)) goto err;
+    uint8_t encoded_is_hash = 0;
+    if (ver == 2) {
+        if (!crdtReadU8(&r, &encoded_is_hash) || encoded_is_hash > 1) goto err;
+        if (encoded_is_hash) orSetUpgradeToHash(s);
+    }
 
     uint64_t nentries = 0;
     if (!crdtReadULEB128(&r, &nentries)) goto err;
@@ -1160,45 +1456,77 @@ aaORSet *orSetDecodeState(const char *buf, size_t len) {
         uint64_t ndots = 0, ntombs = 0;
         if (!crdtReadLenBytes(&r, &m, &mlen) || !crdtReadULEB128(&r, &ndots)) goto err;
         for (uint64_t d = 0; d < ndots; d++) {
-            uint64_t dhlc = 0;
+            uint64_t dhlc = 0, depoch = 0, dtag = 0;
             uint16_t dorig = 0;
             if (!crdtReadU64(&r, &dhlc) || !crdtReadU16(&r, &dorig)) goto err;
+            if (ver == 2) {
+                if (!crdtReadU64(&r, &depoch) || !crdtReadU64(&r, &dtag)) goto err;
+            }
             if (!s->is_hash) {
                 int64_t iv = 0;
                 if (!pnParseInt64(m, mlen, &iv) || s->u.is->length + 1 > CRDT_INTSET_MAX_ELEMS) {
                     orSetUpgradeToHash(s);
                 } else {
                     int na = 0;
-                    intsetApplyAddDot(s, iv, dhlc, dorig, 0, &na);
+                    intsetApplyAddDot(s, iv, dhlc, dorig, depoch, dtag, 0, &na);
                     continue;
                 }
             }
             aaORHashEntry *e = orHashFindOrCreate(s->u.ht, m, mlen, 1);
-            orEntryAddDot(s->u.ht, e, dhlc, dorig);
+            orEntryAddDot(s->u.ht, e, dhlc, dorig, depoch, dtag);
         }
         if (!crdtReadULEB128(&r, &ntombs)) goto err;
         for (uint64_t t = 0; t < ntombs; t++) {
-            uint64_t dhlc = 0, del_hlc = 0;
-            uint16_t dorig = 0;
-            if (!crdtReadU64(&r, &dhlc) || !crdtReadU16(&r, &dorig) || !crdtReadU64(&r, &del_hlc)) goto err;
-            orSetUpgradeToHash(s); /* Only when tombstones exist on decode or handle cleanly */
+            uint64_t dhlc = 0, depoch = 0, dtag = 0;
+            uint64_t del_hlc = 0, del_epoch = 0, del_tag = 0;
+            uint16_t dorig = 0, del_orig = 0;
+            if (!crdtReadU64(&r, &dhlc) || !crdtReadU16(&r, &dorig)) goto err;
+            if (ver == 2) {
+                if (!crdtReadU64(&r, &depoch) || !crdtReadU64(&r, &dtag)) goto err;
+            }
+            if (!crdtReadU64(&r, &del_hlc)) goto err;
+            if (ver == 2) {
+                if (!crdtReadU16(&r, &del_orig) || !crdtReadU64(&r, &del_epoch) ||
+                    !crdtReadU64(&r, &del_tag)) {
+                    goto err;
+                }
+            }
+            orSetUpgradeToHash(s);
             aaORHashEntry *e = orHashFindOrCreate(s->u.ht, m, mlen, 1);
-            orEntryRemoveDot(s->u.ht, e, dhlc, dorig, del_hlc);
+            orEntryRemoveDot(s->u.ht, e, dhlc, dorig, depoch, dtag,
+                             del_hlc, del_orig, del_epoch, del_tag);
         }
     }
-    uint64_t extra_tombs = 0;
-    if (!crdtReadULEB128(&r, &extra_tombs)) goto err;
-    for (uint64_t t = 0; t < extra_tombs; t++) {
-        const char *m = NULL;
-        size_t mlen = 0;
-        uint64_t dhlc = 0, del_hlc = 0;
-        uint16_t dorig = 0;
-        if (!crdtReadLenBytes(&r, &m, &mlen) || !crdtReadU64(&r, &dhlc) ||
-            !crdtReadU16(&r, &dorig) || !crdtReadU64(&r, &del_hlc)) goto err;
-        orSetUpgradeToHash(s);
-        aaORHashEntry *e = orHashFindOrCreate(s->u.ht, m, mlen, 1);
-        orEntryRemoveDot(s->u.ht, e, dhlc, dorig, del_hlc);
+    if (ver == 1 || encoded_is_hash == 0) {
+        uint64_t extra_tombs = 0;
+        if (!crdtReadULEB128(&r, &extra_tombs)) goto err;
+        for (uint64_t t = 0; t < extra_tombs; t++) {
+            const char *m = NULL;
+            size_t mlen = 0;
+            uint64_t dhlc = 0, depoch = 0, dtag = 0;
+            uint64_t del_hlc = 0, del_epoch = 0, del_tag = 0;
+            uint16_t dorig = 0, del_orig = 0;
+            if (!crdtReadLenBytes(&r, &m, &mlen) || !crdtReadU64(&r, &dhlc) ||
+                !crdtReadU16(&r, &dorig)) {
+                goto err;
+            }
+            if (ver == 2) {
+                if (!crdtReadU64(&r, &depoch) || !crdtReadU64(&r, &dtag)) goto err;
+            }
+            if (!crdtReadU64(&r, &del_hlc)) goto err;
+            if (ver == 2) {
+                if (!crdtReadU16(&r, &del_orig) || !crdtReadU64(&r, &del_epoch) ||
+                    !crdtReadU64(&r, &del_tag)) {
+                    goto err;
+                }
+            }
+            orSetUpgradeToHash(s);
+            aaORHashEntry *e = orHashFindOrCreate(s->u.ht, m, mlen, 1);
+            orEntryRemoveDot(s->u.ht, e, dhlc, dorig, depoch, dtag,
+                             del_hlc, del_orig, del_epoch, del_tag);
+        }
     }
+    if (r.p != r.end) goto err;
     return s;
 err:
     orSetFree(s);
@@ -1222,7 +1550,10 @@ int orSetMergeObject(aaORSet *dst, const aaORSet *src) {
                 size_t mlen = int64ToStr(recs[k].val, buf);
                 if (!dst->is_hash) orSetUpgradeToHash(dst);
                 aaORHashEntry *e = orHashFindOrCreate(dst->u.ht, buf, mlen, 1);
-                changed |= orEntryRemoveDot(dst->u.ht, e, recs[k].dot_hlc, recs[k].dot_origin, recs[k].del_hlc);
+                changed |= orEntryRemoveDot(dst->u.ht, e, recs[k].dot_hlc, recs[k].dot_origin,
+                                            recs[k].dot_epoch, recs[k].dot_replid_tag,
+                                            recs[k].del_hlc, recs[k].del_origin,
+                                            recs[k].del_epoch, recs[k].del_replid_tag);
             }
         }
         /* Active elements */
@@ -1236,13 +1567,15 @@ int orSetMergeObject(aaORSet *dst, const aaORSet *src) {
                         if (aaHlcCompare(recs[k].dot_hlc, recs[k].dot_origin, dst->reset_hlc, dst->reset_origin) > 0) {
                             if (!dst->is_hash && dst->u.is->length + 1 <= CRDT_INTSET_MAX_ELEMS) {
                                 int na = 0;
-                                changed |= intsetApplyAddDot(dst, v, recs[k].dot_hlc, recs[k].dot_origin, 0, &na);
+                                changed |= intsetApplyAddDot(dst, v, recs[k].dot_hlc, recs[k].dot_origin,
+                                                             recs[k].dot_epoch, recs[k].dot_replid_tag, 0, &na);
                             } else {
                                 if (!dst->is_hash) orSetUpgradeToHash(dst);
                                 char buf[32];
                                 size_t mlen = int64ToStr(v, buf);
                                 aaORHashEntry *e = orHashFindOrCreate(dst->u.ht, buf, mlen, 1);
-                                changed |= orEntryAddDot(dst->u.ht, e, recs[k].dot_hlc, recs[k].dot_origin);
+                                changed |= orEntryAddDot(dst->u.ht, e, recs[k].dot_hlc, recs[k].dot_origin,
+                                                         recs[k].dot_epoch, recs[k].dot_replid_tag);
                             }
                         }
                     }
@@ -1251,13 +1584,15 @@ int orSetMergeObject(aaORSet *dst, const aaORSet *src) {
                     aaHlcCompare(src->base_hlc, src->base_origin, dst->reset_hlc, dst->reset_origin) > 0) {
                     if (!dst->is_hash && dst->u.is->length + 1 <= CRDT_INTSET_MAX_ELEMS) {
                         int na = 0;
-                        changed |= intsetApplyAddDot(dst, v, src->base_hlc, src->base_origin, 0, &na);
+                        changed |= intsetApplyAddDot(dst, v, src->base_hlc, src->base_origin,
+                                                     src->base_epoch, src->base_replid_tag, 0, &na);
                     } else {
                         if (!dst->is_hash) orSetUpgradeToHash(dst);
                         char buf[32];
                         size_t mlen = int64ToStr(v, buf);
                         aaORHashEntry *e = orHashFindOrCreate(dst->u.ht, buf, mlen, 1);
-                        changed |= orEntryAddDot(dst->u.ht, e, src->base_hlc, src->base_origin);
+                        changed |= orEntryAddDot(dst->u.ht, e, src->base_hlc, src->base_origin,
+                                                 src->base_epoch, src->base_replid_tag);
                     }
                 }
             }
@@ -1273,11 +1608,15 @@ int orSetMergeObject(aaORSet *dst, const aaORSet *src) {
         for (aaORHashEntry *se = sht->buckets[i]; se; se = se->next) {
             aaORHashEntry *de = orHashFindOrCreate(dht, se->member, se->len, 1);
             for (uint32_t t = 0; t < se->num_tombs; t++) {
-                changed |= orEntryRemoveDot(dht, de, se->tombs[t].dot_hlc, se->tombs[t].dot_origin, se->tombs[t].del_hlc);
+                changed |= orEntryRemoveDot(dht, de, se->tombs[t].dot_hlc, se->tombs[t].dot_origin,
+                                            se->tombs[t].dot_epoch, se->tombs[t].dot_replid_tag,
+                                            se->tombs[t].del_hlc, se->tombs[t].del_origin,
+                                            se->tombs[t].del_epoch, se->tombs[t].del_replid_tag);
             }
             for (uint32_t d = 0; d < se->num_dots; d++) {
                 if (aaHlcCompare(se->dots[d].hlc, se->dots[d].origin_id, dst->reset_hlc, dst->reset_origin) > 0) {
-                    changed |= orEntryAddDot(dht, de, se->dots[d].hlc, se->dots[d].origin_id);
+                    changed |= orEntryAddDot(dht, de, se->dots[d].hlc, se->dots[d].origin_id,
+                                             se->dots[d].writer_epoch, se->dots[d].replid_tag);
                 }
             }
         }

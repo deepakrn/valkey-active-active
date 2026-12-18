@@ -45,12 +45,6 @@ static inline size_t crdt_usable(void *p, size_t fallback) {
     return g_crdt_alloc.usable_size ? g_crdt_alloc.usable_size(p) : fallback;
 }
 
-static inline void *crdt_memdup(const void *src, size_t len) {
-    void *dst = crdt_malloc(len ? len : 1);
-    if (len && dst) memcpy(dst, src, len);
-    return dst;
-}
-
 static inline char *crdt_strdup_n(const char *src, size_t len) {
     char *dst = (char *)crdt_malloc(len + 1);
     if (len) memcpy(dst, src, len);
@@ -103,16 +97,6 @@ static inline int crdtBufPutU8(crdtBuf *b, uint8_t v) {
 static inline int crdtBufPutU16(crdtBuf *b, uint16_t v) {
     uint8_t tmp[2] = {(uint8_t)(v & 0xFFU), (uint8_t)((v >> 8) & 0xFFU)};
     return crdtBufPutBytes(b, tmp, 2);
-}
-
-static inline int crdtBufPutU32(crdtBuf *b, uint32_t v) {
-    uint8_t tmp[4] = {
-        (uint8_t)(v & 0xFFU),
-        (uint8_t)((v >> 8) & 0xFFU),
-        (uint8_t)((v >> 16) & 0xFFU),
-        (uint8_t)((v >> 24) & 0xFFU),
-    };
-    return crdtBufPutBytes(b, tmp, 4);
 }
 
 static inline int crdtBufPutU64(crdtBuf *b, uint64_t v) {
@@ -173,14 +157,6 @@ static inline int crdtReadU16(crdtReader *r, uint16_t *out) {
     return 1;
 }
 
-static inline int crdtReadU32(crdtReader *r, uint32_t *out) {
-    if (r->p + 4 > r->end) return 0;
-    *out = (uint32_t)r->p[0] | ((uint32_t)r->p[1] << 8) |
-           ((uint32_t)r->p[2] << 16) | ((uint32_t)r->p[3] << 24);
-    r->p += 4;
-    return 1;
-}
-
 static inline int crdtReadU64(crdtReader *r, uint64_t *out) {
     if (r->p + 8 > r->end) return 0;
     uint64_t v = 0;
@@ -238,6 +214,24 @@ static inline uint64_t crdtHashBytes(const void *data, size_t len) {
         h *= 1099511628211ULL;
     }
     return h ? h : 1;
+}
+
+/* FNV-1a 64-bit tag for 40-byte lowercase hex origin_replid.
+ * Returns 0 if NULL, empty, "-", or all-'0'. */
+static inline uint64_t crdtReplidTag64(const char *replid) {
+    if (!replid || replid[0] == '\0') return 0;
+    if (replid[0] == '-' && replid[1] == '\0') return 0;
+    int all_zero = 1;
+    uint64_t h = 0xcbf29ce484222325ULL;
+    size_t n = 0;
+    for (; n < AA_REPLID_SIZE && replid[n] != '\0'; n++) {
+        unsigned char ch = (unsigned char)replid[n];
+        if (ch != '0') all_zero = 0;
+        h ^= ch;
+        h *= 0x100000001b3ULL;
+    }
+    if (n == 0 || all_zero) return 0;
+    return h;
 }
 
 static inline int crdtMaxHlcUpdate(uint64_t *dst_hlc, uint16_t *dst_orig, uint64_t src_hlc, uint16_t src_orig) {

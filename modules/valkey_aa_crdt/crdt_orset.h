@@ -8,12 +8,19 @@
 typedef struct aaORDot {
     uint64_t hlc;
     uint16_t origin_id;
+    uint64_t writer_epoch;
+    uint64_t replid_tag;
 } aaORDot;
 
 typedef struct aaORTombDot {
     uint64_t dot_hlc;
     uint16_t dot_origin;
+    uint64_t dot_epoch;
+    uint64_t dot_replid_tag;
     uint64_t del_hlc;
+    uint16_t del_origin;
+    uint64_t del_epoch;
+    uint64_t del_replid_tag;
 } aaORTombDot;
 
 /* Compact intset + sparse LEB128 dot overrides & tombstones (<= 512 integers). */
@@ -51,8 +58,10 @@ typedef struct aaORSet {
     uint16_t reset_origin;
     uint8_t is_hash;      /* 0 = crdtIntset, 1 = aaORHash */
     uint8_t reserved;
-    uint64_t base_hlc;    /* container-base HLC for crdtIntset */
-    uint16_t base_origin; /* container-base origin for crdtIntset */
+    uint64_t base_hlc;       /* container-base HLC for crdtIntset */
+    uint16_t base_origin;    /* container-base origin for crdtIntset */
+    uint64_t base_epoch;     /* container-base writer epoch for crdtIntset */
+    uint64_t base_replid_tag;/* container-base replid tag for crdtIntset */
     union {
         crdtIntset *is;
         aaORHash *ht;
@@ -60,6 +69,7 @@ typedef struct aaORSet {
 } aaORSet;
 
 aaORSet *orSetCreate(void);
+aaORSet *orSetClone(const aaORSet *src);
 void orSetFree(aaORSet *s);
 size_t orSetMemUsage(const aaORSet *s);
 
@@ -86,6 +96,8 @@ int orSetLocalAdd(aaORSet *s,
                   size_t n,
                   uint64_t hlc,
                   uint16_t origin_id,
+                  uint64_t writer_epoch,
+                  uint64_t replid_tag,
                   crdtBuf *out_delta);
 
 int orSetLocalRem(aaORSet *s,
@@ -94,17 +106,21 @@ int orSetLocalRem(aaORSet *s,
                   size_t n,
                   uint64_t hlc,
                   uint16_t origin_id,
+                  uint64_t writer_epoch,
+                  uint64_t replid_tag,
                   crdtBuf *out_delta);
 
 int orSetLocalPop(aaORSet *s,
                   size_t count,
                   uint64_t hlc,
                   uint16_t origin_id,
+                  uint64_t writer_epoch,
+                  uint64_t replid_tag,
                   aaORMemberSlice **out_popped,
                   size_t *out_popped_n,
                   crdtBuf *out_delta);
 
-/* Binary state codec (RDB & OP_CRDT_STATE) */
+/* Binary state codec (RDB & OP_CRDT_STATE); always writes v2, decodes v1 & v2 */
 int orSetEncodeState(const aaORSet *s, crdtBuf *out);
 aaORSet *orSetDecodeState(const char *buf, size_t len);
 
@@ -113,7 +129,9 @@ int orSetMergeDelta(aaORSet *s,
                     const char *delta,
                     size_t delta_len,
                     uint64_t remote_hlc,
-                    uint16_t remote_origin);
+                    uint16_t remote_origin,
+                    uint64_t writer_epoch,
+                    uint64_t replid_tag);
 int orSetMergeState(aaORSet *s,
                     const char *state,
                     size_t state_len,

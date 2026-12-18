@@ -13,8 +13,16 @@ typedef unsigned __int128 crdt_u128;
 
 #define PN_FP_SCALE 1000000000000000000ULL /* 10^18 fixed-point scale */
 
+typedef struct aaPNWriterKey {
+    uint16_t origin_id;
+    uint64_t writer_epoch;
+    uint64_t replid_tag;
+} aaPNWriterKey; /* 24 B in-memory; 18 B packed LE on wire/disk */
+
 typedef struct aaPNSlot {
     uint16_t origin_id;
+    uint64_t writer_epoch;
+    uint64_t replid_tag;
     uint64_t p_hlc;
     uint64_t n_hlc;
     crdt_u128 p_val; /* raw int when !is_float; scaled by 10^18 when is_float */
@@ -35,6 +43,7 @@ typedef struct aaPNCounter {
 } aaPNCounter;
 
 aaPNCounter *pnCounterCreate(void);
+aaPNCounter *pnCounterClone(const aaPNCounter *src);
 void pnCounterFree(aaPNCounter *c);
 size_t pnCounterMemUsage(const aaPNCounter *c);
 
@@ -59,6 +68,8 @@ int pnCounterApplyInt(aaPNCounter *c,
                       int64_t delta,
                       uint64_t hlc,
                       uint16_t origin_id,
+                      uint64_t writer_epoch,
+                      uint64_t replid_tag,
                       crdtBuf *out_delta,
                       const char **err_msg);
 
@@ -68,10 +79,12 @@ int pnCounterApplyFloatStr(aaPNCounter *c,
                            size_t incr_len,
                            uint64_t hlc,
                            uint16_t origin_id,
+                           uint64_t writer_epoch,
+                           uint64_t replid_tag,
                            crdtBuf *out_delta,
                            const char **err_msg);
 
-/* Encode/decode full state (for OP_CRDT_STATE and RDB save/load). */
+/* Encode/decode full state (for OP_CRDT_STATE and RDB save/load). Always writes v2; decodes v1 & v2. */
 int pnCounterEncodeState(const aaPNCounter *c, crdtBuf *out);
 aaPNCounter *pnCounterDecodeState(const char *buf, size_t len);
 
@@ -80,7 +93,9 @@ int pnCounterMergeDelta(aaPNCounter *c,
                         const char *delta,
                         size_t delta_len,
                         uint64_t remote_hlc,
-                        uint16_t remote_origin);
+                        uint16_t remote_origin,
+                        uint64_t writer_epoch,
+                        uint64_t replid_tag);
 int pnCounterMergeState(aaPNCounter *c,
                         const char *state,
                         size_t state_len,
