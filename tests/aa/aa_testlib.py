@@ -865,6 +865,160 @@ def rdb_find_opcode_after_preamble(rdb_bytes: bytes, target_opcode: int) -> bool
     return bytes([target_opcode]) in rdb_bytes
 
 
+_CRC64_REFLECTED_POLY = 0x95AC9329AC4BC9B5
+_CRC64_TABLE = []
+for _i in range(256):
+    _c = _i
+    for _ in range(8):
+        if _c & 1:
+            _c = (_c >> 1) ^ _CRC64_REFLECTED_POLY
+        else:
+            _c >>= 1
+    _CRC64_TABLE.append(_c)
+
+
+def crc64_valkey(data: bytes, crc: int = 0) -> int:
+    """Compute Valkey/Redis Jones CRC64 (matches src/crc64.c)."""
+    for b in data:
+        crc = _CRC64_TABLE[(crc ^ b) & 0xFF] ^ (crc >> 8)
+    return crc & 0xFFFFFFFFFFFFFFFF
+
+
+def defunct_child_pids(parent_pid: int) -> list[int]:
+    """Return PIDs of zombie (<defunct>) direct children of `parent_pid` on Linux."""
+    out: list[int] = []
+    proc_dir = Path("/proc")
+    if not proc_dir.is_dir():
+        return out
+    for entry in proc_dir.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            stat = (entry / "stat").read_text(encoding="ascii", errors="replace")
+            rp = stat.rfind(")")
+            if rp == -1:
+                continue
+            fields = stat[rp + 2 :].split()
+            if len(fields) >= 2 and fields[0] == "Z" and int(fields[1]) == parent_pid:
+                out.append(int(entry.name))
+        except OSError:
+            continue
+    return out
+
+
+def child_pids(parent_pid: int) -> list[int]:
+    """Return PIDs of all direct children of `parent_pid` on Linux."""
+    out: list[int] = []
+    proc_dir = Path("/proc")
+    if not proc_dir.is_dir():
+        return out
+    for entry in proc_dir.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            stat = (entry / "stat").read_text(encoding="ascii", errors="replace")
+            rp = stat.rfind(")")
+            if rp == -1:
+                continue
+            fields = stat[rp + 2 :].split()
+            if len(fields) >= 2 and int(fields[1]) == parent_pid:
+                out.append(int(entry.name))
+        except OSError:
+            continue
+    return out
+
+
+def temp_aa_files(data_dir: Path) -> list[Path]:
+    """Return any leftover `temp-aa-*` temporary files in `data_dir`."""
+    return sorted(data_dir.glob("temp-aa-*"))
+
+
+def parse_aof_aaframe_v2(buf: bytes) -> list[tuple[dict[str, Any], list[bytes]]]:
+    """Parse RESP AAFRAME v2 commands from raw AOF bytes, skipping `#HDR:` comment lines."""
+    pos = 0
+    n = len(buf)
+    frames: list[tuple[dict[str, Any], list[bytes]]] = []
+
+    def read_line(p: int) -> tuple[bytes, int]:
+        idx = buf.find(b"\r\n", p)
+        if idx == -1:
+            raise ValueError("Truncated line in AOF")
+        return buf[p:idx], idx + 2
+
+    while pos < n:
+        if buf[pos : pos + 1] == b"#":
+            _, pos = read_line(pos)
+            continue
+        if buf[pos : pos + 1] != b"*":
+            raise ValueError(f"Expected RESP array at offset {pos}, got {buf[pos : pos + 16]!r}")
+        line, pos = read_line(pos)
+        cnt = int(line[1:])
+        args: list[bytes] = []
+        for _ in range(cnt):
+            bl, pos = read_line(pos)
+            if not bl.startswith(b"$"):
+                raise ValueError(f"Expected bulk len at offset {pos}, got {bl!r}")
+            ln = int(bl[1:])
+            args.append(buf[pos : pos + ln])
+            pos += ln
+            if buf[pos : pos + 2] != b"\r\n":
+                raise ValueError(f"Missing CRLF after bulk arg at offset {pos}")
+            pos += 2
+        if args and args[0].upper() == b"AAFRAME" and len(args) >= 3 and len(args[1]) == AA_FRAME_HDR_V2_LEN:
+            ver, op, orig, dbid, flags, hlc, seen, epoch, off, rid = struct.unpack(
+                "<BBHHHQQQQ40s", args[1]
+            )
+            hdr = {
+                "ver": ver,
+                "op_type": op,
+                "origin_id": orig,
+                "dbid": dbid,
+                "flags": flags,
+                "hlc": hlc,
+                "seen_mask": seen,
+                "failover_epoch": epoch,
+                "origin_offset": off,
+                "origin_replid": rid.decode("ascii", errors="replace"),
+            }
+            frames.append((hdr, args[2:]))
+    return frames
+
+
+def find_rdb_opcode_236_skip_len_offset(rdb_bytes: bytes) -> tuple[int, int]:
+    """Walk VALKEY082 header + opcode 236 and return `(offset, byte_len)` of `skip_len`."""
+    if len(rdb_bytes) < 9 or rdb_bytes[:9] != b"VALKEY082":
+        raise ValueError(f"Expected VALKEY082 RDB, got {rdb_bytes[:9]!r}")
+    pos = 9
+    while pos < len(rdb_bytes):
+        op = rdb_bytes[pos]
+        pos += 1
+        if op == 250:  # AUX
+            pos = _rdb_skip_string(rdb_bytes, pos)
+            pos = _rdb_skip_string(rdb_bytes, pos)
+            continue
+        if op != RDB_OPCODE_AA_ORIGIN_LINEAGE:
+            raise ValueError(f"Expected opcode 236 before {op}")
+        hdr_len = 1 + 2 + 8 + 8 + AA_REPLID_SIZE + AA_REPLID_SIZE + 8 + 8 + 1
+        ver = rdb_bytes[pos]
+        if ver != 1:
+            raise ValueError(f"Unsupported opcode 236 version {ver}")
+        hist_cnt = rdb_bytes[pos + hdr_len - 1]
+        pos += hdr_len
+        pos += hist_cnt * (AA_REPLID_SIZE + 8 + 8 + 8)
+        peer_cnt = struct.unpack_from("<I", rdb_bytes, pos)[0]
+        pos += 4 + peer_cnt * (2 + 1 + 8 + 1 + 1 + 8)
+        vrepl_cnt = struct.unpack_from("<I", rdb_bytes, pos)[0]
+        pos += 4 + vrepl_cnt * (2 + AA_REPLID_SIZE + 8 + 8 + 8)
+        has_filter = rdb_bytes[pos]
+        pos += 1
+        if has_filter == 1:
+            pos += 2048
+        skip_start = pos
+        skip_end, _val, _is_enc = _rdb_skip_len_or_enc(rdb_bytes, pos)
+        return skip_start, skip_end - skip_start
+    raise ValueError("Opcode 236 not found")
+
+
 def cleanup_path(path: Path) -> None:
     if path.is_dir():
         shutil.rmtree(path, ignore_errors=True)
