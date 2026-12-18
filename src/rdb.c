@@ -1324,8 +1324,8 @@ int rdbSaveKeyValuePair(rio *rdb, robj *key, robj *val, long long expiretime, in
             uint8_t ver = 1;
             unsigned char km_buf[12];
             for (int i = 0; i < 8; i++) km_buf[i] = (unsigned char)((aam->hlc >> (i * 8)) & 0xFFU);
-            km_buf[8] = (unsigned char)(aam->origin_id & 0xFFU);
-            km_buf[9] = (unsigned char)((aam->origin_id >> 8) & 0xFFU);
+            km_buf[8] = (unsigned char)(aam->region_id & 0xFFU);
+            km_buf[9] = (unsigned char)((aam->region_id >> 8) & 0xFFU);
             km_buf[10] = (unsigned char)(aam->flags & 0xFFU);
             km_buf[11] = (unsigned char)((aam->flags >> 8) & 0xFFU);
             if (rdbSaveType(rdb, RDB_OPCODE_AA_KEY_META) == -1) return -1;
@@ -1665,7 +1665,7 @@ static int rdbSaveRioInternal(int req,
     /* save all databases, skip this if we're in functions-only mode */
     if (!(req & REPLICA_REQ_RDB_EXCLUDE_DATA)) {
         /* Emit Active-Active origin lineage preamble (opcode 236) before any SELECTDB. */
-        if (server.aa_enabled && rdbver >= RDB_VERSION_AA && server.aa_proto_version == 2) {
+        if (server.aa_enabled && rdbver >= RDB_VERSION_AA && server.aa_proto_version >= 2) {
             if (aaRdbSaveOriginLineage(rdb, slot_filter_bmp) == C_ERR) goto werr;
         }
         /* RDB slot import info is encoded in a required opcode since exposing
@@ -1675,8 +1675,8 @@ static int rdbSaveRioInternal(int req,
         forEachCreatedDb(db) {
             if (rdbSaveDb(rdb, db->id, rdbflags, rdbver, &key_counter, slot_filter_bmp) == -1) goto werr;
         }
-        /* Suppress legacy opcode 239 when protocol version 2 emits preamble 236. */
-        if (server.aa_enabled && rdbver >= RDB_VERSION_AA && server.aa_proto_version != 2) {
+        /* Suppress legacy opcode 239 when protocol version >= 2 emits preamble 236. */
+        if (server.aa_enabled && rdbver >= RDB_VERSION_AA && server.aa_proto_version < 2) {
             if (aaRdbSaveReplVector(rdb) == -1) goto werr;
         }
     }
@@ -4023,7 +4023,7 @@ static int rdbLoadOneItem(rio *rdb,
         if (ver != 1 || mlen < sizeof(km_buf) || mlen > AA_MAX_KEY_META_LEN) goto loaderr;
         if (rioRead(rdb, km_buf, sizeof(km_buf)) == 0) goto eoferr;
         s->pending_aa_meta.hlc = rdbAaGetLE64(km_buf);
-        s->pending_aa_meta.origin_id = rdbAaGetLE16(km_buf + 8);
+        s->pending_aa_meta.region_id = rdbAaGetLE16(km_buf + 8);
         s->pending_aa_meta.flags = rdbAaGetLE16(km_buf + 10);
         if (mlen > sizeof(km_buf)) {
             size_t skip = (size_t)(mlen - sizeof(km_buf));
@@ -4041,7 +4041,7 @@ static int rdbLoadOneItem(rio *rdb,
         unsigned char tm_buf[11];
         if (rioRead(rdb, tm_buf, sizeof(tm_buf)) == 0) goto eoferr;
         s->pending_ttl_hlc = rdbAaGetLE64(tm_buf);
-        s->pending_ttl_origin_id = rdbAaGetLE16(tm_buf + 8);
+        s->pending_ttl_region_id = rdbAaGetLE16(tm_buf + 8);
         s->pending_ttl_persisted = tm_buf[10];
         s->has_aa_ttl = 1;
         s->opcodes_processed++;
@@ -4064,7 +4064,18 @@ static int rdbLoadOneItem(rio *rdb,
         s->opcodes_processed++;
         return RDB_INCR_MORE;
     } else if (type == RDB_OPCODE_AA_REPL_VECTOR) {
-        if (aaRdbLoadReplVector(rdb, rdbflags) == C_ERR) goto eoferr;
+        if (server.aa_proto_version == AA_FRAME_HDR_VERSION_V3) {
+            unsigned char rvb[2 + 4];
+            if (rioRead(rdb, rvb, sizeof(rvb)) == 0) goto eoferr;
+            uint32_t cnt = rdbAaGetLE32(rvb + 2);
+            if (cnt > AA_MAX_RDB_VECTOR_ENTRIES) goto loaderr;
+            for (uint32_t i = 0; i < cnt; i++) {
+                unsigned char vb[10];
+                if (rioRead(rdb, vb, sizeof(vb)) == 0) goto eoferr;
+            }
+        } else {
+            if (aaRdbLoadReplVector(rdb, rdbflags) == C_ERR) goto eoferr;
+        }
         s->opcodes_processed++;
         return RDB_INCR_MORE;
     } else if (type == RDB_OPCODE_SLOT_IMPORT) {
@@ -4283,7 +4294,7 @@ static int rdbLoadOneItem(rio *rdb,
         aaTtlMeta ttl_tmp;
         memset(&ttl_tmp, 0, sizeof(ttl_tmp));
         ttl_tmp.ttl_hlc = s->pending_ttl_hlc;
-        ttl_tmp.origin_id = s->pending_ttl_origin_id;
+        ttl_tmp.region_id = s->pending_ttl_region_id;
         ttl_tmp.persisted = s->pending_ttl_persisted;
         if (aaMergeRdbEntry(s->db, key, &val, s->expiretime, &s->pending_aa_meta, s->has_aa_meta, &ttl_tmp, s->has_aa_ttl) < 0) {
             sdsfree(key);
@@ -4319,9 +4330,9 @@ static int rdbLoadOneItem(rio *rdb,
         }
 
         if (server.aa_enabled && s->has_aa_meta) {
-            aaStampKeyMeta(val, s->pending_aa_meta.hlc, s->pending_aa_meta.origin_id, s->pending_aa_meta.flags);
+            aaStampKeyMeta(val, s->pending_aa_meta.hlc, s->pending_aa_meta.region_id, s->pending_aa_meta.flags);
             if (s->has_aa_ttl) {
-                aaTtlMetaSet(s->db, key, sdslen(key), s->pending_ttl_hlc, s->pending_ttl_origin_id,
+                aaTtlMetaSet(s->db, key, sdslen(key), s->pending_ttl_hlc, s->pending_ttl_region_id,
                              s->pending_ttl_persisted);
             }
         }
@@ -4340,7 +4351,7 @@ static int rdbLoadOneItem(rio *rdb,
     s->has_aa_ttl = 0;
     memset(&s->pending_aa_meta, 0, sizeof(s->pending_aa_meta));
     s->pending_ttl_hlc = 0;
-    s->pending_ttl_origin_id = 0;
+    s->pending_ttl_region_id = 0;
     s->pending_ttl_persisted = 0;
     s->keys_processed++;
     if (out_was_key) *out_was_key = 1;
@@ -4357,8 +4368,12 @@ eoferr:
 
 /* Advance a pending destructive filtered-slot clear across db->keys,
  * db->expires (via dbAsyncDelete), db->tombstones, db->ttl_meta, and
- * db->aa_slot_flush_meta within budget_us/max_ops. Never holds a hashtable
- * iterator across yields; rewinds fp to post_hdr_off upon completion. */
+ * db->aa_slot_flush_meta within budget_us/max_ops.
+ *
+ * Opens a fresh HASHTABLE_ITER_SAFE per slice rather than retaining an
+ * iterator across event-loop yields (where concurrent client writes/rehashes
+ * would invalidate it), and defers the post-header fseeko()/CRC64 rewind until
+ * clear_pending finishes so scanning 16,384 slots cannot stall Slice 0. */
 int rdbClearStepAA(rdbIncrLoadState *s, long long budget_us, int max_ops, int *out_ops) {
     if (out_ops) *out_ops = 0;
     if (!s || !s->fp) return RDB_INCR_ERR;
@@ -4556,12 +4571,14 @@ static int rdbSkipModuleValueAA(rio *rdb) {
  * FULLSYNC_AA can validate zombie fence and has_slot_filter BEFORE clearing DB state. */
 static int rdbPeekPreambleAA(rio *rdb,
                              int *out_has_236,
-                             uint16_t *out_src_origin,
+                             uint16_t *out_src_region,
+                             uint8_t out_src_uuid[AA_UUID_BYTES],
                              uint64_t *out_failover_epoch,
                              int *out_has_slot_filter,
                              uint8_t out_filter_bmp[AA_SLOT_BITMAP_BYTES]) {
     *out_has_236 = 0;
-    *out_src_origin = 0;
+    *out_src_region = 0;
+    memset(out_src_uuid, 0, AA_UUID_BYTES);
     *out_failover_epoch = 0;
     *out_has_slot_filter = 0;
 
@@ -4594,15 +4611,19 @@ static int rdbPeekPreambleAA(rio *rdb,
             continue;
         }
         if (type == RDB_OPCODE_AA_ORIGIN_LINEAGE) {
-            unsigned char hdr[1 + 2 + 8 + 8 + AA_REPLID_SIZE + AA_REPLID_SIZE + 8 + 8 + 1];
+            unsigned char hdr[AA_LINEAGE_RDB_HDR_BYTES];
             if (rioRead(rdb, hdr, sizeof(hdr)) == 0) return C_ERR;
-            if (hdr[0] != 1) return C_ERR;
-            *out_src_origin = rdbAaGetLE16(hdr + 1);
-            *out_failover_epoch = rdbAaGetLE64(hdr + 3);
+            if (hdr[0] != AA_LINEAGE_RDB_VER) return C_ERR;
+            uint16_t src_region = rdbAaGetLE16(hdr + 1);
+            if (src_region == 0 || src_region > 65534) return C_ERR;
+            if (aaUuidIsZero(hdr + 3)) return C_ERR;
+            *out_src_region = src_region;
+            memcpy(out_src_uuid, hdr + 3, AA_UUID_BYTES);
+            *out_failover_epoch = rdbAaGetLE64(hdr + 3 + AA_UUID_BYTES);
             uint8_t hist_cnt = hdr[sizeof(hdr) - 1];
             if (hist_cnt > AA_LINEAGE_HISTORY_CAP) return C_ERR;
             for (uint8_t i = 0; i < hist_cnt; i++) {
-                unsigned char hb[AA_REPLID_SIZE + 8 + 8 + 8];
+                unsigned char hb[AA_LINEAGE_RDB_HIST_BYTES];
                 if (rioRead(rdb, hb, sizeof(hb)) == 0) return C_ERR;
             }
             unsigned char cnt_buf[4];
@@ -4610,15 +4631,26 @@ static int rdbPeekPreambleAA(rio *rdb,
             uint32_t peer_cnt = rdbAaGetLE32(cnt_buf);
             if (peer_cnt > AA_MAX_RDB_VECTOR_ENTRIES) return C_ERR;
             for (uint32_t i = 0; i < peer_cnt; i++) {
-                unsigned char pb[2 + 1 + 8 + 1 + 1 + 8];
+                unsigned char pb[AA_LINEAGE_RDB_PEER_BYTES];
                 if (rioRead(rdb, pb, sizeof(pb)) == 0) return C_ERR;
+                if (aaUuidIsZero(pb)) return C_ERR;
+                uint16_t preg = rdbAaGetLE16(pb + AA_UUID_BYTES);
+                uint8_t phop = pb[AA_UUID_BYTES + 2];
+                if (preg == 0 || preg > 65534) return C_ERR;
+                if (phop >= 64 && phop != AA_HOP_SLOT_OVERFLOW) return C_ERR;
+                if (pb[AA_UUID_BYTES + 11] > 1 || pb[AA_UUID_BYTES + 12] > 1 || pb[AA_UUID_BYTES + 13] > 1) {
+                    return C_ERR;
+                }
             }
             if (rioRead(rdb, cnt_buf, sizeof(cnt_buf)) == 0) return C_ERR;
             uint32_t vrepl_cnt = rdbAaGetLE32(cnt_buf);
             if (vrepl_cnt > AA_MAX_RDB_VECTOR_ENTRIES) return C_ERR;
             for (uint32_t i = 0; i < vrepl_cnt; i++) {
-                unsigned char vb[2 + AA_REPLID_SIZE + 8 + 8 + 8];
+                unsigned char vb[AA_LINEAGE_RDB_VREPL_BYTES];
                 if (rioRead(rdb, vb, sizeof(vb)) == 0) return C_ERR;
+                if (aaUuidIsZero(vb)) return C_ERR;
+                uint16_t vreg = rdbAaGetLE16(vb + AA_UUID_BYTES);
+                if (vreg == 0 || vreg > 65534) return C_ERR;
             }
             uint8_t has_filter = 0;
             if (rioRead(rdb, &has_filter, 1) == 0 || has_filter > 1) return C_ERR;
@@ -4712,21 +4744,27 @@ rdbIncrLoadState *rdbInitIncrLoadAA(int fd,
             return NULL;
         }
         int has_236 = 0, peek_has_filter = 0;
-        uint16_t src_origin = 0;
+        uint16_t src_region = 0;
+        uint8_t src_uuid[AA_UUID_BYTES];
         uint64_t incoming_epoch = 0;
         uint8_t peek_bmp[AA_SLOT_BITMAP_BYTES];
-        if (rdbPeekPreambleAA(&s->rdb, &has_236, &src_origin, &incoming_epoch,
+        if (rdbPeekPreambleAA(&s->rdb, &has_236, &src_region, src_uuid, &incoming_epoch,
                               &peek_has_filter, peek_bmp) == C_ERR) {
             rdbSetErrBuf(errbuf, errbuf_len, "corrupt AA preamble in RDB");
             rdbFreeIncrLoadAA(s);
             return NULL;
         }
-        if (has_236 && src_origin == (uint16_t)server.aa_origin_id &&
+        /* Compare the 128-bit shard_uuid (never region_id) so distinct shards
+         * sharing one region do not falsely zombie-fence each other before the
+         * destructive clear runs. */
+        if (has_236 && aaUuidEq(src_uuid, server.aa_shard_uuid) &&
             incoming_epoch > server.aa_failover_epoch) {
+            char uuid_str[AA_UUID_STR_LEN + 1];
+            aaUuidToStr(src_uuid, uuid_str);
             serverLog(LL_WARNING,
                       "AA: Zombie fence triggered before destructive FULLSYNC_AA clear "
-                      "(origin=%u, incoming epoch=%llu > local=%llu).",
-                      (unsigned)src_origin,
+                      "(shard_uuid=%s region=%u, incoming epoch=%llu > local=%llu).",
+                      uuid_str, (unsigned)src_region,
                       (unsigned long long)incoming_epoch,
                       (unsigned long long)server.aa_failover_epoch);
             server.aa_zombie_fenced = 1;

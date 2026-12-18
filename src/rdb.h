@@ -294,7 +294,7 @@ typedef struct rdbIncrLoadState {
     long long expiretime;
     aaKeyMeta pending_aa_meta;
     uint64_t pending_ttl_hlc;
-    uint16_t pending_ttl_origin_id;
+    uint16_t pending_ttl_region_id;
     uint8_t pending_ttl_persisted;
     int has_aa_meta;
     int has_aa_ttl;

@@ -74,18 +74,19 @@ static uint64_t aof_pending_sync_batch_seq = 0;
 /* Build an AA_OP_ORIGIN_LINEAGE (0x07) frame for AOF durability and tail reconciliation. */
 static sds aaBuildOriginLineageFrame(void) {
     if (!server.aa_enabled) return NULL;
-    aaOriginBacklog *bl = aaFindOriginBacklog((uint16_t)server.aa_origin_id);
-    aaFrameHdrV2 hdr;
+    aaOriginBacklog *bl = aaFindOriginBacklog(server.aa_shard_uuid);
+    aaFrameHdrV3 hdr;
     memset(&hdr, 0, sizeof(hdr));
-    hdr.ver = AA_FRAME_HDR_VERSION_V2;
+    hdr.ver = AA_FRAME_HDR_VERSION_V3;
     hdr.op_type = AA_OP_ORIGIN_LINEAGE;
-    hdr.origin_id = (uint16_t)server.aa_origin_id;
+    hdr.region_id = (uint16_t)server.aa_region_id;
     hdr.dbid = 0;
     hdr.flags = 0;
     hdr.hlc = server.aa_clock.last_hlc;
     hdr.seen_mask = 0;
     hdr.failover_epoch = server.aa_failover_epoch;
     hdr.origin_offset = bl ? bl->end_offset : 0;
+    memcpy(hdr.shard_uuid, server.aa_shard_uuid, AA_UUID_BYTES);
     size_t rlen = strnlen(server.replid, AA_REPLID_SIZE);
     if (rlen == AA_REPLID_SIZE) {
         memcpy(hdr.origin_replid, server.replid, AA_REPLID_SIZE);
@@ -104,7 +105,7 @@ static sds aaBuildOriginLineageFrame(void) {
     robj *ep_obj = createStringObject(ep_buf, ep_len);
     robj *vr_obj = createObject(OBJ_STRING, vrepl2);
     robj *sub[3] = {cmd_obj, ep_obj, vr_obj};
-    sds frame = aaBuildFrameRespV2(&hdr, 0, 0, NULL, 0, sub, 3);
+    sds frame = aaBuildFrameRespV3(&hdr, 0, 0, NULL, 0, sub, 3);
     decrRefCount(cmd_obj);
     decrRefCount(ep_obj);
     decrRefCount(vr_obj);
@@ -147,6 +148,9 @@ static int aofAppendLineageToIncrFile(const char *filepath,
         serverLog(LL_WARNING, "AA: Refusing lineage tail append while AOF buffers are non-empty.");
         return C_ERR;
     }
+    /* Snapshot globals after draining pending flushes (so rollback never loses
+     * legitimate commands flushed before the lineage frame) and record the exact
+     * fstat pre_size for truncation if manifest persistence subsequently fails. */
     if (undo) {
         undo->prev_aof_cur_size = server.aof_current_size;
         undo->prev_aof_last_incr_size = server.aof_last_incr_size;
@@ -3967,11 +3971,11 @@ int rewriteSlotToAppendOnlyFileRio(rio *aof, int db_num, int hashslot, size_t *k
                     if (exp != EXPIRY_NONE) {
                         robj *pxat = createStringObjectFromLongLong(exp);
                         robj *sub[5] = {shared.set, &kobj, o, shared.pxat, pxat};
-                        frame = aaBuildFrameResp(AA_OP_LWW_BLIND, (uint16_t)db_num, 0, km->hlc, km->origin_id, 0, 0, 0, sub, 5);
+                        frame = aaBuildFrameResp(AA_OP_LWW_BLIND, (uint16_t)db_num, 0, km->hlc, km->region_id, NULL, 0, 0, 0, sub, 5);
                         decrRefCount(pxat);
                     } else {
                         robj *sub[3] = {shared.set, &kobj, o};
-                        frame = aaBuildFrameResp(AA_OP_LWW_BLIND, (uint16_t)db_num, 0, km->hlc, km->origin_id, 0, 0, 0, sub, 3);
+                        frame = aaBuildFrameResp(AA_OP_LWW_BLIND, (uint16_t)db_num, 0, km->hlc, km->region_id, NULL, 0, 0, 0, sub, 3);
                     }
                     int ok = rioWrite(aof, frame, sdslen(frame));
                     sdsfree(frame);
@@ -4527,6 +4531,12 @@ void backgroundRewriteDoneHandler(int exitcode, int bysignal) {
                             }
                         }
                     }
+                    /* Use fstat pre_size so rollback removes only the appended
+                     * lineage frame. Restore the AOF globals whenever
+                     * truncate() itself succeeds (even if follow-up fsync
+                     * fails) so in-memory size/checksum match the truncated
+                     * file visible to subsequent O_APPEND writes in page cache;
+                     * only keep post-append globals if truncate() fails. */
                     restore_globals = trunc_ok;
                 }
                 if (restore_globals) {

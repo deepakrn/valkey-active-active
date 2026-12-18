@@ -1018,7 +1018,7 @@ typedef struct replBufBlock {
 /* Per-slot flush metadata for slot-scoped FLUSHSLOT ordering */
 typedef struct aaSlotFlushMeta {
     uint64_t flush_hlc;
-    uint16_t flush_origin;
+    uint16_t flush_region;
     uint64_t flush_epoch;
 } aaSlotFlushMeta;
 
@@ -1033,10 +1033,11 @@ typedef struct aaLineageHistEntry {
 /* Sequenced outbound frame batch awaiting durable AOF commit */
 typedef struct aaHoldBatch {
     uint64_t seq;           /* Monotonic AOF flush batch sequence (> 0) */
-    uint16_t origin_id;
+    uint8_t shard_uuid[AA_UUID_BYTES];
+    uint16_t region_id;
     uint64_t end_offset;
     uint64_t hlc_watermark;
-    uint16_t *hop_trail;
+    uint8_t *hop_trail;
     size_t hop_trail_len;
     sds frame;
 } aaHoldBatch;
@@ -2711,7 +2712,10 @@ struct valkeyServer {
     int aa_enabled;
     int aa_proto_version;
     int aa_allow_v1_compat;
-    int aa_origin_id;
+    int aa_region_id;
+    int aa_origin_id; /* Deprecated config alias for aa-region-id; never read in engine logic */
+    char *aa_shard_uuid_cfg;
+    uint8_t aa_shard_uuid[AA_UUID_BYTES];
     int aa_hop_slot;
     char *aa_lineage_filename;
     char *aa_cluster_peers;
@@ -2765,6 +2769,8 @@ struct valkeyServer {
     size_t aa_backlog_total_bytes;
     list *aa_v_repl;
     list *aa_known_peers;
+    list *aa_retired_writers;
+    uint64_t aa_crdt_gc_sweep_gen;
     list *aa_peer_links;
     list *aa_outbound_peers;
     _Atomic(size_t) aa_tombstone_mem;
@@ -2782,6 +2788,9 @@ struct valkeyServer {
     uint64_t aa_unsafe_fallback_total;
     uint64_t aa_pfcount_suppressed_total;
     uint64_t aa_type_clash_total;
+    uint64_t aa_same_region_tie_total;
+    uint64_t aa_streams_retired_gc_total;
+    uint64_t aa_crdt_archived_slots_total;
     uint64_t aa_fork_detected_total;
     uint64_t aa_fork_sibling_merged_total;
     uint64_t aa_fork_orphan_ring_evicted_total;

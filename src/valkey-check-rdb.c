@@ -71,7 +71,6 @@ long long now;
 #define LOW_TRACKE_VALUE 1
 #define MAX_ELEMENTS_TRACKE 200 * 1024
 #define MAX_ELEMENTS_SIZE_TRACKE 1024 * 1024
-#define AA_MAX_RDB_LINEAGE_SKIP_LEN (64ULL * 1024ULL * 1024ULL)
 
 typedef struct rdbStats {
     size_t type;
@@ -804,11 +803,20 @@ int redis_check_rdb(char *rdbfilename, FILE *fp) {
         } else if (type == RDB_OPCODE_AA_ORIGIN_LINEAGE) {
             uint8_t ver = 0, hist_cnt = 0, has_slot_filter = 0;
             uint32_t peer_cnt = 0, vrepl_cnt = 0;
-            unsigned char hdr[1 + 2 + 8 + 8 + AA_REPLID_SIZE + AA_REPLID_SIZE + 8 + 8 + 1];
+            unsigned char hdr[AA_LINEAGE_RDB_HDR_BYTES];
             if (rioRead(rdb, hdr, sizeof(hdr)) == 0) goto eoferr;
             ver = hdr[0];
-            if (ver != 1) {
+            if (ver != AA_LINEAGE_RDB_VER) {
                 rdbCheckError("Unsupported RDB_OPCODE_AA_ORIGIN_LINEAGE version %u", (unsigned)ver);
+                goto err;
+            }
+            uint16_t src_region_id = vcrGetLE16(hdr + 1);
+            if (src_region_id == 0 || src_region_id > 65534) {
+                rdbCheckError("Invalid AA lineage src_region_id %u", (unsigned)src_region_id);
+                goto err;
+            }
+            if (aaUuidIsZero(hdr + 3)) {
+                rdbCheckError("Invalid zero AA lineage src_shard_uuid");
                 goto err;
             }
             hist_cnt = hdr[sizeof(hdr) - 1];
@@ -817,7 +825,7 @@ int redis_check_rdb(char *rdbfilename, FILE *fp) {
                 goto err;
             }
             for (uint8_t i = 0; i < hist_cnt; i++) {
-                char hb[AA_REPLID_SIZE + 8 + 8 + 8];
+                char hb[AA_LINEAGE_RDB_HIST_BYTES];
                 if (rioRead(rdb, hb, sizeof(hb)) == 0) goto eoferr;
             }
             unsigned char pc_buf[4];
@@ -828,8 +836,26 @@ int redis_check_rdb(char *rdbfilename, FILE *fp) {
                 goto err;
             }
             for (uint32_t i = 0; i < peer_cnt; i++) {
-                char pb[2 + 1 + 8 + 1 + 1 + 8];
+                unsigned char pb[AA_LINEAGE_RDB_PEER_BYTES];
                 if (rioRead(rdb, pb, sizeof(pb)) == 0) goto eoferr;
+                if (aaUuidIsZero(pb)) {
+                    rdbCheckError("Invalid zero AA lineage peer shard_uuid at index %u", (unsigned)i);
+                    goto err;
+                }
+                uint16_t preg = vcrGetLE16(pb + AA_UUID_BYTES);
+                if (preg == 0 || preg > 65534) {
+                    rdbCheckError("Invalid AA lineage peer region_id %u", (unsigned)preg);
+                    goto err;
+                }
+                uint8_t phop = pb[AA_UUID_BYTES + 2];
+                if (phop >= 64 && phop != AA_HOP_SLOT_OVERFLOW) {
+                    rdbCheckError("Invalid AA lineage peer hop_slot %u", (unsigned)phop);
+                    goto err;
+                }
+                if (pb[AA_UUID_BYTES + 11] > 1 || pb[AA_UUID_BYTES + 12] > 1 || pb[AA_UUID_BYTES + 13] > 1) {
+                    rdbCheckError("Invalid AA lineage peer boolean flags at index %u", (unsigned)i);
+                    goto err;
+                }
             }
             unsigned char vc_buf[4];
             if (rioRead(rdb, vc_buf, sizeof(vc_buf)) == 0) goto eoferr;
@@ -839,8 +865,17 @@ int redis_check_rdb(char *rdbfilename, FILE *fp) {
                 goto err;
             }
             for (uint32_t i = 0; i < vrepl_cnt; i++) {
-                char vb[2 + AA_REPLID_SIZE + 8 + 8 + 8];
+                unsigned char vb[AA_LINEAGE_RDB_VREPL_BYTES];
                 if (rioRead(rdb, vb, sizeof(vb)) == 0) goto eoferr;
+                if (aaUuidIsZero(vb)) {
+                    rdbCheckError("Invalid zero AA lineage vrepl shard_uuid at index %u", (unsigned)i);
+                    goto err;
+                }
+                uint16_t vreg = vcrGetLE16(vb + AA_UUID_BYTES);
+                if (vreg == 0 || vreg > 65534) {
+                    rdbCheckError("Invalid AA lineage vrepl region_id %u", (unsigned)vreg);
+                    goto err;
+                }
             }
             if (rioRead(rdb, &has_slot_filter, 1) == 0) goto eoferr;
             if (has_slot_filter > 1) {

@@ -9340,8 +9340,8 @@ int clusterCommandSpecial(client *c) {
         if (server.aa_enabled && valid_flush && flush_slot >= 0 && fhlc > 0) {
             serverDb *db;
             forEachCreatedDb(db) {
-                aaSetSlotFlushMeta(db, flush_slot, fhlc, (uint16_t)server.aa_origin_id, ++db->aa_db_epoch);
-                aaEmitSlotFlushEpoch(db, flush_slot, fhlc, (uint16_t)server.aa_origin_id, db->aa_db_epoch);
+                aaSetSlotFlushMeta(db, flush_slot, fhlc, (uint16_t)server.aa_region_id, ++db->aa_db_epoch);
+                aaEmitSlotFlushEpoch(db, flush_slot, fhlc, (uint16_t)server.aa_region_id, db->aa_db_epoch);
             }
         }
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "migrateslots") && c->argc > 3) {

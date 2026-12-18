@@ -4309,7 +4309,7 @@ void call(client *c, int flags) {
         if (aaIsFencedCommandBlocked(c)) {
             if (!c->flag.reply_off) {
                 sds zerr = sdscatprintf(sdsempty(), "-AAFENCED_ZOMBIE %d %llu\r\n",
-                                        server.aa_origin_id, (unsigned long long)server.aa_failover_epoch);
+                                        server.aa_region_id, (unsigned long long)server.aa_failover_epoch);
                 addReplyProto(c, zerr, sdslen(zerr));
                 sdsfree(zerr);
             }
@@ -5235,7 +5235,7 @@ int processCommand(client *c) {
     if (server.aa_enabled && aaIsFencedCommandBlocked(c)) {
         if (is_exec) discardTransaction(c);
         sds zerr = sdscatprintf(sdsempty(), "-AAFENCED_ZOMBIE %d %llu\r\n",
-                                server.aa_origin_id, (unsigned long long)server.aa_failover_epoch);
+                                server.aa_region_id, (unsigned long long)server.aa_failover_epoch);
         addReplyProto(c, zerr, sdslen(zerr));
         sdsfree(zerr);
         c->duration = 0;
@@ -7261,17 +7261,29 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
     /* Replication AA */
     if (all_sections || (dictFind(section_dict, "replication_aa") != NULL)) {
         if (sections++) info = sdscat(info, "\r\n");
-        size_t tombs = 0, ttl_metas = 0;
+        size_t tombs = 0, ttl_metas = 0, retired_streams = 0;
         serverDb *db;
         forEachCreatedDb(db) {
             if (db->tombstones) tombs += kvstoreSize(db->tombstones);
             if (db->ttl_meta) ttl_metas += kvstoreSize(db->ttl_meta);
         }
+        if (server.aa_known_peers) {
+            listIter rli;
+            listNode *rln;
+            listRewind(server.aa_known_peers, &rli);
+            while ((rln = listNext(&rli)) != NULL) {
+                aaKnownPeer *kp = rln->value;
+                if (kp->retired) retired_streams++;
+            }
+        }
+        char self_uuid_str[AA_UUID_STR_LEN + 1];
+        aaUuidToStr(server.aa_shard_uuid, self_uuid_str);
         info = sdscatprintf(info,
                             "# Replication_AA\r\n"
                             "aa_enabled:%d\r\n"
                             "aa_proto_version:%d\r\n"
-                            "aa_origin_id:%d\r\n"
+                            "aa_region_id:%d\r\n"
+                            "aa_shard_uuid:%s\r\n"
                             "aa_origin_replid:%s\r\n"
                             "aa_origin_replid2:%s\r\n"
                             "aa_second_replid_offset:%llu\r\n"
@@ -7304,10 +7316,15 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                             "aa_peer_tls_failures_total:%llu\r\n"
                             "aa_backlog_oversize_reset_total:%llu\r\n"
                             "aa_router_reroutes_total:%llu\r\n"
-                            "type_clash_total:%llu\r\n",
+                            "type_clash_total:%llu\r\n"
+                            "same_region_tie_total:%llu\r\n"
+                            "streams_retired_count:%zu\r\n"
+                            "streams_retired_gc_total:%llu\r\n"
+                            "crdt_archived_slots_total:%llu\r\n",
                             server.aa_enabled,
                             server.aa_proto_version,
-                            server.aa_origin_id,
+                            server.aa_region_id,
+                            self_uuid_str,
                             server.replid,
                             server.aa_origin_replid2[0] ? server.aa_origin_replid2 : "-",
                             (unsigned long long)server.aa_second_replid_offset,
@@ -7340,25 +7357,91 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                             (unsigned long long)server.aa_peer_tls_failures_total,
                             (unsigned long long)server.aa_backlog_oversize_reset_total,
                             (unsigned long long)server.aa_router_reroutes_total,
-                            (unsigned long long)server.aa_type_clash_total);
+                            (unsigned long long)server.aa_type_clash_total,
+                            (unsigned long long)server.aa_same_region_tie_total,
+                            retired_streams,
+                            (unsigned long long)server.aa_streams_retired_gc_total,
+                            (unsigned long long)server.aa_crdt_archived_slots_total);
         {
             sds osh = sdsempty();
-            uint16_t self_orig = (uint16_t)server.aa_origin_id;
-            osh = sdscatprintf(osh, "%u=%llu",
-                               self_orig, (unsigned long long)aaComputeOriginStableHorizon(self_orig));
+            osh = sdscatprintf(osh, "%s=%llu",
+                               self_uuid_str, (unsigned long long)aaComputeOriginStableHorizon(server.aa_shard_uuid));
+            sds rsh = sdsempty();
+            uint16_t seen_reg_stack[64];
+            uint16_t *seen_regs = seen_reg_stack;
+            size_t seen_reg_cnt = 0, seen_reg_cap = 64;
+            if (server.aa_region_id > 0) {
+                seen_regs[seen_reg_cnt++] = (uint16_t)server.aa_region_id;
+                rsh = sdscatprintf(rsh, "%d=%llu",
+                                   server.aa_region_id,
+                                   (unsigned long long)aaComputeRegionStableHorizon((uint16_t)server.aa_region_id));
+            }
+            sds ffs = sdsempty();
+            int ffs_first = 1;
             if (server.aa_known_peers) {
                 listIter osh_li;
                 listNode *osh_ln;
                 listRewind(server.aa_known_peers, &osh_li);
                 while ((osh_ln = listNext(&osh_li)) != NULL) {
                     aaKnownPeer *kp = osh_ln->value;
-                    if (kp->origin_id == 0 || kp->origin_id == self_orig) continue;
-                    osh = sdscatprintf(osh, ",%u=%llu",
-                                       kp->origin_id, (unsigned long long)aaComputeOriginStableHorizon(kp->origin_id));
+                    if (aaUuidIsZero(kp->shard_uuid)) continue;
+                    char kp_uuid[AA_UUID_STR_LEN + 1];
+                    aaUuidToStr(kp->shard_uuid, kp_uuid);
+                    if (!aaUuidEq(kp->shard_uuid, server.aa_shard_uuid)) {
+                        osh = sdscatprintf(osh, ",%s=%llu",
+                                           kp_uuid, (unsigned long long)aaComputeOriginStableHorizon(kp->shard_uuid));
+                    }
+                    if (kp->force_fullsync_persisted) {
+                        if (!ffs_first) ffs = sdscatlen(ffs, ",", 1);
+                        ffs = sdscat(ffs, kp_uuid);
+                        ffs_first = 0;
+                    }
+                    if (kp->region_id > 0) {
+                        int found = 0;
+                        for (size_t ri = 0; ri < seen_reg_cnt; ri++) {
+                            if (seen_regs[ri] == kp->region_id) { found = 1; break; }
+                        }
+                        if (!found) {
+                            if (seen_reg_cnt == seen_reg_cap) {
+                                size_t ncap = seen_reg_cap * 2;
+                                uint16_t *nptr = zmalloc(ncap * sizeof(uint16_t));
+                                memcpy(nptr, seen_regs, seen_reg_cnt * sizeof(uint16_t));
+                                if (seen_regs != seen_reg_stack) zfree(seen_regs);
+                                seen_regs = nptr;
+                                seen_reg_cap = ncap;
+                            }
+                            seen_regs[seen_reg_cnt++] = kp->region_id;
+                            if (sdslen(rsh) > 0) rsh = sdscatlen(rsh, ",", 1);
+                            rsh = sdscatprintf(rsh, "%u=%llu",
+                                               (unsigned)kp->region_id,
+                                               (unsigned long long)aaComputeRegionStableHorizon(kp->region_id));
+                        }
+                    }
                 }
             }
-            info = sdscatprintf(info, "origin_stable_horizon:%s\r\n", osh);
+            if (seen_regs != seen_reg_stack) zfree(seen_regs);
+            sds vr = aaFormatVReplString(0);
+            sds vrf = aaFormatVReplString(1);
+            sds vr2 = aaFormatVRepl2String(0);
+            info = sdscatprintf(info,
+                                "origin_stable_horizon:%s\r\n"
+                                "region_stable_horizon:%s\r\n"
+                                "v_repl:%s\r\n"
+                                "v_repl_fsync:%s\r\n"
+                                "v_repl2:%s\r\n"
+                                "force_fullsync_peers:%s\r\n",
+                                osh,
+                                sdslen(rsh) ? rsh : "-",
+                                (vr && sdslen(vr)) ? vr : "-",
+                                (vrf && sdslen(vrf)) ? vrf : "-",
+                                (vr2 && sdslen(vr2)) ? vr2 : "-",
+                                ffs_first ? "-" : ffs);
             sdsfree(osh);
+            sdsfree(rsh);
+            sdsfree(ffs);
+            sdsfree(vr);
+            sdsfree(vrf);
+            sdsfree(vr2);
         }
         if (server.aa_peer_links) {
             listIter li;
@@ -7368,14 +7451,22 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
             listRewind(server.aa_peer_links, &li);
             while ((ln = listNext(&li)) != NULL) {
                 aaPeerLink *link = ln->value;
-                aaKnownPeer *kp = link->peer_origin_id ? aaFindKnownPeer(link->peer_origin_id) : NULL;
+                aaKnownPeer *kp = link->has_peer_uuid ? aaFindKnownPeer(link->peer_shard_uuid) : NULL;
+                char peer_uuid_str[AA_UUID_STR_LEN + 1];
+                if (link->has_peer_uuid && !aaUuidIsZero(link->peer_shard_uuid)) {
+                    aaUuidToStr(link->peer_shard_uuid, peer_uuid_str);
+                } else {
+                    peer_uuid_str[0] = '-';
+                    peer_uuid_str[1] = '\0';
+                }
                 long long ack_ms = kp ? (now - kp->last_ack_mstime) : -1;
                 const char *lerr = (link->last_error && sdslen(link->last_error)) ? link->last_error :
                                    (kp && kp->last_error && sdslen(kp->last_error)) ? kp->last_error : "none";
                 info = sdscatprintf(info,
-                                    "peer%d:origin=%u,replid=%s,epoch=%llu,state=%d,hop_slot=%u,ack_ms=%lld,last_error=%s,fenced=%d,quorum=%d,obuf=%zu\r\n",
+                                    "peer%d:uuid=%s,region=%u,replid=%s,epoch=%llu,state=%d,hop_slot=%u,ack_ms=%lld,last_error=%s,fenced=%d,quorum=%d,retired=%d,obuf=%zu\r\n",
                                     idx++,
-                                    link->peer_origin_id,
+                                    peer_uuid_str,
+                                    (unsigned)link->peer_region_id,
                                     link->remote_replid[0] ? link->remote_replid : "-",
                                     (unsigned long long)link->remote_epoch,
                                     (int)link->state,
@@ -7384,6 +7475,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                                     lerr,
                                     kp ? kp->reintegration_fenced : 0,
                                     kp ? kp->active_in_quorum : 0,
+                                    (link->retired || (kp && kp->retired)) ? 1 : 0,
                                     link->icr_client ? getClientOutputBufferMemoryUsage(link->icr_client) : 0);
             }
         }

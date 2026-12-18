@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include <string.h>
 
 #ifdef __cplusplus
 #define AA_STATIC_ASSERT(cond, msg) static_assert((cond), msg)
@@ -13,7 +14,11 @@ extern "C" {
 #endif
 
 /* Versioned contract between Active-Active core engine and loadable CRDT modules (valkey_aa_hooks). */
-#define VALKEY_AA_CONTRACT_VERSION 2
+#define VALKEY_AA_CONTRACT_VERSION 3
+
+/* 128-bit shard stream UUID constants */
+#define AA_UUID_BYTES 16
+#define AA_UUID_STR_LEN 36 /* Canonical lowercase RFC 4122: "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx" */
 
 /* Metadata Slot Registry IDs (composable per-object metadata) */
 #define AA_META_SLOT_KEY 0
@@ -44,8 +49,26 @@ extern "C" {
 #define AA_FULLSYNC_LOAD_BUDGET_US_DEFAULT 2000ULL
 #define AA_FULLSYNC_LOAD_MAX_KEYS_DEFAULT 256U
 #define AA_MAX_RDB_VECTOR_ENTRIES 65536U
+#define AA_MAX_RETIRED_WRITERS 4096U
 #define AA_MAX_KEY_META_LEN 4096U
 #define AA_AOF_HDR_MAX_BYTES 65536U
+#define AA_MAX_RDB_LINEAGE_SKIP_LEN (64ULL * 1024ULL * 1024ULL)
+
+/* Shared RDB 236 v2 constants (used by aa_lineage.c, rdb.c, and valkey-check-rdb.c) */
+#define AA_LINEAGE_RDB_VER 2
+#define AA_LINEAGE_RDB_HDR_BYTES 132   /* 1+2+16+8+8+40+40+8+8+1 */
+#define AA_LINEAGE_RDB_HIST_BYTES 64   /* 40+8+8+8 */
+#define AA_LINEAGE_RDB_PEER_BYTES 46   /* 16+2+1+8+1+1+1+8+8 */
+#define AA_LINEAGE_RDB_VREPL_BYTES 82  /* 16+2+40+8+8+8 */
+
+/* Same-region equal-(hlc, region_id) canonical kind ranks.
+ * Using a zero-RAM total order (kind rank + payload bytes + ABSTTL) guarantees
+ * associative convergence across 3+ regions without maintaining an evictable
+ * tie-break cache that could drop entries unevenly under memory pressure. */
+#define AA_TIE_RANK_LIVE_STR 1
+#define AA_TIE_RANK_CRDT 2
+#define AA_TIE_RANK_TOMBSTONE 3
+#define AA_TIE_RANK_FLUSH 4
 
 /* RDB 82 & Opcodes (all <= 241, preserving 242 RDB_OPCODE_UPDATE) */
 #define RDB_VERSION_AA 82
@@ -53,7 +76,7 @@ extern "C" {
 #define RDB_OPCODE_AA_ORIGIN_LINEAGE 236 /* Preamble written before DBs */
 #define RDB_OPCODE_AA_TTL_META 237       /* Frozen v1 layout in this release */
 #define RDB_OPCODE_AA_DB_EPOCH 238       /* Legacy unversioned read-only compat */
-#define RDB_OPCODE_AA_REPL_VECTOR 239    /* Legacy read-only compat (suppressed when aa-proto-version==2) */
+#define RDB_OPCODE_AA_REPL_VECTOR 239    /* Legacy read-only compat (suppressed when aa-proto-version>=2) */
 #define RDB_OPCODE_AA_TOMBSTONE 240
 #define RDB_OPCODE_AA_KEY_META 241       /* Frozen ver=1 layout in this release */
 
@@ -62,20 +85,26 @@ extern "C" {
 #define AA_KEY_FLAG_IS_CRDT (1U << 8)
 #define AA_KEY_FLAG_HAS_TTL_META (1U << 9)
 
-/* 12-byte live-key metadata in Slot 0 (packed; 12 B + 4 B BgIter = 16 B aligned) */
+/* 12-byte live-key metadata in Slot 0 (packed; 12 B + 4 B BgIter = 16 B aligned).
+ * Per-key metadata stores uint16_t region_id rather than a 16-byte shard_uuid
+ * to keep RAM overhead at 12 B/key instead of 28 B/key while streams, backlogs,
+ * and zombie fences use 128-bit UUIDv4 shard_uuid values so unbounded shard
+ * scale-up/scale-down and failover cycles never exhaust numeric IDs. */
 typedef struct __attribute__((packed)) aaKeyMeta {
     uint64_t hlc;       /* 8 B: HLC-64 (48b ms + 16b logical) */
-    uint16_t origin_id; /* 2 B: shard origin index (1..65534, 0=uninitialized) */
+    uint16_t region_id; /* 2 B: regional authorship ID (1..65534, 0=uninitialized) */
     uint16_t flags;     /* 2 B: [7:0]=crdt_type_id, [8]=is_crdt, [9]=has_ttl_meta, [15:10]=reserved */
 } aaKeyMeta;
 
 AA_STATIC_ASSERT(sizeof(aaKeyMeta) == 12, "aaKeyMeta must be exactly 12 bytes");
 
 /* Frame versions, limits */
-#define AA_FRAME_HDR_VERSION_V1 1 /* Decode-only when aa-allow-v1-compat yes */
-#define AA_FRAME_HDR_VERSION_V2 2
+#define AA_FRAME_HDR_VERSION_V1 1 /* Reject-only under v3 */
+#define AA_FRAME_HDR_VERSION_V2 2 /* Reject-only under v3 */
+#define AA_FRAME_HDR_VERSION_V3 3
 #define AA_HOP_SLOT_OVERFLOW 255
 #define AA_MAX_HOP_TRAIL 128
+#define AA_MAX_HOP_TRAIL_V3 64 /* 64 * 16 B = 1024 B wire-only */
 #define AA_LINEAGE_HISTORY_CAP 8
 #define AA_SLOT_BITMAP_BYTES 2048 /* 16384 bits */
 #define AA_REPLID_SIZE 40
@@ -119,7 +148,7 @@ typedef struct __attribute__((packed)) aaFrameHdr {
 
 AA_STATIC_ASSERT(sizeof(aaFrameHdr) == 24, "aaFrameHdr must be exactly 24 bytes");
 
-/* Canonical 80-byte little-endian v2 header */
+/* Legacy 80-byte little-endian v2 header (retained for error rejection under v3) */
 typedef struct __attribute__((packed)) aaFrameHdrV2 {
     uint8_t ver;                             /* Byte  0:     2 */
     uint8_t op_type;                         /* Byte  1:     aaFrameOpType (1..7) */
@@ -135,12 +164,61 @@ typedef struct __attribute__((packed)) aaFrameHdrV2 {
 
 AA_STATIC_ASSERT(sizeof(aaFrameHdrV2) == 80, "aaFrameHdrV2 must be exactly 80 bytes");
 
-/* Deterministic total-order HLC-64 + origin_id winner check */
-static inline int aaHlcCompare(uint64_t hlc_a, uint16_t orig_a, uint64_t hlc_b, uint16_t orig_b) {
+/* Canonical 96-byte little-endian v3 header (region_id authorship + 128-bit shard_uuid stream) */
+typedef struct __attribute__((packed)) aaFrameHdrV3 {
+    uint8_t ver;                        /* Byte   0:      3 (AA_FRAME_HDR_VERSION_V3) */
+    uint8_t op_type;                    /* Byte   1:      aaFrameOpType (1..7) */
+    uint16_t region_id;                 /* Bytes  2..3:   Regional authorship ID (1..65534) */
+    uint16_t dbid;                      /* Bytes  4..5:   Target logical DB ID */
+    uint16_t flags;                     /* Bytes  6..7:   [7:0] AA_FLAG_*, [15:8] crdt_type_id */
+    uint64_t hlc;                       /* Bytes  8..15:  HLC-64 timestamp */
+    uint64_t seen_mask;                 /* Bytes 16..23:  64-bit hop bitmask */
+    uint64_t failover_epoch;            /* Bytes 24..31:  Writer persisted failover epoch */
+    uint64_t origin_offset;             /* Bytes 32..39:  Canonical exclusive end-offset */
+    uint8_t shard_uuid[AA_UUID_BYTES];  /* Bytes 40..55:  128-bit logical shard stream UUID */
+    char origin_replid[AA_REPLID_SIZE]; /* Bytes 56..95:  40-byte lowercase hex run ID */
+} aaFrameHdrV3;
+
+AA_STATIC_ASSERT(sizeof(aaFrameHdrV3) == 96, "aaFrameHdrV3 must be exactly 96 bytes");
+
+static inline int aaUuidIsZero(const uint8_t uuid[AA_UUID_BYTES]) {
+    if (!uuid) return 1;
+    uint8_t acc = 0;
+    for (size_t i = 0; i < AA_UUID_BYTES; i++) acc |= uuid[i];
+    return acc == 0;
+}
+
+static inline int aaUuidCmp(const uint8_t a[AA_UUID_BYTES], const uint8_t b[AA_UUID_BYTES]) {
+    return memcmp(a, b, AA_UUID_BYTES);
+}
+
+static inline int aaUuidEq(const uint8_t a[AA_UUID_BYTES], const uint8_t b[AA_UUID_BYTES]) {
+    return a && b && memcmp(a, b, AA_UUID_BYTES) == 0;
+}
+
+/* FNV-1a 64-bit replid tag matching crdtReplidTag64() in valkey_aa_crdt. */
+static inline uint64_t aaReplidTag64(const char *replid) {
+    if (!replid || replid[0] == '\0') return 0;
+    if (replid[0] == '-' && replid[1] == '\0') return 0;
+    int all_zero = 1;
+    uint64_t h = 0xcbf29ce484222325ULL;
+    size_t n = 0;
+    for (; n < AA_REPLID_SIZE && replid[n] != '\0'; n++) {
+        unsigned char ch = (unsigned char)replid[n];
+        if (ch != '0') all_zero = 0;
+        h ^= ch;
+        h *= 0x100000001b3ULL;
+    }
+    if (n == 0 || all_zero) return 0;
+    return h;
+}
+
+/* Deterministic total-order HLC-64 + region_id winner check */
+static inline int aaHlcCompare(uint64_t hlc_a, uint16_t region_a, uint64_t hlc_b, uint16_t region_b) {
     if (hlc_a > hlc_b) return 1;
     if (hlc_a < hlc_b) return -1;
-    if (orig_a > orig_b) return 1;
-    if (orig_a < orig_b) return -1;
+    if (region_a > region_b) return 1;
+    if (region_a < region_b) return -1;
     return 0;
 }
 
@@ -169,7 +247,7 @@ typedef struct valkey_aa_hooks {
     aaCmdGateAction (*on_command_gate)(struct client *c, bool is_multi_queue, uint8_t *out_crdt_type_id);
     int (*on_local_mutation)(struct client *c, int dbid, struct serverObject **argv, int argc, int slot, uint64_t hlc);
     int (*on_remote_apply)(struct client *icr_c,
-                           const aaFrameHdrV2 *hdr,
+                           const aaFrameHdrV3 *hdr,
                            struct serverObject **argv,
                            int argc,
                            uint64_t prev_hlc,
@@ -184,7 +262,7 @@ typedef struct valkey_aa_hooks {
                               const char *key,
                               size_t key_len,
                               uint64_t delete_hlc,
-                              uint16_t origin_id);
+                              uint16_t region_id);
 } valkey_aa_hooks;
 
 #ifdef __cplusplus

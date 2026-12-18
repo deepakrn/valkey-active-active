@@ -7,7 +7,7 @@
 /* Atomic aa-lineage.conf persistence (write-tmp -> fsync -> rename -> dirfsync). */
 int aaLineageConfSaveAtomic(void);
 int aaLineageConfLoadAndReconcile(int data_dir_nonempty);
-int aaLineageSetPeerForceFullsync(uint16_t origin_id, int force);
+int aaLineageSetPeerForceFullsync(const uint8_t shard_uuid[AA_UUID_BYTES], uint16_t region_id, int force);
 int aaOnLocalPromotionPersist(uint64_t base_epoch,
                               const char *prev_replid,
                               uint64_t cutover_off,
