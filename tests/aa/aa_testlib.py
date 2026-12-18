@@ -11,6 +11,7 @@ from pathlib import Path
 import shutil
 import signal
 import socket
+import ssl
 import struct
 import subprocess
 import tempfile
@@ -21,6 +22,7 @@ from typing import Any, Callable, Optional, Sequence, Tuple
 REPO_ROOT = Path(__file__).resolve().parents[2]
 VALKEY_SERVER = REPO_ROOT / "src" / "valkey-server"
 VALKEY_CHECK_RDB = REPO_ROOT / "src" / "valkey-check-rdb"
+VALKEY_CHECK_AOF = REPO_ROOT / "src" / "valkey-check-aof"
 CRDT_MODULE = REPO_ROOT / "modules" / "valkey_aa_crdt" / "valkey_aa_crdt.so"
 CRDT_UNIT_TEST = REPO_ROOT / "modules" / "valkey_aa_crdt" / "crdt_unit_test"
 
@@ -172,11 +174,22 @@ class RespError(RuntimeError):
 class RespClient:
     """Minimal synchronous RESP2 client over a loopback TCP socket."""
 
-    def __init__(self, host: str, port: int, timeout: float = 5.0):
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        timeout: float = 5.0,
+        ssl_ctx: Optional[ssl.SSLContext] = None,
+    ):
         self.host = host
         self.port = port
-        self.sock = socket.create_connection((host, port), timeout=timeout)
-        self.sock.settimeout(timeout)
+        raw_sock = socket.create_connection((host, port), timeout=timeout)
+        raw_sock.settimeout(timeout)
+        if ssl_ctx is not None:
+            self.sock: socket.socket = ssl_ctx.wrap_socket(raw_sock, server_hostname=host)
+            self.sock.settimeout(timeout)
+        else:
+            self.sock = raw_sock
         self._buf = bytearray()
 
     def close(self) -> None:
@@ -265,6 +278,13 @@ class RespClient:
         res = self.cmd(*args)
         return _decode_resp(res)
 
+    def cmd_pipeline(self, cmds: Sequence[Sequence[Any]]) -> list[Any]:
+        if not cmds:
+            return []
+        payload = b"".join(encode_resp(*c) for c in cmds)
+        self.sock.sendall(payload)
+        return [self.read_reply() for _ in cmds]
+
     def aa_info(self) -> dict[str, str]:
         raw = self.cmd_str("AA", "INFO")
         out: dict[str, str] = {}
@@ -323,6 +343,9 @@ class ValkeyNode:
         cluster_enabled: bool = False,
         auth_user: Optional[str] = None,
         auth_pass: Optional[str] = None,
+        allow_insecure_plaintext: bool = True,
+        tls_port: Optional[int] = None,
+        tls_ssl_ctx: Optional[ssl.SSLContext] = None,
         extra_args: Optional[Sequence[str]] = None,
     ):
         self._owns_dir = data_dir is None
@@ -342,6 +365,9 @@ class ValkeyNode:
         self.cluster_enabled = cluster_enabled
         self.auth_user = auth_user
         self.auth_pass = auth_pass
+        self.allow_insecure_plaintext = allow_insecure_plaintext
+        self.tls_port = tls_port
+        self.tls_ssl_ctx = tls_ssl_ctx
         self.extra_args = list(extra_args or [])
         self.log_path = self.data_dir / "valkey.log"
         self.proc: Optional[subprocess.Popen[bytes]] = None
@@ -367,6 +393,8 @@ class ValkeyNode:
                 "--aa-origin-id", str(self.origin_id),
                 "--aa-hop-slot", str(self.hop_slot),
             ]
+            if self.allow_insecure_plaintext:
+                cmd += ["--aa-allow-insecure-plaintext", "yes"]
         else:
             cmd += ["--aa-enabled", "no"]
         if self.load_crdt:
@@ -450,7 +478,10 @@ class ValkeyNode:
             self._tmpdir = None
             self._owns_dir = False
 
-    def client(self, timeout: float = 5.0) -> RespClient:
+    def client(self, timeout: float = 5.0, use_tls: bool = False) -> RespClient:
+        if use_tls:
+            assert self.tls_port is not None and self.tls_ssl_ctx is not None
+            return RespClient("127.0.0.1", self.tls_port, timeout=timeout, ssl_ctx=self.tls_ssl_ctx)
         return RespClient("127.0.0.1", self.port, timeout=timeout)
 
     def read_log(self) -> str:
@@ -483,6 +514,7 @@ def run_server_expect_exit(
     origin_id: int = 1,
     hop_slot: int = 0,
     load_crdt: bool = False,
+    allow_insecure_plaintext: bool = True,
     extra_args: Optional[Sequence[str]] = None,
     timeout: float = 6.0,
 ) -> Tuple[int, str]:
@@ -492,6 +524,7 @@ def run_server_expect_exit(
         origin_id=origin_id,
         hop_slot=hop_slot,
         load_crdt=load_crdt,
+        allow_insecure_plaintext=allow_insecure_plaintext,
         extra_args=extra_args,
     )
     try:
@@ -608,9 +641,115 @@ def read_resp_command_from_sock(sock: socket.socket, buf: bytearray) -> list[byt
 
 
 def verify_binaries_exist() -> None:
-    for p in (VALKEY_SERVER, VALKEY_CHECK_RDB, CRDT_MODULE):
+    for p in (VALKEY_SERVER, VALKEY_CHECK_RDB, VALKEY_CHECK_AOF, CRDT_MODULE):
         if not p.exists():
             raise FileNotFoundError(f"Required build artifact missing: {p}")
+
+
+def open_authenticated_aa_peer(
+    node: ValkeyNode,
+    peer_origin_id: int,
+    hop_slot: int = 1,
+    replid: Optional[str] = None,
+    epoch: int = 0,
+    timeout: float = 5.0,
+) -> Tuple[RespClient, str]:
+    """Authenticate an inbound AA peer socket via REPLCONF + PSYNC_AA (+CONTINUE_AA).
+
+    Note: after PSYNC_AA succeeds, the server promotes `icr_peer=1` and sets
+    `reply_off=1`, so subsequent `REPLCONF aa-ack` commands receive no `+OK`.
+    """
+    with node.client(timeout=timeout) as info_c:
+        info = info_c.aa_info()
+    target_orig = info["aa_origin_id"]
+    target_replid = info["aa_origin_replid"]
+    target_epoch = info["aa_failover_epoch"]
+    self_off = 0
+    for entry in info.get("v_repl2", "").split(","):
+        if entry.startswith(f"{target_orig}="):
+            self_off = int(entry.split("=", 1)[1].split(":")[2])
+    peer_replid = replid if replid is not None else f"{peer_origin_id:040x}"
+    c = node.client(timeout=timeout)
+    try:
+        assert c.cmd("REPLCONF", "aa-proto", "2", "aa-peer", str(peer_origin_id), "hop-slot", str(hop_slot)) == "OK"
+        c.send_raw(
+            encode_resp(
+                "PSYNC_AA",
+                str(peer_origin_id),
+                peer_replid,
+                str(epoch),
+                "1",
+                f"{target_orig}:{target_replid}:{target_epoch}:{self_off}",
+            )
+        )
+        reply = c.read_line().decode("utf-8", errors="replace")
+        if not reply.startswith(f"+CONTINUE_AA {target_orig} "):
+            raise AssertionError(f"Expected +CONTINUE_AA from origin {target_orig}, got {reply!r}")
+        return c, reply
+    except Exception:
+        c.close()
+        raise
+
+
+def generate_test_tls_certs(out_dir: Path) -> Tuple[Path, Path, Path, ssl.SSLContext]:
+    """Generate a temporary self-signed CA and localhost server/client cert via openssl."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ca_key = out_dir / "ca.key"
+    ca_crt = out_dir / "ca.crt"
+    srv_key = out_dir / "server.key"
+    srv_csr = out_dir / "server.csr"
+    srv_crt = out_dir / "server.crt"
+    ext_cfg = out_dir / "ext.cnf"
+    ext_cfg.write_text(
+        "basicConstraints=CA:FALSE\n"
+        "keyUsage=digitalSignature,keyEncipherment\n"
+        "extendedKeyUsage=serverAuth,clientAuth\n"
+        "subjectAltName=IP:127.0.0.1,DNS:localhost\n",
+        encoding="utf-8",
+    )
+    subprocess.run(
+        [
+            "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+            "-keyout", str(ca_key), "-out", str(ca_crt),
+            "-days", "1", "-subj", "/CN=ValkeyAA-TestCA",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        [
+            "openssl", "req", "-newkey", "rsa:2048", "-nodes",
+            "-keyout", str(srv_key), "-out", str(srv_csr),
+            "-subj", "/CN=127.0.0.1",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        [
+            "openssl", "x509", "-req",
+            "-in", str(srv_csr), "-CA", str(ca_crt), "-CAkey", str(ca_key),
+            "-CAcreateserial", "-out", str(srv_crt), "-days", "1",
+            "-extfile", str(ext_cfg),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    ctx = ssl.create_default_context(cafile=str(ca_crt))
+    ctx.load_cert_chain(certfile=str(srv_crt), keyfile=str(srv_key))
+    ctx.check_hostname = False
+    return ca_crt, srv_crt, srv_key, ctx
+
+
+def percentile(vals: Sequence[float], pct: float) -> float:
+    if not vals:
+        return 0.0
+    s = sorted(vals)
+    idx = (len(s) - 1) * (pct / 100.0)
+    lo = int(idx)
+    hi = min(lo + 1, len(s) - 1)
+    frac = idx - lo
+    return s[lo] * (1.0 - frac) + s[hi] * frac
 
 
 def connect_mesh(nodes: Sequence[ValkeyNode]) -> None:
@@ -625,7 +764,7 @@ def connect_mesh(nodes: Sequence[ValkeyNode]) -> None:
     for a in nodes:
         with a.client() as ca:
             wait_until(
-                lambda ca=ca: sum(1 for s in ca.cmd_str("AA", "PEER", "LIST") if "state=7 " in s) == expected,
+                lambda ca=ca: sum(1 for s in ca.cmd_str("AA", "PEER", "LIST") if "state=9 " in s) == expected,
                 timeout=6.0,
                 desc=f"mesh links ONLINE on origin {a.origin_id}",
             )
