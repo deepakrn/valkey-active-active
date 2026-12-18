@@ -71,6 +71,7 @@ long long now;
 #define LOW_TRACKE_VALUE 1
 #define MAX_ELEMENTS_TRACKE 200 * 1024
 #define MAX_ELEMENTS_SIZE_TRACKE 1024 * 1024
+#define AA_MAX_RDB_LINEAGE_SKIP_LEN (64ULL * 1024ULL * 1024ULL)
 
 typedef struct rdbStats {
     size_t type;
@@ -710,7 +711,9 @@ int redis_check_rdb(char *rdbfilename, FILE *fp) {
         (rdbver > RDB_FOREIGN_VERSION_MAX && !is_valkey_magic)) {
         rdbCheckError("Can't handle RDB format version %d", rdbver);
         goto err;
-    } else if (rdbver > RDB_VERSION) {
+    } else if (rdbver == RDB_VERSION_AA) {
+        rdbCheckInfo("Active-Active RDB version %d detected", rdbver);
+    } else if (rdbver > RDB_VERSION_AA) {
         rdbCheckInfo("Future RDB version %d detected", rdbver);
     } else if (rdbIsForeignVersion(rdbver)) {
         rdbCheckInfo("Foreign RDB version %d detected", rdbver);
@@ -820,7 +823,7 @@ int redis_check_rdb(char *rdbfilename, FILE *fp) {
             unsigned char pc_buf[4];
             if (rioRead(rdb, pc_buf, sizeof(pc_buf)) == 0) goto eoferr;
             peer_cnt = vcrGetLE32(pc_buf);
-            if (peer_cnt > 65536U) {
+            if (peer_cnt > AA_MAX_RDB_VECTOR_ENTRIES) {
                 rdbCheckError("Invalid AA lineage peer count %u", (unsigned)peer_cnt);
                 goto err;
             }
@@ -831,7 +834,7 @@ int redis_check_rdb(char *rdbfilename, FILE *fp) {
             unsigned char vc_buf[4];
             if (rioRead(rdb, vc_buf, sizeof(vc_buf)) == 0) goto eoferr;
             vrepl_cnt = vcrGetLE32(vc_buf);
-            if (vrepl_cnt > 65536U) {
+            if (vrepl_cnt > AA_MAX_RDB_VECTOR_ENTRIES) {
                 rdbCheckError("Invalid AA lineage vrepl count %u", (unsigned)vrepl_cnt);
                 goto err;
             }
@@ -849,7 +852,10 @@ int redis_check_rdb(char *rdbfilename, FILE *fp) {
                 if (rioRead(rdb, bmp, sizeof(bmp)) == 0) goto eoferr;
             }
             uint64_t skip_len = rdbLoadLen(rdb, NULL);
-            if (skip_len == RDB_LENERR) goto eoferr;
+            if (skip_len == RDB_LENERR || skip_len > AA_MAX_RDB_LINEAGE_SKIP_LEN) {
+                rdbCheckError("Invalid AA lineage skip length %llu", (unsigned long long)skip_len);
+                goto err;
+            }
             char scratch[256];
             while (skip_len > 0) {
                 size_t chunk = skip_len > sizeof(scratch) ? sizeof(scratch) : (size_t)skip_len;
@@ -928,7 +934,7 @@ int redis_check_rdb(char *rdbfilename, FILE *fp) {
             uint16_t lo = vcrGetLE16(rvb);
             uint32_t cnt = vcrGetLE32(rvb + 2);
             UNUSED(lo);
-            if (cnt > 65536U) {
+            if (cnt > AA_MAX_RDB_VECTOR_ENTRIES) {
                 rdbCheckError("Invalid AA repl vector entry count %u", (unsigned)cnt);
                 goto err;
             }
@@ -1037,7 +1043,7 @@ int redis_check_rdb(char *rdbfilename, FILE *fp) {
             rdbCheckError("Unknown object type %d in RDB file with foreign version %d", type, rdbver);
             goto err;
         } else if (!rdbIsObjectType(type)) {
-            if (rdbver > RDB_VERSION) {
+            if (rdbver > RDB_VERSION_AA) {
                 rdbCheckError("Unknown object type %d in RDB file with future version %d", type, rdbver);
             } else {
                 rdbCheckError("Invalid object type: %d", type);
@@ -1206,7 +1212,7 @@ int redis_check_rdb_main(int argc, char **argv, FILE *fp) {
     int retval = redis_check_rdb(argv[1], fp);
     rdbCheckInfo("Check RDB returned error code %d (0 means success)", retval);
     if (retval == 0) {
-        if (rdbIsForeignVersion(rdbstate.rdbver) || rdbstate.rdbver > RDB_VERSION) {
+        if (rdbIsForeignVersion(rdbstate.rdbver) || rdbstate.rdbver > RDB_VERSION_AA) {
             rdbCheckInfo("\\o/ RDB looks OK, but loading requires config 'rdb-version-check relaxed'");
         } else {
             rdbCheckInfo("\\o/ RDB looks OK! \\o/");

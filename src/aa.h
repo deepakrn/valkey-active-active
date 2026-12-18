@@ -86,6 +86,8 @@ typedef struct aaOriginOffset {
     uint64_t durable_offset; /* Confirmed fsynced offset */
     uint64_t last_applied_hlc;
     uint64_t last_durable_hlc;
+    uint64_t last_contig_hlc;         /* Highest HLC applied at contiguous offset prefix (R3-P0-1) */
+    uint64_t last_contig_durable_hlc; /* Highest HLC durable at contiguous durable_offset prefix */
     aaDedupEntry *seen_entries; /* Bounded open-addressed dedup table */
     size_t seen_cap;
     size_t seen_count;
@@ -170,6 +172,15 @@ typedef struct aaPeerLink {
     uint64_t *stream_origins;
     uint64_t *stream_start_offsets;
     size_t stream_origin_count;
+    /* Non-blocking handshake send buffer (R3-P0-5) */
+    sds send_buf;
+    size_t send_off;
+    /* Stashed +FULLRESYNC_AA start vector committed post-EOF (R3-P1-3) */
+    uint16_t *pending_sync_origins;
+    char (*pending_sync_replids)[AA_REPLID_SIZE + 1];
+    uint64_t *pending_sync_epochs;
+    uint64_t *pending_sync_offsets;
+    size_t pending_sync_count;
 } aaPeerLink;
 
 /* Fork-time per-origin snapshot cursor captured for async FULLSYNC_AA replay */
@@ -311,6 +322,7 @@ void aaParseVReplHeaderField(const char *val, size_t len);
 void aaApplyAofLineageHeader(const char *vrepl, size_t vrepl_len, const char *vrepl2, size_t vrepl2_len);
 int aaHasRegisteredPNCounter(void);
 int aaIsFencedCommandBlocked(struct client *c);
+int aaIsInboundTlsAllowed(struct client *c);
 
 /* Deterministic expiration & RDB merge hooks */
 void aaHandleExpiredKey(struct serverDb *db, robj *keyobj, const aaKeyMeta *meta, uint64_t ttl_hlc);

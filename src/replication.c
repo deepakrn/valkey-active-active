@@ -46,6 +46,7 @@
 #include "rdb_transcoder.h"
 #include "bgiteration.h"
 #include "forkless.h"
+#include "aa.h"
 #include "aa_lineage.h"
 
 #include <memory.h>
@@ -472,9 +473,10 @@ int replicaRdbVersion(client *replica) {
          * so we force the latest RDB version. */
         return rdbEmitVersion();
     }
-    /* Local HA replicas on AA-enabled primaries still need RDB_VERSION_AA (82)
-     * to preserve key metadata, tombstones, and TTL-meta. */
-    if (server.aa_enabled && replica->repl_data->replica_version >= 0x090200) {
+    /* Local HA replicas on AA-enabled primaries need RDB_VERSION_AA (82)
+     * to preserve key metadata, tombstones, and TTL-meta; require explicit
+     * capa aa so vanilla Valkey 9.2.0 replicas fall through to RDB 81. */
+    if (server.aa_enabled && (replica->repl_data->replica_capa & REPLICA_CAPA_AA)) {
         return RDB_VERSION_AA;
     }
     /* Search the version map backwards to select the highest RDB version the
@@ -1975,6 +1977,10 @@ void replconfCommand(client *c) {
             addReplyError(c, "Active-Active is not enabled");
             return;
         }
+        if (!aaIsInboundTlsAllowed(c)) {
+            addReplyError(c, "TLS required for Active-Active peer commands");
+            return;
+        }
         if (!c->flag.icr_peer || !c->aa || c->aa->peer_origin_id == 0) {
             addReplyError(c, "REPLCONF aa-ack is only allowed on authenticated AA peer links");
             return;
@@ -2025,6 +2031,10 @@ void replconfCommand(client *c) {
             addReplyError(c, "Active-Active is not enabled");
             return;
         }
+        if (!aaIsInboundTlsAllowed(c)) {
+            addReplyError(c, "TLS required for Active-Active peer commands");
+            return;
+        }
         if (!c->flag.icr_peer || !c->aa || c->aa->peer_origin_id == 0) {
             addReplyError(c, "REPLCONF aa-skew is only allowed on authenticated AA peer links");
             return;
@@ -2052,6 +2062,10 @@ void replconfCommand(client *c) {
         /* REPLCONF aa-moved <slot> <new_host> <new_port> <new_epoch> */
         if (!server.aa_enabled) {
             addReplyError(c, "Active-Active is not enabled");
+            return;
+        }
+        if (!aaIsInboundTlsAllowed(c)) {
+            addReplyError(c, "TLS required for Active-Active peer commands");
             return;
         }
         if (!c->flag.icr_peer || !c->aa || c->aa->peer_origin_id == 0) {
@@ -2138,6 +2152,8 @@ void replconfCommand(client *c) {
                 c->repl_data->replica_capa |= REPLICA_CAPA_ZSTD;
             else if (!strcasecmp(objectGetVal(c->argv[j + 1]), REPLICA_CAPA_INBAND_REPL_STR))
                 c->repl_data->replica_capa |= REPLICA_CAPA_INBAND_REPL;
+            else if (!strcasecmp(objectGetVal(c->argv[j + 1]), REPLICA_CAPA_AA_STR))
+                c->repl_data->replica_capa |= REPLICA_CAPA_AA;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "ack")) {
             /* REPLCONF ACK is used by replica to inform the primary the amount
              * of replication stream that it processed so far. It is an
@@ -2264,6 +2280,10 @@ void replconfCommand(client *c) {
                 addReplyError(c, "Active-Active is not enabled");
                 return;
             }
+            if (!aaIsInboundTlsAllowed(c)) {
+                addReplyError(c, "TLS required for Active-Active peer commands");
+                return;
+            }
             if (getClientType(c) == CLIENT_TYPE_REPLICA || c->flag.aa_outbound_peer || c->flag.icr_peer) {
                 addReplyErrorFormat(c, "REPLCONF %s is not allowed after handshake", (char *)objectGetVal(c->argv[j]));
                 return;
@@ -2279,6 +2299,10 @@ void replconfCommand(client *c) {
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "aa-peer")) {
             if (!server.aa_enabled) {
                 addReplyError(c, "Active-Active is not enabled");
+                return;
+            }
+            if (!aaIsInboundTlsAllowed(c)) {
+                addReplyError(c, "TLS required for Active-Active peer commands");
                 return;
             }
             if (getClientType(c) == CLIENT_TYPE_REPLICA || c->flag.aa_outbound_peer || c->flag.icr_peer) {
@@ -2301,6 +2325,10 @@ void replconfCommand(client *c) {
                 addReplyError(c, "Active-Active is not enabled");
                 return;
             }
+            if (!aaIsInboundTlsAllowed(c)) {
+                addReplyError(c, "TLS required for Active-Active peer commands");
+                return;
+            }
             if (getClientType(c) == CLIENT_TYPE_REPLICA || c->flag.aa_outbound_peer || c->flag.icr_peer) {
                 addReplyErrorFormat(c, "REPLCONF %s is not allowed after handshake", (char *)objectGetVal(c->argv[j]));
                 return;
@@ -2315,6 +2343,10 @@ void replconfCommand(client *c) {
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "replid")) {
             if (!server.aa_enabled) {
                 addReplyError(c, "Active-Active is not enabled");
+                return;
+            }
+            if (!aaIsInboundTlsAllowed(c)) {
+                addReplyError(c, "TLS required for Active-Active peer commands");
                 return;
             }
             if (getClientType(c) == CLIENT_TYPE_REPLICA || c->flag.aa_outbound_peer || c->flag.icr_peer) {
@@ -2334,6 +2366,10 @@ void replconfCommand(client *c) {
                 addReplyError(c, "Active-Active is not enabled");
                 return;
             }
+            if (!aaIsInboundTlsAllowed(c)) {
+                addReplyError(c, "TLS required for Active-Active peer commands");
+                return;
+            }
             if (getClientType(c) == CLIENT_TYPE_REPLICA || c->flag.aa_outbound_peer || c->flag.icr_peer) {
                 addReplyErrorFormat(c, "REPLCONF %s is not allowed after handshake", (char *)objectGetVal(c->argv[j]));
                 return;
@@ -2348,6 +2384,10 @@ void replconfCommand(client *c) {
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "aa-slots")) {
             if (!server.aa_enabled) {
                 addReplyError(c, "Active-Active is not enabled");
+                return;
+            }
+            if (!aaIsInboundTlsAllowed(c)) {
+                addReplyError(c, "TLS required for Active-Active peer commands");
                 return;
             }
             if (getClientType(c) == CLIENT_TYPE_REPLICA || c->flag.aa_outbound_peer || c->flag.icr_peer) {
@@ -4895,8 +4935,8 @@ int syncWithPrimaryHandleSendHandshakeState(connection *conn) {
 
     // we can ignore primary's conditions when sending capa (is_primary_stream_verified=1)
     int send_skip_rdb_checksum_capa = replicationSupportSkipRDBChecksum(conn, useDisklessLoad(), 1);
-    char *argv[15] = {"REPLCONF", "capa", "eof", "capa", "psync2", NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
-    size_t lens[15] = {8, 4, 3, 4, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    char *argv[17] = {"REPLCONF", "capa", "eof", "capa", "psync2", NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
+    size_t lens[17] = {8, 4, 3, 4, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     int argc = 5;
     if (send_skip_rdb_checksum_capa) {
         argv[argc] = "capa";
@@ -4921,6 +4961,14 @@ int syncWithPrimaryHandleSendHandshakeState(connection *conn) {
         argc++;
         argv[argc] = "dual-channel";
         lens[argc] = strlen("dual-channel");
+        argc++;
+    }
+    if (server.aa_enabled) {
+        argv[argc] = "capa";
+        lens[argc] = strlen("capa");
+        argc++;
+        argv[argc] = REPLICA_CAPA_AA_STR;
+        lens[argc] = strlen(REPLICA_CAPA_AA_STR);
         argc++;
     }
     compressionAlgo advertised_algo = replCompressionAlgorithm();

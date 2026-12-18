@@ -4355,59 +4355,178 @@ eoferr:
     return RDB_INCR_ERR;
 }
 
-/* Destructively clear ONLY the slots marked 1 in filter_slots across db->keys,
- * db->expires (via dbAsyncDelete), db->tombstones, and db->ttl_meta. Never wipes
- * non-filtered slots. */
-static void rdbClearFilteredSlotsAA(const uint8_t filter_slots[AA_SLOT_BITMAP_BYTES]) {
+/* Advance a pending destructive filtered-slot clear across db->keys,
+ * db->expires (via dbAsyncDelete), db->tombstones, db->ttl_meta, and
+ * db->aa_slot_flush_meta within budget_us/max_ops. Never holds a hashtable
+ * iterator across yields; rewinds fp to post_hdr_off upon completion. */
+int rdbClearStepAA(rdbIncrLoadState *s, long long budget_us, int max_ops, int *out_ops) {
+    if (out_ops) *out_ops = 0;
+    if (!s || !s->fp) return RDB_INCR_ERR;
+    if (!s->clear_pending) return RDB_INCR_EOF;
+
+    long long start_us = ustime();
+    int ops = 0;
+    int skipped_empty = 0;
+
     if (!server.cluster_enabled) {
         emptyData(-1, EMPTYDB_ASYNC, replicationEmptyDbCallback);
-        return;
+        s->clear_db_idx = server.dbnum;
+        s->clear_slot_idx = 0;
+        s->clear_subtable = 0;
     }
-    serverDb *db;
-    forEachCreatedDb(db) {
-        for (int slot = 0; slot < CLUSTER_SLOTS; slot++) {
-            if (!aaSlotBitmapTest(filter_slots, slot)) continue;
-            if (kvstoreHashtableSize(db->keys, slot) > 0) {
-                kvstoreHashtableIterator *di = kvstoreGetHashtableIterator(db->keys, slot, HASHTABLE_ITER_SAFE);
-                void *next;
-                while (kvstoreHashtableIteratorNext(di, &next)) {
-                    robj *o = next;
-                    sds k = objectGetKey(o);
-                    robj *keyobj = createStringObject(k, sdslen(k));
-                    dbAsyncDelete(db, keyobj);
-                    decrRefCount(keyobj);
+
+    while (s->clear_db_idx < server.dbnum) {
+        serverDb *db = server.db ? server.db[s->clear_db_idx] : NULL;
+        if (!db) {
+            s->clear_db_idx++;
+            s->clear_slot_idx = 0;
+            s->clear_subtable = 0;
+            continue;
+        }
+        while (s->clear_slot_idx < CLUSTER_SLOTS) {
+            int slot = s->clear_slot_idx;
+            if (!aaSlotBitmapTest(s->filter_slots, slot)) {
+                s->clear_slot_idx++;
+                s->clear_subtable = 0;
+                if ((++skipped_empty & 63) == 0 && budget_us > 0 && (ustime() - start_us) >= budget_us) {
+                    if (out_ops) *out_ops = ops;
+                    return RDB_INCR_MORE;
                 }
-                kvstoreReleaseHashtableIterator(di);
+                continue;
             }
-            if (db->tombstones && kvstoreHashtableSize(db->tombstones, slot) > 0) {
-                kvstoreHashtableIterator *di = kvstoreGetHashtableIterator(db->tombstones, slot, HASHTABLE_ITER_SAFE);
-                void *next;
-                while (kvstoreHashtableIteratorNext(di, &next)) {
-                    aaTombstone *t = next;
-                    sds k = (sds)(t->key_data + t->key_hdr_size);
-                    sds ksds = sdsnewlen(k, sdslen(k));
-                    kvstoreHashtableDelete(db->tombstones, slot, ksds);
-                    sdsfree(ksds);
+            if (s->clear_subtable == 0) {
+                if (db->keys && kvstoreHashtableSize(db->keys, slot) > 0) {
+                    kvstoreHashtableIterator *di = kvstoreGetHashtableIterator(db->keys, slot, HASHTABLE_ITER_SAFE);
+                    void *next;
+                    int yield = 0;
+                    while (kvstoreHashtableIteratorNext(di, &next)) {
+                        robj *o = next;
+                        sds k = objectGetKey(o);
+                        robj *keyobj = createStringObject(k, sdslen(k));
+                        dbAsyncDelete(db, keyobj);
+                        decrRefCount(keyobj);
+                        ops++;
+                        if ((max_ops > 0 && ops >= max_ops) || (budget_us > 0 && (ustime() - start_us) >= budget_us)) {
+                            yield = 1;
+                            break;
+                        }
+                    }
+                    kvstoreReleaseHashtableIterator(di);
+                    if (kvstoreHashtableSize(db->keys, slot) == 0) {
+                        s->clear_subtable = 1;
+                    } else {
+                        yield = 1;
+                    }
+                    if (yield) {
+                        if (out_ops) *out_ops = ops;
+                        return RDB_INCR_MORE;
+                    }
+                } else {
+                    s->clear_subtable = 1;
+                    if ((++skipped_empty & 63) == 0 && budget_us > 0 && (ustime() - start_us) >= budget_us) {
+                        if (out_ops) *out_ops = ops;
+                        return RDB_INCR_MORE;
+                    }
                 }
-                kvstoreReleaseHashtableIterator(di);
             }
-            if (db->ttl_meta && kvstoreHashtableSize(db->ttl_meta, slot) > 0) {
-                kvstoreHashtableIterator *di = kvstoreGetHashtableIterator(db->ttl_meta, slot, HASHTABLE_ITER_SAFE);
-                void *next;
-                while (kvstoreHashtableIteratorNext(di, &next)) {
-                    aaTtlMeta *m = next;
-                    sds k = (sds)(m->key_data + m->key_hdr_size);
-                    sds ksds = sdsnewlen(k, sdslen(k));
-                    kvstoreHashtableDelete(db->ttl_meta, slot, ksds);
-                    sdsfree(ksds);
+            if (s->clear_subtable == 1) {
+                if (db->tombstones && kvstoreHashtableSize(db->tombstones, slot) > 0) {
+                    kvstoreHashtableIterator *di = kvstoreGetHashtableIterator(db->tombstones, slot, HASHTABLE_ITER_SAFE);
+                    void *next;
+                    int yield = 0;
+                    while (kvstoreHashtableIteratorNext(di, &next)) {
+                        aaTombstone *t = next;
+                        sds k = (sds)(t->key_data + t->key_hdr_size);
+                        sds ksds = sdsnewlen(k, sdslen(k));
+                        kvstoreHashtableDelete(db->tombstones, slot, ksds);
+                        sdsfree(ksds);
+                        ops++;
+                        if ((max_ops > 0 && ops >= max_ops) || (budget_us > 0 && (ustime() - start_us) >= budget_us)) {
+                            yield = 1;
+                            break;
+                        }
+                    }
+                    kvstoreReleaseHashtableIterator(di);
+                    if (kvstoreHashtableSize(db->tombstones, slot) == 0) {
+                        s->clear_subtable = 2;
+                    } else {
+                        yield = 1;
+                    }
+                    if (yield) {
+                        if (out_ops) *out_ops = ops;
+                        return RDB_INCR_MORE;
+                    }
+                } else {
+                    s->clear_subtable = 2;
+                    if ((++skipped_empty & 63) == 0 && budget_us > 0 && (ustime() - start_us) >= budget_us) {
+                        if (out_ops) *out_ops = ops;
+                        return RDB_INCR_MORE;
+                    }
                 }
-                kvstoreReleaseHashtableIterator(di);
             }
-            if (db->aa_slot_flush_meta) {
-                memset(&db->aa_slot_flush_meta[slot], 0, sizeof(aaSlotFlushMeta));
+            if (s->clear_subtable == 2) {
+                if (db->ttl_meta && kvstoreHashtableSize(db->ttl_meta, slot) > 0) {
+                    kvstoreHashtableIterator *di = kvstoreGetHashtableIterator(db->ttl_meta, slot, HASHTABLE_ITER_SAFE);
+                    void *next;
+                    int yield = 0;
+                    while (kvstoreHashtableIteratorNext(di, &next)) {
+                        aaTtlMeta *m = next;
+                        sds k = (sds)(m->key_data + m->key_hdr_size);
+                        sds ksds = sdsnewlen(k, sdslen(k));
+                        kvstoreHashtableDelete(db->ttl_meta, slot, ksds);
+                        sdsfree(ksds);
+                        ops++;
+                        if ((max_ops > 0 && ops >= max_ops) || (budget_us > 0 && (ustime() - start_us) >= budget_us)) {
+                            yield = 1;
+                            break;
+                        }
+                    }
+                    kvstoreReleaseHashtableIterator(di);
+                    if (kvstoreHashtableSize(db->ttl_meta, slot) == 0) {
+                        s->clear_subtable = 3;
+                    } else {
+                        yield = 1;
+                    }
+                    if (yield) {
+                        if (out_ops) *out_ops = ops;
+                        return RDB_INCR_MORE;
+                    }
+                } else {
+                    s->clear_subtable = 3;
+                    if ((++skipped_empty & 63) == 0 && budget_us > 0 && (ustime() - start_us) >= budget_us) {
+                        if (out_ops) *out_ops = ops;
+                        return RDB_INCR_MORE;
+                    }
+                }
+            }
+            if (s->clear_subtable == 3) {
+                if (db->aa_slot_flush_meta) {
+                    memset(&db->aa_slot_flush_meta[slot], 0, sizeof(aaSlotFlushMeta));
+                    ops++;
+                }
+                s->clear_subtable = 0;
+                s->clear_slot_idx++;
+                if ((max_ops > 0 && ops >= max_ops) || (budget_us > 0 && (ustime() - start_us) >= budget_us)) {
+                    if (out_ops) *out_ops = ops;
+                    return RDB_INCR_MORE;
+                }
             }
         }
+        s->clear_db_idx++;
+        s->clear_slot_idx = 0;
+        s->clear_subtable = 0;
     }
+
+    if (fseeko(s->fp, s->post_hdr_off, SEEK_SET) == -1) {
+        if (out_ops) *out_ops = ops;
+        return RDB_INCR_ERR;
+    }
+    clearerr(s->fp);
+    s->rdb.cksum = s->post_hdr_cksum;
+    s->rdb.processed_bytes = 9;
+    s->clear_pending = 0;
+    if (out_ops) *out_ops = ops;
+    return RDB_INCR_EOF;
 }
 
 static int rdbSkipModuleValueAA(rio *rdb) {
@@ -4625,21 +4744,27 @@ rdbIncrLoadState *rdbInitIncrLoadAA(int fd,
             memcpy(s->filter_slots, peek_bmp, AA_SLOT_BITMAP_BYTES);
         }
 
-        if (s->has_filter_slots) {
-            rdbClearFilteredSlotsAA(s->filter_slots);
+        if (s->has_filter_slots && server.cluster_enabled) {
+            /* Defer filtered-slot clear to cooperative rdbClearStepAA() slices;
+             * rdbClearStepAA() rewinds fp and restores cksum when complete. */
+            s->post_hdr_off = after_hdr_off;
+            s->post_hdr_cksum = after_hdr_cksum;
+            s->clear_pending = 1;
+            s->clear_db_idx = 0;
+            s->clear_slot_idx = 0;
+            s->clear_subtable = 0;
         } else {
             /* Clear all DB state BEFORE Slices 1..N apply FUNCTION2 / 235 / 236. */
             emptyData(-1, EMPTYDB_ASYNC, replicationEmptyDbCallback);
+            if (fseeko(s->fp, after_hdr_off, SEEK_SET) == -1) {
+                rdbSetErrBuf(errbuf, errbuf_len, "fseeko failed rewinding RDB after preamble peek");
+                rdbFreeIncrLoadAA(s);
+                return NULL;
+            }
+            clearerr(s->fp);
+            s->rdb.cksum = after_hdr_cksum;
+            s->rdb.processed_bytes = 9;
         }
-
-        if (fseeko(s->fp, after_hdr_off, SEEK_SET) == -1) {
-            rdbSetErrBuf(errbuf, errbuf_len, "fseeko failed rewinding RDB after preamble peek");
-            rdbFreeIncrLoadAA(s);
-            return NULL;
-        }
-        clearerr(s->fp);
-        s->rdb.cksum = after_hdr_cksum;
-        s->rdb.processed_bytes = 9;
     }
 
     s->loading_ctx.dbarray = server.db;
@@ -4651,7 +4776,7 @@ rdbIncrLoadState *rdbInitIncrLoadAA(int fd,
 }
 
 int rdbLoadSingleEntryAA(rdbIncrLoadState *s, int *out_was_key) {
-    if (!s || !s->header_done || s->eof_reached) return RDB_INCR_ERR;
+    if (!s || !s->header_done || s->eof_reached || s->clear_pending) return RDB_INCR_ERR;
     int err_kind = RDB_ITEM_ERR_NONE;
     return rdbLoadOneItem(&s->rdb, s, NULL, mstime(), 0, out_was_key, &err_kind);
 }

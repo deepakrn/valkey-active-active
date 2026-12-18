@@ -124,7 +124,20 @@ static int aofWriteAllFd(int fd, const char *buf, size_t len) {
     return C_OK;
 }
 
-static int aofAppendLineageToIncrFile(const char *filepath, int integrity, uint64_t empty_file_cksum) {
+typedef struct aofLineageAppendUndo {
+    int applied;
+    off_t pre_size;
+    off_t prev_aof_cur_size;
+    off_t prev_aof_last_incr_size;
+    off_t prev_aof_last_incr_fsync_offset;
+    uint64_t prev_aof_running_checksum;
+} aofLineageAppendUndo;
+
+static int aofAppendLineageToIncrFile(const char *filepath,
+                                      int integrity,
+                                      uint64_t empty_file_cksum,
+                                      aofLineageAppendUndo *undo) {
+    if (undo) undo->applied = 0;
     /* Drain any in-flight BIO AOF flush and pending in-memory writes first so
      * file size and running checksum are exact before opening for append. */
     flushAppendOnlyFile(1);
@@ -133,6 +146,12 @@ static int aofAppendLineageToIncrFile(const char *filepath, int integrity, uint6
     if (sdslen(server.aof_retry_buf) > 0 || sdslen(server.aof_buf) > 0) {
         serverLog(LL_WARNING, "AA: Refusing lineage tail append while AOF buffers are non-empty.");
         return C_ERR;
+    }
+    if (undo) {
+        undo->prev_aof_cur_size = server.aof_current_size;
+        undo->prev_aof_last_incr_size = server.aof_last_incr_size;
+        undo->prev_aof_last_incr_fsync_offset = server.aof_last_incr_fsync_offset;
+        undo->prev_aof_running_checksum = server.aof_running_checksum;
     }
     sds frame = aaBuildOriginLineageFrame();
     if (!frame) return C_OK;
@@ -149,6 +168,7 @@ static int aofAppendLineageToIncrFile(const char *filepath, int integrity, uint6
         return C_ERR;
     }
     off_t pre_size = sb.st_size;
+    if (undo) undo->pre_size = pre_size;
 
     sds payload = NULL;
     uint64_t base_cksum = (pre_size == 0) ? empty_file_cksum : server.aof_running_checksum;
@@ -184,6 +204,7 @@ static int aofAppendLineageToIncrFile(const char *filepath, int integrity, uint6
         server.aof_last_incr_size = pre_size + plen;
         server.aof_last_incr_fsync_offset = server.aof_last_incr_size;
         if (integrity) server.aof_running_checksum = new_cksum;
+        if (undo) undo->applied = 1;
     }
     sdsfree(payload);
     return rc;
@@ -4427,6 +4448,8 @@ void backgroundRewriteDoneHandler(int exitcode, int bysignal) {
             temp_am->base_aof_info->has_checksum = 1;
         }
 
+        sds active_incr_path = NULL;
+        aofLineageAppendUndo lineage_undo = {0};
         if (server.aa_enabled) {
             int lineage_ok = 1;
             if (aaLineageConfSaveAtomic() == C_ERR) {
@@ -4439,18 +4462,17 @@ void backgroundRewriteDoneHandler(int exitcode, int bysignal) {
                     : 0;
             if (lineage_ok && new_incr_filepath != NULL) {
                 int incr_integrity = ((aofInfo *)listNodeValue(listLast(temp_am->incr_aof_list)))->integrity;
-                if (aofAppendLineageToIncrFile(new_incr_filepath, incr_integrity, empty_file_cksum) == C_ERR) {
+                if (aofAppendLineageToIncrFile(new_incr_filepath, incr_integrity, empty_file_cksum, &lineage_undo) == C_ERR) {
                     serverLog(LL_WARNING, "AA: Failed to append AA_OP_ORIGIN_LINEAGE tail to %s", new_incr_filepath);
                     lineage_ok = 0;
                 }
             } else if (lineage_ok && temp_am->incr_aof_list && listLength(temp_am->incr_aof_list) > 0) {
                 aofInfo *last_incr = listNodeValue(listLast(temp_am->incr_aof_list));
-                sds active_incr_path = makePath(server.aof_dirname, last_incr->file_name);
-                if (aofAppendLineageToIncrFile(active_incr_path, last_incr->integrity, empty_file_cksum) == C_ERR) {
+                active_incr_path = makePath(server.aof_dirname, last_incr->file_name);
+                if (aofAppendLineageToIncrFile(active_incr_path, last_incr->integrity, empty_file_cksum, &lineage_undo) == C_ERR) {
                     serverLog(LL_WARNING, "AA: Failed to append AA_OP_ORIGIN_LINEAGE tail to %s", active_incr_path);
                     lineage_ok = 0;
                 }
-                sdsfree(active_incr_path);
             }
             if (!lineage_ok) {
                 bg_unlink(new_base_filepath);
@@ -4460,6 +4482,7 @@ void backgroundRewriteDoneHandler(int exitcode, int bysignal) {
                     bg_unlink(new_incr_filepath);
                     sdsfree(new_incr_filepath);
                 }
+                if (active_incr_path) sdsfree(active_incr_path);
                 server.aof_lastbgrewrite_status = C_ERR;
                 server.stat_aofrw_consecutive_failures++;
                 goto cleanup;
@@ -4468,6 +4491,51 @@ void backgroundRewriteDoneHandler(int exitcode, int bysignal) {
 
         /* Persist our modifications. */
         if (persistAofManifest(temp_am) == C_ERR) {
+            if (lineage_undo.applied) {
+                int restore_globals = 1;
+                if (new_incr_filepath == NULL && active_incr_path != NULL) {
+                    int trunc_ok = 1;
+                    while (truncate(active_incr_path, lineage_undo.pre_size) == -1) {
+                        if (errno == EINTR) continue;
+                        serverLog(LL_WARNING,
+                                  "AA: Failed to truncate %s back to %lld after manifest persist failure: %s; "
+                                  "keeping post-append AOF globals",
+                                  active_incr_path, (long long)lineage_undo.pre_size, strerror(errno));
+                        trunc_ok = 0;
+                        break;
+                    }
+                    if (trunc_ok) {
+                        int tfd = open(active_incr_path, O_WRONLY);
+                        if (tfd == -1) {
+                            serverLog(LL_WARNING,
+                                      "AA: Failed to open %s for fsync after rollback truncate to %lld: %s; "
+                                      "restoring AOF globals to match truncated file",
+                                      active_incr_path, (long long)lineage_undo.pre_size, strerror(errno));
+                        } else {
+                            while (fsync(tfd) == -1) {
+                                if (errno == EINTR) continue;
+                                serverLog(LL_WARNING,
+                                          "AA: Failed to fsync %s after rollback truncate to %lld: %s; "
+                                          "restoring AOF globals to match truncated file",
+                                          active_incr_path, (long long)lineage_undo.pre_size, strerror(errno));
+                                break;
+                            }
+                            if (close(tfd) == -1) {
+                                serverLog(LL_WARNING,
+                                          "AA: Failed to close %s after rollback truncate to %lld: %s",
+                                          active_incr_path, (long long)lineage_undo.pre_size, strerror(errno));
+                            }
+                        }
+                    }
+                    restore_globals = trunc_ok;
+                }
+                if (restore_globals) {
+                    server.aof_current_size = lineage_undo.prev_aof_cur_size;
+                    server.aof_last_incr_size = lineage_undo.prev_aof_last_incr_size;
+                    server.aof_last_incr_fsync_offset = lineage_undo.prev_aof_last_incr_fsync_offset;
+                    server.aof_running_checksum = lineage_undo.prev_aof_running_checksum;
+                }
+            }
             bg_unlink(new_base_filepath);
             aofManifestFree(temp_am);
             sdsfree(new_base_filepath);
@@ -4475,12 +4543,14 @@ void backgroundRewriteDoneHandler(int exitcode, int bysignal) {
                 bg_unlink(new_incr_filepath);
                 sdsfree(new_incr_filepath);
             }
+            if (active_incr_path) sdsfree(active_incr_path);
             server.aof_lastbgrewrite_status = C_ERR;
             server.stat_aofrw_consecutive_failures++;
             goto cleanup;
         }
         sdsfree(new_base_filepath);
         if (new_incr_filepath) sdsfree(new_incr_filepath);
+        if (active_incr_path) sdsfree(active_incr_path);
 
         /* We can safely let `server.aof_manifest` point to 'temp_am' and free the previous one. */
         aofManifestFreeAndUpdate(temp_am);

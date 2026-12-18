@@ -1476,11 +1476,10 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
         return VALKEYMODULE_ERR;
     }
 
-    /* Disable implicit signalModifiedKey in VM_CloseKey and declare ASM + forkless support. */
+    /* Disable implicit signalModifiedKey in VM_CloseKey and declare IO error + ASM support. */
     ValkeyModule_SetModuleOptions(ctx, VALKEYMODULE_OPTION_NO_IMPLICIT_SIGNAL_MODIFIED |
                                            VALKEYMODULE_OPTIONS_HANDLE_IO_ERRORS |
-                                           VALKEYMODULE_OPTIONS_HANDLE_ATOMIC_SLOT_MIGRATION |
-                                           VALKEYMODULE_OPTIONS_HANDLE_FORKLESS);
+                                           VALKEYMODULE_OPTIONS_HANDLE_ATOMIC_SLOT_MIGRATION);
 
     ValkeyModuleTypeMethods pn_tm = {
         .version = VALKEYMODULE_TYPE_METHOD_VERSION,

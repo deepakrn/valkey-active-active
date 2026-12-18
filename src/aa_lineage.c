@@ -1052,23 +1052,23 @@ int aaRdbLoadOriginLineage(rio *rdb, int rdbflags) {
             if (vrepls[i].origin_id == 0 || vrepls[i].origin_id == (uint16_t)server.aa_origin_id) continue;
             aaOriginOffset *v = aaGetOrCreateVRepl(vrepls[i].origin_id);
             if (!v) continue;
+            /* On slot-filtered imports, register the origin ID without mutating
+             * lineage (epoch/origin_replid) or global offsets. */
+            if (has_slot_filter) continue;
             int in_valid = aaIsValidHex40(vrepls[i].replid, AA_REPLID_SIZE) && !aaIsAllZeroHex40(vrepls[i].replid);
             int cur_valid = aaIsValidHex40(v->origin_replid, strnlen(v->origin_replid, AA_REPLID_SIZE)) &&
                             !aaIsAllZeroHex40(v->origin_replid);
             if (vrepls[i].epoch > v->epoch) {
                 v->epoch = vrepls[i].epoch;
                 if (in_valid) memcpy(v->origin_replid, vrepls[i].replid, AA_REPLID_SIZE + 1);
-                if (!has_slot_filter) {
-                    v->offset = vrepls[i].offset;
-                    v->durable_offset = vrepls[i].durable_offset;
-                }
+                v->offset = vrepls[i].offset;
+                v->durable_offset = vrepls[i].durable_offset;
             } else if (vrepls[i].epoch == v->epoch) {
                 if (!cur_valid && in_valid) {
                     memcpy(v->origin_replid, vrepls[i].replid, AA_REPLID_SIZE + 1);
                     cur_valid = 1;
                 }
-                if (!has_slot_filter &&
-                    (!in_valid || !cur_valid || memcmp(v->origin_replid, vrepls[i].replid, AA_REPLID_SIZE) == 0)) {
+                if (!in_valid || !cur_valid || memcmp(v->origin_replid, vrepls[i].replid, AA_REPLID_SIZE) == 0) {
                     if (vrepls[i].offset > v->offset) v->offset = vrepls[i].offset;
                     if (vrepls[i].durable_offset > v->durable_offset) v->durable_offset = vrepls[i].durable_offset;
                 }
@@ -1114,23 +1114,21 @@ int aaRdbLoadOriginLineage(rio *rdb, int rdbflags) {
             if (vrepls[i].origin_id == 0) continue;
             aaOriginOffset *v = aaGetOrCreateVRepl(vrepls[i].origin_id);
             if (!v) continue;
+            if (has_slot_filter) continue;
             int in_valid = aaIsValidHex40(vrepls[i].replid, AA_REPLID_SIZE) && !aaIsAllZeroHex40(vrepls[i].replid);
             int cur_valid = aaIsValidHex40(v->origin_replid, strnlen(v->origin_replid, AA_REPLID_SIZE)) &&
                             !aaIsAllZeroHex40(v->origin_replid);
             if (vrepls[i].epoch > v->epoch) {
                 v->epoch = vrepls[i].epoch;
                 if (in_valid) memcpy(v->origin_replid, vrepls[i].replid, AA_REPLID_SIZE + 1);
-                if (!has_slot_filter) {
-                    v->offset = vrepls[i].offset;
-                    v->durable_offset = vrepls[i].durable_offset;
-                }
+                v->offset = vrepls[i].offset;
+                v->durable_offset = vrepls[i].durable_offset;
             } else if (vrepls[i].epoch == v->epoch) {
                 if (!cur_valid && in_valid) {
                     memcpy(v->origin_replid, vrepls[i].replid, AA_REPLID_SIZE + 1);
                     cur_valid = 1;
                 }
-                if (!has_slot_filter &&
-                    (!in_valid || !cur_valid || memcmp(v->origin_replid, vrepls[i].replid, AA_REPLID_SIZE) == 0)) {
+                if (!in_valid || !cur_valid || memcmp(v->origin_replid, vrepls[i].replid, AA_REPLID_SIZE) == 0) {
                     if (vrepls[i].offset > v->offset) v->offset = vrepls[i].offset;
                     if (vrepls[i].durable_offset > v->durable_offset) v->durable_offset = vrepls[i].durable_offset;
                 }

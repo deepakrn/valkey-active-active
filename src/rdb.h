@@ -303,6 +303,13 @@ typedef struct rdbIncrLoadState {
     uint64_t opcodes_processed;
     long long empty_keys_skipped;
     long long all_fields_expired;
+    /* Resumable destructive filtered-slot clear & rewind state */
+    int clear_pending;       /* 1 while destructive filtered-slot clear is in progress */
+    int clear_db_idx;        /* Next server.db[] index to clear (0..server.dbnum-1) */
+    int clear_slot_idx;      /* Next slot index to clear (0..CLUSTER_SLOTS-1) */
+    int clear_subtable;      /* 0=keys, 1=tombstones, 2=ttl_meta, 3=flush_meta */
+    off_t post_hdr_off;      /* Saved ftello() immediately after 9-byte RDB header */
+    uint64_t post_hdr_cksum; /* Saved CRC64 immediately after 9-byte RDB header */
 } rdbIncrLoadState;
 
 /* Initializes incremental AA merge load. Takes ownership of fd on all paths
@@ -314,6 +321,10 @@ rdbIncrLoadState *rdbInitIncrLoadAA(int fd,
                                     const uint8_t *filter_slots_bmp,
                                     char *errbuf,
                                     size_t errbuf_len);
+/* Advances pending destructive filtered-slot clear within budget_us/max_ops.
+ * Rewinds fp to post_hdr_off and clears clear_pending upon completion.
+ * Returns RDB_INCR_MORE (yield), RDB_INCR_EOF (clear done, ready to load), or RDB_INCR_ERR. */
+int rdbClearStepAA(rdbIncrLoadState *s, long long budget_us, int max_ops, int *out_ops);
 int rdbLoadSingleEntryAA(rdbIncrLoadState *s, int *out_was_key);
 /* Verifies the EOF CRC64 trailer. Returns C_OK on success, C_ERR on failure. */
 int rdbFinishIncrLoadAA(rdbIncrLoadState *s, char *errbuf, size_t errbuf_len);
