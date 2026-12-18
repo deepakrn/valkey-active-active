@@ -46,6 +46,7 @@
 #include "rdb_transcoder.h"
 #include "bgiteration.h"
 #include "forkless.h"
+#include "aa_lineage.h"
 
 #include <memory.h>
 #include <stddef.h>
@@ -1937,18 +1938,84 @@ void freeClientReplicationData(client *c) {
  * - set-cluster-node-id <node-id>
  * Used to inform the primary of the node-id of the replica in cluster mode.
  * */
+static int aaIsLowerHex40(const char *s, size_t len) {
+    if (!s || len != CONFIG_RUN_ID_SIZE) return 0;
+    for (size_t i = 0; i < len; i++) {
+        char ch = s[i];
+        if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))) return 0;
+    }
+    return 1;
+}
+
+static int aaParseU64Strict(const char *s, size_t len, uint64_t *out) {
+    if (!s || len == 0 || !out) return C_ERR;
+    uint64_t v = 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char ch = (unsigned char)s[i];
+        if (ch < '0' || ch > '9') return C_ERR;
+        uint64_t d = (uint64_t)(ch - '0');
+        if (v > (UINT64_MAX - d) / 10ULL) return C_ERR;
+        v = v * 10ULL + d;
+    }
+    *out = v;
+    return C_OK;
+}
+
 void replconfCommand(client *c) {
     int j;
 
     if (c->argc >= 6 && !strcasecmp(objectGetVal(c->argv[1]), "aa-ack")) {
-        /* REPLCONF aa-ack <origin_id> <hop_slot> <acked_hlc> <v_repl> */
+        /* REPLCONF aa-ack <orig> <hop_slot> <acked_hlc> <v_repl_fsync> [replid <40hex> epoch <u64>] [sync-gen <u64>] */
         long long orig = 0, hop = 0;
         unsigned long long acked = 0;
-        if (getLongLongFromObject(c->argv[2], &orig) == C_OK &&
+        uint64_t ack_epoch = 0, sync_gen = 0;
+        const char *ack_replid = NULL;
+        if (getLongLongFromObject(c->argv[2], &orig) == C_OK && orig > 0 && orig <= 65534 &&
             getLongLongFromObject(c->argv[3], &hop) == C_OK &&
+            ((hop >= 0 && hop <= 63) || hop == AA_HOP_SLOT_OVERFLOW) &&
             string2ull(objectGetVal(c->argv[4]), sdslen(objectGetVal(c->argv[4])), &acked)) {
-            aaRecordPeerAck((uint16_t)orig, (uint8_t)hop, (uint64_t)acked, objectGetVal(c->argv[5]));
+            int ok = 1;
+            for (int k = 6; k + 1 < c->argc; k += 2) {
+                sds opt = objectGetVal(c->argv[k]);
+                sds val = objectGetVal(c->argv[k + 1]);
+                if (!strcasecmp(opt, "replid")) {
+                    if (!aaIsLowerHex40(val, sdslen(val))) { ok = 0; break; }
+                    ack_replid = val;
+                } else if (!strcasecmp(opt, "epoch")) {
+                    if (aaParseU64Strict(val, sdslen(val), &ack_epoch) != C_OK) { ok = 0; break; }
+                } else if (!strcasecmp(opt, "sync-gen")) {
+                    if (aaParseU64Strict(val, sdslen(val), &sync_gen) != C_OK) { ok = 0; break; }
+                }
+            }
+            if (ok && c->aa_peer_origin_id != 0 && c->aa_peer_origin_id == (uint16_t)orig) {
+                aaRecordPeerAck((uint16_t)orig, (uint8_t)hop, (uint64_t)acked,
+                                objectGetVal(c->argv[5]), ack_replid, ack_epoch, sync_gen);
+            }
         }
+        if (!c->flag.reply_off) addReply(c, shared.ok);
+        return;
+    }
+
+    if (c->argc >= 4 && !strcasecmp(objectGetVal(c->argv[1]), "aa-skew")) {
+        /* REPLCONF aa-skew <orig> <hlc> */
+        long long orig = 0;
+        uint64_t skew_hlc = 0;
+        if (getLongLongFromObject(c->argv[2], &orig) == C_OK &&
+            aaParseU64Strict(objectGetVal(c->argv[3]), sdslen(objectGetVal(c->argv[3])), &skew_hlc) == C_OK) {
+            server.aa_clock.skew_rejections_total++;
+            serverLog(LL_WARNING, "AA: Peer origin=%lld reported clock skew rejection at hlc=%llu",
+                      orig, (unsigned long long)skew_hlc);
+        }
+        if (!c->flag.reply_off) addReply(c, shared.ok);
+        return;
+    }
+
+    if (c->argc >= 6 && !strcasecmp(objectGetVal(c->argv[1]), "aa-moved")) {
+        /* REPLCONF aa-moved <slot> <new_host> <new_port> <new_epoch> */
+        server.aa_router_reroutes_total++;
+        serverLog(LL_NOTICE, "AA: Received aa-moved slot=%s target=%s:%s epoch=%s",
+                  (char *)objectGetVal(c->argv[2]), (char *)objectGetVal(c->argv[3]),
+                  (char *)objectGetVal(c->argv[4]), (char *)objectGetVal(c->argv[5]));
         if (!c->flag.reply_off) addReply(c, shared.ok);
         return;
     }
@@ -2128,21 +2195,66 @@ void replconfCommand(client *c) {
 
             if (c->repl_data->replica_nodeid) sdsfree(c->repl_data->replica_nodeid);
             c->repl_data->replica_nodeid = sdsdup(objectGetVal(c->argv[j + 1]));
+        } else if (!strcasecmp(objectGetVal(c->argv[j]), "aa-proto")) {
+            uint64_t proto_ver = 0;
+            if (aaParseU64Strict(objectGetVal(c->argv[j + 1]), sdslen(objectGetVal(c->argv[j + 1])), &proto_ver) != C_OK ||
+                (proto_ver != AA_FRAME_HDR_VERSION_V2 &&
+                 !(proto_ver == AA_FRAME_HDR_VERSION_V1 && server.aa_allow_v1_compat))) {
+                addReplyError(c, "unsupported aa-proto version");
+                return;
+            }
+            c->aa_peer_proto_ver = proto_ver;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "aa-peer")) {
+            if (server.primary_host != NULL) {
+                addReplyError(c, "REPLCONF aa-peer is only allowed on primary");
+                return;
+            }
             long long orig = 0;
             if (getLongLongFromObjectOrReply(c, c->argv[j + 1], &orig, NULL) != C_OK) return;
+            if (orig <= 0 || orig > 65534) {
+                addReplyError(c, "invalid aa-peer origin_id");
+                return;
+            }
             c->flag.icr_peer = 1;
             c->aa_peer_origin_id = (uint16_t)orig;
-            aaRegisterPeerMeta(c->aa_peer_origin_id, c->aa_peer_hop_slot);
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "hop-slot")) {
             long long slot = 0;
             if (getLongLongFromObjectOrReply(c, c->argv[j + 1], &slot, NULL) != C_OK) return;
+            if (!((slot >= 0 && slot <= 63) || slot == AA_HOP_SLOT_OVERFLOW)) {
+                addReplyError(c, "invalid hop-slot (must be 0..63 or 255)");
+                return;
+            }
             c->aa_peer_hop_slot = (uint8_t)slot;
-            aaRegisterPeerMeta(c->aa_peer_origin_id, c->aa_peer_hop_slot);
+        } else if (!strcasecmp(objectGetVal(c->argv[j]), "replid")) {
+            sds rv = objectGetVal(c->argv[j + 1]);
+            if (!aaIsLowerHex40(rv, sdslen(rv))) {
+                addReplyError(c, "invalid replid");
+                return;
+            }
+            memcpy(c->aa_peer_replid, rv, CONFIG_RUN_ID_SIZE);
+            c->aa_peer_replid[CONFIG_RUN_ID_SIZE] = '\0';
+        } else if (!strcasecmp(objectGetVal(c->argv[j]), "epoch")) {
+            uint64_t ep = 0;
+            sds ev = objectGetVal(c->argv[j + 1]);
+            if (aaParseU64Strict(ev, sdslen(ev), &ep) != C_OK) {
+                addReplyError(c, "invalid epoch");
+                return;
+            }
+            c->aa_peer_epoch = ep;
+        } else if (!strcasecmp(objectGetVal(c->argv[j]), "aa-slots")) {
+            sds sv = objectGetVal(c->argv[j + 1]);
+            if (aaSlotBitmapDecodeRle(sv, sdslen(sv), c->aa_peer_slots) != C_OK) {
+                addReplyError(c, "invalid aa-slots bitmap");
+                return;
+            }
+            c->aa_peer_has_slots = 1;
         } else {
             addReplyErrorFormat(c, "Unrecognized REPLCONF option: %s", (char *)objectGetVal(c->argv[j]));
             return;
         }
+    }
+    if (c->aa_peer_origin_id > 0) {
+        aaRegisterPeerMeta(c->aa_peer_origin_id, c->aa_peer_hop_slot);
     }
     addReply(c, shared.ok);
 }
@@ -2702,6 +2814,8 @@ void clearReplicationId2(void) {
  * so that it can serve PSYNC requests performed using the primary
  * replication ID. */
 void shiftReplicationId(void) {
+    char prev_replid[CONFIG_RUN_ID_SIZE + 1];
+    memcpy(prev_replid, server.replid, sizeof(prev_replid));
     memcpy(server.replid2, server.replid, sizeof(server.replid));
     /* We set the second replid offset to the primary offset + 1, since
      * the replica will ask for the first byte it has not yet received, so
@@ -2712,6 +2826,13 @@ void shiftReplicationId(void) {
      * byte, and is asking for the new bytes starting at offset 51. */
     server.second_replid_offset = server.primary_repl_offset + 1;
     changeReplicationId();
+    if (server.aa_enabled) {
+        aaOriginBacklog *self_b = aaFindOriginBacklog((uint16_t)server.aa_origin_id);
+        uint64_t cutover = self_b ? self_b->end_offset : 0;
+        if (aaOnLocalPromotionPersist(server.aa_failover_epoch, prev_replid, cutover, server.replid) != C_OK) {
+            serverLog(LL_WARNING, "AA: Failed to persist aa-lineage.conf on local promotion");
+        }
+    }
     serverLog(LL_NOTICE, "Setting secondary replication ID to %s, valid up to offset: %lld. New replication ID is %s",
               server.replid2, server.second_replid_offset, server.replid);
 }
@@ -6318,8 +6439,10 @@ void replicationCron(void) {
              *    primary that will accept our PSYNC request by second
              *    replication ID, but there will be data inconsistency
              *    because we received writes. */
-            changeReplicationId();
-            clearReplicationId2();
+            if (!server.aa_enabled) {
+                changeReplicationId();
+                clearReplicationId2();
+            }
             freeReplicationBacklog();
             serverLog(LL_NOTICE,
                       "Replication backlog freed after %d seconds "

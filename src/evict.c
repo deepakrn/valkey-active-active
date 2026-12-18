@@ -363,7 +363,7 @@ static int isSafeToPerformEvictions(void) {
 
     /* If 'evict' action is paused, for whatever reason, then return false */
     if (isPausedActionsWithUpdate(PAUSE_ACTION_EVICT)) return 0;
-    if (server.aa_enabled && server.aa_sim_fenced) return 0;
+    if (server.aa_enabled && (server.aa_sim_fenced || server.aa_zombie_fenced || server.aa_self_fenced_quorum_loss)) return 0;
 
     return 1;
 }

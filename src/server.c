@@ -58,6 +58,8 @@
 #include "throttle_repl.h"
 #include "util.h"
 #include "forkless.h"
+#include "aa_lineage.h"
+#include <dirent.h>
 
 #include "eval.h"
 #include "bgiteration.h"
@@ -4302,11 +4304,38 @@ void call(client *c, int flags) {
     /* Call the command. */
     uint8_t aa_crdt_id = 0;
     aaCmdGateAction aa_act = AA_GATE_PASS_LOCAL_NO_AA;
-    if (server.aa_enabled && !c->flag.icr_peer && c->id != CLIENT_ID_AOF && !c->slot_migration_job) {
+    if (server.aa_enabled && !c->flag.icr_peer && !c->flag.primary && c->id != CLIENT_ID_AOF && !c->slot_migration_job) {
+        if (aaIsFencedCommandBlocked(c)) {
+            if (!c->flag.reply_off) {
+                sds zerr = sdscatprintf(sdsempty(), "-AAFENCED_ZOMBIE %d %llu\r\n",
+                                        server.aa_origin_id, (unsigned long long)server.aa_failover_epoch);
+                addReplyProto(c, zerr, sdslen(zerr));
+                sdsfree(zerr);
+            }
+            c->duration = 0;
+            c->cmd->rejected_calls++;
+            server.executing_client = prev_client;
+            server.in_call--;
+            return;
+        }
         aa_act = aa_hooks.on_command_gate ? aa_hooks.on_command_gate(c, false, &aa_crdt_id) : AA_GATE_PASS_LOCAL_NO_AA;
         if (aa_act == AA_GATE_REJECT_FAIL_CLOSED) {
             if (!c->flag.reply_off) {
                 addReplyErrorFormat(c, "-ERR command '%s' is not convergent in active-active mode", c->cmd->fullname);
+            }
+            c->duration = 0;
+            c->cmd->rejected_calls++;
+            server.executing_client = prev_client;
+            server.in_call--;
+            return;
+        }
+        if ((aa_act == AA_GATE_ALLOW_LWW ||
+             (aa_act == AA_GATE_DELEGATE_CRDT && c->cmd->aa_crdt_write_id == aa_crdt_id) ||
+             aa_act == AA_GATE_ALLOW_OPTIN_LWW) &&
+            aaHlcBorrowExhausted()) {
+            server.aa_clock.borrow_stalls_total++;
+            if (!c->flag.reply_off) {
+                addReplyError(c, "-TRYAGAIN HLC borrow budget exhausted");
             }
             c->duration = 0;
             c->cmd->rejected_calls++;
@@ -4514,12 +4543,18 @@ void call(client *c, int flags) {
                 propagate_flags = PROPAGATE_NONE;
             } else {
                 aaAfterCommandCall(c, dirty, propagate_flags);
-                if (!c->flag.icr_peer && c->id != CLIENT_ID_AOF &&
+                if (!c->flag.icr_peer && !c->flag.primary && !c->slot_migration_job &&
+                    c->id != CLIENT_ID_AOF &&
                     c->cmd->proc != aaframeCommand && c->cmd->proc != psyncAACommand &&
                     c->cmd->proc != fullsyncAACommand && c->cmd->proc != aaCommand &&
-                    c->cmd->proc != aaFetchMissingCommand) {
-                    /* AA emits AAFRAME into AOF directly; suppress duplicate raw AOF entry */
-                    propagate_flags &= ~PROPAGATE_AOF;
+                    c->cmd->proc != aaFetchMissingCommand && c->cmd->proc != clusterCommand &&
+                    c->cmd->proc != publishCommand && c->cmd->proc != spublishCommand &&
+                    c->cmd->proc != replconfCommand && c->cmd->proc != syncCommand &&
+                    c->cmd->proc != replicaofCommand &&
+                    (aa_act == AA_GATE_ALLOW_LWW || aa_act == AA_GATE_DELEGATE_CRDT ||
+                     aa_act == AA_GATE_ALLOW_OPTIN_LWW)) {
+                    /* AA emits canonical AAFRAME to AOF and replicas; clear raw AOF/REPL propagation. */
+                    propagate_flags &= ~(PROPAGATE_AOF | PROPAGATE_REPL);
                 }
             }
         }
@@ -4527,7 +4562,8 @@ void call(client *c, int flags) {
         /* Call alsoPropagate() only if at least one of AOF / replication
          * propagation is needed. */
         if (propagate_flags != PROPAGATE_NONE) alsoPropagate(c->db->id, c->argv, c->argc, propagate_flags, c->slot);
-    } else if (server.aa_enabled && !c->flag.icr_peer && c->id != CLIENT_ID_AOF && aa_act != AA_GATE_DELEGATE_CRDT) {
+    } else if (server.aa_enabled && !c->flag.icr_peer && !c->flag.primary && !c->slot_migration_job &&
+               c->id != CLIENT_ID_AOF && aa_act != AA_GATE_DELEGATE_CRDT) {
         aaAfterCommandCall(c, dirty, PROPAGATE_NONE);
     }
 
@@ -4896,7 +4932,8 @@ int processCommand(client *c) {
 
     /* Fenced primary disconnects/pauses ICR_PEER and ASM import links via freeClientAsync
      * (never emits -ERR onto c->flag.reply_off streams). */
-    if (server.aa_enabled && server.aa_sim_fenced && (c->flag.icr_peer || c->slot_migration_job != NULL)) {
+    if (server.aa_enabled && (server.aa_sim_fenced || server.aa_zombie_fenced || server.aa_self_fenced_quorum_loss) &&
+        (c->flag.icr_peer || c->slot_migration_job != NULL)) {
         server.aa_fenced_drops_total++;
         freeClientAsync(c);
         return C_ERR;
@@ -5182,9 +5219,9 @@ int processCommand(client *c) {
         return C_OK;
     }
 
-    /* If the server is paused, block the client until the pause has ended. Replicas and slot
-     * export clients are never paused to allow failover/slot migration to succeed. */
-    if (!c->flag.replica && (!c->slot_migration_job || isImportSlotMigrationJob(c->slot_migration_job)) &&
+    /* If the server is paused, block the client until the pause has ended. Replicas,
+     * primaries, and slot migration clients are never paused so failover and migration succeed. */
+    if (!c->flag.replica && !c->flag.primary && !c->slot_migration_job &&
         ((isPausedActions(PAUSE_ACTION_CLIENT_ALL)) || ((isPausedActions(PAUSE_ACTION_CLIENT_WRITE)) && is_may_replicate_command))) {
         blockPostponeClient(c);
         return C_OK;
@@ -5192,11 +5229,65 @@ int processCommand(client *c) {
 
     if (throttle_throttleClientIfNeeded(c)) return C_OK;
 
+    /* Reject fenced EXEC, EVAL, EVALSHA, FCALL, and mutating commands before queueing or executing. */
+    if (server.aa_enabled && aaIsFencedCommandBlocked(c)) {
+        if (is_exec) discardTransaction(c);
+        sds zerr = sdscatprintf(sdsempty(), "-AAFENCED_ZOMBIE %d %llu\r\n",
+                                server.aa_origin_id, (unsigned long long)server.aa_failover_epoch);
+        addReplyProto(c, zerr, sdslen(zerr));
+        sdsfree(zerr);
+        c->duration = 0;
+        c->cmd->rejected_calls++;
+        return C_OK;
+    }
+
+    /* Enforce durable outbound hold cap and HLC borrow budget atomically at EXEC / write entry.
+     * Exempt replication/control commands (AAFRAME uses hlcReceive, not hlcTickLocal). */
+    if (server.aa_enabled && !c->flag.icr_peer && !c->flag.primary && !c->slot_migration_job &&
+        c->id != CLIENT_ID_AOF &&
+        c->cmd->proc != aaframeCommand && c->cmd->proc != psyncAACommand &&
+        c->cmd->proc != fullsyncAACommand && c->cmd->proc != aaCommand &&
+        c->cmd->proc != aaFetchMissingCommand && c->cmd->proc != replconfCommand &&
+        (is_exec || is_write_command)) {
+        if (server.aa_max_outbound_hold_bytes > 0 &&
+            (server.aa_sim_fsync_hold || (server.aof_state != AOF_OFF && server.aof_fsync == AOF_FSYNC_ALWAYS))) {
+            size_t est_bytes = c->argv_len_sum + 160;
+            if (is_exec && c->mstate) {
+                est_bytes = 0;
+                for (int mi = 0; mi < c->mstate->count; mi++) {
+                    est_bytes += 160;
+                    for (int ai = 0; ai < c->mstate->commands[mi].argc; ai++) {
+                        robj *a = c->mstate->commands[mi].argv[ai];
+                        est_bytes += (a->encoding == OBJ_ENCODING_INT) ? 24 : stringObjectLen(a) + 16;
+                    }
+                }
+            }
+            if (server.aa_outbound_hold_bytes >= server.aa_max_outbound_hold_bytes ||
+                server.aa_outbound_hold_bytes + est_bytes > server.aa_max_outbound_hold_bytes) {
+                if (is_exec) discardTransaction(c);
+                rejectCommandFormat(c, 1, "-ERR AA AOF durable hold cap exceeded");
+                return C_OK;
+            }
+        } else if (server.aa_max_outbound_hold_bytes > 0 &&
+                   server.aa_outbound_hold_bytes >= server.aa_max_outbound_hold_bytes) {
+            if (is_exec) discardTransaction(c);
+            rejectCommandFormat(c, 1, "-ERR AA AOF durable hold cap exceeded");
+            return C_OK;
+        }
+        if (aaHlcBorrowExhausted()) {
+            server.aa_clock.borrow_stalls_total++;
+            if (is_exec) discardTransaction(c);
+            rejectCommandFormat(c, 1, "-TRYAGAIN HLC borrow budget exhausted");
+            return C_OK;
+        }
+    }
+
     /* Exec the command */
     if (c->flag.multi && c->cmd->proc != execCommand && c->cmd->proc != discardCommand &&
         c->cmd->proc != quitCommand &&
         c->cmd->proc != resetCommand) {
-        if (server.aa_enabled && !c->flag.icr_peer && c->id != CLIENT_ID_AOF) {
+        if (server.aa_enabled && !c->flag.icr_peer && !c->flag.primary && !c->slot_migration_job &&
+            c->id != CLIENT_ID_AOF) {
             uint8_t aa_crdt_id = 0;
             aaCmdGateAction aa_act =
                 aa_hooks.on_command_gate ? aa_hooks.on_command_gate(c, true, &aa_crdt_id) : AA_GATE_PASS_LOCAL_NO_AA;
@@ -6596,6 +6687,37 @@ sds genValkeyInfoStringScriptingEngines(sds info) {
  * 'defaults' is an optional null terminated list of default sections.
  * 'out_all' and 'out_everything' are optional.
  * The resulting dictionary should be released with releaseInfoSectionDict. */
+static int aaIsDataDirNonEmpty(void) {
+    struct stat st;
+    if (server.rdb_filename && server.rdb_filename[0] != '\0' &&
+        stat(server.rdb_filename, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
+        return 1;
+    }
+    if (server.aof_dirname && server.aof_dirname[0] != '\0') {
+        DIR *dir = opendir(server.aof_dirname);
+        if (dir) {
+            struct dirent *de;
+            while ((de = readdir(dir)) != NULL) {
+                const char *n = de->d_name;
+                size_t len = strlen(n);
+                int match = (len > 9 && strcmp(n + len - 9, ".base.rdb") == 0) ||
+                            (len > 9 && strcmp(n + len - 9, ".base.aof") == 0) ||
+                            (len > 9 && strcmp(n + len - 9, ".incr.aof") == 0);
+                if (!match) continue;
+                sds path = sdscatprintf(sdsempty(), "%s/%s", server.aof_dirname, n);
+                int nonempty = (stat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0);
+                sdsfree(path);
+                if (nonempty) {
+                    closedir(dir);
+                    return 1;
+                }
+            }
+            closedir(dir);
+        }
+    }
+    return 0;
+}
+
 dict *genInfoSectionDict(robj **argv, int argc, char **defaults, int *out_all, int *out_everything) {
     char *default_sections[] = {
         "server",
@@ -7127,6 +7249,116 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 "eventloop_priority_duration_sum:%llu\r\n", server.duration_stats[EL_DURATION_TYPE_PRIORITY_EL].sum,
                 "eventloop_priority_duration_cmd_sum:%llu\r\n", server.duration_stats[EL_DURATION_TYPE_PRIORITY_CMD].sum));
         info = genValkeyInfoStringACLStats(info);
+    }
+
+    /* Replication AA */
+    if (all_sections || (dictFind(section_dict, "replication_aa") != NULL)) {
+        if (sections++) info = sdscat(info, "\r\n");
+        size_t tombs = 0, ttl_metas = 0;
+        serverDb *db;
+        forEachCreatedDb(db) {
+            if (db->tombstones) tombs += kvstoreSize(db->tombstones);
+            if (db->ttl_meta) ttl_metas += kvstoreSize(db->ttl_meta);
+        }
+        info = sdscatprintf(info,
+                            "# Replication_AA\r\n"
+                            "aa_enabled:%d\r\n"
+                            "aa_proto_version:%d\r\n"
+                            "aa_origin_id:%d\r\n"
+                            "aa_origin_replid:%s\r\n"
+                            "aa_origin_replid2:%s\r\n"
+                            "aa_second_replid_offset:%llu\r\n"
+                            "aa_failover_epoch:%llu\r\n"
+                            "aa_prev_failover_epoch:%llu\r\n"
+                            "aa_hop_slot:%d\r\n"
+                            "aa_sim_fenced:%d\r\n"
+                            "aa_self_fenced_quorum_loss:%d\r\n"
+                            "last_hlc:%llu\r\n"
+                            "local_borrowed_ms:%lld\r\n"
+                            "borrow_stalls_total:%llu\r\n"
+                            "skew_rejections_total:%llu\r\n"
+                            "tombstone_count:%zu\r\n"
+                            "tombstone_mem_bytes:%zu\r\n"
+                            "ttl_meta_count:%zu\r\n"
+                            "stable_horizon_hlc:%llu\r\n"
+                            "applied_hlc_watermark:%llu\r\n"
+                            "durable_hlc_watermark:%llu\r\n"
+                            "outbound_hold_bytes:%zu\r\n"
+                            "aa_backlog_total_bytes:%zu\r\n"
+                            "frames_sent_total:%llu\r\n"
+                            "frames_recv_total:%llu\r\n"
+                            "fenced_drops_total:%llu\r\n"
+                            "fork_detected_total:%llu\r\n"
+                            "fork_sibling_merged_total:%llu\r\n"
+                            "fork_orphan_ring_evicted_total:%llu\r\n"
+                            "aa_v1_downgrade_frames_total:%llu\r\n"
+                            "aa_peer_auth_failures_total:%llu\r\n"
+                            "aa_peer_tls_failures_total:%llu\r\n"
+                            "aa_backlog_oversize_reset_total:%llu\r\n"
+                            "aa_router_reroutes_total:%llu\r\n"
+                            "type_clash_total:%llu\r\n",
+                            server.aa_enabled,
+                            server.aa_proto_version,
+                            server.aa_origin_id,
+                            server.replid,
+                            server.aa_origin_replid2[0] ? server.aa_origin_replid2 : "-",
+                            (unsigned long long)server.aa_second_replid_offset,
+                            (unsigned long long)server.aa_failover_epoch,
+                            (unsigned long long)server.aa_prev_failover_epoch,
+                            server.aa_hop_slot,
+                            server.aa_sim_fenced,
+                            server.aa_self_fenced_quorum_loss,
+                            (unsigned long long)server.aa_clock.last_hlc,
+                            (long long)server.aa_clock.local_borrowed_ms,
+                            (unsigned long long)server.aa_clock.borrow_stalls_total,
+                            (unsigned long long)server.aa_clock.skew_rejections_total,
+                            tombs,
+                            atomic_load_explicit(&server.aa_tombstone_mem, memory_order_relaxed),
+                            ttl_metas,
+                            (unsigned long long)aaComputeStableHorizon(),
+                            (unsigned long long)server.aa_applied_hlc_watermark,
+                            (unsigned long long)server.aa_durable_hlc_watermark,
+                            server.aa_outbound_hold_bytes,
+                            server.aa_backlog_total_bytes,
+                            (unsigned long long)server.aa_frames_sent_total,
+                            (unsigned long long)server.aa_frames_recv_total,
+                            (unsigned long long)server.aa_fenced_drops_total,
+                            (unsigned long long)server.aa_fork_detected_total,
+                            (unsigned long long)server.aa_fork_sibling_merged_total,
+                            (unsigned long long)server.aa_fork_orphan_ring_evicted_total,
+                            (unsigned long long)server.aa_v1_downgrade_frames_total,
+                            (unsigned long long)server.aa_peer_auth_failures_total,
+                            (unsigned long long)server.aa_peer_tls_failures_total,
+                            (unsigned long long)server.aa_backlog_oversize_reset_total,
+                            (unsigned long long)server.aa_router_reroutes_total,
+                            (unsigned long long)server.aa_type_clash_total);
+        if (server.aa_peer_links) {
+            listIter li;
+            listNode *ln;
+            int idx = 0;
+            mstime_t now = mstime();
+            listRewind(server.aa_peer_links, &li);
+            while ((ln = listNext(&li)) != NULL) {
+                aaPeerLink *link = ln->value;
+                aaKnownPeer *kp = link->peer_origin_id ? aaFindKnownPeer(link->peer_origin_id) : NULL;
+                long long ack_ms = kp ? (now - kp->last_ack_mstime) : -1;
+                const char *lerr = (link->last_error && sdslen(link->last_error)) ? link->last_error :
+                                   (kp && kp->last_error && sdslen(kp->last_error)) ? kp->last_error : "none";
+                info = sdscatprintf(info,
+                                    "peer%d:origin=%u,replid=%s,epoch=%llu,state=%d,hop_slot=%u,ack_ms=%lld,last_error=%s,fenced=%d,quorum=%d,obuf=%zu\r\n",
+                                    idx++,
+                                    link->peer_origin_id,
+                                    link->remote_replid[0] ? link->remote_replid : "-",
+                                    (unsigned long long)link->remote_epoch,
+                                    (int)link->state,
+                                    kp ? kp->hop_slot : AA_HOP_SLOT_OVERFLOW,
+                                    ack_ms,
+                                    lerr,
+                                    kp ? kp->reintegration_fenced : 0,
+                                    kp ? kp->active_in_quorum : 0,
+                                    link->icr_client ? getClientOutputBufferMemoryUsage(link->icr_client) : 0);
+            }
+        }
     }
 
     /* Replication */
@@ -8407,8 +8639,16 @@ __attribute__((weak)) int main(int argc, char **argv) {
     if (!server.sentinel_mode) {
         /* Things not needed when running in Sentinel mode. */
         serverLog(LL_NOTICE, "Server initialized");
+        if (server.aa_enabled) {
+            aaCheckStartupConfig();
+        }
+        int aa_data_nonempty = server.aa_enabled ? aaIsDataDirNonEmpty() : 0;
         aofLoadManifestFromDisk();
         loadDataFromDisk();
+        if (server.aa_enabled && aaLineageConfLoadAndReconcile(aa_data_nonempty) != C_OK) {
+            serverLog(LL_WARNING, "AA: Failed to load or reconcile aa-lineage.conf on startup; aborting");
+            exit(1);
+        }
         aofOpenIfNeededOnServerStart();
         aofDelHistoryFiles();
         if (server.cluster_enabled) {

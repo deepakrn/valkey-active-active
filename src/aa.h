@@ -31,9 +31,14 @@ typedef struct aaTtlMeta {
     char key_data[];
 } aaTtlMeta;
 
-/* Per-origin ring buffer storing serialized AAFRAME commands */
+/* Per-origin ring buffer storing canonical AAFRAME commands */
 typedef struct aaOriginBacklog {
     uint16_t origin_id;
+    char active_replid[AA_REPLID_SIZE + 1];
+    uint64_t failover_epoch;
+    aaLineageHistEntry history[AA_LINEAGE_HISTORY_CAP];
+    int hist_head;
+    int hist_count;
     char *buf;
     size_t cap;
     uint64_t start_offset;
@@ -45,18 +50,28 @@ typedef struct aaOriginBacklog {
     size_t bound_cap;
 } aaOriginBacklog;
 
+/* Bounded out-of-order frame dedup entry keyed by (origin_replid, origin_offset, is_split_reconciled) */
+typedef struct aaDedupEntry {
+    uint64_t replid_hash;
+    uint64_t offset;
+    uint8_t is_split_reconciled;
+    uint8_t used;
+} aaDedupEntry;
+
 /* Contiguous-prefix replication vector entry per known origin */
 typedef struct aaOriginOffset {
     uint16_t origin_id;
+    char origin_replid[AA_REPLID_SIZE + 1];
+    uint64_t epoch;
     uint64_t offset;         /* Contiguous applied/received offset */
-    uint64_t durable_offset; /* V_repl^fsync: confirmed fsynced offset */
+    uint64_t durable_offset; /* Confirmed fsynced offset */
     uint64_t last_applied_hlc;
-    uint64_t *seen_hlcs; /* Open-addressed hash set of applied HLCs (0 = empty) */
+    aaDedupEntry *seen_entries; /* Bounded open-addressed dedup table */
     size_t seen_cap;
     size_t seen_count;
 } aaOriginOffset;
 
-/* Known active/fenced peer state for H_stable^Q tombstone GC and tau_eject */
+/* Known active/fenced peer state for stable-horizon tombstone GC and ejection */
 typedef struct aaKnownPeer {
     uint16_t origin_id;
     uint8_t hop_slot;
@@ -64,6 +79,13 @@ typedef struct aaKnownPeer {
     long long last_ack_mstime;
     int active_in_quorum;
     int reintegration_fenced;
+    uint64_t sync_gen;
+    uint64_t pending_sync_gen;
+    uint64_t last_ack_epoch;
+    char last_ack_replid[AA_REPLID_SIZE + 1];
+    int force_fullsync_persisted;
+    long long last_error_mstime;
+    sds last_error;
 } aaKnownPeer;
 
 /* Outbound-initiated TCP connection to pull from a remote AA primary */
@@ -93,7 +115,19 @@ typedef struct aaPeerLink {
     int force_fullsync;
     int has_synced_once;
     long long last_connect_try;
+    long long next_connect_mstime;
+    long long auth_backoff_ms;
+    long long skew_backoff_ms;
     long long last_ack_sent;
+    sds auth_user;
+    sds auth_pass;
+    uint64_t remote_epoch;
+    char remote_replid[AA_REPLID_SIZE + 1];
+    uint8_t filter_slots[AA_SLOT_BITMAP_BYTES];
+    int has_filter_slots;
+    uint64_t awaiting_sync_gen;
+    uint64_t sync_gen_counter;
+    sds last_error;
     uint64_t *stream_origins;
     uint64_t *stream_start_offsets;
     size_t stream_origin_count;
@@ -107,15 +141,17 @@ void aaInitServer(void);
 void aaInitDb(struct serverDb *db);
 void aaFreeDb(struct serverDb *db);
 void aaResetDbState(struct serverDb *db, int clear_kvstores, int async);
+void aaCheckStartupConfig(void);
 void aaCron(void);
 
 /* Key metadata & HLC helpers */
 aaKeyMeta *aaGetKeyMeta(const robj *o);
 void aaStampKeyMeta(robj *o, uint64_t hlc, uint16_t origin_id, uint16_t flags);
 uint64_t aaNextLocalHlc(int *out_stalled);
-uint64_t aaMaxFlushHlcForKey(struct serverDb *db, sds key);
-uint64_t aaGetSlotFlushHlc(struct serverDb *db, int slot);
-void aaSetSlotFlushHlc(struct serverDb *db, int slot, uint64_t hlc);
+int aaHlcBorrowExhausted(void);
+int aaGetSlotFlushMeta(struct serverDb *db, int slot, aaSlotFlushMeta *out);
+void aaSetSlotFlushMeta(struct serverDb *db, int slot, uint64_t hlc, uint16_t origin, uint64_t epoch);
+void aaMaxFlushMetaForKey(struct serverDb *db, sds key, uint64_t *out_hlc, uint16_t *out_origin);
 
 /* Tombstone & TTL-meta APIs */
 void aaTombstoneRecord(struct serverDb *db, const char *key, size_t key_len, uint64_t delete_hlc, uint16_t origin_id, uint8_t flags);
@@ -132,10 +168,17 @@ aaOriginBacklog *aaGetOrCreateOriginBacklog(uint16_t origin_id);
 void aaBacklogAppend(uint16_t origin_id, const char *data, size_t len, uint64_t hlc);
 aaOriginOffset *aaGetOrCreateVRepl(uint16_t origin_id);
 aaOriginOffset *aaFindVRepl(uint16_t origin_id);
-void aaAdvanceVRepl(uint16_t origin_id, uint64_t delta_bytes, uint64_t hlc);
+aaKnownPeer *aaFindKnownPeer(uint16_t origin_id);
+aaKnownPeer *aaGetOrCreateKnownPeer(uint16_t origin_id);
 void aaSetVReplDurable(uint16_t origin_id, uint64_t durable_offset);
 uint64_t aaComputeStableHorizon(void);
-void aaRecordPeerAck(uint16_t origin_id, uint8_t hop_slot, uint64_t acked_hlc, const char *v_repl_str);
+void aaRecordPeerAck(uint16_t origin_id,
+                     uint8_t hop_slot,
+                     uint64_t acked_hlc,
+                     const char *v_repl_str,
+                     const char *replid,
+                     uint64_t epoch,
+                     uint64_t sync_gen);
 
 /* Frame emission & durable hold */
 sds aaBuildFrameResp(uint8_t op_type,
@@ -148,6 +191,13 @@ sds aaBuildFrameResp(uint8_t op_type,
                      uint64_t val_hlc,
                      robj **sub_argv,
                      int sub_argc);
+sds aaBuildFrameRespV2(const aaFrameHdrV2 *hdr,
+                       uint64_t prev_hlc,
+                       uint64_t val_hlc,
+                       const uint16_t *hop_trail,
+                       size_t hop_trail_len,
+                       robj **sub_argv,
+                       int sub_argc);
 int aaEmitFrame(uint8_t op_type,
                 uint16_t dbid,
                 uint16_t flags,
@@ -158,12 +208,17 @@ int aaEmitFrame(uint8_t op_type,
                 uint64_t val_hlc,
                 robj **sub_argv,
                 int sub_argc);
+int aaEmitSlotFlushEpoch(struct serverDb *db, int slot, uint64_t hlc, uint16_t origin_id, uint64_t epoch);
 void aaWritePeerProto(struct client *c, const char *buf, size_t len);
-void aaOnDurableCommit(void);
+void aaOnDurableCommit(uint64_t committed_seq, int partial_err);
 void aaCheckFencedClients(void);
 void aaPeerOnDisconnect(struct client *c);
 sds aaFormatVReplString(int durable_only);
+sds aaFormatVRepl2String(int durable_only);
 void aaParseVReplHeaderField(const char *val, size_t len);
+void aaApplyAofLineageHeader(const char *vrepl, size_t vrepl_len, const char *vrepl2, size_t vrepl2_len);
+int aaHasRegisteredPNCounter(void);
+int aaIsFencedCommandBlocked(struct client *c);
 
 /* Deterministic expiration & RDB merge hooks */
 void aaHandleExpiredKey(struct serverDb *db, robj *keyobj, const aaKeyMeta *meta, uint64_t ttl_hlc);
@@ -175,11 +230,11 @@ int aaMergeRdbEntry(struct serverDb *db,
                     int has_meta,
                     const aaTtlMeta *ttl_meta,
                     int has_ttl_meta);
-int aaRdbSaveDbExtras(rio *rdb, struct serverDb *db, int rdbver);
+int aaRdbSaveDbExtras(rio *rdb, struct serverDb *db, int rdbver, const uint8_t *slot_filter_bmp);
 int aaRdbSaveReplVector(rio *rdb);
 int aaRdbLoadTombstone(rio *rdb, struct serverDb *db, int rdbflags);
-int aaRdbLoadDbEpoch(rio *rdb, struct serverDb *db, int rdbflags);
-int aaRdbLoadReplVector(rio *rdb);
+int aaRdbLoadDbEpoch(rio *rdb, struct serverDb *db, int rdbflags, int is_v2);
+int aaRdbLoadReplVector(rio *rdb, int rdbflags);
 
 /* Slot migration (SYNCSLOTS) AA helpers */
 int aaRewriteSlotExtrasRio(rio *aof, int db_num, int hashslot, size_t *key_count);
@@ -187,16 +242,6 @@ int aaDbHasSlotData(struct serverDb *db, int hashslot);
 
 /* Command gating & replication handlers */
 void aaRegisterPeerMeta(uint16_t origin_id, uint8_t hop_slot);
-sds aaBuildFrameResp(uint8_t op_type,
-                     uint16_t dbid,
-                     uint16_t flags,
-                     uint64_t hlc,
-                     uint16_t origin_id,
-                     uint64_t seen_mask,
-                     uint64_t prev_hlc,
-                     uint64_t val_hlc,
-                     robj **sub_argv,
-                     int sub_argc);
 aaCmdGateAction aaCommandGateCore(struct client *c, bool is_multi_queue, uint8_t *out_crdt_type_id);
 aaCmdGateAction aaCommandGate(struct client *c, bool is_multi_queue, uint8_t *out_crdt_type_id);
 void aaBeforeCommandCall(struct client *c);
@@ -216,6 +261,7 @@ uint8_t aaCrdtCheckNonAaModuleRead(struct client *c);
 void aaCrdtCronGc(uint64_t horizon);
 int aaCrdtBuildSlotMigrateFrame(robj *o, int db_num, sds *out_frame);
 void aaCrdtPropagateLocalState(struct serverDb *db, robj *key_obj, robj *crdt_val);
+int aaCrdtHasPNCounter(void);
 
 /* Unit / test kvstore types */
 extern hashtableType aaTombstoneKVStoreType;
