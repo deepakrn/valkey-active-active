@@ -27,12 +27,28 @@ CRDT_MODULE = REPO_ROOT / "modules" / "valkey_aa_crdt" / "valkey_aa_crdt.so"
 CRDT_UNIT_TEST = REPO_ROOT / "modules" / "valkey_aa_crdt" / "crdt_unit_test"
 
 # Wire/RDB protocol constants (matching src/aa_contract.h).
+AA_UUID_BYTES = 16
+AA_UUID_STR_LEN = 36
 AA_FRAME_HDR_V1_LEN = 24
 AA_FRAME_HDR_V2_LEN = 80
+AA_FRAME_HDR_V3_LEN = 96
 AA_FRAME_HDR_VERSION_V1 = 1
 AA_FRAME_HDR_VERSION_V2 = 2
+AA_FRAME_HDR_VERSION_V3 = 3
 AA_REPLID_SIZE = 40
 AA_HOP_SLOT_OVERFLOW = 255
+AA_MAX_HOP_TRAIL_V3 = 64
+
+AA_LINEAGE_RDB_VER = 2
+AA_LINEAGE_RDB_HDR_BYTES = 132
+AA_LINEAGE_RDB_HIST_BYTES = 64
+AA_LINEAGE_RDB_PEER_BYTES = 46
+AA_LINEAGE_RDB_VREPL_BYTES = 82
+
+AA_TIE_RANK_LIVE_STR = 1
+AA_TIE_RANK_CRDT = 2
+AA_TIE_RANK_TOMBSTONE = 3
+AA_TIE_RANK_FLUSH = 4
 
 AA_OP_LWW_BLIND = 0x01
 AA_OP_TTL_ONLY = 0x02
@@ -62,6 +78,116 @@ RDB_OPCODE_AA_KEY_META = 241
 
 def hlc_pack(ms: int, logical: int = 0) -> int:
     return ((ms & ((1 << 48) - 1)) << 16) | (logical & 0xFFFF)
+
+
+def make_test_uuid(num: int) -> str:
+    """Return a deterministic valid lowercase RFC 4122 UUIDv4 for tests."""
+    if num <= 0:
+        raise ValueError("test UUID index must be > 0")
+    return f"{num:08x}-0000-4000-8000-{num:012x}"
+
+
+def is_valid_uuid_v4(s: str) -> bool:
+    if len(s) != AA_UUID_STR_LEN or s != s.lower():
+        return False
+    parts = s.split("-")
+    if [len(p) for p in parts] != [8, 4, 4, 4, 12]:
+        return False
+    try:
+        raw = bytes.fromhex("".join(parts))
+    except ValueError:
+        return False
+    if len(raw) != AA_UUID_BYTES or raw == b"\x00" * AA_UUID_BYTES:
+        return False
+    return (raw[6] & 0xF0) == 0x40 and (raw[8] & 0xC0) == 0x80
+
+
+def uuid_to_bytes(u: str | bytes) -> bytes:
+    if isinstance(u, bytes):
+        if len(u) != AA_UUID_BYTES:
+            raise ValueError(f"shard_uuid bytes must be {AA_UUID_BYTES} bytes")
+        return u
+    if len(u) != AA_UUID_STR_LEN:
+        raise ValueError(f"shard_uuid string must be {AA_UUID_STR_LEN} chars, got {u!r}")
+    return bytes.fromhex(u.replace("-", ""))
+
+
+def uuid_from_bytes(b: bytes) -> str:
+    if len(b) != AA_UUID_BYTES:
+        raise ValueError(f"uuid bytes must be {AA_UUID_BYTES} bytes")
+    h = b.hex()
+    return f"{h[0:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:32]}"
+
+
+def parse_v_repl2(vr2: str) -> dict[str, tuple[int, str, int, int, int]]:
+    """Parse `<uuid>@<region_id>=<replid>:<epoch>:<offset>:<durable_offset>[,...]`."""
+    out: dict[str, tuple[int, str, int, int, int]] = {}
+    if not vr2:
+        return out
+    for item in vr2.split(","):
+        if "=" not in item or "@" not in item:
+            continue
+        lhs, rhs = item.split("=", 1)
+        u_str, reg_s = lhs.split("@", 1)
+        parts = rhs.split(":")
+        if len(parts) != 4:
+            continue
+        out[u_str] = (int(reg_s), parts[0], int(parts[1]), int(parts[2]), int(parts[3]))
+    return out
+
+
+def pack_aaframe_hdr_v3(
+    op_type: int,
+    region_id: int,
+    dbid: int,
+    flags: int,
+    hlc: int,
+    shard_uuid: str | bytes,
+    seen_mask: int = 0,
+    failover_epoch: int = 0,
+    origin_offset: int = 0,
+    origin_replid: bytes | str = b"0" * AA_REPLID_SIZE,
+) -> bytes:
+    ub = uuid_to_bytes(shard_uuid)
+    rb = origin_replid.encode("ascii") if isinstance(origin_replid, str) else origin_replid
+    if len(rb) != AA_REPLID_SIZE:
+        raise ValueError(f"origin_replid must be {AA_REPLID_SIZE} bytes")
+    return struct.pack(
+        "<BBHHHQQQQ16s40s",
+        AA_FRAME_HDR_VERSION_V3,
+        op_type,
+        region_id,
+        dbid,
+        flags,
+        hlc,
+        seen_mask,
+        failover_epoch,
+        origin_offset,
+        ub,
+        rb,
+    )
+
+
+def unpack_aaframe_hdr_v3(hdr_bytes: bytes) -> dict[str, Any]:
+    if len(hdr_bytes) != AA_FRAME_HDR_V3_LEN:
+        raise ValueError(f"Expected {AA_FRAME_HDR_V3_LEN}-byte AAFRAME v3 header, got {len(hdr_bytes)}")
+    ver, op, reg, dbid, flags, hlc, seen, epoch, off, ub, rb = struct.unpack(
+        "<BBHHHQQQQ16s40s", hdr_bytes
+    )
+    return {
+        "ver": ver,
+        "op_type": op,
+        "region_id": reg,
+        "dbid": dbid,
+        "flags": flags,
+        "hlc": hlc,
+        "seen_mask": seen,
+        "failover_epoch": epoch,
+        "origin_offset": off,
+        "shard_uuid": uuid_from_bytes(ub),
+        "shard_uuid_bytes": ub,
+        "origin_replid": rb.decode("ascii", errors="replace"),
+    }
 
 
 def pack_aaframe_hdr_v1(
@@ -336,7 +462,10 @@ class ValkeyNode:
         *,
         data_dir: Optional[Path] = None,
         port: Optional[int] = None,
+        region_id: Optional[int] = None,
         origin_id: int = 1,
+        shard_uuid: Optional[str] = None,
+        use_deprecated_origin_id: bool = False,
         hop_slot: int = 0,
         aa_enabled: bool = True,
         load_crdt: bool = False,
@@ -358,7 +487,10 @@ class ValkeyNode:
             self.data_dir.mkdir(parents=True, exist_ok=True)
         self.port = port if port is not None else alloc_free_port()
         self.bus_port = alloc_free_port() if cluster_enabled else None
-        self.origin_id = origin_id
+        self.region_id = region_id if region_id is not None else origin_id
+        self.origin_id = self.region_id
+        self.shard_uuid_cfg = shard_uuid
+        self.use_deprecated_origin_id = use_deprecated_origin_id
         self.hop_slot = hop_slot
         self.aa_enabled = aa_enabled
         self.load_crdt = load_crdt
@@ -372,6 +504,7 @@ class ValkeyNode:
         self.log_path = self.data_dir / "valkey.log"
         self.proc: Optional[subprocess.Popen[bytes]] = None
         self._stderr_path = self.data_dir / "valkey.stderr"
+        self._cached_uuid: Optional[str] = shard_uuid
 
     def build_cmd(self) -> list[str]:
         cmd = [
@@ -388,11 +521,14 @@ class ValkeyNode:
             "--enable-debug-command", "yes",
         ]
         if self.aa_enabled:
+            id_flag = "--aa-origin-id" if self.use_deprecated_origin_id else "--aa-region-id"
             cmd += [
                 "--aa-enabled", "yes",
-                "--aa-origin-id", str(self.origin_id),
+                id_flag, str(self.region_id),
                 "--aa-hop-slot", str(self.hop_slot),
             ]
+            if self.shard_uuid_cfg is not None:
+                cmd += ["--aa-shard-uuid", self.shard_uuid_cfg]
             if self.allow_insecure_plaintext:
                 cmd += ["--aa-allow-insecure-plaintext", "yes"]
         else:
@@ -472,11 +608,34 @@ class ValkeyNode:
             except OSError:
                 pass
             self._stderr_fh = None
+        san_err: Optional[str] = None
+        if self._stderr_path.exists():
+            try:
+                stderr_txt = self._stderr_path.read_text(encoding="utf-8", errors="replace")
+                for marker in ("ERROR: AddressSanitizer", "ERROR: LeakSanitizer", "runtime error:"):
+                    if marker in stderr_txt:
+                        san_err = f"Sanitizer diagnostic ({marker}) in {self._stderr_path}:\n{stderr_txt[-2000:]}"
+                        break
+            except OSError:
+                pass
         self.proc = None
         if cleanup_dir and self._owns_dir and self._tmpdir is not None:
             self._tmpdir.cleanup()
             self._tmpdir = None
             self._owns_dir = False
+        if san_err is not None:
+            raise AssertionError(san_err)
+
+    def fetch_uuid(self, timeout: float = 5.0) -> str:
+        with self.client(timeout=timeout) as c:
+            if self.auth_pass is not None:
+                if self.auth_user is not None:
+                    c.cmd("AUTH", self.auth_user, self.auth_pass)
+                else:
+                    c.cmd("AUTH", self.auth_pass)
+            u = c.aa_info()["aa_shard_uuid"]
+            self._cached_uuid = u
+            return u
 
     def client(self, timeout: float = 5.0, use_tls: bool = False) -> RespClient:
         if use_tls:
@@ -511,7 +670,10 @@ class ValkeyNode:
 def run_server_expect_exit(
     data_dir: Path,
     *,
+    region_id: Optional[int] = None,
     origin_id: int = 1,
+    shard_uuid: Optional[str] = None,
+    use_deprecated_origin_id: bool = False,
     hop_slot: int = 0,
     load_crdt: bool = False,
     allow_insecure_plaintext: bool = True,
@@ -521,7 +683,9 @@ def run_server_expect_exit(
     """Launch `valkey-server` and return (exit_code, log_text) for fail-closed boot tests."""
     node = ValkeyNode(
         data_dir=data_dir,
-        origin_id=origin_id,
+        region_id=region_id if region_id is not None else origin_id,
+        shard_uuid=shard_uuid,
+        use_deprecated_origin_id=use_deprecated_origin_id,
         hop_slot=hop_slot,
         load_crdt=load_crdt,
         allow_insecure_plaintext=allow_insecure_plaintext,
@@ -648,7 +812,8 @@ def verify_binaries_exist() -> None:
 
 def open_authenticated_aa_peer(
     node: ValkeyNode,
-    peer_origin_id: int,
+    peer_shard_uuid: str,
+    peer_region_id: int = 2,
     hop_slot: int = 1,
     replid: Optional[str] = None,
     epoch: int = 0,
@@ -661,30 +826,37 @@ def open_authenticated_aa_peer(
     """
     with node.client(timeout=timeout) as info_c:
         info = info_c.aa_info()
-    target_orig = info["aa_origin_id"]
+    target_uuid = info["aa_shard_uuid"]
     target_replid = info["aa_origin_replid"]
     target_epoch = info["aa_failover_epoch"]
-    self_off = 0
-    for entry in info.get("v_repl2", "").split(","):
-        if entry.startswith(f"{target_orig}="):
-            self_off = int(entry.split("=", 1)[1].split(":")[2])
-    peer_replid = replid if replid is not None else f"{peer_origin_id:040x}"
+    vr2 = parse_v_repl2(info.get("v_repl2", ""))
+    self_off = vr2[target_uuid][3] if target_uuid in vr2 else 0
+    peer_replid = replid if replid is not None else f"{peer_region_id:040x}"
     c = node.client(timeout=timeout)
     try:
-        assert c.cmd("REPLCONF", "aa-proto", "2", "aa-peer", str(peer_origin_id), "hop-slot", str(hop_slot)) == "OK"
+        assert (
+            c.cmd(
+                "REPLCONF",
+                "aa-proto", "3",
+                "aa-peer", peer_shard_uuid,
+                "region-id", str(peer_region_id),
+                "hop-slot", str(hop_slot),
+            )
+            == "OK"
+        )
         c.send_raw(
             encode_resp(
                 "PSYNC_AA",
-                str(peer_origin_id),
+                peer_shard_uuid,
                 peer_replid,
                 str(epoch),
                 "1",
-                f"{target_orig}:{target_replid}:{target_epoch}:{self_off}",
+                f"{target_uuid}:{target_replid}:{target_epoch}:{self_off}",
             )
         )
         reply = c.read_line().decode("utf-8", errors="replace")
-        if not reply.startswith(f"+CONTINUE_AA {target_orig} "):
-            raise AssertionError(f"Expected +CONTINUE_AA from origin {target_orig}, got {reply!r}")
+        if not reply.startswith(f"+CONTINUE_AA {target_uuid} "):
+            raise AssertionError(f"Expected +CONTINUE_AA from uuid {target_uuid}, got {reply!r}")
         return c, reply
     except Exception:
         c.close()
@@ -752,22 +924,24 @@ def percentile(vals: Sequence[float], pct: float) -> float:
     return s[lo] * (1.0 - frac) + s[hi] * frac
 
 
-def connect_mesh(nodes: Sequence[ValkeyNode]) -> None:
+def connect_mesh(nodes: Sequence[ValkeyNode]) -> dict[ValkeyNode, str]:
     """Connect all nodes in a full bidirectional AA mesh and wait until ONLINE."""
+    uuids = {n: n.fetch_uuid() for n in nodes}
     for a in nodes:
         with a.client() as ca:
             for b in nodes:
                 if a is b:
                     continue
-                assert ca.cmd("AA", "PEER", "ADD", "127.0.0.1", b.port, b.origin_id) == "OK"
+                assert ca.cmd("AA", "PEER", "ADD", "127.0.0.1", b.port, uuids[b]) == "OK"
     expected = len(nodes) - 1
     for a in nodes:
         with a.client() as ca:
             wait_until(
                 lambda ca=ca: sum(1 for s in ca.cmd_str("AA", "PEER", "LIST") if "state=9 " in s) == expected,
                 timeout=6.0,
-                desc=f"mesh links ONLINE on origin {a.origin_id}",
+                desc=f"mesh links ONLINE on region {a.region_id} uuid {uuids[a]}",
             )
+    return uuids
 
 
 def wait_cluster_ok(client: RespClient, timeout: float = 5.0) -> None:
@@ -933,8 +1107,8 @@ def temp_aa_files(data_dir: Path) -> list[Path]:
     return sorted(data_dir.glob("temp-aa-*"))
 
 
-def parse_aof_aaframe_v2(buf: bytes) -> list[tuple[dict[str, Any], list[bytes]]]:
-    """Parse RESP AAFRAME v2 commands from raw AOF bytes, skipping `#HDR:` comment lines."""
+def parse_aof_aaframe_v3(buf: bytes) -> list[tuple[dict[str, Any], list[bytes]]]:
+    """Parse RESP AAFRAME v3 commands from raw AOF bytes, skipping `#HDR:` comment lines."""
     pos = 0
     n = len(buf)
     frames: list[tuple[dict[str, Any], list[bytes]]] = []
@@ -964,28 +1138,14 @@ def parse_aof_aaframe_v2(buf: bytes) -> list[tuple[dict[str, Any], list[bytes]]]
             if buf[pos : pos + 2] != b"\r\n":
                 raise ValueError(f"Missing CRLF after bulk arg at offset {pos}")
             pos += 2
-        if args and args[0].upper() == b"AAFRAME" and len(args) >= 3 and len(args[1]) == AA_FRAME_HDR_V2_LEN:
-            ver, op, orig, dbid, flags, hlc, seen, epoch, off, rid = struct.unpack(
-                "<BBHHHQQQQ40s", args[1]
-            )
-            hdr = {
-                "ver": ver,
-                "op_type": op,
-                "origin_id": orig,
-                "dbid": dbid,
-                "flags": flags,
-                "hlc": hlc,
-                "seen_mask": seen,
-                "failover_epoch": epoch,
-                "origin_offset": off,
-                "origin_replid": rid.decode("ascii", errors="replace"),
-            }
+        if args and args[0].upper() == b"AAFRAME" and len(args) >= 3 and len(args[1]) == AA_FRAME_HDR_V3_LEN:
+            hdr = unpack_aaframe_hdr_v3(args[1])
             frames.append((hdr, args[2:]))
     return frames
 
 
 def find_rdb_opcode_236_skip_len_offset(rdb_bytes: bytes) -> tuple[int, int]:
-    """Walk VALKEY082 header + opcode 236 and return `(offset, byte_len)` of `skip_len`."""
+    """Walk VALKEY082 header + opcode 236 (v2) and return `(offset, byte_len)` of `skip_len`."""
     if len(rdb_bytes) < 9 or rdb_bytes[:9] != b"VALKEY082":
         raise ValueError(f"Expected VALKEY082 RDB, got {rdb_bytes[:9]!r}")
     pos = 9
@@ -998,17 +1158,16 @@ def find_rdb_opcode_236_skip_len_offset(rdb_bytes: bytes) -> tuple[int, int]:
             continue
         if op != RDB_OPCODE_AA_ORIGIN_LINEAGE:
             raise ValueError(f"Expected opcode 236 before {op}")
-        hdr_len = 1 + 2 + 8 + 8 + AA_REPLID_SIZE + AA_REPLID_SIZE + 8 + 8 + 1
         ver = rdb_bytes[pos]
-        if ver != 1:
+        if ver != AA_LINEAGE_RDB_VER:
             raise ValueError(f"Unsupported opcode 236 version {ver}")
-        hist_cnt = rdb_bytes[pos + hdr_len - 1]
-        pos += hdr_len
-        pos += hist_cnt * (AA_REPLID_SIZE + 8 + 8 + 8)
+        hist_cnt = rdb_bytes[pos + AA_LINEAGE_RDB_HDR_BYTES - 1]
+        pos += AA_LINEAGE_RDB_HDR_BYTES
+        pos += hist_cnt * AA_LINEAGE_RDB_HIST_BYTES
         peer_cnt = struct.unpack_from("<I", rdb_bytes, pos)[0]
-        pos += 4 + peer_cnt * (2 + 1 + 8 + 1 + 1 + 8)
+        pos += 4 + peer_cnt * AA_LINEAGE_RDB_PEER_BYTES
         vrepl_cnt = struct.unpack_from("<I", rdb_bytes, pos)[0]
-        pos += 4 + vrepl_cnt * (2 + AA_REPLID_SIZE + 8 + 8 + 8)
+        pos += 4 + vrepl_cnt * AA_LINEAGE_RDB_VREPL_BYTES
         has_filter = rdb_bytes[pos]
         pos += 1
         if has_filter == 1:
