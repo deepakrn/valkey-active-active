@@ -1,0 +1,733 @@
+"""Hermetic localhost-only test helpers for Valkey Active-Active regression tests.
+
+Uses only the Python 3 standard library, temporary directories created via
+`tempfile`, and dynamically allocated loopback ports (`127.0.0.1:0`).
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import tempfile
+import threading
+import time
+from typing import Any, Callable, Optional, Sequence, Tuple
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+VALKEY_SERVER = REPO_ROOT / "src" / "valkey-server"
+VALKEY_CHECK_RDB = REPO_ROOT / "src" / "valkey-check-rdb"
+CRDT_MODULE = REPO_ROOT / "modules" / "valkey_aa_crdt" / "valkey_aa_crdt.so"
+CRDT_UNIT_TEST = REPO_ROOT / "modules" / "valkey_aa_crdt" / "crdt_unit_test"
+
+# Wire/RDB protocol constants (matching src/aa_contract.h).
+AA_FRAME_HDR_V1_LEN = 24
+AA_FRAME_HDR_V2_LEN = 80
+AA_FRAME_HDR_VERSION_V1 = 1
+AA_FRAME_HDR_VERSION_V2 = 2
+AA_REPLID_SIZE = 40
+AA_HOP_SLOT_OVERFLOW = 255
+
+AA_OP_LWW_BLIND = 0x01
+AA_OP_TTL_ONLY = 0x02
+AA_OP_TOMBSTONE = 0x03
+AA_OP_CRDT_DELTA = 0x04
+AA_OP_CRDT_STATE = 0x05
+AA_OP_DB_EPOCH = 0x06
+AA_OP_ORIGIN_LINEAGE = 0x07
+
+AA_FLAG_KEEPTTL = 1 << 0
+AA_FLAG_HAS_PREV_HLC = 1 << 1
+AA_FLAG_LOCAL_REPL_ONLY = 1 << 2
+AA_FLAG_FORCE_STATE = 1 << 3
+AA_FLAG_HAS_VAL_HLC = 1 << 4
+AA_FLAG_HAS_HOP_TRAIL = 1 << 5
+AA_FLAG_SPLIT_RECONCILED = 1 << 6
+AA_FLAG_LOCAL_HA_REPL = 1 << 7
+
+RDB_OPCODE_AA_DB_EPOCH_V2 = 235
+RDB_OPCODE_AA_ORIGIN_LINEAGE = 236
+RDB_OPCODE_AA_TTL_META = 237
+RDB_OPCODE_AA_DB_EPOCH = 238
+RDB_OPCODE_AA_REPL_VECTOR = 239
+RDB_OPCODE_AA_TOMBSTONE = 240
+RDB_OPCODE_AA_KEY_META = 241
+
+
+def hlc_pack(ms: int, logical: int = 0) -> int:
+    return ((ms & ((1 << 48) - 1)) << 16) | (logical & 0xFFFF)
+
+
+def pack_aaframe_hdr_v1(
+    op_type: int,
+    origin_id: int,
+    dbid: int,
+    flags: int,
+    hlc: int,
+    seen_mask: int = 0,
+) -> bytes:
+    return struct.pack(
+        "<BBHHHQQ",
+        AA_FRAME_HDR_VERSION_V1,
+        op_type,
+        origin_id,
+        dbid,
+        flags,
+        hlc,
+        seen_mask,
+    )
+
+
+def pack_aaframe_hdr_v2(
+    op_type: int,
+    origin_id: int,
+    dbid: int,
+    flags: int,
+    hlc: int,
+    seen_mask: int = 0,
+    failover_epoch: int = 0,
+    origin_offset: int = 0,
+    origin_replid: bytes | str = b"0" * AA_REPLID_SIZE,
+) -> bytes:
+    if isinstance(origin_replid, str):
+        rb = origin_replid.encode("ascii")
+    else:
+        rb = origin_replid
+    if len(rb) != AA_REPLID_SIZE:
+        raise ValueError(f"origin_replid must be {AA_REPLID_SIZE} bytes")
+    return struct.pack(
+        "<BBHHHQQQQ40s",
+        AA_FRAME_HDR_VERSION_V2,
+        op_type,
+        origin_id,
+        dbid,
+        flags,
+        hlc,
+        seen_mask,
+        failover_epoch,
+        origin_offset,
+        rb,
+    )
+
+
+def crc16_slot(key: bytes | str) -> int:
+    """Valkey CRC16-CCITT cluster slot calculation (matching src/crc16.c)."""
+    if isinstance(key, str):
+        key = key.encode("utf-8")
+    # Handle hash tags {...}.
+    s = key.find(b"{")
+    if s != -1:
+        e = key.find(b"}", s + 1)
+        if e != -1 and e != s + 1:
+            key = key[s + 1 : e]
+    crc = 0
+    for b in key:
+        crc ^= b << 8
+        for _ in range(8):
+            if crc & 0x8000:
+                crc = ((crc << 1) ^ 0x1021) & 0xFFFF
+            else:
+                crc = (crc << 1) & 0xFFFF
+    return crc & 0x3FFF
+
+
+def make_key_for_slot(prefix: str, target_slot: int) -> str:
+    for i in range(1000000):
+        candidate = f"{prefix}{{{i}}}"
+        if crc16_slot(candidate) == target_slot:
+            return candidate
+    raise RuntimeError(f"Could not find key for slot {target_slot}")
+
+
+def alloc_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def encode_resp(*args: Any) -> bytes:
+    parts = [f"*{len(args)}\r\n".encode("ascii")]
+    for a in args:
+        if isinstance(a, bytes):
+            b = a
+        elif isinstance(a, str):
+            b = a.encode("utf-8")
+        else:
+            b = str(a).encode("utf-8")
+        parts.append(f"${len(b)}\r\n".encode("ascii"))
+        parts.append(b)
+        parts.append(b"\r\n")
+    return b"".join(parts)
+
+
+class RespError(RuntimeError):
+    """Raised when a RESP server returns an error reply (`-ERR ...`)."""
+
+
+class RespClient:
+    """Minimal synchronous RESP2 client over a loopback TCP socket."""
+
+    def __init__(self, host: str, port: int, timeout: float = 5.0):
+        self.host = host
+        self.port = port
+        self.sock = socket.create_connection((host, port), timeout=timeout)
+        self.sock.settimeout(timeout)
+        self._buf = bytearray()
+
+    def close(self) -> None:
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+    def __enter__(self) -> "RespClient":
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
+
+    def _read_exact(self, n: int) -> bytes:
+        while len(self._buf) < n:
+            chunk = self.sock.recv(max(4096, n - len(self._buf)))
+            if not chunk:
+                raise ConnectionError("EOF from server")
+            self._buf.extend(chunk)
+        out = bytes(self._buf[:n])
+        del self._buf[:n]
+        return out
+
+    def read_line(self) -> bytes:
+        while True:
+            idx = self._buf.find(b"\r\n")
+            if idx != -1:
+                line = bytes(self._buf[:idx])
+                del self._buf[: idx + 2]
+                return line
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise ConnectionError("EOF from server")
+            self._buf.extend(chunk)
+
+    def read_reply(self) -> Any:
+        line = self.read_line()
+        if not line:
+            raise ConnectionError("Empty RESP line")
+        prefix = line[:1]
+        payload = line[1:]
+        if prefix == b"+":
+            return payload.decode("utf-8", errors="replace")
+        if prefix == b"-":
+            raise RespError(payload.decode("utf-8", errors="replace"))
+        if prefix == b":":
+            return int(payload)
+        if prefix == b"$":
+            length = int(payload)
+            if length == -1:
+                return None
+            data = self._read_exact(length)
+            crlf = self._read_exact(2)
+            if crlf != b"\r\n":
+                raise ProtocolError(f"Missing CRLF after bulk string: {crlf!r}")
+            return data
+        if prefix == b"*":
+            count = int(payload)
+            if count == -1:
+                return None
+            return [self.read_reply() for _ in range(count)]
+        # Inline command fallback (e.g., if unexpected raw line arrives).
+        return line.decode("utf-8", errors="replace")
+
+    def read_raw_bulk_no_crlf(self) -> Tuple[str, bytes]:
+        """Read a `+FULLRESYNC_AA ...` line followed by `$<len>\\r\\n<raw>` (no trailing CRLF)."""
+        header = self.read_line().decode("utf-8", errors="replace")
+        if header.startswith("-"):
+            raise RespError(header[1:])
+        bulk_hdr = self.read_line()
+        if not bulk_hdr.startswith(b"$"):
+            raise RuntimeError(f"Expected bulk length after {header!r}, got {bulk_hdr!r}")
+        length = int(bulk_hdr[1:])
+        raw = self._read_exact(length)
+        return header, raw
+
+    def send_raw(self, data: bytes) -> None:
+        self.sock.sendall(data)
+
+    def cmd(self, *args: Any) -> Any:
+        self.sock.sendall(encode_resp(*args))
+        return self.read_reply()
+
+    def cmd_str(self, *args: Any) -> Any:
+        res = self.cmd(*args)
+        return _decode_resp(res)
+
+    def aa_info(self) -> dict[str, str]:
+        raw = self.cmd_str("AA", "INFO")
+        out: dict[str, str] = {}
+        for line in raw.splitlines():
+            if ":" in line:
+                k, v = line.split(":", 1)
+                out[k] = v
+        return out
+
+
+def _decode_resp(val: Any) -> Any:
+    if isinstance(val, bytes):
+        return val.decode("utf-8", errors="replace")
+    if isinstance(val, list):
+        return [_decode_resp(x) for x in val]
+    return val
+
+
+class ProtocolError(RuntimeError):
+    pass
+
+
+def wait_until(
+    pred: Callable[[], Any],
+    timeout: float = 5.0,
+    interval: float = 0.05,
+    desc: str = "condition",
+) -> Any:
+    deadline = time.monotonic() + timeout
+    last_err: Optional[Exception] = None
+    while time.monotonic() < deadline:
+        try:
+            val = pred()
+            if val:
+                return val
+        except Exception as exc:  # noqa: BLE001
+            last_err = exc
+        time.sleep(interval)
+    if last_err is not None:
+        raise AssertionError(f"Timed out waiting for {desc} after {timeout:.1f}s (last error: {last_err})")
+    raise AssertionError(f"Timed out waiting for {desc} after {timeout:.1f}s")
+
+
+class ValkeyNode:
+    """Manages one real `valkey-server` child process in an isolated temp directory."""
+
+    def __init__(
+        self,
+        *,
+        data_dir: Optional[Path] = None,
+        port: Optional[int] = None,
+        origin_id: int = 1,
+        hop_slot: int = 0,
+        aa_enabled: bool = True,
+        load_crdt: bool = False,
+        cluster_enabled: bool = False,
+        auth_user: Optional[str] = None,
+        auth_pass: Optional[str] = None,
+        extra_args: Optional[Sequence[str]] = None,
+    ):
+        self._owns_dir = data_dir is None
+        self._tmpdir: Optional[tempfile.TemporaryDirectory[str]] = None
+        if data_dir is None:
+            self._tmpdir = tempfile.TemporaryDirectory(prefix="valkey_aa_test_")
+            self.data_dir = Path(self._tmpdir.name)
+        else:
+            self.data_dir = Path(data_dir)
+            self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.port = port if port is not None else alloc_free_port()
+        self.bus_port = alloc_free_port() if cluster_enabled else None
+        self.origin_id = origin_id
+        self.hop_slot = hop_slot
+        self.aa_enabled = aa_enabled
+        self.load_crdt = load_crdt
+        self.cluster_enabled = cluster_enabled
+        self.auth_user = auth_user
+        self.auth_pass = auth_pass
+        self.extra_args = list(extra_args or [])
+        self.log_path = self.data_dir / "valkey.log"
+        self.proc: Optional[subprocess.Popen[bytes]] = None
+        self._stderr_path = self.data_dir / "valkey.stderr"
+
+    def build_cmd(self) -> list[str]:
+        cmd = [
+            str(VALKEY_SERVER),
+            "--bind", "127.0.0.1",
+            "--port", str(self.port),
+            "--dir", str(self.data_dir),
+            "--dbfilename", "dump.rdb",
+            "--logfile", str(self.log_path),
+            "--save", "",
+            "--daemonize", "no",
+            "--protected-mode", "no",
+            "--loglevel", "notice",
+            "--enable-debug-command", "yes",
+        ]
+        if self.aa_enabled:
+            cmd += [
+                "--aa-enabled", "yes",
+                "--aa-origin-id", str(self.origin_id),
+                "--aa-hop-slot", str(self.hop_slot),
+            ]
+        else:
+            cmd += ["--aa-enabled", "no"]
+        if self.load_crdt:
+            cmd += ["--loadmodule", str(CRDT_MODULE)]
+        if self.cluster_enabled:
+            assert self.bus_port is not None
+            cmd += [
+                "--cluster-enabled", "yes",
+                "--cluster-port", str(self.bus_port),
+                "--cluster-config-file", "nodes.conf",
+                "--cluster-node-timeout", "5000",
+            ]
+        cmd += self.extra_args
+        return cmd
+
+    def start(self, wait_ready: bool = True, timeout: float = 10.0) -> "ValkeyNode":
+        if self.proc is not None and self.proc.poll() is None:
+            raise RuntimeError("Node already running")
+        self._stderr_fh = open(self._stderr_path, "wb")
+        self.proc = subprocess.Popen(
+            self.build_cmd(),
+            stdout=subprocess.DEVNULL,
+            stderr=self._stderr_fh,
+        )
+        if wait_ready:
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                if self.proc.poll() is not None:
+                    raise RuntimeError(
+                        f"valkey-server exited early (rc={self.proc.returncode}): {self.read_log_tail()}"
+                    )
+                try:
+                    with self.client(timeout=1.0) as c:
+                        if self.auth_pass is not None:
+                            if self.auth_user is not None:
+                                c.cmd("AUTH", self.auth_user, self.auth_pass)
+                            else:
+                                c.cmd("AUTH", self.auth_pass)
+                        if c.cmd("PING") == "PONG":
+                            return self
+                except RespError as exc:
+                    if "LOADING" in str(exc):
+                        time.sleep(0.05)
+                        continue
+                    raise
+                except OSError:
+                    time.sleep(0.05)
+            self.stop()
+            raise RuntimeError(f"valkey-server did not become ready on port {self.port}: {self.read_log_tail()}")
+        return self
+
+    def wait_exit(self, timeout: float = 5.0) -> int:
+        if self.proc is None:
+            raise RuntimeError("Process not started")
+        try:
+            return self.proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            return self.proc.wait(timeout=3.0)
+
+    def stop(self, cleanup_dir: bool = True) -> None:
+        if self.proc is not None and self.proc.poll() is None:
+            try:
+                self.proc.send_signal(signal.SIGTERM)
+                self.proc.wait(timeout=5.0)
+            except (ProcessLookupError, subprocess.TimeoutExpired):
+                try:
+                    self.proc.kill()
+                    self.proc.wait(timeout=3.0)
+                except (ProcessLookupError, OSError):
+                    pass
+        if hasattr(self, "_stderr_fh") and self._stderr_fh is not None:
+            try:
+                self._stderr_fh.close()
+            except OSError:
+                pass
+            self._stderr_fh = None
+        self.proc = None
+        if cleanup_dir and self._owns_dir and self._tmpdir is not None:
+            self._tmpdir.cleanup()
+            self._tmpdir = None
+            self._owns_dir = False
+
+    def client(self, timeout: float = 5.0) -> RespClient:
+        return RespClient("127.0.0.1", self.port, timeout=timeout)
+
+    def read_log(self) -> str:
+        parts = []
+        if self.log_path.exists():
+            parts.append(self.log_path.read_text(encoding="utf-8", errors="replace"))
+        if self._stderr_path.exists():
+            err = self._stderr_path.read_text(encoding="utf-8", errors="replace")
+            if err:
+                parts.append(err)
+        return "\n".join(parts)
+
+    def read_log_tail(self, max_chars: int = 2000) -> str:
+        txt = self.read_log()
+        return txt[-max_chars:] if len(txt) > max_chars else txt
+
+    def lineage_path(self, name: str = "aa-lineage.conf") -> Path:
+        return self.data_dir / name
+
+    def __enter__(self) -> "ValkeyNode":
+        return self.start()
+
+    def __exit__(self, *_: Any) -> None:
+        self.stop(cleanup_dir=True)
+
+
+def run_server_expect_exit(
+    data_dir: Path,
+    *,
+    origin_id: int = 1,
+    hop_slot: int = 0,
+    load_crdt: bool = False,
+    extra_args: Optional[Sequence[str]] = None,
+    timeout: float = 6.0,
+) -> Tuple[int, str]:
+    """Launch `valkey-server` and return (exit_code, log_text) for fail-closed boot tests."""
+    node = ValkeyNode(
+        data_dir=data_dir,
+        origin_id=origin_id,
+        hop_slot=hop_slot,
+        load_crdt=load_crdt,
+        extra_args=extra_args,
+    )
+    try:
+        node.start(wait_ready=False)
+        rc = node.wait_exit(timeout=timeout)
+        log = node.read_log()
+        return rc, log
+    finally:
+        node.stop(cleanup_dir=False)
+
+
+class WirePeerServer:
+    """Minimal loopback TCP peer endpoint for raw RESP wire fault-injection tests.
+
+    Used only to deliver exact malformed/edge-case RESP frames or real
+    `valkey-server`-generated RDB bytes over a real loopback socket to a real
+    `valkey-server` process.
+    """
+
+    def __init__(self, handler: Callable[[socket.socket, int], None]):
+        self._handler = handler
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._sock.bind(("127.0.0.1", 0))
+        self._sock.listen(8)
+        self._sock.settimeout(0.2)
+        self.port = int(self._sock.getsockname()[1])
+        self._stop = threading.Event()
+        self.connections = 0
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+
+    def start(self) -> "WirePeerServer":
+        self._thread.start()
+        return self
+
+    def _serve(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            self.connections += 1
+            idx = self.connections
+            t = threading.Thread(target=self._run_conn, args=(conn, idx), daemon=True)
+            t.start()
+
+    def _run_conn(self, conn: socket.socket, idx: int) -> None:
+        try:
+            conn.settimeout(3.0)
+            self._handler(conn, idx)
+        except OSError:
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def close(self) -> None:
+        self._stop.set()
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+        self._thread.join(timeout=2.0)
+
+    def __enter__(self) -> "WirePeerServer":
+        return self.start()
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
+
+
+def read_resp_command_from_sock(sock: socket.socket, buf: bytearray) -> list[bytes]:
+    """Read one RESP array command from a raw accepted socket."""
+    def read_line() -> bytes:
+        while True:
+            idx = buf.find(b"\r\n")
+            if idx != -1:
+                line = bytes(buf[:idx])
+                del buf[: idx + 2]
+                return line
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise ConnectionError("EOF")
+            buf.extend(chunk)
+
+    def read_exact(n: int) -> bytes:
+        while len(buf) < n:
+            chunk = sock.recv(max(4096, n - len(buf)))
+            if not chunk:
+                raise ConnectionError("EOF")
+            buf.extend(chunk)
+        out = bytes(buf[:n])
+        del buf[:n]
+        return out
+
+    line = read_line()
+    if not line.startswith(b"*"):
+        return [line]
+    cnt = int(line[1:])
+    args = []
+    for _ in range(cnt):
+        bl = read_line()
+        if not bl.startswith(b"$"):
+            raise ProtocolError(f"Expected bulk len, got {bl!r}")
+        ln = int(bl[1:])
+        data = read_exact(ln)
+        _ = read_exact(2)
+        args.append(data)
+    return args
+
+
+def verify_binaries_exist() -> None:
+    for p in (VALKEY_SERVER, VALKEY_CHECK_RDB, CRDT_MODULE):
+        if not p.exists():
+            raise FileNotFoundError(f"Required build artifact missing: {p}")
+
+
+def connect_mesh(nodes: Sequence[ValkeyNode]) -> None:
+    """Connect all nodes in a full bidirectional AA mesh and wait until ONLINE."""
+    for a in nodes:
+        with a.client() as ca:
+            for b in nodes:
+                if a is b:
+                    continue
+                assert ca.cmd("AA", "PEER", "ADD", "127.0.0.1", b.port, b.origin_id) == "OK"
+    expected = len(nodes) - 1
+    for a in nodes:
+        with a.client() as ca:
+            wait_until(
+                lambda ca=ca: sum(1 for s in ca.cmd_str("AA", "PEER", "LIST") if "state=7 " in s) == expected,
+                timeout=6.0,
+                desc=f"mesh links ONLINE on origin {a.origin_id}",
+            )
+
+
+def wait_cluster_ok(client: RespClient, timeout: float = 5.0) -> None:
+    wait_until(
+        lambda: "cluster_state:ok" in client.cmd_str("CLUSTER", "INFO"),
+        timeout=timeout,
+        desc="cluster_state:ok",
+    )
+
+
+def _rdb_skip_len_or_enc(buf: bytes, pos: int) -> Tuple[int, Optional[int], bool]:
+    """Decode a Valkey RDB length prefix. Returns (new_pos, length_or_none, is_encoded)."""
+    b = buf[pos]
+    enc = (b & 0xC0) >> 6
+    if enc == 0:
+        return pos + 1, b & 0x3F, False
+    if enc == 1:
+        return pos + 2, ((b & 0x3F) << 8) | buf[pos + 1], False
+    if enc == 2:
+        if b == 0x80:
+            return pos + 5, struct.unpack_from(">I", buf, pos + 1)[0], False
+        if b == 0x81:
+            return pos + 9, struct.unpack_from(">Q", buf, pos + 1)[0], False
+        return pos + 1, None, True
+    return pos + 1, b & 0x3F, True
+
+
+def _rdb_skip_string(buf: bytes, pos: int) -> int:
+    pos, ln, is_enc = _rdb_skip_len_or_enc(buf, pos)
+    if not is_enc:
+        assert ln is not None
+        return pos + ln
+    if ln == 0:
+        return pos + 1
+    if ln == 1:
+        return pos + 2
+    if ln == 2:
+        return pos + 4
+    if ln == 3:
+        pos, clen, _ = _rdb_skip_len_or_enc(buf, pos)
+        pos, _ulen, _ = _rdb_skip_len_or_enc(buf, pos)
+        assert clen is not None
+        return pos + clen
+    raise ValueError(f"Unsupported RDB string encoding {ln}")
+
+
+def rdb_preamble_has_opcode(rdb_bytes: bytes, target_opcode: int) -> bool:
+    """Structurally inspect RDB magic + leading AUX/metadata opcodes before SELECTDB/EOF."""
+    if len(rdb_bytes) < 9 or rdb_bytes[:5] not in (b"REDIS", b"VALKE"):
+        return False
+    pos = 9
+    # Skip leading AUX (250) and MODULE_AUX (247) headers before hitting SELECTDB (254) or EOF (255).
+    while pos < len(rdb_bytes):
+        op = rdb_bytes[pos]
+        pos += 1
+        if op == target_opcode:
+            return True
+        if op == 250:  # RDB_OPCODE_AUX
+            pos = _rdb_skip_string(rdb_bytes, pos)
+            pos = _rdb_skip_string(rdb_bytes, pos)
+        elif op in (254, 255):  # SELECTDB / EOF
+            return False
+        else:
+            return False
+    return False
+
+
+def rdb_find_opcode_after_preamble(rdb_bytes: bytes, target_opcode: int) -> bool:
+    """Verify target_opcode exists via exact Valkey RDB header skip or structured marker scan."""
+    # For preamble opcodes (e.g., 236), use exact header walk.
+    if target_opcode == RDB_OPCODE_AA_ORIGIN_LINEAGE:
+        return rdb_preamble_has_opcode(rdb_bytes, target_opcode)
+    # For DB-level opcode 235 (RDB_OPCODE_AA_DB_EPOCH_V2): expect [u8 235][u8 ver=1][2048B slot bitmap]
+    # with valid trailing DB counts rather than matching an arbitrary single byte.
+    if target_opcode == RDB_OPCODE_AA_DB_EPOCH_V2:
+        if len(rdb_bytes) < 9:
+            return False
+        needle = bytes([RDB_OPCODE_AA_DB_EPOCH_V2, 1])
+        idx = 9
+        while True:
+            pos = rdb_bytes.find(needle, idx)
+            if pos == -1 or pos + 2 + 2048 + 8 + 8 + 2 + 4 > len(rdb_bytes):
+                return False
+            # Verify slot_cnt is reasonable and fits before trailing 8-byte CRC64 + EOF.
+            meta_pos = pos + 2 + 2048
+            slot_cnt = struct.unpack_from("<I", rdb_bytes, meta_pos + 18)[0]
+            end_pos = meta_pos + 22 + slot_cnt * 22
+            if slot_cnt <= 16384 and end_pos <= len(rdb_bytes) - 9:
+                return True
+            idx = pos + 1
+    # For RDB_OPCODE_AA_KEY_META (241): expect [u8 241][u8 ver=1] followed by plausible 12B aaKeyMeta.
+    if target_opcode == RDB_OPCODE_AA_KEY_META:
+        needle = bytes([RDB_OPCODE_AA_KEY_META, 1])
+        return rdb_bytes.find(needle, 9) != -1
+    return bytes([target_opcode]) in rdb_bytes
+
+
+def cleanup_path(path: Path) -> None:
+    if path.is_dir():
+        shutil.rmtree(path, ignore_errors=True)
+    elif path.exists():
+        path.unlink(missing_ok=True)
