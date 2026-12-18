@@ -47,6 +47,21 @@ void createSharedObjects(void);
 void rdbLoadProgressCallback(rio *r, const void *buf, size_t len);
 void computeDatasetProfile(int dbid, robj *keyobj, robj *o, long long expiretime);
 
+static inline uint16_t vcrGetLE16(const unsigned char *src) {
+    return (uint16_t)src[0] | ((uint16_t)src[1] << 8);
+}
+
+static inline uint32_t vcrGetLE32(const unsigned char *src) {
+    return (uint32_t)src[0] | ((uint32_t)src[1] << 8) |
+           ((uint32_t)src[2] << 16) | ((uint32_t)src[3] << 24);
+}
+
+static inline uint64_t vcrGetLE64(const unsigned char *src) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; i++) v |= ((uint64_t)src[i]) << (i * 8);
+    return v;
+}
+
 int rdbCheckMode = 0;
 int rdbCheckStats = 0;
 int rdbCheckOutput = 0;
@@ -804,16 +819,22 @@ int redis_check_rdb(char *rdbfilename, FILE *fp) {
             }
             unsigned char pc_buf[4];
             if (rioRead(rdb, pc_buf, sizeof(pc_buf)) == 0) goto eoferr;
-            peer_cnt = (uint32_t)pc_buf[0] | ((uint32_t)pc_buf[1] << 8) |
-                       ((uint32_t)pc_buf[2] << 16) | ((uint32_t)pc_buf[3] << 24);
+            peer_cnt = vcrGetLE32(pc_buf);
+            if (peer_cnt > 65536U) {
+                rdbCheckError("Invalid AA lineage peer count %u", (unsigned)peer_cnt);
+                goto err;
+            }
             for (uint32_t i = 0; i < peer_cnt; i++) {
                 char pb[2 + 1 + 8 + 1 + 1 + 8];
                 if (rioRead(rdb, pb, sizeof(pb)) == 0) goto eoferr;
             }
             unsigned char vc_buf[4];
             if (rioRead(rdb, vc_buf, sizeof(vc_buf)) == 0) goto eoferr;
-            vrepl_cnt = (uint32_t)vc_buf[0] | ((uint32_t)vc_buf[1] << 8) |
-                        ((uint32_t)vc_buf[2] << 16) | ((uint32_t)vc_buf[3] << 24);
+            vrepl_cnt = vcrGetLE32(vc_buf);
+            if (vrepl_cnt > 65536U) {
+                rdbCheckError("Invalid AA lineage vrepl count %u", (unsigned)vrepl_cnt);
+                goto err;
+            }
             for (uint32_t i = 0; i < vrepl_cnt; i++) {
                 char vb[2 + AA_REPLID_SIZE + 8 + 8 + 8];
                 if (rioRead(rdb, vb, sizeof(vb)) == 0) goto eoferr;
@@ -847,17 +868,25 @@ int redis_check_rdb(char *rdbfilename, FILE *fp) {
             }
             if (rioRead(rdb, bmp, sizeof(bmp)) == 0) goto eoferr;
             if (rioRead(rdb, meta, sizeof(meta)) == 0) goto eoferr;
-            uint32_t scnt = (uint32_t)meta[18] | ((uint32_t)meta[19] << 8) |
-                            ((uint32_t)meta[20] << 16) | ((uint32_t)meta[21] << 24);
+            uint32_t scnt = vcrGetLE32(meta + 18);
+            if (scnt > CLUSTER_SLOTS) {
+                rdbCheckError("Invalid AA DB epoch v2 slot count %u", (unsigned)scnt);
+                goto err;
+            }
             for (uint32_t i = 0; i < scnt; i++) {
                 char sb[4 + 8 + 2 + 8];
                 if (rioRead(rdb, sb, sizeof(sb)) == 0) goto eoferr;
             }
             continue;
         } else if (type == RDB_OPCODE_AA_KEY_META) {
-            uint8_t ver;
-            uint64_t mlen;
+            uint8_t ver = 0;
+            uint64_t mlen = 0;
             if (rioRead(rdb, &ver, 1) == 0 || (mlen = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto eoferr;
+            if (ver != 1 || mlen < 12 || mlen > AA_MAX_KEY_META_LEN) {
+                rdbCheckError("Invalid AA key meta header (ver=%u len=%llu)",
+                              (unsigned)ver, (unsigned long long)mlen);
+                goto err;
+            }
             while (mlen--) {
                 uint8_t b;
                 if (rioRead(rdb, &b, 1) == 0) goto eoferr;
@@ -875,21 +904,34 @@ int redis_check_rdb(char *rdbfilename, FILE *fp) {
             if (rioRead(rdb, buf, sizeof(buf)) == 0) goto eoferr;
             continue;
         } else if (type == RDB_OPCODE_AA_DB_EPOCH) {
-            uint64_t ep, hlc;
-            uint16_t orig;
-            uint32_t scnt = 0;
-            if (rioRead(rdb, &ep, 8) == 0 || rioRead(rdb, &hlc, 8) == 0 ||
-                rioRead(rdb, &orig, 2) == 0 || rioRead(rdb, &scnt, 4) == 0)
-                goto eoferr;
+            unsigned char dbeb[8 + 8 + 2 + 4];
+            if (rioRead(rdb, dbeb, sizeof(dbeb)) == 0) goto eoferr;
+            uint64_t ep = vcrGetLE64(dbeb);
+            uint64_t hlc = vcrGetLE64(dbeb + 8);
+            uint16_t orig = vcrGetLE16(dbeb + 16);
+            uint32_t scnt = vcrGetLE32(dbeb + 18);
+            UNUSED(ep);
+            UNUSED(hlc);
+            UNUSED(orig);
+            if (scnt > CLUSTER_SLOTS) {
+                rdbCheckError("Invalid AA DB epoch slot count %u", (unsigned)scnt);
+                goto err;
+            }
             for (uint32_t i = 0; i < scnt; i++) {
                 char sb[12];
                 if (rioRead(rdb, sb, sizeof(sb)) == 0) goto eoferr;
             }
             continue;
         } else if (type == RDB_OPCODE_AA_REPL_VECTOR) {
-            uint16_t lo;
-            uint32_t cnt = 0;
-            if (rioRead(rdb, &lo, 2) == 0 || rioRead(rdb, &cnt, 4) == 0) goto eoferr;
+            unsigned char rvb[2 + 4];
+            if (rioRead(rdb, rvb, sizeof(rvb)) == 0) goto eoferr;
+            uint16_t lo = vcrGetLE16(rvb);
+            uint32_t cnt = vcrGetLE32(rvb + 2);
+            UNUSED(lo);
+            if (cnt > 65536U) {
+                rdbCheckError("Invalid AA repl vector entry count %u", (unsigned)cnt);
+                goto err;
+            }
             for (uint32_t i = 0; i < cnt; i++) {
                 char vb[10];
                 if (rioRead(rdb, vb, sizeof(vb)) == 0) goto eoferr;

@@ -21,11 +21,18 @@ static int (*AA_RegisterAACRDTType)(ValkeyModuleCtx *ctx,
                                     size_t num_write_cmds,
                                     const char *const *read_cmds,
                                     size_t num_read_cmds);
+static int (*AA_UnregisterAACRDTType)(ValkeyModuleCtx *ctx);
 static int (*AA_GetKeyAAMeta)(ValkeyModuleCtx *ctx,
                               ValkeyModuleString *key_name,
                               aaKeyMeta *out_meta,
                               uint64_t *out_tomb_hlc,
                               uint16_t *out_tomb_origin);
+static int (*AA_GetKeyAAMetaDb)(ValkeyModuleCtx *ctx,
+                                int dbid,
+                                ValkeyModuleString *key_name,
+                                aaKeyMeta *out_meta,
+                                uint64_t *out_tomb_hlc,
+                                uint16_t *out_tomb_origin);
 static int (*AA_SetKeyAAMeta)(ValkeyModuleKey *key,
                               uint64_t hlc,
                               uint16_t origin_id,
@@ -219,9 +226,14 @@ static void crdtCommonAofRewrite(ValkeyModuleIO *io,
                                  uint8_t crdt_id) {
     if (!io || !key || !value) return;
     ValkeyModuleCtx *ctx = ValkeyModule_GetContextFromIO(io);
+    int dbid = ValkeyModule_GetDbIdFromIO(io);
     aaKeyMeta meta = {0};
-    if (ctx && AA_GetKeyAAMeta && ValkeyModule_GetDbIdFromIO(io) == 0) {
-        AA_GetKeyAAMeta(ctx, key, &meta, NULL, NULL);
+    if (ctx && dbid >= 0) {
+        if (AA_GetKeyAAMetaDb) {
+            AA_GetKeyAAMetaDb(ctx, dbid, key, &meta, NULL, NULL);
+        } else if (AA_GetKeyAAMeta && dbid == 0) {
+            AA_GetKeyAAMeta(ctx, key, &meta, NULL, NULL);
+        }
     }
     uint64_t hlc = meta.hlc;
     uint16_t origin_id = meta.origin_id;
@@ -892,8 +904,9 @@ static int orSetMergeStateCB(ValkeyModuleCtx *c, ValkeyModuleKey *k, const char 
                              uint64_t h, uint16_t o, uint64_t epoch, const char *replid) {
     return orSetMergeImpl(c, k, s, l, h, o, epoch, replid, 1);
 }
-static size_t orSetGcCB(void *val, uint64_t stable_hlc) {
-    return orSetGcTombstones((aaORSet *)val, stable_hlc);
+static size_t orSetGcCB(void *val, const ValkeyModuleAAGcHorizon *horizon) {
+    if (!horizon || !horizon->query_origin) return 0;
+    return orSetGcTombstones((aaORSet *)val, horizon->query_origin, horizon->ctx);
 }
 static int orSetOnTombstoneReset(ValkeyModuleCtx *ctx, ValkeyModuleKey *key, uint64_t del_hlc,
                                  uint16_t remote_origin, uint64_t epoch, const char *replid) {
@@ -1363,8 +1376,9 @@ static int hashMergeStateCB(ValkeyModuleCtx *c, ValkeyModuleKey *k, const char *
                             uint64_t h, uint16_t o, uint64_t epoch, const char *replid) {
     return hashMergeImpl(c, k, s, l, h, o, epoch, replid, 1);
 }
-static size_t hashGcCB(void *val, uint64_t stable_hlc) {
-    return aaHashGcTombstones((aaHash *)val, stable_hlc);
+static size_t hashGcCB(void *val, const ValkeyModuleAAGcHorizon *horizon) {
+    if (!horizon || !horizon->query_origin) return 0;
+    return aaHashGcTombstones((aaHash *)val, horizon->query_origin, horizon->ctx);
 }
 static int hashOnTombstoneReset(ValkeyModuleCtx *ctx, ValkeyModuleKey *key, uint64_t del_hlc,
                                 uint16_t remote_origin, uint64_t epoch, const char *replid) {
@@ -1395,6 +1409,29 @@ static int hashEncodeStateCB(ValkeyModuleCtx *ctx, ValkeyModuleKey *key, ValkeyM
 /* ================= Local HA / AOF Deterministic Replay Command =========== */
 
 static int aacrdtReplayCommand(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    /* Defense-in-depth alongside "admin deny-script": allow replicated/AOF/RDB/slot-import/admin only. */
+    int cflags = ValkeyModule_GetContextFlags(ctx);
+    int allowed = (cflags & (VALKEYMODULE_CTX_FLAGS_REPLICATED |
+                             VALKEYMODULE_CTX_FLAGS_AOF |
+                             VALKEYMODULE_CTX_FLAGS_RDB |
+                             VALKEYMODULE_CTX_FLAGS_SLOT_IMPORT_CLIENT)) != 0 ||
+                  (ValkeyModule_MustObeyClient && ValkeyModule_MustObeyClient(ctx));
+    if (!allowed) {
+        ValkeyModuleString *uname = ValkeyModule_GetCurrentUserName(ctx);
+        if (uname) {
+            ValkeyModuleUser *u = ValkeyModule_GetModuleUserFromUserName(uname);
+            if (u) {
+                if (ValkeyModule_ACLCheckCommandPermissions(u, argv, argc) == VALKEYMODULE_OK) {
+                    allowed = 1;
+                }
+                ValkeyModule_FreeModuleUser(u);
+            }
+            ValkeyModule_FreeString(ctx, uname);
+        }
+    }
+    if (!allowed) {
+        return ValkeyModule_ReplyWithError(ctx, "NOPERM AACRDT.REPLAY requires replication/AOF/admin context");
+    }
     if (argc != 7 && argc != 9) return ValkeyModule_WrongArity(ctx);
     long long crdt_id = 0, op_type = 0, orig = 0;
     unsigned long long hlc = 0;
@@ -1439,10 +1476,11 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
         return VALKEYMODULE_ERR;
     }
 
-    /* Disable implicit signalModifiedKey in VM_CloseKey and declare atomic slot migration support. */
+    /* Disable implicit signalModifiedKey in VM_CloseKey and declare ASM + forkless support. */
     ValkeyModule_SetModuleOptions(ctx, VALKEYMODULE_OPTION_NO_IMPLICIT_SIGNAL_MODIFIED |
                                            VALKEYMODULE_OPTIONS_HANDLE_IO_ERRORS |
-                                           VALKEYMODULE_OPTIONS_HANDLE_ATOMIC_SLOT_MIGRATION);
+                                           VALKEYMODULE_OPTIONS_HANDLE_ATOMIC_SLOT_MIGRATION |
+                                           VALKEYMODULE_OPTIONS_HANDLE_FORKLESS);
 
     ValkeyModuleTypeMethods pn_tm = {
         .version = VALKEYMODULE_TYPE_METHOD_VERSION,
@@ -1482,7 +1520,7 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
 
     if (!PNType || !ORSetType || !HashType) return VALKEYMODULE_ERR;
 
-    if (ValkeyModule_CreateCommand(ctx, "AACRDT.REPLAY", aacrdtReplayCommand, "write deny-oom", 5, 5, 1) == VALKEYMODULE_ERR) {
+    if (ValkeyModule_CreateCommand(ctx, "AACRDT.REPLAY", aacrdtReplayCommand, "write deny-oom admin deny-script", 5, 5, 1) == VALKEYMODULE_ERR) {
         return VALKEYMODULE_ERR;
     }
 
@@ -1494,6 +1532,9 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
         ValkeyModule_Log(ctx, VALKEYMODULE_LOGLEVEL_WARNING, "valkey_aa_crdt requires server with valkey_aa_hooks ABI");
         return VALKEYMODULE_ERR;
     }
+    /* Optional v2 lifecycle/DB helpers (resolved when supported by core server). */
+    (void)ValkeyModule_GetApi("ValkeyModule_UnregisterAACRDTType", (void **)&AA_UnregisterAACRDTType);
+    (void)ValkeyModule_GetApi("ValkeyModule_GetKeyAAMetaDb", (void **)&AA_GetKeyAAMetaDb);
 
     static const char *pn_writes[] = {"INCR", "DECR", "INCRBY", "DECRBY", "INCRBYFLOAT"};
     ValkeyModuleAACRDTMethodsV2 pn_m = {
@@ -1549,5 +1590,12 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
 
     ValkeyModule_Log(ctx, VALKEYMODULE_LOGLEVEL_NOTICE,
                      "Loaded valkey_aa_crdt.so (PN-Counter, Add-Wins OR-Set crdt_intset, Field-LWW Hash crdt_listpack)");
+    return VALKEYMODULE_OK;
+}
+
+int ValkeyModule_OnUnload(ValkeyModuleCtx *ctx) {
+    if (AA_UnregisterAACRDTType) {
+        return AA_UnregisterAACRDTType(ctx);
+    }
     return VALKEYMODULE_OK;
 }

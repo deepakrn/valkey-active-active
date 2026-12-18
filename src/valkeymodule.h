@@ -1447,6 +1447,11 @@ typedef struct ValkeyModuleReplyHandlersV1 {
 #define AA_INTERCEPT_EMIT_STATE 2
 #endif
 
+typedef struct ValkeyModuleAAGcHorizon {
+    uint64_t (*query_origin)(const void *ctx, uint16_t origin_id); /* returns 0 if unsafe to GC */
+    const void *ctx;
+} ValkeyModuleAAGcHorizon;
+
 typedef struct ValkeyModuleAACRDTMethodsV2 {
     uint64_t version;        /* Must equal VALKEYMODULE_AACRDT_VERSION (2) */
     uint8_t crdt_type_id;    /* 1..255 matching aaKeyMeta.flags[7:0] */
@@ -1476,7 +1481,7 @@ typedef struct ValkeyModuleAACRDTMethodsV2 {
                        uint16_t remote_origin,
                        uint64_t failover_epoch,
                        const char *origin_replid);
-    size_t (*gc_tombstones)(void *crdt_val, uint64_t stable_horizon_hlc);
+    size_t (*gc_tombstones)(void *crdt_val, const ValkeyModuleAAGcHorizon *horizon);
     void (*slot_export_meta)(ValkeyModuleIO *io, void *crdt_val);
     int (*on_tombstone_reset)(ValkeyModuleCtx *ctx,
                               ValkeyModuleKey *key,
@@ -2414,6 +2419,14 @@ VALKEYMODULE_API int (*ValkeyModule_ACLCheckKeyPrefixPermissions)(ValkeyModuleUs
                                                                   const char *key,
                                                                   size_t len,
                                                                   unsigned int flags) VALKEYMODULE_ATTR;
+struct aaKeyMeta;
+VALKEYMODULE_API int (*ValkeyModule_UnregisterAACRDTType)(ValkeyModuleCtx *ctx) VALKEYMODULE_ATTR;
+VALKEYMODULE_API int (*ValkeyModule_GetKeyAAMetaDb)(ValkeyModuleCtx *ctx,
+                                                    int dbid,
+                                                    ValkeyModuleString *key_name,
+                                                    struct aaKeyMeta *out_meta,
+                                                    uint64_t *out_tomb_hlc,
+                                                    uint16_t *out_tomb_origin) VALKEYMODULE_ATTR;
 
 #define ValkeyModule_IsAOFClient(id) ((id) == UINT64_MAX)
 /* This is included inline inside each Valkey module. */
@@ -2801,6 +2814,8 @@ static int ValkeyModule_Init(ValkeyModuleCtx *ctx, const char *name, int ver, in
     VALKEYMODULE_GET_API(ScriptingEngineDebuggerFlushLogs);
     VALKEYMODULE_GET_API(ScriptingEngineDebuggerProcessCommands);
     VALKEYMODULE_GET_API(ACLCheckKeyPrefixPermissions);
+    VALKEYMODULE_GET_API(UnregisterAACRDTType);
+    VALKEYMODULE_GET_API(GetKeyAAMetaDb);
 
     if (ValkeyModule_IsModuleNameBusy && ValkeyModule_IsModuleNameBusy(name)) return VALKEYMODULE_ERR;
     ValkeyModule_SetModuleAttribs(ctx, name, ver, apiver);

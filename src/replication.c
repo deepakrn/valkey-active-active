@@ -470,7 +470,12 @@ int replicaRdbVersion(client *replica) {
          * replication, but we don't want to write an old RDB version to disk,
          * because it can be reused for disk-based full sync to other replicas,
          * so we force the latest RDB version. */
-        return RDB_VERSION;
+        return rdbEmitVersion();
+    }
+    /* Local HA replicas on AA-enabled primaries still need RDB_VERSION_AA (82)
+     * to preserve key metadata, tombstones, and TTL-meta. */
+    if (server.aa_enabled && replica->repl_data->replica_version >= 0x090200) {
+        return RDB_VERSION_AA;
     }
     /* Search the version map backwards to select the highest RDB version the
      * replica understands. */
@@ -1445,7 +1450,7 @@ int startBgsaveForReplication(int mincapa, int req, int rdbver) {
     /* A disk-based sync sends dump.rdb verbatim, so a cohort that needs anything else
      * falls back to diskless, which keeps the file on disk reusable for the cohorts
      * that can be served from it. */
-    if ((req & REPLICA_REQ_RDB_MASK) || rdbver != RDB_VERSION ||
+    if ((req & REPLICA_REQ_RDB_MASK) || rdbver != rdbEmitVersion() ||
         sync_compression_algo != rdbStreamCompressionAlgorithm()) {
         if (!(mincapa & REPLICA_CAPA_EOF)) {
             fail_msg = "Replica without EOF capability can't be served a diskless full sync";
@@ -1964,18 +1969,31 @@ static int aaParseU64Strict(const char *s, size_t len, uint64_t *out) {
 void replconfCommand(client *c) {
     int j;
 
-    if (c->argc >= 6 && !strcasecmp(objectGetVal(c->argv[1]), "aa-ack")) {
+    if (c->argc >= 2 && !strcasecmp(objectGetVal(c->argv[1]), "aa-ack")) {
         /* REPLCONF aa-ack <orig> <hop_slot> <acked_hlc> <v_repl_fsync> [replid <40hex> epoch <u64>] [sync-gen <u64>] */
+        if (!server.aa_enabled) {
+            addReplyError(c, "Active-Active is not enabled");
+            return;
+        }
+        if (!c->flag.icr_peer || !c->aa || c->aa->peer_origin_id == 0) {
+            addReplyError(c, "REPLCONF aa-ack is only allowed on authenticated AA peer links");
+            return;
+        }
+        if (c->argc < 6 || (c->argc % 2) != 0) {
+            addReplyErrorObject(c, shared.syntaxerr);
+            return;
+        }
         long long orig = 0, hop = 0;
         unsigned long long acked = 0;
         uint64_t ack_epoch = 0, sync_gen = 0;
         const char *ack_replid = NULL;
+        int ok = 0;
         if (getLongLongFromObject(c->argv[2], &orig) == C_OK && orig > 0 && orig <= 65534 &&
             getLongLongFromObject(c->argv[3], &hop) == C_OK &&
             ((hop >= 0 && hop <= 63) || hop == AA_HOP_SLOT_OVERFLOW) &&
             string2ull(objectGetVal(c->argv[4]), sdslen(objectGetVal(c->argv[4])), &acked)) {
-            int ok = 1;
-            for (int k = 6; k + 1 < c->argc; k += 2) {
+            ok = 1;
+            for (int k = 6; k < c->argc; k += 2) {
                 sds opt = objectGetVal(c->argv[k]);
                 sds val = objectGetVal(c->argv[k + 1]);
                 if (!strcasecmp(opt, "replid")) {
@@ -1985,37 +2003,83 @@ void replconfCommand(client *c) {
                     if (aaParseU64Strict(val, sdslen(val), &ack_epoch) != C_OK) { ok = 0; break; }
                 } else if (!strcasecmp(opt, "sync-gen")) {
                     if (aaParseU64Strict(val, sdslen(val), &sync_gen) != C_OK) { ok = 0; break; }
+                } else {
+                    ok = 0;
+                    break;
                 }
             }
-            if (ok && c->aa_peer_origin_id != 0 && c->aa_peer_origin_id == (uint16_t)orig) {
-                aaRecordPeerAck((uint16_t)orig, (uint8_t)hop, (uint64_t)acked,
-                                objectGetVal(c->argv[5]), ack_replid, ack_epoch, sync_gen);
-            }
         }
+        if (!ok || c->aa->peer_origin_id != (uint16_t)orig) {
+            addReplyError(c, "invalid aa-ack arguments");
+            return;
+        }
+        aaRecordPeerAck((uint16_t)orig, (uint8_t)hop, (uint64_t)acked,
+                        objectGetVal(c->argv[5]), ack_replid, ack_epoch, sync_gen);
         if (!c->flag.reply_off) addReply(c, shared.ok);
         return;
     }
 
-    if (c->argc >= 4 && !strcasecmp(objectGetVal(c->argv[1]), "aa-skew")) {
+    if (c->argc >= 2 && !strcasecmp(objectGetVal(c->argv[1]), "aa-skew")) {
         /* REPLCONF aa-skew <orig> <hlc> */
+        if (!server.aa_enabled) {
+            addReplyError(c, "Active-Active is not enabled");
+            return;
+        }
+        if (!c->flag.icr_peer || !c->aa || c->aa->peer_origin_id == 0) {
+            addReplyError(c, "REPLCONF aa-skew is only allowed on authenticated AA peer links");
+            return;
+        }
+        if (c->argc != 4) {
+            addReplyErrorObject(c, shared.syntaxerr);
+            return;
+        }
         long long orig = 0;
         uint64_t skew_hlc = 0;
-        if (getLongLongFromObject(c->argv[2], &orig) == C_OK &&
-            aaParseU64Strict(objectGetVal(c->argv[3]), sdslen(objectGetVal(c->argv[3])), &skew_hlc) == C_OK) {
-            server.aa_clock.skew_rejections_total++;
-            serverLog(LL_WARNING, "AA: Peer origin=%lld reported clock skew rejection at hlc=%llu",
-                      orig, (unsigned long long)skew_hlc);
+        if (getLongLongFromObject(c->argv[2], &orig) != C_OK || orig <= 0 || orig > 65534 ||
+            c->aa->peer_origin_id != (uint16_t)orig ||
+            aaParseU64Strict(objectGetVal(c->argv[3]), sdslen(objectGetVal(c->argv[3])), &skew_hlc) != C_OK) {
+            addReplyError(c, "invalid aa-skew arguments");
+            return;
         }
+        server.aa_clock.skew_rejections_total++;
+        serverLog(LL_WARNING, "AA: Peer origin=%lld reported clock skew rejection at hlc=%llu",
+                  orig, (unsigned long long)skew_hlc);
         if (!c->flag.reply_off) addReply(c, shared.ok);
         return;
     }
 
-    if (c->argc >= 6 && !strcasecmp(objectGetVal(c->argv[1]), "aa-moved")) {
+    if (c->argc >= 2 && !strcasecmp(objectGetVal(c->argv[1]), "aa-moved")) {
         /* REPLCONF aa-moved <slot> <new_host> <new_port> <new_epoch> */
+        if (!server.aa_enabled) {
+            addReplyError(c, "Active-Active is not enabled");
+            return;
+        }
+        if (!c->flag.icr_peer || !c->aa || c->aa->peer_origin_id == 0) {
+            addReplyError(c, "REPLCONF aa-moved is only allowed on authenticated AA peer links");
+            return;
+        }
+        if (c->argc != 6) {
+            addReplyErrorObject(c, shared.syntaxerr);
+            return;
+        }
+        long long slot = 0, port = 0;
+        uint64_t epoch = 0;
+        sds host = objectGetVal(c->argv[3]);
+        int host_ok = (sdslen(host) > 0 && sdslen(host) < NET_HOST_STR_LEN);
+        for (size_t hi = 0; hi < sdslen(host) && host_ok; hi++) {
+            unsigned char ch = (unsigned char)host[hi];
+            if (ch <= 0x20 || ch >= 0x7F) host_ok = 0;
+        }
+        if (getLongLongFromObject(c->argv[2], &slot) != C_OK || slot < 0 || slot >= CLUSTER_SLOTS ||
+            !host_ok ||
+            getLongLongFromObject(c->argv[4], &port) != C_OK || port < 1 || port > 65535 ||
+            aaParseU64Strict(objectGetVal(c->argv[5]), sdslen(objectGetVal(c->argv[5])), &epoch) != C_OK) {
+            addReplyError(c, "invalid aa-moved arguments");
+            return;
+        }
         server.aa_router_reroutes_total++;
-        serverLog(LL_NOTICE, "AA: Received aa-moved slot=%s target=%s:%s epoch=%s",
-                  (char *)objectGetVal(c->argv[2]), (char *)objectGetVal(c->argv[3]),
-                  (char *)objectGetVal(c->argv[4]), (char *)objectGetVal(c->argv[5]));
+        serverLog(LL_NOTICE, "AA: Received aa-moved slot=%lld target=%s:%lld epoch=%llu",
+                  slot, (char *)host, port, (unsigned long long)epoch);
         if (!c->flag.reply_off) addReply(c, shared.ok);
         return;
     }
@@ -2196,6 +2260,14 @@ void replconfCommand(client *c) {
             if (c->repl_data->replica_nodeid) sdsfree(c->repl_data->replica_nodeid);
             c->repl_data->replica_nodeid = sdsdup(objectGetVal(c->argv[j + 1]));
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "aa-proto")) {
+            if (!server.aa_enabled) {
+                addReplyError(c, "Active-Active is not enabled");
+                return;
+            }
+            if (getClientType(c) == CLIENT_TYPE_REPLICA || c->flag.aa_outbound_peer || c->flag.icr_peer) {
+                addReplyErrorFormat(c, "REPLCONF %s is not allowed after handshake", (char *)objectGetVal(c->argv[j]));
+                return;
+            }
             uint64_t proto_ver = 0;
             if (aaParseU64Strict(objectGetVal(c->argv[j + 1]), sdslen(objectGetVal(c->argv[j + 1])), &proto_ver) != C_OK ||
                 (proto_ver != AA_FRAME_HDR_VERSION_V2 &&
@@ -2203,9 +2275,17 @@ void replconfCommand(client *c) {
                 addReplyError(c, "unsupported aa-proto version");
                 return;
             }
-            c->aa_peer_proto_ver = proto_ver;
+            aaEnsureClientState(c)->peer_proto_ver = proto_ver;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "aa-peer")) {
-            if (server.primary_host != NULL) {
+            if (!server.aa_enabled) {
+                addReplyError(c, "Active-Active is not enabled");
+                return;
+            }
+            if (getClientType(c) == CLIENT_TYPE_REPLICA || c->flag.aa_outbound_peer || c->flag.icr_peer) {
+                addReplyErrorFormat(c, "REPLCONF %s is not allowed after handshake", (char *)objectGetVal(c->argv[j]));
+                return;
+            }
+            if (!iAmPrimary()) {
                 addReplyError(c, "REPLCONF aa-peer is only allowed on primary");
                 return;
             }
@@ -2215,46 +2295,79 @@ void replconfCommand(client *c) {
                 addReplyError(c, "invalid aa-peer origin_id");
                 return;
             }
-            c->flag.icr_peer = 1;
-            c->aa_peer_origin_id = (uint16_t)orig;
+            aaEnsureClientState(c)->peer_origin_id = (uint16_t)orig;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "hop-slot")) {
+            if (!server.aa_enabled) {
+                addReplyError(c, "Active-Active is not enabled");
+                return;
+            }
+            if (getClientType(c) == CLIENT_TYPE_REPLICA || c->flag.aa_outbound_peer || c->flag.icr_peer) {
+                addReplyErrorFormat(c, "REPLCONF %s is not allowed after handshake", (char *)objectGetVal(c->argv[j]));
+                return;
+            }
             long long slot = 0;
             if (getLongLongFromObjectOrReply(c, c->argv[j + 1], &slot, NULL) != C_OK) return;
             if (!((slot >= 0 && slot <= 63) || slot == AA_HOP_SLOT_OVERFLOW)) {
                 addReplyError(c, "invalid hop-slot (must be 0..63 or 255)");
                 return;
             }
-            c->aa_peer_hop_slot = (uint8_t)slot;
+            aaEnsureClientState(c)->peer_hop_slot = (uint8_t)slot;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "replid")) {
+            if (!server.aa_enabled) {
+                addReplyError(c, "Active-Active is not enabled");
+                return;
+            }
+            if (getClientType(c) == CLIENT_TYPE_REPLICA || c->flag.aa_outbound_peer || c->flag.icr_peer) {
+                addReplyErrorFormat(c, "REPLCONF %s is not allowed after handshake", (char *)objectGetVal(c->argv[j]));
+                return;
+            }
             sds rv = objectGetVal(c->argv[j + 1]);
             if (!aaIsLowerHex40(rv, sdslen(rv))) {
                 addReplyError(c, "invalid replid");
                 return;
             }
-            memcpy(c->aa_peer_replid, rv, CONFIG_RUN_ID_SIZE);
-            c->aa_peer_replid[CONFIG_RUN_ID_SIZE] = '\0';
+            aaClientState *aas = aaEnsureClientState(c);
+            memcpy(aas->peer_replid, rv, CONFIG_RUN_ID_SIZE);
+            aas->peer_replid[CONFIG_RUN_ID_SIZE] = '\0';
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "epoch")) {
+            if (!server.aa_enabled) {
+                addReplyError(c, "Active-Active is not enabled");
+                return;
+            }
+            if (getClientType(c) == CLIENT_TYPE_REPLICA || c->flag.aa_outbound_peer || c->flag.icr_peer) {
+                addReplyErrorFormat(c, "REPLCONF %s is not allowed after handshake", (char *)objectGetVal(c->argv[j]));
+                return;
+            }
             uint64_t ep = 0;
             sds ev = objectGetVal(c->argv[j + 1]);
             if (aaParseU64Strict(ev, sdslen(ev), &ep) != C_OK) {
                 addReplyError(c, "invalid epoch");
                 return;
             }
-            c->aa_peer_epoch = ep;
+            aaEnsureClientState(c)->peer_epoch = ep;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "aa-slots")) {
+            if (!server.aa_enabled) {
+                addReplyError(c, "Active-Active is not enabled");
+                return;
+            }
+            if (getClientType(c) == CLIENT_TYPE_REPLICA || c->flag.aa_outbound_peer || c->flag.icr_peer) {
+                addReplyErrorFormat(c, "REPLCONF %s is not allowed after handshake", (char *)objectGetVal(c->argv[j]));
+                return;
+            }
             sds sv = objectGetVal(c->argv[j + 1]);
-            if (aaSlotBitmapDecodeRle(sv, sdslen(sv), c->aa_peer_slots) != C_OK) {
+            aaClientState *aas = aaEnsureClientState(c);
+            if (aaSlotBitmapDecodeRle(sv, sdslen(sv), aas->peer_slots) != C_OK) {
                 addReplyError(c, "invalid aa-slots bitmap");
                 return;
             }
-            c->aa_peer_has_slots = 1;
+            aas->peer_has_slots = 1;
         } else {
             addReplyErrorFormat(c, "Unrecognized REPLCONF option: %s", (char *)objectGetVal(c->argv[j]));
             return;
         }
     }
-    if (c->aa_peer_origin_id > 0) {
-        aaRegisterPeerMeta(c->aa_peer_origin_id, c->aa_peer_hop_slot);
+    if (c->flag.icr_peer && c->aa && c->aa->peer_origin_id > 0) {
+        aaRegisterPeerMeta(c->aa->peer_origin_id, c->aa->peer_hop_slot);
     }
     addReply(c, shared.ok);
 }

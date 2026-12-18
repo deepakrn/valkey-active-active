@@ -2954,17 +2954,17 @@ static int isValidAaFencedRejoinPolicy(int val, const char **err) {
     return 1;
 }
 
-static int isValidAaSimFenced(int val, const char **err) {
+static int isValidAaDebugSimFenced(int val, const char **err) {
     if (!val && server.aa_zombie_fenced) {
-        if (err) *err = "Cannot clear aa-sim-fenced while zombie-fenced; use AA RESET-LINEAGE FORCE";
+        if (err) *err = "Cannot clear aa-debug-sim-fenced while zombie-fenced; use AA RESET-LINEAGE FORCE";
         return 0;
     }
     return 1;
 }
 
-static int updateAaSimFenced(const char **err) {
+static int updateAaDebugSimFenced(const char **err) {
     UNUSED(err);
-    if (server.aa_sim_fenced) aaCheckFencedClients();
+    if (server.aa_debug_sim_fenced) aaCheckFencedClients();
     return 1;
 }
 
@@ -3639,8 +3639,9 @@ standardConfig static_configs[] = {
     createBoolConfig("aa-self-fence-on-quorum-loss", NULL, MODIFIABLE_CONFIG, server.aa_self_fence_on_quorum_loss, 0, NULL, NULL),
     createBoolConfig("aa-lww-fallback-on-collections", NULL, MODIFIABLE_CONFIG, server.aa_lww_fallback_on_collections, 0, NULL, NULL),
     createBoolConfig("aa-unsafe-nx-predicates", NULL, MODIFIABLE_CONFIG, server.aa_unsafe_nx_predicates, 0, NULL, NULL),
-    createBoolConfig("aa-sim-fenced", NULL, MODIFIABLE_CONFIG, server.aa_sim_fenced, 0, isValidAaSimFenced, updateAaSimFenced),
-    createBoolConfig("aa-sim-fsync-hold", NULL, MODIFIABLE_CONFIG, server.aa_sim_fsync_hold, 0, NULL, updateAaSimFsyncHold),
+    createBoolConfig("aa-debug-sim-fenced", "aa-sim-fenced", MODIFIABLE_CONFIG | HIDDEN_CONFIG | DEBUG_CONFIG, server.aa_debug_sim_fenced, 0, isValidAaDebugSimFenced, updateAaDebugSimFenced),
+    createBoolConfig("aa-allow-insecure-plaintext", NULL, MODIFIABLE_CONFIG, server.aa_allow_insecure_plaintext, 0, NULL, NULL),
+    createBoolConfig("aa-sim-fsync-hold", NULL, MODIFIABLE_CONFIG | HIDDEN_CONFIG | DEBUG_CONFIG, server.aa_sim_fsync_hold, 0, NULL, updateAaSimFsyncHold),
 
     /* String Configs */
     createStringConfig("aclfile", NULL, IMMUTABLE_CONFIG, ALLOW_EMPTY_STRING, server.acl_filename, "", NULL, NULL),
@@ -3770,6 +3771,7 @@ standardConfig static_configs[] = {
     createIntConfig("aa-hop-slot", NULL, IMMUTABLE_CONFIG, -1, AA_HOP_SLOT_OVERFLOW, server.aa_hop_slot, -1, INTEGER_CONFIG, isValidAaHopSlot, NULL),
     createIntConfig("aa-embed-threshold-bytes", NULL, IMMUTABLE_CONFIG, 128, 144, server.aa_embed_threshold_bytes, 128, INTEGER_CONFIG, NULL, NULL),
     createIntConfig("aa-max-concurrent-fullsyncs", NULL, MODIFIABLE_CONFIG, 1, 1024, server.aa_max_concurrent_fullsyncs, AA_MAX_CONCURRENT_FULLSYNCS_DEFAULT, INTEGER_CONFIG, NULL, NULL),
+    createIntConfig("aa-fullsync-load-max-keys", NULL, MODIFIABLE_CONFIG, 1, 1000000, server.aa_fullsync_load_max_keys, AA_FULLSYNC_LOAD_MAX_KEYS_DEFAULT, INTEGER_CONFIG, NULL, NULL),
 
     /* Unsigned int configs */
     createUIntConfig("maxclients", NULL, MODIFIABLE_CONFIG, 1, UINT_MAX, server.maxclients, 10000, INTEGER_CONFIG, NULL, updateMaxclients),
@@ -3811,6 +3813,7 @@ standardConfig static_configs[] = {
     createLongLongConfig("aa-eject-cooldown-ms", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.aa_eject_cooldown_ms, AA_EJECT_COOLDOWN_MS_DEFAULT, INTEGER_CONFIG, NULL, NULL),
     createLongLongConfig("aa-emergency-eject-min-silence-ms", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.aa_emergency_eject_min_silence_ms, AA_EMERGENCY_EJECT_MIN_SILENCE_MS_DEFAULT, INTEGER_CONFIG, NULL, NULL),
     createLongLongConfig("aa-expire-grace-ms", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.aa_expire_grace_ms, 10000, INTEGER_CONFIG, NULL, NULL),
+    createLongLongConfig("aa-fullsync-load-budget-us", NULL, MODIFIABLE_CONFIG, 100, LLONG_MAX, server.aa_fullsync_load_budget_us, AA_FULLSYNC_LOAD_BUDGET_US_DEFAULT, INTEGER_CONFIG, NULL, NULL),
 
     /* Unsigned Long Long configs */
     createULongLongConfig("maxmemory", NULL, MODIFIABLE_CONFIG, 0, ULLONG_MAX, server.maxmemory, 0, MEMORY_CONFIG, NULL, updateMaxmemory),
@@ -3821,6 +3824,7 @@ standardConfig static_configs[] = {
     createULongLongConfig("aa-max-outbound-hold-bytes", NULL, MODIFIABLE_CONFIG, 0, ULLONG_MAX, server.aa_max_outbound_hold_bytes, AA_MAX_OUTBOUND_HOLD_BYTES_DEFAULT, MEMORY_CONFIG, NULL, NULL),
     createULongLongConfig("aa-dedup-max-entries", NULL, MODIFIABLE_CONFIG, 1024, ULLONG_MAX, server.aa_dedup_max_entries, AA_DEDUP_MAX_ENTRIES_DEFAULT, INTEGER_CONFIG, NULL, NULL),
     createULongLongConfig("aa-ttl-inline-value-bytes", NULL, MODIFIABLE_CONFIG, 0, ULLONG_MAX, server.aa_ttl_inline_value_bytes, AA_TTL_INLINE_VALUE_BYTES_DEFAULT, MEMORY_CONFIG, NULL, NULL),
+    createULongLongConfig("aa-max-fullsync-rdb-bytes", NULL, MODIFIABLE_CONFIG, 1, ULLONG_MAX, server.aa_max_fullsync_rdb_bytes, AA_MAX_FULLSYNC_RDB_BYTES_DEFAULT, MEMORY_CONFIG, NULL, NULL),
 
     /* Size_t configs */
     createSizeTConfig("hash-max-listpack-entries", "hash-max-ziplist-entries", MODIFIABLE_CONFIG, 0, LONG_MAX, server.hash_max_listpack_entries, 512, INTEGER_CONFIG, NULL, NULL),

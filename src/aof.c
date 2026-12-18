@@ -124,19 +124,38 @@ static int aofWriteAllFd(int fd, const char *buf, size_t len) {
     return C_OK;
 }
 
-static int aofAppendLineageToIncrFile(const char *filepath, int integrity) {
-    if (sdslen(server.aof_retry_buf) > 0) {
-        serverLog(LL_WARNING, "AA: Refusing lineage tail append while aof_retry_buf is non-empty.");
+static int aofAppendLineageToIncrFile(const char *filepath, int integrity, uint64_t empty_file_cksum) {
+    /* Drain any in-flight BIO AOF flush and pending in-memory writes first so
+     * file size and running checksum are exact before opening for append. */
+    flushAppendOnlyFile(1);
+    bioDrainWorker(BIO_AOF_FSYNC);
+    processAofBioFlushResult();
+    if (sdslen(server.aof_retry_buf) > 0 || sdslen(server.aof_buf) > 0) {
+        serverLog(LL_WARNING, "AA: Refusing lineage tail append while AOF buffers are non-empty.");
         return C_ERR;
     }
     sds frame = aaBuildOriginLineageFrame();
     if (!frame) return C_OK;
 
+    int fd = open(filepath, O_WRONLY | O_APPEND);
+    if (fd == -1) {
+        sdsfree(frame);
+        return C_ERR;
+    }
+    struct valkey_stat sb;
+    if (valkey_fstat(fd, &sb) == -1) {
+        close(fd);
+        sdsfree(frame);
+        return C_ERR;
+    }
+    off_t pre_size = sb.st_size;
+
     sds payload = NULL;
-    uint64_t new_cksum = server.aof_running_checksum;
+    uint64_t base_cksum = (pre_size == 0) ? empty_file_cksum : server.aof_running_checksum;
+    uint64_t new_cksum = base_cksum;
     if (integrity) {
         sds hdr = sdscatprintf(sdsempty(), "#HDR:v1;len:%llu;checksum:", (unsigned long long)sdslen(frame));
-        new_cksum = crc64(server.aof_running_checksum, (unsigned char *)hdr, sdslen(hdr));
+        new_cksum = crc64(base_cksum, (unsigned char *)hdr, sdslen(hdr));
         new_cksum = crc64(new_cksum, (unsigned char *)";\r\n", 3);
         new_cksum = crc64(new_cksum, (unsigned char *)frame, sdslen(frame));
         hdr = sdscatprintf(hdr, "%llu;\r\n", (unsigned long long)new_cksum);
@@ -146,18 +165,6 @@ static int aofAppendLineageToIncrFile(const char *filepath, int integrity) {
         payload = frame;
     }
 
-    int fd = open(filepath, O_WRONLY | O_APPEND);
-    if (fd == -1) {
-        sdsfree(payload);
-        return C_ERR;
-    }
-    struct valkey_stat sb;
-    if (valkey_fstat(fd, &sb) == -1) {
-        close(fd);
-        sdsfree(payload);
-        return C_ERR;
-    }
-    off_t pre_size = sb.st_size;
     int rc = aofWriteAllFd(fd, payload, sdslen(payload));
     if (rc == C_OK) {
         while (fsync(fd) == -1) {
@@ -172,8 +179,9 @@ static int aofAppendLineageToIncrFile(const char *filepath, int integrity) {
     }
     if (close(fd) == -1) rc = C_ERR;
     if (rc == C_OK) {
-        server.aof_current_size += (off_t)sdslen(payload);
-        server.aof_last_incr_size += (off_t)sdslen(payload);
+        off_t plen = (off_t)sdslen(payload);
+        server.aof_current_size += plen;
+        server.aof_last_incr_size = pre_size + plen;
         server.aof_last_incr_fsync_offset = server.aof_last_incr_size;
         if (integrity) server.aof_running_checksum = new_cksum;
     }
@@ -1165,7 +1173,7 @@ int openNewIncrAofForAppend(void) {
         new_aof_name = sdsdup(getNewIncrAofName(temp_am));
     }
     sds new_aof_filepath = makePath(server.aof_dirname, new_aof_name);
-    newfd = open(new_aof_filepath, O_WRONLY | O_TRUNC | O_CREAT, 0666);
+    newfd = open(new_aof_filepath, O_WRONLY | O_APPEND | O_TRUNC | O_CREAT, 0666);
     sdsfree(new_aof_filepath);
     if (newfd == -1) {
         serverLog(LL_WARNING, "Can't open the append-only file %s: %s", new_aof_name, strerror(errno));
@@ -1468,7 +1476,7 @@ int restartAOFWithSyncRdb(void) {
 
     new_incr_filename = getNewIncrAofName(temp_am);
     new_incr_filepath = makePath(server.aof_dirname, new_incr_filename);
-    newfd = open(new_incr_filepath, O_WRONLY | O_TRUNC | O_CREAT, 0666);
+    newfd = open(new_incr_filepath, O_WRONLY | O_APPEND | O_TRUNC | O_CREAT, 0666);
     if (newfd == -1) {
         serverLog(LL_WARNING, "Can't open the append-only file %s: %s", new_incr_filename, strerror(errno));
         goto cleanup;
@@ -4080,7 +4088,7 @@ int rewriteAppendOnlyFile(char *filename) {
     if (server.aof_use_rdb_preamble) {
         int error;
         compressionAlgo compression_algo = rdbCompressionAlgorithm(server.rdb_compression);
-        if (rdbSaveRio(compression_algo, REPLICA_REQ_NONE, RDB_VERSION, &aof, &error,
+        if (rdbSaveRio(compression_algo, REPLICA_REQ_NONE, rdbEmitVersion(), &aof, &error,
                        RDBFLAGS_AOF_PREAMBLE, NULL) == C_ERR) {
             errno = error;
             goto werr;
@@ -4425,16 +4433,20 @@ void backgroundRewriteDoneHandler(int exitcode, int bysignal) {
                 serverLog(LL_WARNING, "AA: Failed to persist lineage file before AOF manifest update.");
                 lineage_ok = 0;
             }
+            uint64_t empty_file_cksum =
+                (temp_am->base_aof_info && temp_am->base_aof_info->has_checksum)
+                    ? temp_am->base_aof_info->last_checksum
+                    : 0;
             if (lineage_ok && new_incr_filepath != NULL) {
                 int incr_integrity = ((aofInfo *)listNodeValue(listLast(temp_am->incr_aof_list)))->integrity;
-                if (aofAppendLineageToIncrFile(new_incr_filepath, incr_integrity) == C_ERR) {
+                if (aofAppendLineageToIncrFile(new_incr_filepath, incr_integrity, empty_file_cksum) == C_ERR) {
                     serverLog(LL_WARNING, "AA: Failed to append AA_OP_ORIGIN_LINEAGE tail to %s", new_incr_filepath);
                     lineage_ok = 0;
                 }
             } else if (lineage_ok && temp_am->incr_aof_list && listLength(temp_am->incr_aof_list) > 0) {
                 aofInfo *last_incr = listNodeValue(listLast(temp_am->incr_aof_list));
                 sds active_incr_path = makePath(server.aof_dirname, last_incr->file_name);
-                if (aofAppendLineageToIncrFile(active_incr_path, last_incr->integrity) == C_ERR) {
+                if (aofAppendLineageToIncrFile(active_incr_path, last_incr->integrity, empty_file_cksum) == C_ERR) {
                     serverLog(LL_WARNING, "AA: Failed to append AA_OP_ORIGIN_LINEAGE tail to %s", active_incr_path);
                     lineage_ok = 0;
                 }

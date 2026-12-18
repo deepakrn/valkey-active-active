@@ -96,9 +96,9 @@ typedef struct slotMigrationJob {
     sds auth_user;     /* User used for AUTH of the export job. */
     sds auth_password; /* Password used for AUTH of the export job */
 
-    /* Active-Active tail confirmation before relinquishing exported slot data. */
-    uint64_t aa_prev_end_offset;
-    uint64_t aa_export_applied_offset;
+    /* Active-Active in-band tail fence confirmation before relinquishing exported slot data. */
+    uint64_t aa_tail_fence_token;
+    uint64_t aa_last_tail_fence_seen;
     int aa_tail_confirmed;
 } slotMigrationJob;
 
@@ -114,6 +114,7 @@ static const char *slotMigrationJobStateToString(slotMigrationJobState state);
 static void updateSlotMigrationJobState(slotMigrationJob *job,
                                         slotMigrationJobState state);
 static void sendSyncSlotsMessage(slotMigrationJob *job, const char *subcommand);
+static void sendSyncSlotsMessageWithU64(slotMigrationJob *job, const char *subcommand, uint64_t value);
 static void proceedWithSlotMigration(slotMigrationJob *job);
 static slotMigrationJob *createSlotExportJob(clusterNode *target_node,
                                              list *slot_ranges,
@@ -909,23 +910,9 @@ void clusterCommandSyncSlotsPaused(client *c) {
         return;
     }
     if (server.aa_enabled) {
-        uint64_t applied_off = 0;
-        if (c->argc >= 4) {
-            long long src_orig = 0;
-            if (getLongLongFromObject(c->argv[3], &src_orig) == C_OK && src_orig > 0 && src_orig <= UINT16_MAX) {
-                aaOriginOffset *v = aaFindVRepl((uint16_t)src_orig);
-                if (v) applied_off = v->offset;
-            }
-        }
-        slotMigrationJob *job = c->slot_migration_job;
-        ClientFlags old_flags = job->client->flag;
-        if (job->type == SLOT_MIGRATION_IMPORT) job->client->flag.pushing = 1;
-        addReplyArrayLen(job->client, 4);
-        addReplyBulkCString(job->client, "CLUSTER");
-        addReplyBulkCString(job->client, "SYNCSLOTS");
-        addReplyBulkCString(job->client, "REQUEST-FAILOVER");
-        addReplyBulkLongLong(job->client, (long long)applied_off);
-        if (!old_flags.pushing) job->client->flag.pushing = 0;
+        sendSyncSlotsMessageWithU64(c->slot_migration_job,
+                                    "REQUEST-FAILOVER",
+                                    c->slot_migration_job->aa_last_tail_fence_seen);
     } else {
         sendSyncSlotsMessage(c->slot_migration_job, "REQUEST-FAILOVER");
     }
@@ -1759,8 +1746,7 @@ bool clusterIsSlotPendingAaExportDrain(int slot) {
         slotMigrationJob *job = ln->value;
         if (job->type != SLOT_MIGRATION_EXPORT) continue;
         if (isSlotMigrationJobFinished(job)) continue;
-        if (job->aa_prev_end_offset > 0 && !job->aa_tail_confirmed &&
-            job->aa_export_applied_offset < job->aa_prev_end_offset &&
+        if (job->aa_tail_fence_token > 0 && !job->aa_tail_confirmed &&
             isSlotInSlotRanges(slot, job->slot_ranges)) {
             return true;
         }
@@ -1784,22 +1770,18 @@ int slotExportTryDoPause(slotMigrationJob *job) {
               job->client->reply_bytes, job->description);
     job->mf_end = mstime() + server.cluster_mf_timeout * CLUSTER_MF_PAUSE_MULT;
     if (server.aa_enabled) {
-        aaOriginBacklog *bl = aaFindOriginBacklog((uint16_t)server.aa_origin_id);
-        job->aa_prev_end_offset = bl ? bl->end_offset : 0;
-        job->aa_export_applied_offset = 0;
-        job->aa_tail_confirmed = (job->aa_prev_end_offset == 0) ? 1 : 0;
+        job->aa_tail_fence_token = ++server.aa_slot_fence_seq;
+        if (job->aa_tail_fence_token == 0) {
+            job->aa_tail_fence_token = ++server.aa_slot_fence_seq;
+        }
+        job->aa_tail_confirmed = 0;
     }
     pauseActions(PAUSE_DURING_SLOT_MIGRATION, job->mf_end,
                  PAUSE_ACTIONS_CLIENT_WRITE_SET);
     if (server.aa_enabled) {
-        ClientFlags old_flags = job->client->flag;
-        if (job->type == SLOT_MIGRATION_IMPORT) job->client->flag.pushing = 1;
-        addReplyArrayLen(job->client, 4);
-        addReplyBulkCString(job->client, "CLUSTER");
-        addReplyBulkCString(job->client, "SYNCSLOTS");
-        addReplyBulkCString(job->client, "PAUSED");
-        addReplyBulkLongLong(job->client, (long long)server.aa_origin_id);
-        if (!old_flags.pushing) job->client->flag.pushing = 0;
+        /* Emit in-band tail fence on the SYNCSLOTS stream ahead of PAUSED. */
+        sendSyncSlotsMessageWithU64(job, "TAIL-FENCE", job->aa_tail_fence_token);
+        sendSyncSlotsMessage(job, "PAUSED");
     } else {
         sendSyncSlotsMessage(job, "PAUSED");
     }
@@ -1877,23 +1859,24 @@ void clusterCommandSyncSlotsRequestFailover(client *c) {
         slotMigrationJob *job = c->slot_migration_job;
         if (c->argc < 4) {
             serverLog(LL_WARNING,
-                      "AA: Holding slot migration %s in read-only drain (missing explicit applied_offset confirmation).",
+                      "AA: Holding slot migration %s in read-only drain (missing tail-fence confirmation token).",
                       job->description);
             addReplyError(c, "-TRYAGAIN AA slot export tail not yet confirmed");
             return;
         }
-        long long confirmed = 0;
-        if (getLongLongFromObject(c->argv[3], &confirmed) != C_OK || confirmed < 0) {
-            addReplyError(c, "-ERR invalid applied_offset");
+        unsigned long long confirmed_token = 0;
+        sds tok_sds = objectGetVal(c->argv[3]);
+        if (!string2ull(tok_sds, sdslen(tok_sds), &confirmed_token)) {
+            addReplyError(c, "-ERR invalid tail-fence token");
             return;
         }
-        job->aa_export_applied_offset = (uint64_t)confirmed;
-        if (job->aa_export_applied_offset < job->aa_prev_end_offset) {
+        if (job->aa_tail_fence_token > 0 &&
+            (confirmed_token == 0 || confirmed_token != job->aa_tail_fence_token)) {
             serverLog(LL_WARNING,
-                      "AA: Holding slot migration %s in read-only drain (applied=%llu < prev_end=%llu).",
+                      "AA: Holding slot migration %s in read-only drain (confirmed_token=%llu != expected=%llu).",
                       job->description,
-                      (unsigned long long)job->aa_export_applied_offset,
-                      (unsigned long long)job->aa_prev_end_offset);
+                      confirmed_token,
+                      (unsigned long long)job->aa_tail_fence_token);
             addReplyError(c, "-TRYAGAIN AA slot export tail not yet confirmed");
             return;
         }
@@ -2195,8 +2178,7 @@ void clusterUpdateSlotExportsOnOwnershipChange(void) {
             finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_FAILED,
                                    "Slots are no longer owned by myself");
         } else if (migration_done) {
-            if (server.aa_enabled && job->aa_prev_end_offset > 0 && !job->aa_tail_confirmed &&
-                job->aa_export_applied_offset < job->aa_prev_end_offset) {
+            if (server.aa_enabled && job->aa_tail_fence_token > 0 && !job->aa_tail_confirmed) {
                 serverLog(LL_WARNING,
                           "AA: Slot migration %s ownership changed before export tail confirmed; keeping slot data for drain.",
                           job->description);
@@ -2869,6 +2851,57 @@ void sendSyncSlotsMessage(slotMigrationJob *job, const char *subcommand) {
     if (!old_flags.pushing) job->client->flag.pushing = 0;
 }
 
+static void sendSyncSlotsMessageWithU64(slotMigrationJob *job, const char *subcommand, uint64_t value) {
+    serverAssert(job->client);
+    char buf[32];
+    int len = ull2string(buf, sizeof(buf), (unsigned long long)value);
+    ClientFlags old_flags = job->client->flag;
+    if (job->type == SLOT_MIGRATION_IMPORT) {
+        job->client->flag.pushing = 1;
+    }
+    addReplyArrayLen(job->client, 4);
+    addReplyBulkCString(job->client, "CLUSTER");
+    addReplyBulkCString(job->client, "SYNCSLOTS");
+    addReplyBulkCString(job->client, subcommand);
+    addReplyBulkCBuffer(job->client, buf, (size_t)len);
+    if (!old_flags.pushing) job->client->flag.pushing = 0;
+}
+
+/* Sent in-band by the source immediately before PAUSED so the importing target
+ * confirms exact SYNCSLOTS stream delivery without consulting cross-region AA vectors. */
+void clusterCommandSyncSlotsTailFence(client *c) {
+    if (!server.aa_enabled) {
+        addReplyError(c, "Active-Active is not enabled");
+        return;
+    }
+    if (!c->slot_migration_job) {
+        addReplyError(c, "CLUSTER SYNCSLOTS TAIL-FENCE should only be used by slot "
+                         "migration clients");
+        return;
+    }
+    serverAssert(isSlotMigrationJobInProgress(c->slot_migration_job));
+    if (c->slot_migration_job->state != SLOT_IMPORT_WAITING_FOR_PAUSED) {
+        serverLog(LL_WARNING,
+                  "Received unexpected CLUSTER SYNCSLOTS TAIL-FENCE from slot "
+                  "migration %s. Failing migration.",
+                  c->slot_migration_job->description);
+        finishSlotMigrationJob(c->slot_migration_job, SLOT_MIGRATION_JOB_FAILED,
+                               "Unexpected state machine transition");
+        return;
+    }
+    if (c->argc != 4) {
+        addReplyErrorObject(c, shared.syntaxerr);
+        return;
+    }
+    unsigned long long token = 0;
+    sds tok_sds = objectGetVal(c->argv[3]);
+    if (!string2ull(tok_sds, sdslen(tok_sds), &token) || token == 0) {
+        addReplyError(c, "-ERR invalid tail-fence token");
+        return;
+    }
+    c->slot_migration_job->aa_last_tail_fence_seen = (uint64_t)token;
+}
+
 /* Cleanup any finished slot migrations when we are over the max log length. */
 void clusterCleanupSlotMigrationLog(size_t max_len) {
     if (!server.cluster_enabled || !server.cluster) return;
@@ -3019,6 +3052,11 @@ void clusterCommandSyncSlots(client *c) {
     if (!strcasecmp(objectGetVal(c->argv[2]), "request-pause")) {
         /* CLUSTER SYNCSLOTS REQUEST-PAUSE */
         clusterCommandSyncSlotsRequestPause(c);
+        return;
+    }
+    if (!strcasecmp(objectGetVal(c->argv[2]), "tail-fence")) {
+        /* CLUSTER SYNCSLOTS TAIL-FENCE <token> */
+        clusterCommandSyncSlotsTailFence(c);
         return;
     }
     if (!strcasecmp(objectGetVal(c->argv[2]), "paused")) {

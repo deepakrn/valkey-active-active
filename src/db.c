@@ -2030,7 +2030,7 @@ int removeExpire(serverDb *db, robj *key) {
     void *popped;
     if (kvstoreHashtablePop(db->expires, dict_index, objectGetVal(key), &popped)) {
         robj *val = popped;
-        robj *newval = objectSetExpire(val, -1);
+        robj *newval = objectSetExpireWithDb(val, -1, db->id);
         serverAssert(newval == val);
         debugServerAssert(getExpire(db, key) == -1);
         return 1;
@@ -2058,7 +2058,8 @@ robj *setExpire(client *c, serverDb *db, robj *key, long long when) {
     val = *valref;
     long long old_when = objectGetExpire(val);
 
-    robj *newval = objectSetExpire(val, when);
+    robj *newval = objectSetExpireWithDb(val, when, db->id);
+    serverAssertWithInfo(c, key, newval != NULL);
     if (objectGetType(newval) == OBJ_HASH && hashTypeHasVolatileFields(newval)) {
         /* Replace the pointer in the keys_with_volatile_items table without accessing the old pointer. */
         int dict_index = getKVStoreIndexUsingCachedSlot(objectGetKey(newval));

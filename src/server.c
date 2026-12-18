@@ -1530,7 +1530,8 @@ void checkChildrenDone(void) {
             }
             resetChildState();
         } else {
-            if (!scriptingEngineDebuggerRemoveChild(pid)) {
+            if (!aaTryReapFullSyncChild(pid, exitcode, bysignal) &&
+                !scriptingEngineDebuggerRemoveChild(pid)) {
                 serverLog(LL_WARNING, "Warning, detected child with unmatched pid: %ld", (long)pid);
             }
         }
@@ -4932,7 +4933,7 @@ int processCommand(client *c) {
 
     /* Fenced primary disconnects/pauses ICR_PEER and ASM import links via freeClientAsync
      * (never emits -ERR onto c->flag.reply_off streams). */
-    if (server.aa_enabled && (server.aa_sim_fenced || server.aa_zombie_fenced || server.aa_self_fenced_quorum_loss) &&
+    if (server.aa_enabled && aaIsNodeFenced() &&
         (c->flag.icr_peer || c->slot_migration_job != NULL)) {
         server.aa_fenced_drops_total++;
         freeClientAsync(c);
@@ -5221,7 +5222,8 @@ int processCommand(client *c) {
 
     /* If the server is paused, block the client until the pause has ended. Replicas,
      * primaries, and slot migration clients are never paused so failover and migration succeed. */
-    if (!c->flag.replica && !c->flag.primary && !c->slot_migration_job &&
+    if (!c->flag.replica && !c->flag.primary &&
+        (!c->slot_migration_job || isImportSlotMigrationJob(c->slot_migration_job)) &&
         ((isPausedActions(PAUSE_ACTION_CLIENT_ALL)) || ((isPausedActions(PAUSE_ACTION_CLIENT_WRITE)) && is_may_replicate_command))) {
         blockPostponeClient(c);
         return C_OK;
@@ -5564,6 +5566,9 @@ int finishShutdown(void) {
         killSlotMigrationChild();
     }
 
+    aaAbortActiveFullSyncSenders();
+    aaCancelIncrRdbLoad();
+
     /* Create a new RDB file before exiting. */
     if ((server.saveparamslen > 0 && !nosave) || save) {
         serverLog(LL_NOTICE, "Saving the final RDB snapshot before exiting.");
@@ -5626,6 +5631,8 @@ int finishShutdown(void) {
 
     /* Module unloading may drain IO queues, so stop workers afterward. */
     killIOThreads();
+
+    aaFreeServerState();
 
     serverLog(LL_WARNING, "%s is now ready to exit, bye bye...", server.sentinel_mode ? "Sentinel" : "Valkey");
     return C_OK;
@@ -7271,7 +7278,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                             "aa_failover_epoch:%llu\r\n"
                             "aa_prev_failover_epoch:%llu\r\n"
                             "aa_hop_slot:%d\r\n"
-                            "aa_sim_fenced:%d\r\n"
+                            "aa_zombie_write_fenced:%d\r\n"
                             "aa_self_fenced_quorum_loss:%d\r\n"
                             "last_hlc:%llu\r\n"
                             "local_borrowed_ms:%lld\r\n"
@@ -7285,6 +7292,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                             "durable_hlc_watermark:%llu\r\n"
                             "outbound_hold_bytes:%zu\r\n"
                             "aa_backlog_total_bytes:%zu\r\n"
+                            "aa_active_fullsyncs:%d\r\n"
                             "frames_sent_total:%llu\r\n"
                             "frames_recv_total:%llu\r\n"
                             "fenced_drops_total:%llu\r\n"
@@ -7306,7 +7314,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                             (unsigned long long)server.aa_failover_epoch,
                             (unsigned long long)server.aa_prev_failover_epoch,
                             server.aa_hop_slot,
-                            server.aa_sim_fenced,
+                            server.aa_zombie_write_fenced,
                             server.aa_self_fenced_quorum_loss,
                             (unsigned long long)server.aa_clock.last_hlc,
                             (long long)server.aa_clock.local_borrowed_ms,
@@ -7320,6 +7328,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                             (unsigned long long)server.aa_durable_hlc_watermark,
                             server.aa_outbound_hold_bytes,
                             server.aa_backlog_total_bytes,
+                            server.aa_active_fullsyncs,
                             (unsigned long long)server.aa_frames_sent_total,
                             (unsigned long long)server.aa_frames_recv_total,
                             (unsigned long long)server.aa_fenced_drops_total,
@@ -7332,6 +7341,25 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                             (unsigned long long)server.aa_backlog_oversize_reset_total,
                             (unsigned long long)server.aa_router_reroutes_total,
                             (unsigned long long)server.aa_type_clash_total);
+        {
+            sds osh = sdsempty();
+            uint16_t self_orig = (uint16_t)server.aa_origin_id;
+            osh = sdscatprintf(osh, "%u=%llu",
+                               self_orig, (unsigned long long)aaComputeOriginStableHorizon(self_orig));
+            if (server.aa_known_peers) {
+                listIter osh_li;
+                listNode *osh_ln;
+                listRewind(server.aa_known_peers, &osh_li);
+                while ((osh_ln = listNext(&osh_li)) != NULL) {
+                    aaKnownPeer *kp = osh_ln->value;
+                    if (kp->origin_id == 0 || kp->origin_id == self_orig) continue;
+                    osh = sdscatprintf(osh, ",%u=%llu",
+                                       kp->origin_id, (unsigned long long)aaComputeOriginStableHorizon(kp->origin_id));
+                }
+            }
+            info = sdscatprintf(info, "origin_stable_horizon:%s\r\n", osh);
+            sdsfree(osh);
+        }
         if (server.aa_peer_links) {
             listIter li;
             listNode *ln;

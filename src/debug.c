@@ -28,6 +28,7 @@
  */
 
 #include "server.h"
+#include "aa_lineage.h"
 #include "ordered_index.h"
 #include "util.h"
 #include "sha1.h" /* SHA1 is used for DEBUG DIGEST */
@@ -644,6 +645,11 @@ void debugCommand(client *c) {
             addReplyError(c, "Error trying to load the RDB dump, check server logs.");
             return;
         }
+        if (server.aa_enabled) {
+            if (aaOnNonSyncReloadLineageRotate("debug-reload") == C_ERR) {
+                serverLog(LL_WARNING, "AA: Failed to persist rotated lineage after DEBUG RELOAD.");
+            }
+        }
         serverLog(LL_NOTICE, "DB reloaded by DEBUG RELOAD");
         addReply(c, shared.ok);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "loadaof")) {
@@ -663,6 +669,11 @@ void debugCommand(client *c) {
         if (ret != AOF_OK && ret != AOF_EMPTY) {
             addReplyError(c, "Error trying to load the AOF files, check server logs.");
             return;
+        }
+        if (server.aa_enabled) {
+            if (aaOnNonSyncReloadLineageRotate("debug-loadaof") == C_ERR) {
+                serverLog(LL_WARNING, "AA: Failed to persist rotated lineage after DEBUG LOADAOF.");
+            }
         }
         server.dirty = 0; /* Prevent AOF / replication */
         serverLog(LL_NOTICE, "Append Only File loaded by DEBUG LOADAOF");

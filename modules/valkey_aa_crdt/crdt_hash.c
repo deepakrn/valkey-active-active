@@ -796,6 +796,20 @@ static void hashEncodeFieldPN(const aaHash *h, const char *field, size_t flen, u
     crdtBufPutLenBytes(out, pn_payload->data, pn_payload->len);
 }
 
+static void hashDictDeleteField(aaHashDict *d, aaHashField *target) {
+    size_t idx = (size_t)(target->hash & (d->num_buckets - 1));
+    aaHashField **prev = &d->buckets[idx];
+    while (*prev) {
+        if (*prev == target) {
+            *prev = target->next;
+            hashFieldFree(target);
+            d->total_entries--;
+            return;
+        }
+        prev = &(*prev)->next;
+    }
+}
+
 int aaHashLocalIncrBy(aaHash *h,
                       const char *field,
                       size_t flen,
@@ -815,10 +829,17 @@ int aaHashLocalIncrBy(aaHash *h,
         lpSweepExpired(h, now_ms);
         aaHashUpgradeToDict(h);
     }
+    int field_existed = (hashDictFindOrCreate(h->u.dict, field, flen, 0) != NULL);
     aaHashField *f = hashDictFindOrCreate(h->u.dict, field, flen, 1);
     hashFieldLazyExpire(h, f, now_ms);
 
     int promoted = 0;
+    int created_pn_from_tomb = 0;
+    int64_t prev_expire_at_ms = f->expire_at_ms;
+    uint64_t prev_ttl_hlc = f->ttl_hlc;
+    uint16_t prev_ttl_origin = f->ttl_origin;
+    char *saved_val = NULL;
+    size_t saved_val_len = 0;
     if (f->kind == HF_TOMB) {
         f->pn = pnCounterCreate();
         f->pn->reset_hlc = h->reset_hlc;
@@ -827,7 +848,9 @@ int aaHashLocalIncrBy(aaHash *h,
         f->kind = HF_PN;
         f->expire_at_ms = -1;
         f->ttl_hlc = 0;
+        f->ttl_origin = 0;
         h->u.dict->active_count++;
+        created_pn_from_tomb = 1;
     } else if (f->kind == HF_STR) {
         aaPNCounter *pn = pnCounterCreate();
         if (!pnCounterInitFromString(pn, f->val, f->val_len, f->val_hlc, f->val_origin, 0)) {
@@ -838,7 +861,8 @@ int aaHashLocalIncrBy(aaHash *h,
         pn->reset_hlc = h->reset_hlc;
         pn->reset_origin = h->reset_origin;
         if (f->tomb_hlc > 0) pnCounterOnReset(pn, f->tomb_hlc, f->tomb_origin);
-        crdt_free(f->val);
+        saved_val = f->val;
+        saved_val_len = f->val_len;
         f->val = NULL;
         f->val_len = 0;
         f->pn = pn;
@@ -850,8 +874,25 @@ int aaHashLocalIncrBy(aaHash *h,
     crdtBufInit(&pn_delta);
     if (!pnCounterApplyInt(f->pn, delta, hlc, origin_id, writer_epoch, replid_tag, &pn_delta, err_msg)) {
         crdtBufFree(&pn_delta);
+        if (created_pn_from_tomb) {
+            pnCounterFree(f->pn);
+            f->pn = NULL;
+            f->kind = HF_TOMB;
+            f->expire_at_ms = prev_expire_at_ms;
+            f->ttl_hlc = prev_ttl_hlc;
+            f->ttl_origin = prev_ttl_origin;
+            h->u.dict->active_count--;
+            if (!field_existed && f->tomb_hlc == 0) hashDictDeleteField(h->u.dict, f);
+        } else if (promoted) {
+            pnCounterFree(f->pn);
+            f->pn = NULL;
+            f->kind = HF_STR;
+            f->val = saved_val;
+            f->val_len = saved_val_len;
+        }
         return 0;
     }
+    if (saved_val) crdt_free(saved_val);
     crdtMaxHlcUpdate(&f->val_hlc, &f->val_origin, hlc, origin_id);
     if (out_len) *out_len = pnCounterFormatValue(f->pn, out_buf, out_buf_sz);
 
@@ -889,10 +930,17 @@ int aaHashLocalIncrByFloat(aaHash *h,
         lpSweepExpired(h, now_ms);
         aaHashUpgradeToDict(h);
     }
+    int field_existed = (hashDictFindOrCreate(h->u.dict, field, flen, 0) != NULL);
     aaHashField *f = hashDictFindOrCreate(h->u.dict, field, flen, 1);
     hashFieldLazyExpire(h, f, now_ms);
 
     int promoted = 0;
+    int created_pn_from_tomb = 0;
+    int64_t prev_expire_at_ms = f->expire_at_ms;
+    uint64_t prev_ttl_hlc = f->ttl_hlc;
+    uint16_t prev_ttl_origin = f->ttl_origin;
+    char *saved_val = NULL;
+    size_t saved_val_len = 0;
     if (f->kind == HF_TOMB) {
         f->pn = pnCounterCreate();
         f->pn->reset_hlc = h->reset_hlc;
@@ -901,7 +949,9 @@ int aaHashLocalIncrByFloat(aaHash *h,
         f->kind = HF_PN;
         f->expire_at_ms = -1;
         f->ttl_hlc = 0;
+        f->ttl_origin = 0;
         h->u.dict->active_count++;
+        created_pn_from_tomb = 1;
     } else if (f->kind == HF_STR) {
         aaPNCounter *pn = pnCounterCreate();
         if (!pnCounterInitFromString(pn, f->val, f->val_len, f->val_hlc, f->val_origin, 1)) {
@@ -912,7 +962,8 @@ int aaHashLocalIncrByFloat(aaHash *h,
         pn->reset_hlc = h->reset_hlc;
         pn->reset_origin = h->reset_origin;
         if (f->tomb_hlc > 0) pnCounterOnReset(pn, f->tomb_hlc, f->tomb_origin);
-        crdt_free(f->val);
+        saved_val = f->val;
+        saved_val_len = f->val_len;
         f->val = NULL;
         f->val_len = 0;
         f->pn = pn;
@@ -924,8 +975,25 @@ int aaHashLocalIncrByFloat(aaHash *h,
     crdtBufInit(&pn_delta);
     if (!pnCounterApplyFloatStr(f->pn, incr_str, incr_len, hlc, origin_id, writer_epoch, replid_tag, &pn_delta, err_msg)) {
         crdtBufFree(&pn_delta);
+        if (created_pn_from_tomb) {
+            pnCounterFree(f->pn);
+            f->pn = NULL;
+            f->kind = HF_TOMB;
+            f->expire_at_ms = prev_expire_at_ms;
+            f->ttl_hlc = prev_ttl_hlc;
+            f->ttl_origin = prev_ttl_origin;
+            h->u.dict->active_count--;
+            if (!field_existed && f->tomb_hlc == 0) hashDictDeleteField(h->u.dict, f);
+        } else if (promoted) {
+            pnCounterFree(f->pn);
+            f->pn = NULL;
+            f->kind = HF_STR;
+            f->val = saved_val;
+            f->val_len = saved_val_len;
+        }
         return 0;
     }
+    if (saved_val) crdt_free(saved_val);
     crdtMaxHlcUpdate(&f->val_hlc, &f->val_origin, hlc, origin_id);
     if (out_len) *out_len = pnCounterFormatValue(f->pn, out_buf, out_buf_sz);
 
@@ -1128,15 +1196,20 @@ int aaHashOnReset(aaHash *h, uint64_t reset_hlc, uint16_t reset_origin) {
     return changed;
 }
 
-size_t aaHashGcTombstones(aaHash *h, uint64_t stable_horizon_hlc) {
-    if (!h || stable_horizon_hlc == 0 || !h->is_dict || !h->u.dict) return 0;
+size_t aaHashGcTombstones(aaHash *h,
+                          uint64_t (*query_origin)(const void *ctx, uint16_t origin_id),
+                          const void *ctx) {
+    if (!h || !query_origin || !h->is_dict || !h->u.dict) return 0;
     aaHashDict *d = h->u.dict;
     size_t purged = 0;
     for (size_t i = 0; i < d->num_buckets; i++) {
         aaHashField **prev = &d->buckets[i];
         aaHashField *f = d->buckets[i];
         while (f) {
-            if (f->kind == HF_TOMB && f->tomb_hlc <= stable_horizon_hlc) {
+            uint64_t safe_h = (f->kind == HF_TOMB && f->tomb_origin != 0)
+                                  ? query_origin(ctx, f->tomb_origin)
+                                  : 0;
+            if (f->kind == HF_TOMB && f->tomb_origin != 0 && safe_h > 0 && f->tomb_hlc <= safe_h) {
                 *prev = f->next;
                 aaHashField *dead = f;
                 f = f->next;
@@ -1532,6 +1605,8 @@ aaHash *aaHashDecodeState(const char *buf, size_t len) {
             if (!crdtReadU64(&r, &vhlc) || !crdtReadU16(&r, &vorig) ||
                 !crdtReadI64(&r, &exp) || !crdtReadU64(&r, &ttl_hlc) ||
                 !crdtReadU16(&r, &ttl_orig) || !crdtReadLenBytes(&r, &val, &vlen)) goto err;
+            /* Reject malformed live fields with val_hlc == 0 instead of silently dropping. */
+            if (vhlc == 0) goto err;
         }
         if (!h->is_dict && kind == HF_STR && thlc == 0 && exp == -1 &&
             lpCanHold(h, fld, flen, val, vlen)) {
@@ -1539,14 +1614,27 @@ aaHash *aaHashDecodeState(const char *buf, size_t len) {
                 h->base_hlc = vhlc;
                 h->base_origin = vorig;
             }
+            lpParsedEntry old_e = {0};
+            int found = lpFind(h, fld, flen, &old_e);
+            if (found) {
+                if ((old_e.flags & LPF_TOMB) &&
+                    aaHlcCompare(vhlc, vorig, old_e.tomb_hlc, old_e.tomb_origin) <= 0) {
+                    continue;
+                }
+                if (!(old_e.flags & LPF_TOMB) &&
+                    aaHlcCompare(vhlc, vorig, old_e.val_hlc, old_e.val_origin) <= 0) {
+                    continue;
+                }
+            }
+            int was_active = (found && !(old_e.flags & LPF_TOMB));
             lpParsedEntry ne;
             memset(&ne, 0, sizeof(ne));
             ne.field = fld; ne.flen = flen;
             ne.val = val; ne.vlen = vlen;
             ne.val_hlc = vhlc; ne.val_origin = vorig;
             ne.expire_at_ms = -1;
-            if (!lpReplaceOrAppend(h, &ne, 0, 0, 0)) goto err;
-            h->u.lp->active_count++;
+            if (!lpReplaceOrAppend(h, &ne, found, old_e.entry_offset, old_e.entry_bytes)) goto err;
+            if (!was_active) h->u.lp->active_count++;
             continue;
         }
         if (!h->is_dict) aaHashUpgradeToDict(h);
@@ -1557,11 +1645,30 @@ aaHash *aaHashDecodeState(const char *buf, size_t len) {
         } else if (kind == HF_PN) {
             aaPNCounter *pn = pnCounterDecodeState(val, vlen);
             if (!pn) goto err;
+            int was_active = (f->kind != HF_TOMB);
+            if (f->kind == HF_STR) {
+                crdt_free(f->val);
+                f->val = NULL;
+                f->val_len = 0;
+            } else if (f->kind == HF_PN && f->pn) {
+                pnCounterFree(f->pn);
+                f->pn = NULL;
+            }
             f->kind = HF_PN;
             f->pn = pn;
             f->val_hlc = vhlc; f->val_origin = vorig;
             f->expire_at_ms = exp; f->ttl_hlc = ttl_hlc; f->ttl_origin = ttl_orig;
-            h->u.dict->active_count++;
+            if (hashFieldIsActive(h, f)) {
+                if (!was_active) h->u.dict->active_count++;
+            } else {
+                pnCounterFree(f->pn);
+                f->pn = NULL;
+                f->kind = HF_TOMB;
+                f->expire_at_ms = -1;
+                f->ttl_hlc = 0;
+                f->ttl_origin = 0;
+                if (was_active) h->u.dict->active_count--;
+            }
         }
     }
     if (r.p != r.end) goto err;

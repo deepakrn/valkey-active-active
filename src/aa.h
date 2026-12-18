@@ -12,6 +12,25 @@ struct client;
 struct serverDb;
 struct serverObject;
 typedef struct serverObject robj;
+struct rdbIncrLoadState;
+struct aaPeerLink;
+struct aaFullSyncSender;
+
+/* Heap-allocated per-client Active-Active state (NULL when AA disabled/inactive) */
+typedef struct aaClientState {
+    uint16_t peer_origin_id;
+    uint8_t peer_hop_slot;
+    long long prev_expire;
+    struct aaPeerLink *peer_link;
+    char peer_replid[AA_REPLID_SIZE + 1];
+    uint64_t peer_epoch;
+    uint8_t peer_slots[AA_SLOT_BITMAP_BYTES];
+    int peer_has_slots;
+    uint64_t peer_proto_ver;
+    struct aaFullSyncSender *fullsync_sender;
+    uint8_t *del_exists_bmp;
+    size_t del_exists_count;
+} aaClientState;
 
 /* Embedded-key tombstone in db->tombstones (12 B header + inline sds key) */
 typedef struct aaTombstone {
@@ -66,10 +85,18 @@ typedef struct aaOriginOffset {
     uint64_t offset;         /* Contiguous applied/received offset */
     uint64_t durable_offset; /* Confirmed fsynced offset */
     uint64_t last_applied_hlc;
+    uint64_t last_durable_hlc;
     aaDedupEntry *seen_entries; /* Bounded open-addressed dedup table */
     size_t seen_cap;
     size_t seen_count;
 } aaOriginOffset;
+
+/* Per-origin acknowledged watermark received from a specific peer */
+typedef struct aaPeerOriginAck {
+    uint16_t origin_id;
+    uint64_t acked_offset;
+    uint64_t acked_hlc;
+} aaPeerOriginAck;
 
 /* Known active/fenced peer state for stable-horizon tombstone GC and ejection */
 typedef struct aaKnownPeer {
@@ -86,7 +113,17 @@ typedef struct aaKnownPeer {
     int force_fullsync_persisted;
     long long last_error_mstime;
     sds last_error;
+    aaPeerOriginAck *acked_origins;
+    size_t acked_origin_count;
+    size_t acked_origin_cap;
 } aaKnownPeer;
+
+/* Per-origin causal stability GC horizon passed into CRDT gc_tombstones */
+typedef struct aaGcHorizon {
+    uint64_t global_floor_hlc;
+    uint64_t (*query_origin)(const void *ctx, uint16_t origin_id);
+    const void *ctx;
+} aaGcHorizon;
 
 /* Outbound-initiated TCP connection to pull from a remote AA primary */
 typedef enum aaPeerConnState {
@@ -97,6 +134,8 @@ typedef enum aaPeerConnState {
     AA_PEER_STATE_WAIT_REPLCONF,
     AA_PEER_STATE_WAIT_PSYNC,
     AA_PEER_STATE_RECV_RDB,
+    AA_PEER_STATE_WAIT_LOAD_SLOT,
+    AA_PEER_STATE_LOADING_RDB,
     AA_PEER_STATE_ONLINE
 } aaPeerConnState;
 
@@ -133,16 +172,66 @@ typedef struct aaPeerLink {
     size_t stream_origin_count;
 } aaPeerLink;
 
+/* Fork-time per-origin snapshot cursor captured for async FULLSYNC_AA replay */
+typedef struct aaFullSyncForkOrigin {
+    uint16_t origin_id;
+    uint64_t end_offset;
+    uint64_t failover_epoch;
+    char active_replid[AA_REPLID_SIZE + 1];
+} aaFullSyncForkOrigin;
+
+/* Async forked FULLSYNC_AA sender (temp file + status pipe + AE_WRITABLE chunks) */
+typedef struct aaFullSyncSender {
+    struct client *peer;
+    pid_t child_pid;
+    int status_pipe_read_fd;
+    uint8_t status_buf[9];
+    size_t status_read;
+    int tmp_fd;
+    sds tmpfile;
+    uint64_t rdb_size;
+    uint64_t rdb_sent;
+    uint64_t sync_gen;
+    uint64_t self_end_offset;
+    uint16_t peer_origin_id;
+    uint8_t slot_filter_bmp[AA_SLOT_BITMAP_BYTES];
+    int has_slot_filter;
+    aaFullSyncForkOrigin *fork_origins;
+    size_t fork_origin_count;
+    int header_sent;
+    sds header_buf;
+    size_t header_sent_bytes;
+    int aborted;
+} aaFullSyncSender;
+
+/* Cooperative time-sliced incremental RDB merge-loader state */
+typedef struct aaIncrRdbLoadState {
+    aaPeerLink *link;
+    uint16_t peer_origin_id;
+    sds tmpfile;
+    struct rdbIncrLoadState *rdb_state;
+    long long timer_id;
+    int is_destructive;
+    int aborted;
+} aaIncrRdbLoadState;
+
 /* Global hooks table (defined in aa.c; CRDT modules bind callbacks here) */
 extern valkey_aa_hooks aa_hooks;
 
-/* Server/DB lifecycle */
+/* Server/DB/client lifecycle */
 void aaInitServer(void);
+void aaFreeServerState(void);
 void aaInitDb(struct serverDb *db);
 void aaFreeDb(struct serverDb *db);
 void aaResetDbState(struct serverDb *db, int clear_kvstores, int async);
 void aaCheckStartupConfig(void);
 void aaCron(void);
+aaClientState *aaEnsureClientState(struct client *c);
+void aaFreeClientState(struct client *c);
+int aaIsNodeFenced(void);
+void aaCancelIncrRdbLoad(void);
+void aaAbortActiveFullSyncSenders(void);
+int aaTryReapFullSyncChild(pid_t pid, int exitcode, int bysignal);
 
 /* Key metadata & HLC helpers */
 aaKeyMeta *aaGetKeyMeta(const robj *o);
@@ -172,6 +261,9 @@ aaKnownPeer *aaFindKnownPeer(uint16_t origin_id);
 aaKnownPeer *aaGetOrCreateKnownPeer(uint16_t origin_id);
 void aaSetVReplDurable(uint16_t origin_id, uint64_t durable_offset);
 uint64_t aaComputeStableHorizon(void);
+uint64_t aaComputeOriginStableHorizon(uint16_t origin_id);
+uint64_t aaComputeGlobalCausalFloor(void);
+void aaBuildGcHorizon(aaGcHorizon *out);
 void aaRecordPeerAck(uint16_t origin_id,
                      uint8_t hop_slot,
                      uint64_t acked_hlc,
@@ -258,7 +350,7 @@ int aaCrdtExecuteCommand(struct client *c, uint8_t crdt_type_id);
 int aaCrdtTryGetReply(struct client *c, robj *o, robj *key_obj);
 const char *aaCrdtGetTypeName(const robj *o);
 uint8_t aaCrdtCheckNonAaModuleRead(struct client *c);
-void aaCrdtCronGc(uint64_t horizon);
+void aaCrdtCronGc(const aaGcHorizon *horizon);
 int aaCrdtBuildSlotMigrateFrame(robj *o, int db_num, sds *out_frame);
 void aaCrdtPropagateLocalState(struct serverDb *db, robj *key_obj, robj *crdt_val);
 int aaCrdtHasPNCounter(void);

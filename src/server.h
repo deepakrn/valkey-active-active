@@ -1621,16 +1621,8 @@ typedef struct client {
     clientReqResInfo reqres;
 #endif
     struct clientReplyBlockingState reply_blocking_state;
-    /* Active-Active ICR_PEER state */
-    uint16_t aa_peer_origin_id;
-    uint8_t aa_peer_hop_slot;
-    long long aa_prev_expire;
-    struct aaPeerLink *aa_peer_link;
-    char aa_peer_replid[CONFIG_RUN_ID_SIZE + 1];
-    uint64_t aa_peer_epoch;
-    uint8_t aa_peer_slots[AA_SLOT_BITMAP_BYTES];
-    int aa_peer_has_slots;
-    uint64_t aa_peer_proto_ver;
+    /* Active-Active ICR_PEER state (heap-allocated only when AA active) */
+    struct aaClientState *aa;
 } client;
 
 /* Forward declaration */
@@ -2740,7 +2732,8 @@ struct valkeyServer {
     int aa_embed_threshold_bytes;
     int aa_lww_fallback_on_collections;
     int aa_unsafe_nx_predicates;
-    int aa_sim_fenced;
+    int aa_zombie_write_fenced;
+    int aa_debug_sim_fenced;
     int aa_zombie_fenced;
     int aa_sim_fsync_hold;
     int aa_self_fenced_quorum_loss;
@@ -2748,6 +2741,13 @@ struct valkeyServer {
     int aa_gc_drain_in_progress;
     long long aa_last_eject_mstime;
     int aa_active_fullsyncs;
+    unsigned long long aa_max_fullsync_rdb_bytes;
+    long long aa_fullsync_load_budget_us;
+    int aa_fullsync_load_max_keys;
+    int aa_allow_insecure_plaintext;
+    list *aa_fullsync_senders;
+    struct aaIncrRdbLoadState *aa_incr_load;
+    uint64_t aa_slot_fence_seq;
     uint64_t aa_aof_hdr_max_epoch;
     /* Self-origin failover lineage & bounded history */
     uint64_t aa_failover_epoch;
@@ -3301,6 +3301,8 @@ void detectWriteFirstkeyOnlyCommand(struct serverCommand *c);
 mstime_t commandTimeSnapshot(void);
 uint64_t crc64(uint64_t crc, const unsigned char *s, uint64_t l);
 void exitFromChild(int retcode);
+void setupChildSignalHandlers(void);
+void closeChildUnusedResourceAfterFork(void);
 long long serverPopcount(void *s, long count);
 int serverSetProcTitle(char *title);
 int validateProcTitleTemplate(const char *templ);
@@ -3650,6 +3652,7 @@ void trimStringObjectIfNeeded(robj *o, int trim_small_values);
 /* Objects with val and/or key embedded */
 robj *objectSetKeyAndExpire(robj *o, const_sds key, long long expire);
 robj *objectSetExpire(robj *o, long long expire);
+robj *objectSetExpireWithDb(robj *o, long long expire, int dbid);
 void objectSetVal(robj *o, void *val);
 void objectUnembedVal(robj *o);
 void *objectGetVal(const robj *o);

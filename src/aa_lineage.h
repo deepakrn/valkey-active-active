@@ -12,6 +12,7 @@ int aaOnLocalPromotionPersist(uint64_t base_epoch,
                               const char *prev_replid,
                               uint64_t cutover_off,
                               const char *new_replid);
+int aaOnNonSyncReloadLineageRotate(const char *reason);
 
 /* RDB opcode 236 preamble (written BEFORE any DBs load; explicit LE encoding). */
 int aaRdbSaveOriginLineage(rio *rdb, const uint8_t *slot_filter_bmp);

@@ -43,6 +43,7 @@
 #include "cluster_slot_stats.h"
 #include "cluster_migrateslots.h"
 #include "aa_lineage.h"
+#include "forkless.h"
 #include "endianconv.h"
 
 extern bool clusterIsSlotPendingAaExportDrain(int slot);
@@ -9332,9 +9333,11 @@ int clusterCommandSpecial(client *c) {
                 }
             }
         }
-        long long prev_dirty = server.dirty;
+        if (server.aa_enabled && valid_flush && isForklessSaveInProgress()) {
+            forklessSaveCancel();
+        }
         clusterCommandFlushslot(c);
-        if (server.aa_enabled && valid_flush && flush_slot >= 0 && fhlc > 0 && server.dirty > prev_dirty) {
+        if (server.aa_enabled && valid_flush && flush_slot >= 0 && fhlc > 0) {
             serverDb *db;
             forEachCreatedDb(db) {
                 aaSetSlotFlushMeta(db, flush_slot, fhlc, (uint16_t)server.aa_origin_id, ++db->aa_db_epoch);

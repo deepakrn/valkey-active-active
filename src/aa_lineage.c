@@ -341,11 +341,11 @@ int aaLineageConfSaveAtomic(void) {
     }
 
     body = sdscatprintf(body,
-                        "force_fullsync_peers %s\nfenced_peers %s\nzombie_fenced %d\nsim_fenced %d\n",
+                        "force_fullsync_peers %s\nfenced_peers %s\nzombie_fenced %d\nzombie_write_fenced %d\n",
                         force_list,
                         fenced_list,
                         server.aa_zombie_fenced ? 1 : 0,
-                        server.aa_sim_fenced ? 1 : 0);
+                        server.aa_zombie_write_fenced ? 1 : 0);
     uint64_t cksum = crc64(0, (const unsigned char *)body, sdslen(body));
     body = sdscatprintf(body, "checksum %016llx\n", (unsigned long long)cksum);
 
@@ -410,7 +410,8 @@ enum {
     AA_LF_FENCED_PEERS         = (1U << 10),
     AA_LF_REQUIRED_MASK        = (1U << 11) - 1U,
     AA_LF_ZOMBIE_FENCED        = (1U << 11),
-    AA_LF_SIM_FENCED           = (1U << 12)
+    AA_LF_SIM_FENCED           = (1U << 12),
+    AA_LF_ZOMBIE_WRITE_FENCED  = (1U << 13)
 };
 
 int aaLineageConfLoadAndReconcile(int data_dir_nonempty) {
@@ -516,7 +517,7 @@ int aaLineageConfLoadAndReconcile(int data_dir_nonempty) {
     uint32_t seen_mask = 0;
     uint16_t parsed_origin_id = 0;
     uint64_t parsed_epoch = 0, parsed_prev_epoch = 0, parsed_second_off = 0, parsed_gc_floor = 0;
-    uint64_t parsed_zombie_fenced = 0, parsed_sim_fenced = 0;
+    uint64_t parsed_zombie_fenced = 0, parsed_zombie_write_fenced = 0, parsed_sim_fenced = 0;
     char parsed_r1[AA_REPLID_SIZE + 1];
     char parsed_r2[AA_REPLID_SIZE + 1];
     memset(parsed_r1, 0, sizeof(parsed_r1));
@@ -627,6 +628,12 @@ int aaLineageConfLoadAndReconcile(int data_dir_nonempty) {
                 goto fail;
             }
             seen_mask |= AA_LF_ZOMBIE_FENCED;
+        } else if (klen == 19 && memcmp(cursor, "zombie_write_fenced", 19) == 0) {
+            if ((seen_mask & AA_LF_ZOMBIE_WRITE_FENCED) || !aaParseStrictU64(val, vlen, &parsed_zombie_write_fenced) ||
+                parsed_zombie_write_fenced > 1) {
+                goto fail;
+            }
+            seen_mask |= AA_LF_ZOMBIE_WRITE_FENCED;
         } else if (klen == 10 && memcmp(cursor, "sim_fenced", 10) == 0) {
             if ((seen_mask & AA_LF_SIM_FENCED) || !aaParseStrictU64(val, vlen, &parsed_sim_fenced) ||
                 parsed_sim_fenced > 1) {
@@ -704,9 +711,9 @@ int aaLineageConfLoadAndReconcile(int data_dir_nonempty) {
 
     if (parsed_zombie_fenced) {
         server.aa_zombie_fenced = 1;
-        server.aa_sim_fenced = 1;
-    } else if (parsed_sim_fenced) {
-        server.aa_sim_fenced = 1;
+        server.aa_zombie_write_fenced = 1;
+    } else if (parsed_zombie_write_fenced || parsed_sim_fenced) {
+        server.aa_zombie_write_fenced = 1;
     }
     aaMirrorSelfLineageToBacklog();
     rc = C_OK;
@@ -759,6 +766,27 @@ int aaOnLocalPromotionPersist(uint64_t base_epoch,
 
     aaMirrorSelfLineageToBacklog();
     return aaLineageConfSaveAtomic();
+}
+
+int aaOnNonSyncReloadLineageRotate(const char *reason) {
+    if (!server.aa_enabled) return C_OK;
+    char prev_replid[AA_REPLID_SIZE + 1];
+    aaCopyReplId40(prev_replid, server.replid);
+    prev_replid[AA_REPLID_SIZE] = '\0';
+
+    aaOriginBacklog *bl = aaFindOriginBacklog((uint16_t)server.aa_origin_id);
+    uint64_t cutover_off = bl ? bl->end_offset : 0;
+    uint64_t prev_epoch = server.aa_failover_epoch;
+
+    changeReplicationId();
+    int rc = aaOnLocalPromotionPersist(prev_epoch, prev_replid, cutover_off, server.replid);
+    serverLog(LL_NOTICE,
+              "AA: Rotated lineage after non-sync reload (%s): epoch %llu -> %llu, replid=%s",
+              reason ? reason : "unknown",
+              (unsigned long long)prev_epoch,
+              (unsigned long long)server.aa_failover_epoch,
+              server.replid);
+    return rc;
 }
 
 /* ---------- RDB opcode 236 (RDB_OPCODE_AA_ORIGIN_LINEAGE) ---------- */
@@ -993,7 +1021,7 @@ int aaRdbLoadOriginLineage(rio *rdb, int rdbflags) {
                       (unsigned long long)failover_epoch,
                       (unsigned long long)server.aa_failover_epoch);
             server.aa_zombie_fenced = 1;
-            server.aa_sim_fenced = 1;
+            server.aa_zombie_write_fenced = 1;
             aaCheckFencedClients();
             if (aaLineageConfSaveAtomic() == C_ERR) {
                 serverLog(LL_WARNING, "AA: Failed to persist zombie fence state from RDB 236.");
@@ -1019,27 +1047,30 @@ int aaRdbLoadOriginLineage(rio *rdb, int rdbflags) {
                 if (peers[i].reintegration_fenced) p->reintegration_fenced = 1;
                 if (peers[i].active_in_quorum && !p->reintegration_fenced) p->active_in_quorum = 1;
             }
-            for (uint32_t i = 0; i < vrepl_cnt; i++) {
-                if (vrepls[i].origin_id == 0 || vrepls[i].origin_id == (uint16_t)server.aa_origin_id) continue;
-                aaOriginOffset *v = aaGetOrCreateVRepl(vrepls[i].origin_id);
-                if (!v) continue;
-                int in_valid = aaIsValidHex40(vrepls[i].replid, AA_REPLID_SIZE) && !aaIsAllZeroHex40(vrepls[i].replid);
-                int cur_valid = aaIsValidHex40(v->origin_replid, strnlen(v->origin_replid, AA_REPLID_SIZE)) &&
-                                !aaIsAllZeroHex40(v->origin_replid);
-                if (vrepls[i].epoch > v->epoch) {
-                    v->epoch = vrepls[i].epoch;
-                    if (in_valid) memcpy(v->origin_replid, vrepls[i].replid, AA_REPLID_SIZE + 1);
+        }
+        for (uint32_t i = 0; i < vrepl_cnt; i++) {
+            if (vrepls[i].origin_id == 0 || vrepls[i].origin_id == (uint16_t)server.aa_origin_id) continue;
+            aaOriginOffset *v = aaGetOrCreateVRepl(vrepls[i].origin_id);
+            if (!v) continue;
+            int in_valid = aaIsValidHex40(vrepls[i].replid, AA_REPLID_SIZE) && !aaIsAllZeroHex40(vrepls[i].replid);
+            int cur_valid = aaIsValidHex40(v->origin_replid, strnlen(v->origin_replid, AA_REPLID_SIZE)) &&
+                            !aaIsAllZeroHex40(v->origin_replid);
+            if (vrepls[i].epoch > v->epoch) {
+                v->epoch = vrepls[i].epoch;
+                if (in_valid) memcpy(v->origin_replid, vrepls[i].replid, AA_REPLID_SIZE + 1);
+                if (!has_slot_filter) {
                     v->offset = vrepls[i].offset;
                     v->durable_offset = vrepls[i].durable_offset;
-                } else if (vrepls[i].epoch == v->epoch) {
-                    if (!cur_valid && in_valid) {
-                        memcpy(v->origin_replid, vrepls[i].replid, AA_REPLID_SIZE + 1);
-                        cur_valid = 1;
-                    }
-                    if (!in_valid || !cur_valid || memcmp(v->origin_replid, vrepls[i].replid, AA_REPLID_SIZE) == 0) {
-                        if (vrepls[i].offset > v->offset) v->offset = vrepls[i].offset;
-                        if (vrepls[i].durable_offset > v->durable_offset) v->durable_offset = vrepls[i].durable_offset;
-                    }
+                }
+            } else if (vrepls[i].epoch == v->epoch) {
+                if (!cur_valid && in_valid) {
+                    memcpy(v->origin_replid, vrepls[i].replid, AA_REPLID_SIZE + 1);
+                    cur_valid = 1;
+                }
+                if (!has_slot_filter &&
+                    (!in_valid || !cur_valid || memcmp(v->origin_replid, vrepls[i].replid, AA_REPLID_SIZE) == 0)) {
+                    if (vrepls[i].offset > v->offset) v->offset = vrepls[i].offset;
+                    if (vrepls[i].durable_offset > v->durable_offset) v->durable_offset = vrepls[i].durable_offset;
                 }
             }
         }
@@ -1089,14 +1120,17 @@ int aaRdbLoadOriginLineage(rio *rdb, int rdbflags) {
             if (vrepls[i].epoch > v->epoch) {
                 v->epoch = vrepls[i].epoch;
                 if (in_valid) memcpy(v->origin_replid, vrepls[i].replid, AA_REPLID_SIZE + 1);
-                v->offset = vrepls[i].offset;
-                v->durable_offset = vrepls[i].durable_offset;
+                if (!has_slot_filter) {
+                    v->offset = vrepls[i].offset;
+                    v->durable_offset = vrepls[i].durable_offset;
+                }
             } else if (vrepls[i].epoch == v->epoch) {
                 if (!cur_valid && in_valid) {
                     memcpy(v->origin_replid, vrepls[i].replid, AA_REPLID_SIZE + 1);
                     cur_valid = 1;
                 }
-                if (!in_valid || !cur_valid || memcmp(v->origin_replid, vrepls[i].replid, AA_REPLID_SIZE) == 0) {
+                if (!has_slot_filter &&
+                    (!in_valid || !cur_valid || memcmp(v->origin_replid, vrepls[i].replid, AA_REPLID_SIZE) == 0)) {
                     if (vrepls[i].offset > v->offset) v->offset = vrepls[i].offset;
                     if (vrepls[i].durable_offset > v->durable_offset) v->durable_offset = vrepls[i].durable_offset;
                 }

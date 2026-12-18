@@ -435,7 +435,8 @@ mstime_t objectGetExpire(const robj *o) {
  * returned object instead of 'o' after calling this function. */
 robj *objectSetKeyAndExpireWithDb(robj *o, const_sds key, long long expire, int dbid);
 
-robj *objectSetExpire(robj *o, long long expire) {
+robj *objectSetExpireWithDb(robj *o, long long expire, int dbid) {
+    serverAssert(o != NULL);
     if (o->hasexpire) {
         /* Update existing expire field. */
         unsigned char *data = objectEmbeddedData(o);
@@ -444,10 +445,13 @@ robj *objectSetExpire(robj *o, long long expire) {
     } else if (expire == EXPIRY_NONE) {
         return o;
     } else {
-        int dbid = (server.current_client && server.current_client->db) ? server.current_client->db->id : 0;
-        robj *res = objectSetKeyAndExpireWithDb(o, objectGetKey(o), expire, dbid);
-        return res ? res : o;
+        return objectSetKeyAndExpireWithDb(o, objectGetKey(o), expire, dbid);
     }
+}
+
+robj *objectSetExpire(robj *o, long long expire) {
+    int dbid = (server.current_client && server.current_client->db) ? server.current_client->db->id : 0;
+    return objectSetExpireWithDb(o, expire, dbid);
 }
 
 /* Caller is responsible for ensuring that robj does not have an embedded value */

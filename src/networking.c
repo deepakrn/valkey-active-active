@@ -434,15 +434,7 @@ client *createClient(connection *conn) {
     c->io_last_written.data_len = 0;
     memset(&c->reply_blocking_state, 0, sizeof(c->reply_blocking_state));
     replyBlockingClientInit(c);
-    c->aa_peer_origin_id = 0;
-    c->aa_peer_hop_slot = AA_HOP_SLOT_OVERFLOW;
-    c->aa_prev_expire = EXPIRY_NONE;
-    c->aa_peer_link = NULL;
-    c->aa_peer_replid[0] = '\0';
-    c->aa_peer_epoch = 0;
-    memset(c->aa_peer_slots, 0, sizeof(c->aa_peer_slots));
-    c->aa_peer_has_slots = 0;
-    c->aa_peer_proto_ver = 0;
+    c->aa = NULL;
 
     return c;
 }
@@ -2570,6 +2562,7 @@ int freeClient(client *c) {
     unlinkClient(c);
 
     aaPeerOnDisconnect(c);
+    aaFreeClientState(c);
     freeClientReplicationData(c);
 
     /* Remove client from memory usage buckets */

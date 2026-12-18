@@ -176,6 +176,8 @@ int aaHashMergeState(aaHash *h,
                      uint16_t remote_origin);
 int aaHashMergeObject(aaHash *dst, const aaHash *src);
 int aaHashOnReset(aaHash *h, uint64_t reset_hlc, uint16_t reset_origin);
-size_t aaHashGcTombstones(aaHash *h, uint64_t stable_horizon_hlc);
+size_t aaHashGcTombstones(aaHash *h,
+                          uint64_t (*query_origin)(const void *ctx, uint16_t origin_id),
+                          const void *ctx);
 
 #endif /* CRDT_HASH_H */

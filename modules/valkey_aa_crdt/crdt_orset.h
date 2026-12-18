@@ -139,6 +139,8 @@ int orSetMergeState(aaORSet *s,
                     uint16_t remote_origin);
 int orSetMergeObject(aaORSet *dst, const aaORSet *src);
 int orSetOnReset(aaORSet *s, uint64_t reset_hlc, uint16_t reset_origin);
-size_t orSetGcTombstones(aaORSet *s, uint64_t stable_horizon_hlc);
+size_t orSetGcTombstones(aaORSet *s,
+                         uint64_t (*query_origin)(const void *ctx, uint16_t origin_id),
+                         const void *ctx);
 
 #endif /* CRDT_ORSET_H */
