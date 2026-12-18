@@ -177,7 +177,10 @@ int aaHashMergeState(aaHash *h,
 int aaHashMergeObject(aaHash *dst, const aaHash *src);
 int aaHashOnReset(aaHash *h, uint64_t reset_hlc, uint16_t reset_origin);
 size_t aaHashGcTombstones(aaHash *h,
-                          uint64_t (*query_origin)(const void *ctx, uint16_t origin_id),
+                          uint64_t (*query_region)(const void *ctx, uint16_t region_id),
                           const void *ctx);
+size_t aaHashGcWithArchive(aaHash *h,
+                           uint64_t (*query_region)(const void *ctx, uint16_t region_id),
+                           const aaPNCounterGcOps *pn_ops);
 
 #endif /* CRDT_HASH_H */

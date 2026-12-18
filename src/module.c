@@ -15929,7 +15929,7 @@ int aaCrdtExecuteCommand(client *c, uint8_t crdt_type_id) {
     int had_str = (is_write && mk && mk->value && objectGetType(mk->value) == OBJ_STRING);
     ValkeyModuleString *delta_frame = NULL;
     int rc = e->methods.intercept_cmd(&ctx, mk, (ValkeyModuleString **)c->argv, c->argc, hlc,
-                                      (uint16_t)server.aa_origin_id, server.aa_failover_epoch,
+                                      (uint16_t)server.aa_region_id, server.aa_failover_epoch,
                                       server.replid, &delta_frame);
 
     if (had_str && (rc == AA_INTERCEPT_EMIT_DELTA || rc == AA_INTERCEPT_EMIT_STATE) &&
@@ -15948,7 +15948,8 @@ int aaCrdtExecuteCommand(client *c, uint8_t crdt_type_id) {
         uint8_t op = (rc == AA_INTERCEPT_EMIT_STATE) ? AA_OP_CRDT_STATE : AA_OP_CRDT_DELTA;
         uint16_t flags = (uint16_t)AA_FRAME_SET_CRDT_TYPE(0, crdt_type_id);
         robj *sub[2] = {c->argv[1], (robj *)delta_frame};
-        aaEmitFrame(op, (uint16_t)c->db->id, flags, hlc, (uint16_t)server.aa_origin_id, 0, 0, 0, sub, 2);
+        aaEmitFrame(op, (uint16_t)c->db->id, flags, hlc, (uint16_t)server.aa_region_id,
+                    server.aa_shard_uuid, 0, 0, 0, sub, 2);
     }
     if (delta_frame != NULL) decrRefCount((robj *)delta_frame);
     return rc;
@@ -15958,12 +15959,12 @@ static void aaCrdtPropagateReplay(serverDb *db,
                                     uint8_t crdt_id,
                                     uint8_t op_type,
                                     uint64_t hlc,
-                                    uint16_t origin_id,
+                                    uint16_t region_id,
                                     robj *key_obj,
                                     robj *payload_obj) {
     if (!db || !key_obj || !payload_obj) return;
     if (!iAmPrimary() || (!server.repl_backlog && listLength(server.replicas) == 0)) return;
-    aaOriginOffset *v = aaFindVRepl(origin_id);
+    aaOriginOffset *v = aaFindVReplByRegion(region_id);
     uint64_t eff_epoch = (v && v->epoch) ? v->epoch : server.aa_failover_epoch;
     const char *eff_replid = (v && v->origin_replid[0]) ? v->origin_replid : server.replid;
     char hbuf[32], ebuf[32];
@@ -15974,7 +15975,7 @@ static void aaCrdtPropagateReplay(serverDb *db,
         createStringObjectFromLongLongWithSds(crdt_id),
         createStringObjectFromLongLongWithSds(op_type),
         createStringObject(hbuf, hlen),
-        createStringObjectFromLongLongWithSds(origin_id),
+        createStringObjectFromLongLongWithSds(region_id),
         key_obj,
         payload_obj,
         createStringObject(ebuf, elen),
@@ -16023,8 +16024,45 @@ static int aaCrdtEncodeObjState(serverDb *db,
     return C_OK;
 }
 
+static int aaIsPnArchivePayload(uint8_t crdt_id, const char *pptr, size_t plen) {
+    if (!pptr || plen == 0) return 0;
+    if (crdt_id == 1) return (uint8_t)pptr[0] == 7;
+    if (crdt_id == 3) {
+        /* Hash delta layout: [u8 op (0x03 or 0x13)][u64 reset_hlc][opt u16 reset_region]
+         * [ULEB128 field_len][field][ULEB128 inner_len][inner_pn_delta...]. */
+        uint8_t raw_op = (uint8_t)pptr[0];
+        if (raw_op != 0x13U && raw_op != 0x03U) return 0;
+        size_t pos = (raw_op & 0x10U) ? 11 : 9;
+        if (pos >= plen) return 0;
+        uint64_t flen = 0;
+        unsigned shift = 0;
+        while (pos < plen && shift < 64) {
+            uint8_t b = (uint8_t)pptr[pos++];
+            flen |= (uint64_t)(b & 0x7FU) << shift;
+            if ((b & 0x80U) == 0) break;
+            shift += 7;
+            if (pos >= plen || shift >= 64) return 0;
+        }
+        if (flen > (uint64_t)(plen - pos)) return 0;
+        pos += (size_t)flen;
+        if (pos >= plen) return 0;
+        uint64_t in_len = 0;
+        shift = 0;
+        while (pos < plen && shift < 64) {
+            uint8_t b = (uint8_t)pptr[pos++];
+            in_len |= (uint64_t)(b & 0x7FU) << shift;
+            if ((b & 0x80U) == 0) break;
+            shift += 7;
+            if (pos >= plen || shift >= 64) return 0;
+        }
+        if (in_len < 1 || in_len > (uint64_t)(plen - pos)) return 0;
+        return (uint8_t)pptr[pos] == 7;
+    }
+    return 0;
+}
+
 static int aaCrdtOnRemoteApply(client *icr_c,
-                               const aaFrameHdrV2 *hdr,
+                               const aaFrameHdrV3 *hdr,
                                robj **sub_argv,
                                int sub_argc,
                                uint64_t prev_hlc,
@@ -16062,7 +16100,16 @@ static int aaCrdtOnRemoteApply(client *icr_c,
     robj *before = dbFind(db, objectGetVal(key_obj));
     aaKeyMeta before_meta = {0};
     if (before && aaGetKeyMeta(before)) before_meta = *aaGetKeyMeta(before);
-    int before_diff_type = (before != NULL && aaCrdtFindByObj(before) != e);
+    aaCrdtEntry *before_e = aaCrdtFindByObj(before);
+    int before_diff_type = (before != NULL && before_e != e);
+    int before_diff_crdt = (before != NULL && before_e != NULL && before_e != e);
+    int is_state = (hdr->op_type == AA_OP_CRDT_STATE);
+    int is_pn_archive = (!is_state && aaIsPnArchivePayload(crdt_id, pptr, plen));
+
+    aaOriginOffset *vr = aaFindVRepl(hdr->shard_uuid);
+    uint64_t eff_epoch = hdr->failover_epoch ? hdr->failover_epoch : (vr ? vr->epoch : 0);
+    const char *eff_replid = hdr->origin_replid[0] ? hdr->origin_replid
+                                                   : (vr ? vr->origin_replid : "");
 
     ValkeyModuleKey *mk = VM_OpenKey(&ctx, key_obj, VALKEYMODULE_READ | VALKEYMODULE_WRITE | VALKEYMODULE_OPEN_KEY_NOEFFECTS);
     if (!mk) {
@@ -16071,18 +16118,17 @@ static int aaCrdtOnRemoteApply(client *icr_c,
         return C_ERR;
     }
 
-    int is_state = (hdr->op_type == AA_OP_CRDT_STATE);
-    int mrc = is_state ? (e->methods.merge_state ? e->methods.merge_state(&ctx, mk, pptr, plen, hdr->hlc, hdr->origin_id,
-                                                                         hdr->failover_epoch, hdr->origin_replid)
+    int mrc = is_state ? (e->methods.merge_state ? e->methods.merge_state(&ctx, mk, pptr, plen, hdr->hlc, hdr->region_id,
+                                                                         eff_epoch, eff_replid)
                                                  : VALKEYMODULE_ERR)
-                       : (e->methods.merge_delta ? e->methods.merge_delta(&ctx, mk, pptr, plen, hdr->hlc, hdr->origin_id,
-                                                                         hdr->failover_epoch, hdr->origin_replid)
+                       : (e->methods.merge_delta ? e->methods.merge_delta(&ctx, mk, pptr, plen, hdr->hlc, hdr->region_id,
+                                                                         eff_epoch, eff_replid)
                                                  : VALKEYMODULE_ERR);
     int became_crdt = (mk->value != NULL && aaCrdtFindByObj(mk->value) == e);
+    int cmp = before ? aaHlcCompare(hdr->hlc, hdr->region_id, before_meta.hlc, before_meta.region_id) : 1;
     if (mrc == VALKEYMODULE_OK && has_pxat && mk->value != NULL && aaGetKeyMeta(mk->value) != NULL) {
         long long cur_exp = objectGetExpire(mk->value);
-        if (cur_exp == EXPIRY_NONE ||
-            aaHlcCompare(hdr->hlc, hdr->origin_id, before_meta.hlc, before_meta.origin_id) > 0) {
+        if (cur_exp == EXPIRY_NONE || cmp > 0 || (cmp == 0 && before_diff_type && became_crdt)) {
             mk->value = setExpire(NULL, db, key_obj, pxat_ms);
         }
     }
@@ -16093,7 +16139,9 @@ static int aaCrdtOnRemoteApply(client *icr_c,
         decrRefCount(payload_dec);
         return C_ERR;
     }
-    if (before_diff_type && became_crdt) server.aa_type_clash_total++;
+    if (!is_pn_archive && ((before_diff_type && became_crdt) || before_diff_crdt)) {
+        server.aa_type_clash_total++;
+    }
     /* AAFRAME propagation already covers local HA replicas and AOF; avoid duplicate AACRDT.REPLAY. */
     UNUSED(icr_c);
     decrRefCount(payload_dec);
@@ -16107,8 +16155,8 @@ void aaCrdtPropagateLocalState(serverDb *db, robj *key_obj, robj *crdt_val) {
     if (aaCrdtEncodeObjState(db, key_obj, crdt_val, &e, &state_str) != C_OK) return;
     aaKeyMeta *km = aaGetKeyMeta(crdt_val);
     uint64_t hlc = km ? km->hlc : 0;
-    uint16_t orig = km ? km->origin_id : 0;
-    aaCrdtPropagateReplay(db, e->methods.crdt_type_id, AA_OP_CRDT_STATE, hlc, orig, key_obj, (robj *)state_str);
+    uint16_t region_id = km ? km->region_id : 0;
+    aaCrdtPropagateReplay(db, e->methods.crdt_type_id, AA_OP_CRDT_STATE, hlc, region_id, key_obj, (robj *)state_str);
     decrRefCount((robj *)state_str);
 }
 
@@ -16132,11 +16180,13 @@ int aaCrdtBuildSlotMigrateFrame(robj *o, int db_num, sds *out_frame) {
     if (exp != EXPIRY_NONE) {
         robj *pxat = createStringObjectFromLongLong(exp);
         robj *sub[4] = {&kobj, (robj *)state_str, shared.pxat, pxat};
-        frame = aaBuildFrameResp(AA_OP_CRDT_STATE, (uint16_t)db_num, flags, km->hlc, km->origin_id, 0, 0, 0, sub, 4);
+        frame = aaBuildFrameResp(AA_OP_CRDT_STATE, (uint16_t)db_num, flags, km->hlc, km->region_id,
+                                 server.aa_shard_uuid, 0, 0, 0, sub, 4);
         decrRefCount(pxat);
     } else {
         robj *sub[2] = {&kobj, (robj *)state_str};
-        frame = aaBuildFrameResp(AA_OP_CRDT_STATE, (uint16_t)db_num, flags, km->hlc, km->origin_id, 0, 0, 0, sub, 2);
+        frame = aaBuildFrameResp(AA_OP_CRDT_STATE, (uint16_t)db_num, flags, km->hlc, km->region_id,
+                                 server.aa_shard_uuid, 0, 0, 0, sub, 2);
     }
     decrRefCount((robj *)state_str);
     *out_frame = frame;
@@ -16171,22 +16221,24 @@ static int aaCrdtOnFullsyncMerge(serverDb *db,
     robj *before = mk->value;
     aaKeyMeta before_meta = {0};
     if (before && aaGetKeyMeta(before)) before_meta = *aaGetKeyMeta(before);
-    int before_diff_type = (before != NULL && aaCrdtFindByObj(before) != e);
+    aaCrdtEntry *before_e = aaCrdtFindByObj(before);
+    int before_diff_type = (before != NULL && before_e != e);
+    int before_diff_crdt = (before != NULL && before_e != NULL && before_e != e);
 
     const char *sptr = objectGetVal((robj *)state_str);
     size_t slen = sdslen((sds)sptr);
-    aaOriginOffset *vr = aaFindVRepl(meta->origin_id);
+    aaOriginOffset *vr = aaFindVReplByRegion(meta->region_id);
     uint64_t eff_epoch = (vr && vr->epoch) ? vr->epoch : server.aa_failover_epoch;
     const char *eff_replid = (vr && vr->origin_replid[0]) ? vr->origin_replid : server.replid;
-    int mrc = e->methods.merge_state(&ctx, mk, sptr, slen, meta->hlc, meta->origin_id, eff_epoch, eff_replid);
+    int mrc = e->methods.merge_state(&ctx, mk, sptr, slen, meta->hlc, meta->region_id, eff_epoch, eff_replid);
 
     if (mrc == VALKEYMODULE_OK && mk->value != NULL) {
         int became_or_stayed_crdt = (aaCrdtFindByObj(mk->value) == e);
-        if (before_diff_type && became_or_stayed_crdt) server.aa_type_clash_total++;
+        int cmp = before ? aaHlcCompare(meta->hlc, meta->region_id, before_meta.hlc, before_meta.region_id) : 1;
+        if ((before_diff_type && became_or_stayed_crdt) || before_diff_crdt) server.aa_type_clash_total++;
         if (became_or_stayed_crdt && expire_ms != -1) {
             long long cur_exp = objectGetExpire(mk->value);
-            if (cur_exp == EXPIRY_NONE ||
-                aaHlcCompare(meta->hlc, meta->origin_id, before_meta.hlc, before_meta.origin_id) > 0) {
+            if (cur_exp == EXPIRY_NONE || cmp > 0 || (cmp == 0 && before_diff_type)) {
                 mk->value = setExpire(NULL, db, key_obj, expire_ms);
             }
         }
@@ -16203,7 +16255,7 @@ static int aaCrdtOnTombstoneApply(serverDb *db,
                                   const char *key,
                                   size_t key_len,
                                   uint64_t delete_hlc,
-                                  uint16_t origin_id) {
+                                  uint16_t region_id) {
     if (!db || !key || aa_crdt_count == 0) return 0;
     sds ksds = sdsnewlen(key, key_len);
     robj *v = dbFind(db, ksds);
@@ -16219,10 +16271,10 @@ static int aaCrdtOnTombstoneApply(serverDb *db,
     ValkeyModuleKey *mk = VM_OpenKey(&ctx, key_obj, VALKEYMODULE_READ | VALKEYMODULE_WRITE | VALKEYMODULE_OPEN_KEY_NOEFFECTS);
     int survived = 0;
     if (mk && mk->value) {
-        aaOriginOffset *vr = aaFindVRepl(origin_id);
+        aaOriginOffset *vr = aaFindVReplByRegion(region_id);
         uint64_t eff_epoch = (vr && vr->epoch) ? vr->epoch : server.aa_failover_epoch;
         const char *eff_replid = (vr && vr->origin_replid[0]) ? vr->origin_replid : server.replid;
-        e->methods.on_tombstone_reset(&ctx, mk, delete_hlc, origin_id, eff_epoch, eff_replid);
+        e->methods.on_tombstone_reset(&ctx, mk, delete_hlc, region_id, eff_epoch, eff_replid);
         survived = (mk->value != NULL) ? 1 : 0;
     }
     if (mk) VM_CloseKey(mk);
@@ -16274,36 +16326,142 @@ uint8_t aaCrdtCheckNonAaModuleRead(client *c) {
     return (e && e->methods.crdt_type_id == c->cmd->aa_crdt_read_id) ? e->methods.crdt_type_id : 0;
 }
 
-static void aaCrdtGcScanCb(void *privdata, void *elem, int didx) {
-    UNUSED(didx);
-    const ValkeyModuleAAGcHorizon *vm_horizon = (const ValkeyModuleAAGcHorizon *)privdata;
-    robj *o = (robj *)elem;
-    aaCrdtEntry *e = aaCrdtFindByObj(o);
-    if (e && e->methods.gc_tombstones) {
-        moduleValue *mv = objectGetVal(o);
-        e->methods.gc_tombstones(mv->value, vm_horizon);
-    }
+typedef struct aaCrdtGcScanCtx {
+    const aaGcHorizon *core_hz;
+    int dbid;
+} aaCrdtGcScanCtx;
+
+typedef struct aaCrdtGcKeyCtx {
+    const aaGcHorizon *core_hz;
+    int dbid;
+    const char *key;
+    size_t key_len;
+} aaCrdtGcKeyCtx;
+
+static uint64_t aaVmGcQueryRegion(const void *ctx, uint16_t region_id) {
+    const aaCrdtGcKeyCtx *kc = (const aaCrdtGcKeyCtx *)ctx;
+    return (kc && kc->core_hz && kc->core_hz->query_region)
+               ? kc->core_hz->query_region(kc->core_hz->ctx, region_id)
+               : 0;
 }
 
-void aaCrdtCronGc(const aaGcHorizon *horizon) {
-    if (aa_crdt_count == 0 || !horizon || !horizon->query_origin || horizon->global_floor_hlc == 0) return;
-    ValkeyModuleAAGcHorizon vm_horizon = {
-        .query_origin = horizon->query_origin,
-        .ctx = horizon->ctx,
+static uint64_t aaVmGcQueryGlobalFloor(const void *ctx) {
+    const aaCrdtGcKeyCtx *kc = (const aaCrdtGcKeyCtx *)ctx;
+    if (!kc || !kc->core_hz) return 0;
+    if (kc->core_hz->query_global_floor) return kc->core_hz->query_global_floor(kc->core_hz->ctx);
+    return kc->core_hz->global_floor_hlc;
+}
+
+static uint64_t aaVmGcQueryWriterRetired(const void *ctx,
+                                         uint16_t region_id,
+                                         uint64_t writer_epoch,
+                                         uint64_t replid_tag) {
+    const aaCrdtGcKeyCtx *kc = (const aaCrdtGcKeyCtx *)ctx;
+    return (kc && kc->core_hz && kc->core_hz->query_writer_retired)
+               ? kc->core_hz->query_writer_retired(kc->core_hz->ctx, region_id, writer_epoch, replid_tag)
+               : 0;
+}
+
+static int aaVmGcAllocFoldHlc(const void *ctx, uint64_t *out_fold_hlc) {
+    const aaCrdtGcKeyCtx *kc = (const aaCrdtGcKeyCtx *)ctx;
+    return (kc && kc->core_hz && kc->core_hz->alloc_fold_hlc)
+               ? kc->core_hz->alloc_fold_hlc(kc->core_hz->ctx, out_fold_hlc)
+               : C_ERR;
+}
+
+static int aaVmGcEmitArchiveDelta(const void *ctx,
+                                  int dbid,
+                                  const char *key,
+                                  size_t key_len,
+                                  uint8_t crdt_type_id,
+                                  const char *delta,
+                                  size_t delta_len,
+                                  uint64_t fold_hlc) {
+    const aaCrdtGcKeyCtx *kc = (const aaCrdtGcKeyCtx *)ctx;
+    if (!kc || !kc->core_hz || !kc->core_hz->emit_archive_delta) return C_ERR;
+    int eff_dbid = key ? dbid : kc->dbid;
+    const char *eff_key = key ? key : kc->key;
+    size_t eff_klen = key ? key_len : kc->key_len;
+    if (!eff_key) return C_ERR;
+    return kc->core_hz->emit_archive_delta(kc->core_hz->ctx, eff_dbid, eff_key, eff_klen,
+                                             crdt_type_id, delta, delta_len, fold_hlc);
+}
+
+static int aaVmGcIsCanonicalFolder(const void *ctx) {
+    const aaCrdtGcKeyCtx *kc = (const aaCrdtGcKeyCtx *)ctx;
+    return (kc && kc->core_hz && kc->core_hz->is_canonical_folder)
+               ? kc->core_hz->is_canonical_folder(kc->core_hz->ctx)
+               : 0;
+}
+
+static void aaCrdtGcScanCb(void *privdata, void *elem, int didx) {
+    UNUSED(didx);
+    const aaCrdtGcScanCtx *sc = (const aaCrdtGcScanCtx *)privdata;
+    robj *o = (robj *)elem;
+    aaCrdtEntry *e = aaCrdtFindByObj(o);
+    if (!e || !e->methods.gc_tombstones) return;
+    sds ksds = objectGetKey(o);
+    aaCrdtGcKeyCtx kc = {
+        .core_hz = sc->core_hz,
+        .dbid = sc->dbid,
+        .key = ksds,
+        .key_len = ksds ? sdslen(ksds) : 0,
     };
+    ValkeyModuleAAGcHorizon vm_horizon = {
+        .version = 1,
+        .query_region = aaVmGcQueryRegion,
+        .query_global_floor = aaVmGcQueryGlobalFloor,
+        .query_writer_retired = aaVmGcQueryWriterRetired,
+        .alloc_fold_hlc = aaVmGcAllocFoldHlc,
+        .emit_archive_delta = aaVmGcEmitArchiveDelta,
+        .is_canonical_folder = aaVmGcIsCanonicalFolder,
+        .ctx = &kc,
+    };
+    moduleValue *mv = objectGetVal(o);
+    e->methods.gc_tombstones(mv->value, &vm_horizon);
+}
+
+/* Returns 1 iff a full scan wrap across all logical DBs completed on this tick.
+ * Callers advance aa_crdt_gc_sweep_gen only on full-sweep completion so retired
+ * writer records cannot be pruned before higher DBs or large kvstore chunks are visited. */
+int aaCrdtCronGc(const aaGcHorizon *horizon) {
+    if (aa_crdt_count == 0 || !horizon || !horizon->query_region ||
+        horizon->global_floor_hlc == 0 || server.dbnum <= 0) {
+        return 0;
+    }
     static int gc_db = 0;
     static unsigned long long gc_cursor = 0;
+    int completed_full_sweep = 0;
+    if (gc_db < 0 || gc_db >= server.dbnum) {
+        gc_db = 0;
+        gc_cursor = 0;
+    }
     for (int tries = 0; tries < server.dbnum; tries++) {
-        if (gc_db >= server.dbnum) gc_db = 0;
         serverDb *db = server.db[gc_db];
         if (db && db->keys && kvstoreSize(db->keys) > 0) {
-            gc_cursor = kvstoreScan(db->keys, gc_cursor, -1, -1, aaCrdtGcScanCb, NULL, &vm_horizon);
-            if (gc_cursor == 0) gc_db++;
+            aaCrdtGcScanCtx sc = {
+                .core_hz = horizon,
+                .dbid = db->id,
+            };
+            gc_cursor = kvstoreScan(db->keys, gc_cursor, -1, -1, aaCrdtGcScanCb, NULL, &sc);
+            if (gc_cursor == 0) {
+                gc_db++;
+                if (gc_db >= server.dbnum) {
+                    gc_db = 0;
+                    completed_full_sweep = 1;
+                }
+            }
             break;
         }
         gc_cursor = 0;
         gc_db++;
+        if (gc_db >= server.dbnum) {
+            gc_db = 0;
+            completed_full_sweep = 1;
+            break;
+        }
     }
+    return completed_full_sweep;
 }
 
 int aaCrdtHasPNCounter(void) {
@@ -16499,15 +16657,15 @@ int VM_GetKeyAAMeta(ValkeyModuleCtx *ctx,
     return aaGetKeyMetaFromDb(db, key_name, out_meta, out_tomb_hlc, out_tomb_origin);
 }
 
-int VM_SetKeyAAMeta(ValkeyModuleKey *key, uint64_t hlc, uint16_t origin_id, uint16_t flags) {
+int VM_SetKeyAAMeta(ValkeyModuleKey *key, uint64_t hlc, uint16_t region_id, uint16_t flags) {
     if (!key || !key->value || !server.aa_enabled) return VALKEYMODULE_ERR;
-    aaStampKeyMeta(key->value, hlc, origin_id, flags);
+    aaStampKeyMeta(key->value, hlc, region_id, flags);
     if (key->db && key->key) {
         sds ksds = objectGetVal(key->key);
         uint64_t th = 0;
-        uint16_t to = 0;
-        if (aaTombstoneFind(key->db, ksds, sdslen(ksds), &th, &to, NULL) &&
-            aaHlcCompare(hlc, origin_id, th, to) > 0) {
+        uint16_t tr = 0;
+        if (aaTombstoneFind(key->db, ksds, sdslen(ksds), &th, &tr, NULL) &&
+            aaHlcCompare(hlc, region_id, th, tr) > 0) {
             aaTombstoneRemove(key->db, ksds, sdslen(ksds));
         }
     }
@@ -16519,7 +16677,7 @@ int VM_EmitAAFrame(ValkeyModuleCtx *ctx,
                    uint8_t op_type,
                    uint8_t crdt_type_id,
                    uint64_t hlc,
-                   uint16_t origin_id,
+                   uint16_t region_id,
                    uint16_t flags,
                    const char *payload,
                    size_t payload_len) {
@@ -16528,7 +16686,7 @@ int VM_EmitAAFrame(ValkeyModuleCtx *ctx,
     robj *pobj = createStringObject(payload ? payload : "", payload ? payload_len : 0);
     robj *sub[2] = {key_name, pobj};
     uint16_t eff_flags = (uint16_t)AA_FRAME_SET_CRDT_TYPE(flags, crdt_type_id);
-    int rc = aaEmitFrame(op_type, dbid, eff_flags, hlc, origin_id, 0, 0, 0, sub, 2);
+    int rc = aaEmitFrame(op_type, dbid, eff_flags, hlc, region_id, server.aa_shard_uuid, 0, 0, 0, sub, 2);
     decrRefCount(pobj);
     return (rc == C_OK) ? VALKEYMODULE_OK : VALKEYMODULE_ERR;
 }

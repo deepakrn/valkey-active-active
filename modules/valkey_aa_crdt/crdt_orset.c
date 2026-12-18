@@ -1082,9 +1082,9 @@ int orSetOnReset(aaORSet *s, uint64_t reset_hlc, uint16_t reset_origin) {
 }
 
 size_t orSetGcTombstones(aaORSet *s,
-                         uint64_t (*query_origin)(const void *ctx, uint16_t origin_id),
+                         uint64_t (*query_region)(const void *ctx, uint16_t region_id),
                          const void *ctx) {
-    if (!s || !query_origin) return 0;
+    if (!s || !query_region) return 0;
     size_t purged = 0;
     if (!s->is_hash) {
         isDotRec *recs = NULL;
@@ -1092,11 +1092,11 @@ size_t orSetGcTombstones(aaORSet *s,
         if (n == 0) return 0;
         size_t w = 0;
         for (size_t i = 0; i < n; i++) {
-            uint16_t entry_origin = recs[i].del_origin;
-            uint64_t h = (recs[i].kind == IS_REC_TOMB && entry_origin != 0)
-                             ? query_origin(ctx, entry_origin)
+            uint16_t entry_region = recs[i].del_origin;
+            uint64_t h = (recs[i].kind == IS_REC_TOMB && entry_region != 0)
+                             ? query_region(ctx, entry_region)
                              : 0;
-            if (recs[i].kind == IS_REC_TOMB && entry_origin != 0 && h > 0 && recs[i].del_hlc <= h) {
+            if (recs[i].kind == IS_REC_TOMB && entry_region != 0 && h > 0 && recs[i].del_hlc < h) {
                 purged++;
                 continue;
             }
@@ -1114,9 +1114,9 @@ size_t orSetGcTombstones(aaORSet *s,
         while (e) {
             uint32_t tw = 0;
             for (uint32_t t = 0; t < e->num_tombs; t++) {
-                uint16_t entry_origin = e->tombs[t].del_origin;
-                uint64_t h = (entry_origin != 0) ? query_origin(ctx, entry_origin) : 0;
-                if (entry_origin != 0 && h > 0 && e->tombs[t].del_hlc <= h) {
+                uint16_t entry_region = e->tombs[t].del_origin;
+                uint64_t h = (entry_region != 0) ? query_region(ctx, entry_region) : 0;
+                if (entry_region != 0 && h > 0 && e->tombs[t].del_hlc < h) {
                     purged++;
                     continue;
                 }

@@ -559,7 +559,7 @@ static int hashDictMergeFieldStr(aaHash *h,
             /* Self-base guard: ignore re-delivery of the exact string base that promoted this PN-Counter. */
             if (!(f->pn && f->pn->has_base &&
                   f->pn->base_hlc == val_hlc &&
-                  f->pn->base_origin == val_origin)) {
+                  f->pn->base_region == val_origin)) {
                 changed |= pnCounterOnReset(f->pn, val_hlc, val_origin);
             }
             if (ttl_mode == 1 && aaHlcCompare(ttl_hlc, ttl_origin, f->ttl_hlc, f->ttl_origin) > 0) {
@@ -843,7 +843,7 @@ int aaHashLocalIncrBy(aaHash *h,
     if (f->kind == HF_TOMB) {
         f->pn = pnCounterCreate();
         f->pn->reset_hlc = h->reset_hlc;
-        f->pn->reset_origin = h->reset_origin;
+        f->pn->reset_region = h->reset_origin;
         if (f->tomb_hlc > 0) pnCounterOnReset(f->pn, f->tomb_hlc, f->tomb_origin);
         f->kind = HF_PN;
         f->expire_at_ms = -1;
@@ -859,7 +859,7 @@ int aaHashLocalIncrBy(aaHash *h,
             return 0;
         }
         pn->reset_hlc = h->reset_hlc;
-        pn->reset_origin = h->reset_origin;
+        pn->reset_region = h->reset_origin;
         if (f->tomb_hlc > 0) pnCounterOnReset(pn, f->tomb_hlc, f->tomb_origin);
         saved_val = f->val;
         saved_val_len = f->val_len;
@@ -944,7 +944,7 @@ int aaHashLocalIncrByFloat(aaHash *h,
     if (f->kind == HF_TOMB) {
         f->pn = pnCounterCreate();
         f->pn->reset_hlc = h->reset_hlc;
-        f->pn->reset_origin = h->reset_origin;
+        f->pn->reset_region = h->reset_origin;
         if (f->tomb_hlc > 0) pnCounterOnReset(f->pn, f->tomb_hlc, f->tomb_origin);
         f->kind = HF_PN;
         f->expire_at_ms = -1;
@@ -960,7 +960,7 @@ int aaHashLocalIncrByFloat(aaHash *h,
             return 0;
         }
         pn->reset_hlc = h->reset_hlc;
-        pn->reset_origin = h->reset_origin;
+        pn->reset_region = h->reset_origin;
         if (f->tomb_hlc > 0) pnCounterOnReset(pn, f->tomb_hlc, f->tomb_origin);
         saved_val = f->val;
         saved_val_len = f->val_len;
@@ -1196,10 +1196,108 @@ int aaHashOnReset(aaHash *h, uint64_t reset_hlc, uint16_t reset_origin) {
     return changed;
 }
 
+typedef struct hashPnArchiveWrapCtx {
+    const aaHash *h;
+    const char *field;
+    size_t field_len;
+    const aaPNCounterGcOps *outer;
+} hashPnArchiveWrapCtx;
+
+static uint64_t hashWrapQueryGlobalFloor(const void *ctx) {
+    const hashPnArchiveWrapCtx *wc = (const hashPnArchiveWrapCtx *)ctx;
+    return wc->outer->query_global_floor ? wc->outer->query_global_floor(wc->outer->ctx) : 0;
+}
+static uint64_t hashWrapQueryWriterRetired(const void *ctx,
+                                           uint16_t region_id,
+                                           uint64_t writer_epoch,
+                                           uint64_t replid_tag) {
+    const hashPnArchiveWrapCtx *wc = (const hashPnArchiveWrapCtx *)ctx;
+    return wc->outer->query_writer_retired
+               ? wc->outer->query_writer_retired(wc->outer->ctx, region_id, writer_epoch, replid_tag)
+               : 0;
+}
+static int hashWrapIsCanonicalFolder(const void *ctx) {
+    const hashPnArchiveWrapCtx *wc = (const hashPnArchiveWrapCtx *)ctx;
+    return wc->outer->is_canonical_folder ? wc->outer->is_canonical_folder(wc->outer->ctx) : 0;
+}
+static int hashWrapAllocFoldHlc(const void *ctx, uint64_t *out_fold_hlc) {
+    const hashPnArchiveWrapCtx *wc = (const hashPnArchiveWrapCtx *)ctx;
+    return wc->outer->alloc_fold_hlc ? wc->outer->alloc_fold_hlc(wc->outer->ctx, out_fold_hlc) : -1;
+}
+static int hashWrapEmitArchiveDelta(const void *ctx,
+                                    const char *delta,
+                                    size_t delta_len,
+                                    uint64_t fold_hlc) {
+    const hashPnArchiveWrapCtx *wc = (const hashPnArchiveWrapCtx *)ctx;
+    if (!wc->outer->emit_archive_delta) return -1;
+    crdtBuf pn_raw;
+    crdtBufInit(&pn_raw);
+    if (!crdtBufPutBytes(&pn_raw, delta, delta_len)) {
+        crdtBufFree(&pn_raw);
+        return -1;
+    }
+    crdtBuf wrapped;
+    hashEncodeFieldPN(wc->h, wc->field, wc->field_len, HASH_DELTA_PN_DELTA, &pn_raw, &wrapped);
+    crdtBufFree(&pn_raw);
+    int rc = wc->outer->emit_archive_delta(wc->outer->ctx, (const char *)wrapped.data, wrapped.len, fold_hlc);
+    crdtBufFree(&wrapped);
+    return rc;
+}
+
+size_t aaHashGcWithArchive(aaHash *h,
+                           uint64_t (*query_region)(const void *ctx, uint16_t region_id),
+                           const aaPNCounterGcOps *pn_ops) {
+    if (!h || !h->is_dict || !h->u.dict) return 0;
+    const void *qctx = pn_ops ? pn_ops->ctx : NULL;
+    aaHashDict *d = h->u.dict;
+    size_t purged = 0;
+    for (size_t i = 0; i < d->num_buckets; i++) {
+        aaHashField **prev = &d->buckets[i];
+        aaHashField *f = d->buckets[i];
+        while (f) {
+            if (f->kind == HF_PN && f->pn && pn_ops) {
+                hashPnArchiveWrapCtx wctx = {
+                    .h = h,
+                    .field = f->field,
+                    .field_len = f->field_len,
+                    .outer = pn_ops,
+                };
+                aaPNCounterGcOps wops = {
+                    .query_global_floor = pn_ops->query_global_floor ? hashWrapQueryGlobalFloor : NULL,
+                    .query_writer_retired = pn_ops->query_writer_retired ? hashWrapQueryWriterRetired : NULL,
+                    .is_canonical_folder = pn_ops->is_canonical_folder ? hashWrapIsCanonicalFolder : NULL,
+                    .alloc_fold_hlc = pn_ops->alloc_fold_hlc ? hashWrapAllocFoldHlc : NULL,
+                    .emit_archive_delta = pn_ops->emit_archive_delta ? hashWrapEmitArchiveDelta : NULL,
+                    .ctx = &wctx,
+                };
+                purged += pnCounterGcArchive(f->pn, &wops);
+                prev = &f->next;
+                f = f->next;
+                continue;
+            }
+            uint64_t safe_h = (query_region && f->kind == HF_TOMB && f->tomb_origin != 0)
+                                  ? query_region(qctx, f->tomb_origin)
+                                  : 0;
+            if (f->kind == HF_TOMB && f->tomb_origin != 0 && safe_h > 0 && f->tomb_hlc < safe_h) {
+                *prev = f->next;
+                aaHashField *dead = f;
+                f = f->next;
+                hashFieldFree(dead);
+                d->total_entries--;
+                purged++;
+            } else {
+                prev = &f->next;
+                f = f->next;
+            }
+        }
+    }
+    return purged;
+}
+
 size_t aaHashGcTombstones(aaHash *h,
-                          uint64_t (*query_origin)(const void *ctx, uint16_t origin_id),
+                          uint64_t (*query_region)(const void *ctx, uint16_t region_id),
                           const void *ctx) {
-    if (!h || !query_origin || !h->is_dict || !h->u.dict) return 0;
+    if (!h || !query_region || !h->is_dict || !h->u.dict) return 0;
     aaHashDict *d = h->u.dict;
     size_t purged = 0;
     for (size_t i = 0; i < d->num_buckets; i++) {
@@ -1207,9 +1305,9 @@ size_t aaHashGcTombstones(aaHash *h,
         aaHashField *f = d->buckets[i];
         while (f) {
             uint64_t safe_h = (f->kind == HF_TOMB && f->tomb_origin != 0)
-                                  ? query_origin(ctx, f->tomb_origin)
+                                  ? query_region(ctx, f->tomb_origin)
                                   : 0;
-            if (f->kind == HF_TOMB && f->tomb_origin != 0 && safe_h > 0 && f->tomb_hlc <= safe_h) {
+            if (f->kind == HF_TOMB && f->tomb_origin != 0 && safe_h > 0 && f->tomb_hlc < safe_h) {
                 *prev = f->next;
                 aaHashField *dead = f;
                 f = f->next;
@@ -1422,6 +1520,16 @@ int aaHashMergeDelta(aaHash *h,
         const char *fld = NULL, *pbuf = NULL;
         size_t flen = 0, plen = 0;
         if (!crdtReadLenBytes(&r, &fld, &flen) || !crdtReadLenBytes(&r, &pbuf, &plen)) return -1;
+        int is_pn_archive = (op == HASH_DELTA_PN_DELTA && plen >= 1 && (uint8_t)pbuf[0] == PN_DELTA_OP_ARCHIVE);
+        if (is_pn_archive) {
+            /* OP_ARCHIVE only compacts an existing live HF_PN field; never resurrect a tombstoned/missing
+             * field, never overwrite HF_STR, and never advance field val_hlc to fold_hlc. */
+            aaHashField *f = hashDictFindOrCreate(h->u.dict, fld, flen, 0);
+            if (!f || f->kind != HF_PN || !f->pn) return changed;
+            int res = pnCounterMergeDelta(f->pn, pbuf, plen, remote_hlc, remote_origin, writer_epoch, replid_tag);
+            if (res < 0) return -1;
+            return changed | res;
+        }
         if (aaHlcCompare(remote_hlc, remote_origin, h->reset_hlc, h->reset_origin) <= 0) return changed;
 
         aaHashField *f = hashDictFindOrCreate(h->u.dict, fld, flen, 1);
@@ -1435,7 +1543,7 @@ int aaHashMergeDelta(aaHash *h,
             /* Concurrent HSET@f->val_hlc vs HINCRBY@remote_hlc -> reset_hlc = f->val_hlc */
             aaPNCounter *pn = pnCounterCreate();
             pn->reset_hlc = h->reset_hlc;
-            pn->reset_origin = h->reset_origin;
+            pn->reset_region = h->reset_origin;
             pnCounterOnReset(pn, f->val_hlc, f->val_origin);
             if (f->tomb_hlc > 0) pnCounterOnReset(pn, f->tomb_hlc, f->tomb_origin);
             crdt_free(f->val);
@@ -1447,7 +1555,7 @@ int aaHashMergeDelta(aaHash *h,
         } else if (f->kind == HF_TOMB) {
             f->pn = pnCounterCreate();
             f->pn->reset_hlc = h->reset_hlc;
-            f->pn->reset_origin = h->reset_origin;
+            f->pn->reset_region = h->reset_origin;
             if (f->tomb_hlc > 0) pnCounterOnReset(f->pn, f->tomb_hlc, f->tomb_origin);
             f->kind = HF_PN;
             h->u.dict->active_count++;
@@ -1740,7 +1848,7 @@ int aaHashMergeObject(aaHash *dst, const aaHash *src) {
                 if (df->kind == HF_STR) {
                     if (aaHlcCompare(df->val_hlc, df->val_origin, sf->val_hlc, sf->val_origin) > 0) continue;
                     aaPNCounter *pn = pnCounterCreate();
-                    pn->reset_hlc = dst->reset_hlc; pn->reset_origin = dst->reset_origin;
+                    pn->reset_hlc = dst->reset_hlc; pn->reset_region = dst->reset_origin;
                     pnCounterOnReset(pn, df->val_hlc, df->val_origin);
                     if (df->tomb_hlc > 0) pnCounterOnReset(pn, df->tomb_hlc, df->tomb_origin);
                     crdt_free(df->val); df->val = NULL; df->val_len = 0;
@@ -1748,7 +1856,7 @@ int aaHashMergeObject(aaHash *dst, const aaHash *src) {
                     changed = 1;
                 } else if (df->kind == HF_TOMB) {
                     df->pn = pnCounterCreate();
-                    df->pn->reset_hlc = dst->reset_hlc; df->pn->reset_origin = dst->reset_origin;
+                    df->pn->reset_hlc = dst->reset_hlc; df->pn->reset_region = dst->reset_origin;
                     if (df->tomb_hlc > 0) pnCounterOnReset(df->pn, df->tomb_hlc, df->tomb_origin);
                     df->kind = HF_PN;
                     dst->u.dict->active_count++;
