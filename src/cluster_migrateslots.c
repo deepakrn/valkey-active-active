@@ -5,6 +5,7 @@
  */
 
 #include "cluster_migrateslots.h"
+#include "aa.h"
 #include "bio.h"
 #include "io_threads.h"
 #include "module.h"
@@ -94,6 +95,11 @@ typedef struct slotMigrationJob {
     sds response_buf;
     sds auth_user;     /* User used for AUTH of the export job. */
     sds auth_password; /* Password used for AUTH of the export job */
+
+    /* Active-Active tail confirmation before relinquishing exported slot data. */
+    uint64_t aa_prev_end_offset;
+    uint64_t aa_export_applied_offset;
+    int aa_tail_confirmed;
 } slotMigrationJob;
 
 static bool isSlotMigrationJobFinished(slotMigrationJob *job);
@@ -902,7 +908,27 @@ void clusterCommandSyncSlotsPaused(client *c) {
                                "Unexpected state machine transition");
         return;
     }
-    sendSyncSlotsMessage(c->slot_migration_job, "REQUEST-FAILOVER");
+    if (server.aa_enabled) {
+        uint64_t applied_off = 0;
+        if (c->argc >= 4) {
+            long long src_orig = 0;
+            if (getLongLongFromObject(c->argv[3], &src_orig) == C_OK && src_orig > 0 && src_orig <= UINT16_MAX) {
+                aaOriginOffset *v = aaFindVRepl((uint16_t)src_orig);
+                if (v) applied_off = v->offset;
+            }
+        }
+        slotMigrationJob *job = c->slot_migration_job;
+        ClientFlags old_flags = job->client->flag;
+        if (job->type == SLOT_MIGRATION_IMPORT) job->client->flag.pushing = 1;
+        addReplyArrayLen(job->client, 4);
+        addReplyBulkCString(job->client, "CLUSTER");
+        addReplyBulkCString(job->client, "SYNCSLOTS");
+        addReplyBulkCString(job->client, "REQUEST-FAILOVER");
+        addReplyBulkLongLong(job->client, (long long)applied_off);
+        if (!old_flags.pushing) job->client->flag.pushing = 0;
+    } else {
+        sendSyncSlotsMessage(c->slot_migration_job, "REQUEST-FAILOVER");
+    }
     updateSlotMigrationJobState(c->slot_migration_job,
                                 SLOT_IMPORT_FAILOVER_REQUESTED);
 }
@@ -1723,6 +1749,25 @@ void slotExportBeginStreaming(slotMigrationJob *job) {
               job->description);
 }
 
+bool clusterIsSlotPendingAaExportDrain(int slot) {
+    if (!server.aa_enabled || !server.cluster || !server.cluster->slot_migration_jobs) return false;
+    if (slot < 0 || slot >= CLUSTER_SLOTS) return false;
+    listIter li;
+    listNode *ln;
+    listRewind(server.cluster->slot_migration_jobs, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        slotMigrationJob *job = ln->value;
+        if (job->type != SLOT_MIGRATION_EXPORT) continue;
+        if (isSlotMigrationJobFinished(job)) continue;
+        if (job->aa_prev_end_offset > 0 && !job->aa_tail_confirmed &&
+            job->aa_export_applied_offset < job->aa_prev_end_offset &&
+            isSlotInSlotRanges(slot, job->slot_ranges)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* Attempt to pause the provided slot export job. If we can pause, the state
  * will be updated to SLOT_EXPORT_FAILOVER_PAUSED and the PAUSED subcommand is
  * sent to the target. Otherwise, there is no effect. */
@@ -1738,9 +1783,26 @@ int slotExportTryDoPause(slotMigrationJob *job) {
               "Pausing writes (remaining_repl_size is %lld) to allow slot migration %s to finalize failover.",
               job->client->reply_bytes, job->description);
     job->mf_end = mstime() + server.cluster_mf_timeout * CLUSTER_MF_PAUSE_MULT;
+    if (server.aa_enabled) {
+        aaOriginBacklog *bl = aaFindOriginBacklog((uint16_t)server.aa_origin_id);
+        job->aa_prev_end_offset = bl ? bl->end_offset : 0;
+        job->aa_export_applied_offset = 0;
+        job->aa_tail_confirmed = (job->aa_prev_end_offset == 0) ? 1 : 0;
+    }
     pauseActions(PAUSE_DURING_SLOT_MIGRATION, job->mf_end,
                  PAUSE_ACTIONS_CLIENT_WRITE_SET);
-    sendSyncSlotsMessage(job, "PAUSED");
+    if (server.aa_enabled) {
+        ClientFlags old_flags = job->client->flag;
+        if (job->type == SLOT_MIGRATION_IMPORT) job->client->flag.pushing = 1;
+        addReplyArrayLen(job->client, 4);
+        addReplyBulkCString(job->client, "CLUSTER");
+        addReplyBulkCString(job->client, "SYNCSLOTS");
+        addReplyBulkCString(job->client, "PAUSED");
+        addReplyBulkLongLong(job->client, (long long)server.aa_origin_id);
+        if (!old_flags.pushing) job->client->flag.pushing = 0;
+    } else {
+        sendSyncSlotsMessage(job, "PAUSED");
+    }
     return C_OK;
 }
 
@@ -1809,6 +1871,33 @@ void clusterCommandSyncSlotsRequestFailover(client *c) {
         finishSlotMigrationJob(c->slot_migration_job, SLOT_MIGRATION_JOB_FAILED,
                                "Unpaused before failover completed");
         return;
+    }
+
+    if (server.aa_enabled) {
+        slotMigrationJob *job = c->slot_migration_job;
+        if (c->argc < 4) {
+            serverLog(LL_WARNING,
+                      "AA: Holding slot migration %s in read-only drain (missing explicit applied_offset confirmation).",
+                      job->description);
+            addReplyError(c, "-TRYAGAIN AA slot export tail not yet confirmed");
+            return;
+        }
+        long long confirmed = 0;
+        if (getLongLongFromObject(c->argv[3], &confirmed) != C_OK || confirmed < 0) {
+            addReplyError(c, "-ERR invalid applied_offset");
+            return;
+        }
+        job->aa_export_applied_offset = (uint64_t)confirmed;
+        if (job->aa_export_applied_offset < job->aa_prev_end_offset) {
+            serverLog(LL_WARNING,
+                      "AA: Holding slot migration %s in read-only drain (applied=%llu < prev_end=%llu).",
+                      job->description,
+                      (unsigned long long)job->aa_export_applied_offset,
+                      (unsigned long long)job->aa_prev_end_offset);
+            addReplyError(c, "-TRYAGAIN AA slot export tail not yet confirmed");
+            return;
+        }
+        job->aa_tail_confirmed = 1;
     }
 
     /* Renew our pause to help ensure we don't unpause before the gossip is
@@ -2106,7 +2195,14 @@ void clusterUpdateSlotExportsOnOwnershipChange(void) {
             finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_FAILED,
                                    "Slots are no longer owned by myself");
         } else if (migration_done) {
-            finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_SUCCESS, NULL);
+            if (server.aa_enabled && job->aa_prev_end_offset > 0 && !job->aa_tail_confirmed &&
+                job->aa_export_applied_offset < job->aa_prev_end_offset) {
+                serverLog(LL_WARNING,
+                          "AA: Slot migration %s ownership changed before export tail confirmed; keeping slot data for drain.",
+                          job->description);
+            } else {
+                finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_SUCCESS, NULL);
+            }
         }
         if (job->mf_end) {
             paused++;

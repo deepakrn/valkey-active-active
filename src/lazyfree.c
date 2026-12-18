@@ -228,6 +228,9 @@ void emptyDbAsync(serverDb *db) {
     db->keys_with_volatile_items = kvstoreCreate(&kvstoreExpiresHashtableType, slot_count_bits, flags);
     db->tombstones = server.aa_enabled ? kvstoreCreate(&aaTombstoneKVStoreType, slot_count_bits, flags) : NULL;
     db->ttl_meta = server.aa_enabled ? kvstoreCreate(&aaTtlMetaKVStoreType, slot_count_bits, flags) : NULL;
+    if (db->aa_slot_flush_meta) {
+        memset(db->aa_slot_flush_meta, 0, sizeof(aaSlotFlushMeta) * CLUSTER_SLOTS);
+    }
     atomic_fetch_add_explicit(&lazyfree_objects, kvstoreSize(oldkeys), memory_order_relaxed);
     bioCreateLazyFreeJob(lazyfreeFreeDatabase, 5, oldkeys, oldexpires, oldkeyswithexpires, oldtombstones, oldttlmeta);
 }

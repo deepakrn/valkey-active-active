@@ -1,0 +1,1215 @@
+#include "server.h"
+#include "aa.h"
+#include "aa_lineage.h"
+#include "cluster.h"
+#include "cluster_legacy.h"
+#include "crc64.h"
+
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define AA_LINEAGE_MAGIC "# AA-LINEAGE-V1"
+#define AA_LINEAGE_MAX_FILE_BYTES (1024 * 1024)
+#define AA_LINEAGE_RDB_VER 1
+
+/* ---------- Little-endian encoding helpers ---------- */
+
+static inline void aaPutLE16(unsigned char *dst, uint16_t v) {
+    dst[0] = (unsigned char)(v & 0xFFU);
+    dst[1] = (unsigned char)((v >> 8) & 0xFFU);
+}
+
+static inline void aaPutLE32(unsigned char *dst, uint32_t v) {
+    dst[0] = (unsigned char)(v & 0xFFU);
+    dst[1] = (unsigned char)((v >> 8) & 0xFFU);
+    dst[2] = (unsigned char)((v >> 16) & 0xFFU);
+    dst[3] = (unsigned char)((v >> 24) & 0xFFU);
+}
+
+static inline void aaPutLE64(unsigned char *dst, uint64_t v) {
+    for (int i = 0; i < 8; i++) dst[i] = (unsigned char)((v >> (i * 8)) & 0xFFU);
+}
+
+static inline uint16_t aaGetLE16(const unsigned char *src) {
+    return (uint16_t)src[0] | ((uint16_t)src[1] << 8);
+}
+
+static inline uint32_t aaGetLE32(const unsigned char *src) {
+    return (uint32_t)src[0] | ((uint32_t)src[1] << 8) |
+           ((uint32_t)src[2] << 16) | ((uint32_t)src[3] << 24);
+}
+
+static inline uint64_t aaGetLE64(const unsigned char *src) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; i++) v |= ((uint64_t)src[i]) << (i * 8);
+    return v;
+}
+
+/* ---------- String / hex / path helpers ---------- */
+
+static int aaIsLowerHexChar(unsigned char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+}
+
+static int aaIsValidHex40(const char *s, size_t len) {
+    if (!s || len != AA_REPLID_SIZE) return 0;
+    for (size_t i = 0; i < AA_REPLID_SIZE; i++) {
+        if (!aaIsLowerHexChar((unsigned char)s[i])) return 0;
+    }
+    return 1;
+}
+
+static int aaIsAllZeroHex40(const char *s) {
+    if (!s) return 1;
+    for (size_t i = 0; i < AA_REPLID_SIZE; i++) {
+        if (s[i] != '0') return 0;
+    }
+    return 1;
+}
+
+static void aaCopyReplId40(char out[AA_REPLID_SIZE], const char *in) {
+    if (in && aaIsValidHex40(in, strnlen(in, AA_REPLID_SIZE))) {
+        memcpy(out, in, AA_REPLID_SIZE);
+    } else {
+        memset(out, '0', AA_REPLID_SIZE);
+    }
+}
+
+static int aaParseStrictU64(const char *s, size_t len, uint64_t *out) {
+    if (!s || len == 0 || !out) return 0;
+    if (len > 1 && s[0] == '0') return 0;
+    uint64_t val = 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < '0' || c > '9') return 0;
+        uint64_t d = (uint64_t)(c - '0');
+        if (val > (UINT64_MAX - d) / 10ULL) return 0;
+        val = val * 10ULL + d;
+    }
+    *out = val;
+    return 1;
+}
+
+static int aaParseStrictU16(const char *s, size_t len, uint16_t *out) {
+    uint64_t v = 0;
+    if (!aaParseStrictU64(s, len, &v) || v > UINT16_MAX) return 0;
+    *out = (uint16_t)v;
+    return 1;
+}
+
+static int aaParsePeerIdCsv(const char *s, size_t len, uint16_t **out_ids, size_t *out_cnt) {
+    *out_ids = NULL;
+    *out_cnt = 0;
+    if (len == 1 && s[0] == '-') return C_OK;
+    if (len == 0) return C_ERR;
+
+    size_t cap = 8, cnt = 0;
+    uint16_t *ids = zmalloc(cap * sizeof(uint16_t));
+    size_t pos = 0;
+    while (pos < len) {
+        size_t start = pos;
+        while (pos < len && s[pos] != ',') pos++;
+        size_t tok_len = pos - start;
+        uint16_t id = 0;
+        if (tok_len == 0 || !aaParseStrictU16(s + start, tok_len, &id) || id == 0) {
+            zfree(ids);
+            return C_ERR;
+        }
+        if (cnt == cap) {
+            cap *= 2;
+            ids = zrealloc(ids, cap * sizeof(uint16_t));
+        }
+        ids[cnt++] = id;
+        if (pos < len) {
+            pos++; /* skip ',' */
+            if (pos == len) {
+                zfree(ids);
+                return C_ERR; /* trailing comma */
+            }
+        }
+    }
+    *out_ids = ids;
+    *out_cnt = cnt;
+    return C_OK;
+}
+
+static sds aaLineageConfPath(void) {
+    if (server.aa_lineage_filename && server.aa_lineage_filename[0] != '\0') {
+        return sdsnew(server.aa_lineage_filename);
+    }
+    return sdsnew("aa-lineage.conf");
+}
+
+static sds aaDirnameFromPath(const char *path) {
+    const char *slash = strrchr(path, '/');
+    if (!slash) return sdsnew(".");
+    if (slash == path) return sdsnew("/");
+    return sdsnewlen(path, (size_t)(slash - path));
+}
+
+static int aaWriteAllFd(int fd, const char *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, buf + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return C_ERR;
+        }
+        off += (size_t)n;
+    }
+    return C_OK;
+}
+
+static int aaFsyncDir(const char *dir_path) {
+    int dfd = open(dir_path, O_RDONLY);
+    if (dfd == -1) return C_ERR;
+    int rc = C_OK;
+    while (fsync(dfd) == -1) {
+        if (errno == EINTR) continue;
+        rc = C_ERR;
+        break;
+    }
+    if (close(dfd) == -1) rc = C_ERR;
+    return rc;
+}
+
+static int aaEndsWith(const char *s, size_t slen, const char *suffix) {
+    size_t suff_len = strlen(suffix);
+    return slen >= suff_len && memcmp(s + slen - suff_len, suffix, suff_len) == 0;
+}
+
+static int aaCheckNonEmptyDataDir(void) {
+    struct stat st;
+    if (server.rdb_filename && server.rdb_filename[0] != '\0') {
+        if (stat(server.rdb_filename, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
+            return 1;
+        }
+    }
+    if (server.aof_dirname && server.aof_dirname[0] != '\0') {
+        DIR *dir = opendir(server.aof_dirname);
+        if (dir) {
+            struct dirent *de;
+            int found = 0;
+            while ((de = readdir(dir)) != NULL) {
+                size_t nlen = strlen(de->d_name);
+                if (!aaEndsWith(de->d_name, nlen, ".base.rdb") &&
+                    !aaEndsWith(de->d_name, nlen, ".base.aof") &&
+                    !aaEndsWith(de->d_name, nlen, ".incr.aof")) {
+                    continue;
+                }
+                sds full = sdscatfmt(sdsempty(), "%s/%s", server.aof_dirname, de->d_name);
+                if (stat(full, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
+                    found = 1;
+                }
+                sdsfree(full);
+                if (found) break;
+            }
+            closedir(dir);
+            if (found) return 1;
+        }
+    }
+    return 0;
+}
+
+/* ---------- History ring helpers ---------- */
+
+static void aaMirrorSelfLineageToBacklog(void) {
+    aaOriginBacklog *bl = aaFindOriginBacklog((uint16_t)server.aa_origin_id);
+    if (!bl) return;
+    aaCopyReplId40(bl->active_replid, server.replid);
+    bl->active_replid[AA_REPLID_SIZE] = '\0';
+    bl->failover_epoch = server.aa_failover_epoch;
+    memcpy(bl->history, server.aa_lineage_history, sizeof(bl->history));
+    bl->hist_head = server.aa_lineage_hist_head;
+    bl->hist_count = server.aa_lineage_hist_count;
+}
+
+static void aaAppendHistoryEntry(const char *replid, uint64_t epoch, uint64_t start_off, uint64_t end_off) {
+    if (!replid || !aaIsValidHex40(replid, strnlen(replid, AA_REPLID_SIZE)) || aaIsAllZeroHex40(replid)) {
+        return;
+    }
+    int idx;
+    if (server.aa_lineage_hist_count < AA_LINEAGE_HISTORY_CAP) {
+        idx = (server.aa_lineage_hist_head + server.aa_lineage_hist_count) % AA_LINEAGE_HISTORY_CAP;
+        server.aa_lineage_hist_count++;
+    } else {
+        idx = server.aa_lineage_hist_head;
+        server.aa_lineage_hist_head = (server.aa_lineage_hist_head + 1) % AA_LINEAGE_HISTORY_CAP;
+    }
+    aaLineageHistEntry *e = &server.aa_lineage_history[idx];
+    memcpy(e->replid, replid, AA_REPLID_SIZE);
+    e->replid[AA_REPLID_SIZE] = '\0';
+    e->failover_epoch = epoch;
+    e->start_offset = start_off;
+    e->end_offset = end_off;
+}
+
+/* ---------- Atomic aa-lineage.conf persistence ---------- */
+
+static sds aaFormatPeerIdFlagList(int force_fullsync_mode) {
+    sds out = sdsempty();
+    int first = 1;
+    if (server.aa_known_peers) {
+        listIter li;
+        listNode *ln;
+        listRewind(server.aa_known_peers, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            aaKnownPeer *p = ln->value;
+            int match = force_fullsync_mode ? p->force_fullsync_persisted : p->reintegration_fenced;
+            if (!match) continue;
+            if (!first) out = sdscatlen(out, ",", 1);
+            out = sdscatprintf(out, "%u", (unsigned)p->origin_id);
+            first = 0;
+        }
+    }
+    if (first) out = sdscatlen(out, "-", 1);
+    return out;
+}
+
+int aaLineageConfSaveAtomic(void) {
+    sds path = aaLineageConfPath();
+    sds dir = aaDirnameFromPath(path);
+    char rand_hex[17];
+    getRandomHexChars(rand_hex, 16);
+    rand_hex[16] = '\0';
+    sds tmp = sdscatprintf(sdsempty(), "%s/temp-aa-lineage-%ld-%s.conf", dir, (long)getpid(), rand_hex);
+
+    char r1[AA_REPLID_SIZE + 1];
+    aaCopyReplId40(r1, server.replid);
+    r1[AA_REPLID_SIZE] = '\0';
+
+    char r2[AA_REPLID_SIZE + 1];
+    int has_r2 = aaIsValidHex40(server.aa_origin_replid2, strnlen(server.aa_origin_replid2, AA_REPLID_SIZE)) &&
+                 !aaIsAllZeroHex40(server.aa_origin_replid2);
+    if (has_r2) {
+        memcpy(r2, server.aa_origin_replid2, AA_REPLID_SIZE);
+        r2[AA_REPLID_SIZE] = '\0';
+    } else {
+        r2[0] = '-';
+        r2[1] = '\0';
+    }
+
+    int hcnt = server.aa_lineage_hist_count;
+    if (hcnt < 0) hcnt = 0;
+    if (hcnt > AA_LINEAGE_HISTORY_CAP) hcnt = AA_LINEAGE_HISTORY_CAP;
+
+    sds force_list = aaFormatPeerIdFlagList(1);
+    sds fenced_list = aaFormatPeerIdFlagList(0);
+
+    sds body = sdsempty();
+    body = sdscatprintf(body,
+                        "%s\n"
+                        "version 1\n"
+                        "origin_id %u\n"
+                        "failover_epoch %llu\n"
+                        "prev_failover_epoch %llu\n"
+                        "origin_replid %s\n"
+                        "origin_replid2 %s\n"
+                        "second_replid_offset %llu\n"
+                        "gc_floor_hlc %llu\n"
+                        "hist_count %d\n",
+                        AA_LINEAGE_MAGIC,
+                        (unsigned)server.aa_origin_id,
+                        (unsigned long long)server.aa_failover_epoch,
+                        (unsigned long long)server.aa_prev_failover_epoch,
+                        r1,
+                        r2,
+                        (unsigned long long)server.aa_second_replid_offset,
+                        (unsigned long long)server.aa_gc_floor_hlc,
+                        hcnt);
+
+    for (int i = 0; i < hcnt; i++) {
+        int slot = (server.aa_lineage_hist_head + i) % AA_LINEAGE_HISTORY_CAP;
+        const aaLineageHistEntry *e = &server.aa_lineage_history[slot];
+        char hr[AA_REPLID_SIZE + 1];
+        aaCopyReplId40(hr, e->replid);
+        hr[AA_REPLID_SIZE] = '\0';
+        body = sdscatprintf(body, "hist %d %s %llu %llu %llu\n",
+                            i,
+                            hr,
+                            (unsigned long long)e->failover_epoch,
+                            (unsigned long long)e->start_offset,
+                            (unsigned long long)e->end_offset);
+    }
+
+    body = sdscatprintf(body,
+                        "force_fullsync_peers %s\nfenced_peers %s\nzombie_fenced %d\nsim_fenced %d\n",
+                        force_list,
+                        fenced_list,
+                        server.aa_zombie_fenced ? 1 : 0,
+                        server.aa_sim_fenced ? 1 : 0);
+    uint64_t cksum = crc64(0, (const unsigned char *)body, sdslen(body));
+    body = sdscatprintf(body, "checksum %016llx\n", (unsigned long long)cksum);
+
+    sdsfree(force_list);
+    sdsfree(fenced_list);
+
+    int rc = C_ERR;
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL, 0644);
+    if (fd == -1) {
+        serverLog(LL_WARNING, "AA: Failed to create temp lineage file %s: %s", tmp, strerror(errno));
+        goto cleanup;
+    }
+    if (aaWriteAllFd(fd, body, sdslen(body)) == C_ERR) {
+        serverLog(LL_WARNING, "AA: Failed writing temp lineage file %s: %s", tmp, strerror(errno));
+        close(fd);
+        unlink(tmp);
+        goto cleanup;
+    }
+    while (fsync(fd) == -1) {
+        if (errno == EINTR) continue;
+        serverLog(LL_WARNING, "AA: Failed fsyncing temp lineage file %s: %s", tmp, strerror(errno));
+        close(fd);
+        unlink(tmp);
+        goto cleanup;
+    }
+    if (close(fd) == -1) {
+        serverLog(LL_WARNING, "AA: Failed closing temp lineage file %s: %s", tmp, strerror(errno));
+        unlink(tmp);
+        goto cleanup;
+    }
+    if (rename(tmp, path) == -1) {
+        serverLog(LL_WARNING, "AA: Failed renaming %s -> %s: %s", tmp, path, strerror(errno));
+        unlink(tmp);
+        goto cleanup;
+    }
+    if (aaFsyncDir(dir) == C_ERR) {
+        serverLog(LL_WARNING, "AA: Failed fsyncing lineage directory %s: %s", dir, strerror(errno));
+        goto cleanup;
+    }
+    rc = C_OK;
+
+cleanup:
+    sdsfree(body);
+    sdsfree(tmp);
+    sdsfree(dir);
+    sdsfree(path);
+    return rc;
+}
+
+/* Field-presence bitmask for strict aa-lineage.conf parsing. */
+enum {
+    AA_LF_VERSION              = (1U << 0),
+    AA_LF_ORIGIN_ID            = (1U << 1),
+    AA_LF_FAILOVER_EPOCH       = (1U << 2),
+    AA_LF_PREV_FAILOVER_EPOCH  = (1U << 3),
+    AA_LF_ORIGIN_REPLID        = (1U << 4),
+    AA_LF_ORIGIN_REPLID2       = (1U << 5),
+    AA_LF_SECOND_REPLID_OFFSET = (1U << 6),
+    AA_LF_GC_FLOOR_HLC         = (1U << 7),
+    AA_LF_HIST_COUNT           = (1U << 8),
+    AA_LF_FORCE_PEERS          = (1U << 9),
+    AA_LF_FENCED_PEERS         = (1U << 10),
+    AA_LF_REQUIRED_MASK        = (1U << 11) - 1U,
+    AA_LF_ZOMBIE_FENCED        = (1U << 11),
+    AA_LF_SIM_FENCED           = (1U << 12)
+};
+
+int aaLineageConfLoadAndReconcile(int data_dir_nonempty) {
+    sds path = aaLineageConfPath();
+    int nonempty = data_dir_nonempty || aaCheckNonEmptyDataDir();
+
+    int fd = open(path, O_RDONLY);
+    if (fd == -1) {
+        if (errno == ENOENT) {
+            if (nonempty) {
+                serverLog(LL_WARNING,
+                          "AA: Missing lineage file '%s' on non-empty data directory; refusing startup.",
+                          path);
+                sdsfree(path);
+                return C_ERR;
+            }
+            if (aaLineageConfSaveAtomic() == C_ERR) {
+                serverLog(LL_WARNING, "AA: Failed to create initial lineage file '%s'.", path);
+                sdsfree(path);
+                return C_ERR;
+            }
+            sdsfree(path);
+            return C_OK;
+        }
+        serverLog(LL_WARNING, "AA: Failed to open lineage file '%s': %s", path, strerror(errno));
+        sdsfree(path);
+        return C_ERR;
+    }
+
+    struct stat st;
+    if (fstat(fd, &st) == -1 || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > AA_LINEAGE_MAX_FILE_BYTES) {
+        serverLog(LL_WARNING, "AA: Lineage file '%s' is invalid or exceeds size limit.", path);
+        close(fd);
+        sdsfree(path);
+        return C_ERR;
+    }
+
+    size_t fsz = (size_t)st.st_size;
+    char *buf = zmalloc(fsz + 1);
+    size_t got = 0;
+    while (got < fsz) {
+        ssize_t n = read(fd, buf + got, fsz - got);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            zfree(buf);
+            close(fd);
+            sdsfree(path);
+            return C_ERR;
+        }
+        if (n == 0) break;
+        got += (size_t)n;
+    }
+    close(fd);
+    if (got != fsz || buf[fsz - 1] != '\n') {
+        serverLog(LL_WARNING, "AA: Truncated or malformed lineage file '%s'.", path);
+        zfree(buf);
+        sdsfree(path);
+        return C_ERR;
+    }
+    buf[fsz] = '\0';
+
+    uint16_t *force_ids = NULL, *fenced_ids = NULL;
+    size_t force_cnt = 0, fenced_cnt = 0;
+    int rc = C_ERR;
+
+    /* Verify magic header line. */
+    char *nl = memchr(buf, '\n', fsz);
+    if (!nl || (size_t)(nl - buf) != strlen(AA_LINEAGE_MAGIC) ||
+        memcmp(buf, AA_LINEAGE_MAGIC, strlen(AA_LINEAGE_MAGIC)) != 0) {
+        serverLog(LL_WARNING, "AA: Invalid magic header in lineage file '%s'.", path);
+        goto fail;
+    }
+
+    /* Locate final checksum line and verify CRC64 over all preceding bytes. */
+    size_t prev_end = fsz - 1;
+    while (prev_end > 0 && buf[prev_end - 1] != '\n') prev_end--;
+    const char *ck_line = buf + prev_end;
+    size_t ck_line_len = (fsz - 1) - prev_end;
+    if (ck_line_len != 9 + 16 || memcmp(ck_line, "checksum ", 9) != 0) {
+        serverLog(LL_WARNING, "AA: Missing or malformed checksum trailer in '%s'.", path);
+        goto fail;
+    }
+    uint64_t expected_ck = 0;
+    for (int i = 0; i < 16; i++) {
+        unsigned char c = (unsigned char)ck_line[9 + i];
+        uint64_t nib;
+        if (c >= '0' && c <= '9') nib = (uint64_t)(c - '0');
+        else if (c >= 'a' && c <= 'f') nib = (uint64_t)(10 + c - 'a');
+        else {
+            serverLog(LL_WARNING, "AA: Non-hex checksum character in '%s'.", path);
+            goto fail;
+        }
+        expected_ck = (expected_ck << 4) | nib;
+    }
+    uint64_t computed_ck = crc64(0, (const unsigned char *)buf, prev_end);
+    if (computed_ck != expected_ck) {
+        serverLog(LL_WARNING, "AA: Checksum mismatch in lineage file '%s' (got %016llx, expected %016llx).",
+                  path, (unsigned long long)expected_ck, (unsigned long long)computed_ck);
+        goto fail;
+    }
+
+    /* Parse strict key-value lines between magic line and checksum line. */
+    uint32_t seen_mask = 0;
+    uint16_t parsed_origin_id = 0;
+    uint64_t parsed_epoch = 0, parsed_prev_epoch = 0, parsed_second_off = 0, parsed_gc_floor = 0;
+    uint64_t parsed_zombie_fenced = 0, parsed_sim_fenced = 0;
+    char parsed_r1[AA_REPLID_SIZE + 1];
+    char parsed_r2[AA_REPLID_SIZE + 1];
+    memset(parsed_r1, 0, sizeof(parsed_r1));
+    memset(parsed_r2, 0, sizeof(parsed_r2));
+    uint64_t parsed_hist_cnt = 0;
+    uint32_t hist_seen_mask = 0;
+    aaLineageHistEntry parsed_hist[AA_LINEAGE_HISTORY_CAP];
+    memset(parsed_hist, 0, sizeof(parsed_hist));
+
+    char *cursor = nl + 1;
+    char *body_end = buf + prev_end;
+    while (cursor < body_end) {
+        char *line_end = memchr(cursor, '\n', (size_t)(body_end - cursor));
+        if (!line_end) goto fail;
+        size_t line_len = (size_t)(line_end - cursor);
+        char *sp = memchr(cursor, ' ', line_len);
+        if (!sp || sp == cursor) goto fail;
+        size_t klen = (size_t)(sp - cursor);
+        const char *val = sp + 1;
+        size_t vlen = line_len - klen - 1;
+
+        if (klen == 7 && memcmp(cursor, "version", 7) == 0) {
+            uint64_t ver = 0;
+            if ((seen_mask & AA_LF_VERSION) || !aaParseStrictU64(val, vlen, &ver) || ver != 1) goto fail;
+            seen_mask |= AA_LF_VERSION;
+        } else if (klen == 9 && memcmp(cursor, "origin_id", 9) == 0) {
+            if ((seen_mask & AA_LF_ORIGIN_ID) || !aaParseStrictU16(val, vlen, &parsed_origin_id) || parsed_origin_id == 0)
+                goto fail;
+            seen_mask |= AA_LF_ORIGIN_ID;
+        } else if (klen == 14 && memcmp(cursor, "failover_epoch", 14) == 0) {
+            if ((seen_mask & AA_LF_FAILOVER_EPOCH) || !aaParseStrictU64(val, vlen, &parsed_epoch)) goto fail;
+            seen_mask |= AA_LF_FAILOVER_EPOCH;
+        } else if (klen == 19 && memcmp(cursor, "prev_failover_epoch", 19) == 0) {
+            if ((seen_mask & AA_LF_PREV_FAILOVER_EPOCH) || !aaParseStrictU64(val, vlen, &parsed_prev_epoch)) goto fail;
+            seen_mask |= AA_LF_PREV_FAILOVER_EPOCH;
+        } else if (klen == 13 && memcmp(cursor, "origin_replid", 13) == 0) {
+            if ((seen_mask & AA_LF_ORIGIN_REPLID) || !aaIsValidHex40(val, vlen)) goto fail;
+            memcpy(parsed_r1, val, AA_REPLID_SIZE);
+            parsed_r1[AA_REPLID_SIZE] = '\0';
+            seen_mask |= AA_LF_ORIGIN_REPLID;
+        } else if (klen == 14 && memcmp(cursor, "origin_replid2", 14) == 0) {
+            if (seen_mask & AA_LF_ORIGIN_REPLID2) goto fail;
+            if (vlen == 1 && val[0] == '-') {
+                parsed_r2[0] = '\0';
+            } else if (aaIsValidHex40(val, vlen)) {
+                memcpy(parsed_r2, val, AA_REPLID_SIZE);
+                parsed_r2[AA_REPLID_SIZE] = '\0';
+            } else {
+                goto fail;
+            }
+            seen_mask |= AA_LF_ORIGIN_REPLID2;
+        } else if (klen == 20 && memcmp(cursor, "second_replid_offset", 20) == 0) {
+            if ((seen_mask & AA_LF_SECOND_REPLID_OFFSET) || !aaParseStrictU64(val, vlen, &parsed_second_off)) goto fail;
+            seen_mask |= AA_LF_SECOND_REPLID_OFFSET;
+        } else if (klen == 12 && memcmp(cursor, "gc_floor_hlc", 12) == 0) {
+            if ((seen_mask & AA_LF_GC_FLOOR_HLC) || !aaParseStrictU64(val, vlen, &parsed_gc_floor)) goto fail;
+            seen_mask |= AA_LF_GC_FLOOR_HLC;
+        } else if (klen == 10 && memcmp(cursor, "hist_count", 10) == 0) {
+            if ((seen_mask & AA_LF_HIST_COUNT) || !aaParseStrictU64(val, vlen, &parsed_hist_cnt) ||
+                parsed_hist_cnt > AA_LINEAGE_HISTORY_CAP) {
+                goto fail;
+            }
+            seen_mask |= AA_LF_HIST_COUNT;
+        } else if (klen == 4 && memcmp(cursor, "hist", 4) == 0) {
+            /* hist <idx> <40hex> <epoch> <start_off> <end_off> */
+            const char *tok[5];
+            size_t tlen[5];
+            size_t pos = 0;
+            for (int t = 0; t < 5; t++) {
+                if (pos >= vlen) goto fail;
+                size_t start = pos;
+                while (pos < vlen && val[pos] != ' ') pos++;
+                tok[t] = val + start;
+                tlen[t] = pos - start;
+                if (tlen[t] == 0) goto fail;
+                if (t < 4) {
+                    if (pos >= vlen || val[pos] != ' ') goto fail;
+                    pos++;
+                }
+            }
+            if (pos != vlen) goto fail;
+            uint64_t idx = 0, hepoch = 0, hstart = 0, hend = 0;
+            if (!aaParseStrictU64(tok[0], tlen[0], &idx) || idx >= AA_LINEAGE_HISTORY_CAP) goto fail;
+            if ((hist_seen_mask & (1U << idx)) != 0) goto fail;
+            if (!aaIsValidHex40(tok[1], tlen[1])) goto fail;
+            if (!aaParseStrictU64(tok[2], tlen[2], &hepoch) ||
+                !aaParseStrictU64(tok[3], tlen[3], &hstart) ||
+                !aaParseStrictU64(tok[4], tlen[4], &hend)) {
+                goto fail;
+            }
+            hist_seen_mask |= (1U << idx);
+            memcpy(parsed_hist[idx].replid, tok[1], AA_REPLID_SIZE);
+            parsed_hist[idx].replid[AA_REPLID_SIZE] = '\0';
+            parsed_hist[idx].failover_epoch = hepoch;
+            parsed_hist[idx].start_offset = hstart;
+            parsed_hist[idx].end_offset = hend;
+        } else if (klen == 20 && memcmp(cursor, "force_fullsync_peers", 20) == 0) {
+            if ((seen_mask & AA_LF_FORCE_PEERS) || aaParsePeerIdCsv(val, vlen, &force_ids, &force_cnt) != C_OK)
+                goto fail;
+            seen_mask |= AA_LF_FORCE_PEERS;
+        } else if (klen == 12 && memcmp(cursor, "fenced_peers", 12) == 0) {
+            if ((seen_mask & AA_LF_FENCED_PEERS) || aaParsePeerIdCsv(val, vlen, &fenced_ids, &fenced_cnt) != C_OK)
+                goto fail;
+            seen_mask |= AA_LF_FENCED_PEERS;
+        } else if (klen == 13 && memcmp(cursor, "zombie_fenced", 13) == 0) {
+            if ((seen_mask & AA_LF_ZOMBIE_FENCED) || !aaParseStrictU64(val, vlen, &parsed_zombie_fenced) ||
+                parsed_zombie_fenced > 1) {
+                goto fail;
+            }
+            seen_mask |= AA_LF_ZOMBIE_FENCED;
+        } else if (klen == 10 && memcmp(cursor, "sim_fenced", 10) == 0) {
+            if ((seen_mask & AA_LF_SIM_FENCED) || !aaParseStrictU64(val, vlen, &parsed_sim_fenced) ||
+                parsed_sim_fenced > 1) {
+                goto fail;
+            }
+            seen_mask |= AA_LF_SIM_FENCED;
+        } else {
+            serverLog(LL_WARNING, "AA: Unknown key in lineage file '%s'.", path);
+            goto fail;
+        }
+
+        cursor = line_end + 1;
+    }
+
+    if ((seen_mask & AA_LF_REQUIRED_MASK) != AA_LF_REQUIRED_MASK) {
+        serverLog(LL_WARNING, "AA: Missing required fields in lineage file '%s' (mask=0x%x).", path, seen_mask);
+        goto fail;
+    }
+    uint32_t expected_hist_mask = (parsed_hist_cnt == 0) ? 0U : ((1U << parsed_hist_cnt) - 1U);
+    if (hist_seen_mask != expected_hist_mask) {
+        serverLog(LL_WARNING, "AA: History count mismatch in lineage file '%s'.", path);
+        goto fail;
+    }
+    if (server.aa_origin_id != 0 && parsed_origin_id != (uint16_t)server.aa_origin_id) {
+        serverLog(LL_WARNING, "AA: Lineage file origin_id=%u does not match configured aa-origin-id=%d.",
+                  (unsigned)parsed_origin_id, server.aa_origin_id);
+        goto fail;
+    }
+
+    /* Reconcile monotonic failover epoch: max(conf, RDB/live, AOF HDR max, cluster currentEpoch). */
+    uint64_t best_epoch = parsed_epoch;
+    if (server.aa_failover_epoch > best_epoch) best_epoch = server.aa_failover_epoch;
+    if (server.aa_aof_hdr_max_epoch > best_epoch) best_epoch = server.aa_aof_hdr_max_epoch;
+    if (server.cluster_enabled && server.cluster && server.cluster->currentEpoch > best_epoch) {
+        best_epoch = server.cluster->currentEpoch;
+    }
+    int conf_won_epoch = (parsed_epoch >= best_epoch);
+    server.aa_failover_epoch = best_epoch;
+    if (parsed_prev_epoch > server.aa_prev_failover_epoch) {
+        server.aa_prev_failover_epoch = parsed_prev_epoch;
+    }
+    if (parsed_gc_floor > server.aa_gc_floor_hlc) {
+        server.aa_gc_floor_hlc = parsed_gc_floor;
+    }
+
+    /* Keep server.replid paired with the winning epoch (never overwrite newer lineage with stale conf). */
+    if (conf_won_epoch) {
+        memcpy(server.replid, parsed_r1, AA_REPLID_SIZE + 1);
+        memcpy(server.aa_origin_replid2, parsed_r2, AA_REPLID_SIZE + 1);
+        server.aa_second_replid_offset = parsed_second_off;
+
+        memset(server.aa_lineage_history, 0, sizeof(server.aa_lineage_history));
+        for (uint64_t i = 0; i < parsed_hist_cnt; i++) {
+            server.aa_lineage_history[i] = parsed_hist[i];
+        }
+        server.aa_lineage_hist_head = 0;
+        server.aa_lineage_hist_count = (int)parsed_hist_cnt;
+    } else if (server.aa_lineage_hist_count == 0 && parsed_hist_cnt > 0) {
+        memset(server.aa_lineage_history, 0, sizeof(server.aa_lineage_history));
+        for (uint64_t i = 0; i < parsed_hist_cnt; i++) {
+            server.aa_lineage_history[i] = parsed_hist[i];
+        }
+        server.aa_lineage_hist_head = 0;
+        server.aa_lineage_hist_count = (int)parsed_hist_cnt;
+    }
+
+    for (size_t i = 0; i < force_cnt; i++) {
+        aaKnownPeer *p = aaGetOrCreateKnownPeer(force_ids[i]);
+        if (p) p->force_fullsync_persisted = 1;
+    }
+    for (size_t i = 0; i < fenced_cnt; i++) {
+        aaKnownPeer *p = aaGetOrCreateKnownPeer(fenced_ids[i]);
+        if (p) p->reintegration_fenced = 1;
+    }
+
+    if (parsed_zombie_fenced) {
+        server.aa_zombie_fenced = 1;
+        server.aa_sim_fenced = 1;
+    } else if (parsed_sim_fenced) {
+        server.aa_sim_fenced = 1;
+    }
+    aaMirrorSelfLineageToBacklog();
+    rc = C_OK;
+
+fail:
+    if (rc != C_OK) {
+        serverLog(LL_WARNING, "AA: Corrupt or invalid lineage file '%s'; refusing startup.", path);
+    }
+    zfree(force_ids);
+    zfree(fenced_ids);
+    zfree(buf);
+    sdsfree(path);
+    return rc;
+}
+
+int aaLineageSetPeerForceFullsync(uint16_t origin_id, int force) {
+    if (origin_id == 0) return C_ERR;
+    aaKnownPeer *p = aaGetOrCreateKnownPeer(origin_id);
+    if (!p) return C_ERR;
+    p->force_fullsync_persisted = force ? 1 : 0;
+    return aaLineageConfSaveAtomic();
+}
+
+int aaOnLocalPromotionPersist(uint64_t base_epoch,
+                              const char *prev_replid,
+                              uint64_t cutover_off,
+                              const char *new_replid) {
+    uint64_t prev_epoch = server.aa_failover_epoch;
+    uint64_t next_base = base_epoch > prev_epoch ? base_epoch : prev_epoch;
+    server.aa_prev_failover_epoch = prev_epoch;
+    server.aa_failover_epoch = next_base + 1;
+
+    if (prev_replid && aaIsValidHex40(prev_replid, strnlen(prev_replid, AA_REPLID_SIZE)) &&
+        !aaIsAllZeroHex40(prev_replid)) {
+        uint64_t start_off = 0;
+        if (server.aa_lineage_hist_count > 0) {
+            int last_idx = (server.aa_lineage_hist_head + server.aa_lineage_hist_count - 1) % AA_LINEAGE_HISTORY_CAP;
+            start_off = server.aa_lineage_history[last_idx].end_offset;
+        }
+        aaAppendHistoryEntry(prev_replid, prev_epoch, start_off, cutover_off);
+        memcpy(server.aa_origin_replid2, prev_replid, AA_REPLID_SIZE);
+        server.aa_origin_replid2[AA_REPLID_SIZE] = '\0';
+        server.aa_second_replid_offset = cutover_off;
+    }
+
+    if (new_replid && aaIsValidHex40(new_replid, strnlen(new_replid, AA_REPLID_SIZE))) {
+        memcpy(server.replid, new_replid, AA_REPLID_SIZE);
+        server.replid[AA_REPLID_SIZE] = '\0';
+    }
+
+    aaMirrorSelfLineageToBacklog();
+    return aaLineageConfSaveAtomic();
+}
+
+/* ---------- RDB opcode 236 (RDB_OPCODE_AA_ORIGIN_LINEAGE) ---------- */
+
+int aaRdbSaveOriginLineage(rio *rdb, const uint8_t *slot_filter_bmp) {
+    if (rdbSaveType(rdb, RDB_OPCODE_AA_ORIGIN_LINEAGE) == -1) return C_ERR;
+
+    unsigned char hdr[1 + 2 + 8 + 8 + AA_REPLID_SIZE + AA_REPLID_SIZE + 8 + 8 + 1];
+    size_t off = 0;
+    hdr[off++] = AA_LINEAGE_RDB_VER;
+    aaPutLE16(hdr + off, (uint16_t)server.aa_origin_id); off += 2;
+    aaPutLE64(hdr + off, server.aa_failover_epoch); off += 8;
+    aaPutLE64(hdr + off, server.aa_prev_failover_epoch); off += 8;
+    aaCopyReplId40((char *)(hdr + off), server.replid); off += AA_REPLID_SIZE;
+    aaCopyReplId40((char *)(hdr + off), server.aa_origin_replid2); off += AA_REPLID_SIZE;
+    aaPutLE64(hdr + off, server.aa_second_replid_offset); off += 8;
+    aaPutLE64(hdr + off, server.aa_gc_floor_hlc); off += 8;
+    int hcnt = server.aa_lineage_hist_count;
+    if (hcnt < 0) hcnt = 0;
+    if (hcnt > AA_LINEAGE_HISTORY_CAP) hcnt = AA_LINEAGE_HISTORY_CAP;
+    hdr[off++] = (uint8_t)hcnt;
+    if (rdbWriteRaw(rdb, hdr, sizeof(hdr)) == -1) return C_ERR;
+
+    for (int i = 0; i < hcnt; i++) {
+        int slot = (server.aa_lineage_hist_head + i) % AA_LINEAGE_HISTORY_CAP;
+        const aaLineageHistEntry *e = &server.aa_lineage_history[slot];
+        unsigned char hb[AA_REPLID_SIZE + 8 + 8 + 8];
+        aaCopyReplId40((char *)hb, e->replid);
+        aaPutLE64(hb + AA_REPLID_SIZE, e->failover_epoch);
+        aaPutLE64(hb + AA_REPLID_SIZE + 8, e->start_offset);
+        aaPutLE64(hb + AA_REPLID_SIZE + 16, e->end_offset);
+        if (rdbWriteRaw(rdb, hb, sizeof(hb)) == -1) return C_ERR;
+    }
+
+    uint32_t peer_cnt = 0;
+    if (!slot_filter_bmp && server.aa_known_peers) {
+        peer_cnt = (uint32_t)listLength(server.aa_known_peers);
+    }
+    unsigned char cnt_buf[4];
+    aaPutLE32(cnt_buf, peer_cnt);
+    if (rdbWriteRaw(rdb, cnt_buf, sizeof(cnt_buf)) == -1) return C_ERR;
+
+    if (peer_cnt > 0) {
+        listIter li;
+        listNode *ln;
+        listRewind(server.aa_known_peers, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            aaKnownPeer *p = ln->value;
+            unsigned char pb[2 + 1 + 8 + 1 + 1 + 8];
+            aaPutLE16(pb, p->origin_id);
+            pb[2] = p->hop_slot;
+            aaPutLE64(pb + 3, p->last_acked_hlc);
+            pb[11] = p->active_in_quorum ? 1 : 0;
+            pb[12] = p->reintegration_fenced ? 1 : 0;
+            aaPutLE64(pb + 13, p->sync_gen);
+            if (rdbWriteRaw(rdb, pb, sizeof(pb)) == -1) return C_ERR;
+        }
+    }
+
+    uint32_t vrepl_cnt = server.aa_v_repl ? (uint32_t)listLength(server.aa_v_repl) : 0;
+    aaPutLE32(cnt_buf, vrepl_cnt);
+    if (rdbWriteRaw(rdb, cnt_buf, sizeof(cnt_buf)) == -1) return C_ERR;
+
+    if (vrepl_cnt > 0) {
+        listIter li;
+        listNode *ln;
+        listRewind(server.aa_v_repl, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            aaOriginOffset *v = ln->value;
+            unsigned char vb[2 + AA_REPLID_SIZE + 8 + 8 + 8];
+            aaPutLE16(vb, v->origin_id);
+            aaCopyReplId40((char *)(vb + 2), v->origin_replid);
+            aaPutLE64(vb + 2 + AA_REPLID_SIZE, v->epoch);
+            aaPutLE64(vb + 2 + AA_REPLID_SIZE + 8, v->offset);
+            aaPutLE64(vb + 2 + AA_REPLID_SIZE + 16, v->durable_offset);
+            if (rdbWriteRaw(rdb, vb, sizeof(vb)) == -1) return C_ERR;
+        }
+    }
+
+    uint8_t has_filter = slot_filter_bmp ? 1 : 0;
+    if (rdbWriteRaw(rdb, &has_filter, 1) == -1) return C_ERR;
+    if (has_filter) {
+        if (rdbWriteRaw(rdb, (void *)slot_filter_bmp, AA_SLOT_BITMAP_BYTES) == -1) return C_ERR;
+    }
+
+    if (rdbSaveLen(rdb, 0) == -1) return C_ERR;
+    return C_OK;
+}
+
+int aaRdbLoadOriginLineage(rio *rdb, int rdbflags) {
+    unsigned char hdr[1 + 2 + 8 + 8 + AA_REPLID_SIZE + AA_REPLID_SIZE + 8 + 8 + 1];
+    if (rioRead(rdb, hdr, sizeof(hdr)) == 0) return C_ERR;
+
+    size_t off = 0;
+    uint8_t ver = hdr[off++];
+    if (ver != AA_LINEAGE_RDB_VER) {
+        serverLog(LL_WARNING, "AA: Unsupported RDB_OPCODE_AA_ORIGIN_LINEAGE version %u", (unsigned)ver);
+        return C_ERR;
+    }
+    uint16_t src_origin_id = aaGetLE16(hdr + off); off += 2;
+    uint64_t failover_epoch = aaGetLE64(hdr + off); off += 8;
+    uint64_t prev_failover_epoch = aaGetLE64(hdr + off); off += 8;
+    char origin_replid[AA_REPLID_SIZE + 1];
+    char origin_replid2[AA_REPLID_SIZE + 1];
+    memcpy(origin_replid, hdr + off, AA_REPLID_SIZE); origin_replid[AA_REPLID_SIZE] = '\0'; off += AA_REPLID_SIZE;
+    memcpy(origin_replid2, hdr + off, AA_REPLID_SIZE); origin_replid2[AA_REPLID_SIZE] = '\0'; off += AA_REPLID_SIZE;
+    uint64_t second_replid_offset = aaGetLE64(hdr + off); off += 8;
+    uint64_t gc_floor_hlc = aaGetLE64(hdr + off); off += 8;
+    uint8_t hist_cnt = hdr[off++];
+    if (hist_cnt > AA_LINEAGE_HISTORY_CAP) return C_ERR;
+
+    aaLineageHistEntry hist[AA_LINEAGE_HISTORY_CAP];
+    memset(hist, 0, sizeof(hist));
+    for (uint8_t i = 0; i < hist_cnt; i++) {
+        unsigned char hb[AA_REPLID_SIZE + 8 + 8 + 8];
+        if (rioRead(rdb, hb, sizeof(hb)) == 0) return C_ERR;
+        memcpy(hist[i].replid, hb, AA_REPLID_SIZE);
+        hist[i].replid[AA_REPLID_SIZE] = '\0';
+        hist[i].failover_epoch = aaGetLE64(hb + AA_REPLID_SIZE);
+        hist[i].start_offset = aaGetLE64(hb + AA_REPLID_SIZE + 8);
+        hist[i].end_offset = aaGetLE64(hb + AA_REPLID_SIZE + 16);
+    }
+
+    int is_merge = (rdbflags & RDBFLAGS_AA_MERGE) != 0;
+    unsigned char cnt_buf[4];
+    if (rioRead(rdb, cnt_buf, sizeof(cnt_buf)) == 0) return C_ERR;
+    uint32_t peer_cnt = aaGetLE32(cnt_buf);
+
+    typedef struct tmpPeerRec {
+        uint16_t origin_id;
+        uint8_t hop_slot;
+        uint64_t last_acked_hlc;
+        uint8_t active_in_quorum;
+        uint8_t reintegration_fenced;
+        uint64_t sync_gen;
+    } tmpPeerRec;
+
+    tmpPeerRec *peers = NULL;
+    if (peer_cnt > 0) {
+        if (peer_cnt > 65536U) return C_ERR;
+        peers = zmalloc(peer_cnt * sizeof(tmpPeerRec));
+        for (uint32_t i = 0; i < peer_cnt; i++) {
+            unsigned char pb[2 + 1 + 8 + 1 + 1 + 8];
+            if (rioRead(rdb, pb, sizeof(pb)) == 0) {
+                zfree(peers);
+                return C_ERR;
+            }
+            peers[i].origin_id = aaGetLE16(pb);
+            peers[i].hop_slot = pb[2];
+            peers[i].last_acked_hlc = aaGetLE64(pb + 3);
+            peers[i].active_in_quorum = pb[11];
+            peers[i].reintegration_fenced = pb[12];
+            peers[i].sync_gen = aaGetLE64(pb + 13);
+        }
+    }
+
+    if (rioRead(rdb, cnt_buf, sizeof(cnt_buf)) == 0) {
+        zfree(peers);
+        return C_ERR;
+    }
+    uint32_t vrepl_cnt = aaGetLE32(cnt_buf);
+
+    typedef struct tmpVReplRec {
+        uint16_t origin_id;
+        char replid[AA_REPLID_SIZE + 1];
+        uint64_t epoch;
+        uint64_t offset;
+        uint64_t durable_offset;
+    } tmpVReplRec;
+
+    tmpVReplRec *vrepls = NULL;
+    if (vrepl_cnt > 0) {
+        if (vrepl_cnt > 65536U) {
+            zfree(peers);
+            return C_ERR;
+        }
+        vrepls = zmalloc(vrepl_cnt * sizeof(tmpVReplRec));
+        for (uint32_t i = 0; i < vrepl_cnt; i++) {
+            unsigned char vb[2 + AA_REPLID_SIZE + 8 + 8 + 8];
+            if (rioRead(rdb, vb, sizeof(vb)) == 0) {
+                zfree(vrepls);
+                zfree(peers);
+                return C_ERR;
+            }
+            vrepls[i].origin_id = aaGetLE16(vb);
+            memcpy(vrepls[i].replid, vb + 2, AA_REPLID_SIZE);
+            vrepls[i].replid[AA_REPLID_SIZE] = '\0';
+            vrepls[i].epoch = aaGetLE64(vb + 2 + AA_REPLID_SIZE);
+            vrepls[i].offset = aaGetLE64(vb + 2 + AA_REPLID_SIZE + 8);
+            vrepls[i].durable_offset = aaGetLE64(vb + 2 + AA_REPLID_SIZE + 16);
+        }
+    }
+
+    uint8_t has_slot_filter = 0;
+    if (rioRead(rdb, &has_slot_filter, 1) == 0 || has_slot_filter > 1) {
+        zfree(vrepls);
+        zfree(peers);
+        return C_ERR;
+    }
+    if (has_slot_filter == 1) {
+        unsigned char bmp[AA_SLOT_BITMAP_BYTES];
+        if (rioRead(rdb, bmp, sizeof(bmp)) == 0) {
+            zfree(vrepls);
+            zfree(peers);
+            return C_ERR;
+        }
+    }
+
+    uint64_t skip_len = rdbLoadLen(rdb, NULL);
+    if (skip_len == RDB_LENERR) {
+        zfree(vrepls);
+        zfree(peers);
+        return C_ERR;
+    }
+    char scratch[256];
+    while (skip_len > 0) {
+        size_t chunk = skip_len > sizeof(scratch) ? sizeof(scratch) : (size_t)skip_len;
+        if (rioRead(rdb, scratch, chunk) == 0) {
+            zfree(vrepls);
+            zfree(peers);
+            return C_ERR;
+        }
+        skip_len -= chunk;
+    }
+
+    /* Apply parsed lineage payload according to load vs AA merge semantics. */
+    if (is_merge) {
+        if (src_origin_id == (uint16_t)server.aa_origin_id && failover_epoch > server.aa_failover_epoch) {
+            serverLog(LL_WARNING,
+                      "AA: Zombie fence triggered from RDB 236 (same origin=%u, incoming epoch=%llu > local=%llu).",
+                      (unsigned)src_origin_id,
+                      (unsigned long long)failover_epoch,
+                      (unsigned long long)server.aa_failover_epoch);
+            server.aa_zombie_fenced = 1;
+            server.aa_sim_fenced = 1;
+            aaCheckFencedClients();
+            if (aaLineageConfSaveAtomic() == C_ERR) {
+                serverLog(LL_WARNING, "AA: Failed to persist zombie fence state from RDB 236.");
+            }
+        }
+        if (gc_floor_hlc > server.aa_gc_floor_hlc) {
+            server.aa_gc_floor_hlc = gc_floor_hlc;
+        }
+        if (!has_slot_filter) {
+            for (uint32_t i = 0; i < peer_cnt; i++) {
+                if (peers[i].origin_id == 0 || peers[i].origin_id == (uint16_t)server.aa_origin_id) continue;
+                aaKnownPeer *p = aaGetOrCreateKnownPeer(peers[i].origin_id);
+                if (!p) continue;
+                if (peers[i].hop_slot < 64 || peers[i].hop_slot == AA_HOP_SLOT_OVERFLOW) {
+                    p->hop_slot = peers[i].hop_slot;
+                }
+                if (peers[i].last_acked_hlc > p->last_acked_hlc) {
+                    p->last_acked_hlc = peers[i].last_acked_hlc;
+                }
+                if (peers[i].sync_gen > p->sync_gen) {
+                    p->sync_gen = peers[i].sync_gen;
+                }
+                if (peers[i].reintegration_fenced) p->reintegration_fenced = 1;
+                if (peers[i].active_in_quorum && !p->reintegration_fenced) p->active_in_quorum = 1;
+            }
+            for (uint32_t i = 0; i < vrepl_cnt; i++) {
+                if (vrepls[i].origin_id == 0 || vrepls[i].origin_id == (uint16_t)server.aa_origin_id) continue;
+                aaOriginOffset *v = aaGetOrCreateVRepl(vrepls[i].origin_id);
+                if (!v) continue;
+                int in_valid = aaIsValidHex40(vrepls[i].replid, AA_REPLID_SIZE) && !aaIsAllZeroHex40(vrepls[i].replid);
+                int cur_valid = aaIsValidHex40(v->origin_replid, strnlen(v->origin_replid, AA_REPLID_SIZE)) &&
+                                !aaIsAllZeroHex40(v->origin_replid);
+                if (vrepls[i].epoch > v->epoch) {
+                    v->epoch = vrepls[i].epoch;
+                    if (in_valid) memcpy(v->origin_replid, vrepls[i].replid, AA_REPLID_SIZE + 1);
+                    v->offset = vrepls[i].offset;
+                    v->durable_offset = vrepls[i].durable_offset;
+                } else if (vrepls[i].epoch == v->epoch) {
+                    if (!cur_valid && in_valid) {
+                        memcpy(v->origin_replid, vrepls[i].replid, AA_REPLID_SIZE + 1);
+                        cur_valid = 1;
+                    }
+                    if (!in_valid || !cur_valid || memcmp(v->origin_replid, vrepls[i].replid, AA_REPLID_SIZE) == 0) {
+                        if (vrepls[i].offset > v->offset) v->offset = vrepls[i].offset;
+                        if (vrepls[i].durable_offset > v->durable_offset) v->durable_offset = vrepls[i].durable_offset;
+                    }
+                }
+            }
+        }
+    } else {
+        if (failover_epoch > server.aa_failover_epoch) {
+            server.aa_failover_epoch = failover_epoch;
+            if (src_origin_id == (uint16_t)server.aa_origin_id &&
+                aaIsValidHex40(origin_replid, AA_REPLID_SIZE) && !aaIsAllZeroHex40(origin_replid)) {
+                memcpy(server.replid, origin_replid, AA_REPLID_SIZE + 1);
+            }
+        }
+        if (prev_failover_epoch > server.aa_prev_failover_epoch) {
+            server.aa_prev_failover_epoch = prev_failover_epoch;
+        }
+        if (gc_floor_hlc > server.aa_gc_floor_hlc) {
+            server.aa_gc_floor_hlc = gc_floor_hlc;
+        }
+        if (src_origin_id == (uint16_t)server.aa_origin_id && server.aa_lineage_hist_count == 0 && hist_cnt > 0) {
+            memcpy(server.aa_lineage_history, hist, sizeof(hist));
+            server.aa_lineage_hist_head = 0;
+            server.aa_lineage_hist_count = (int)hist_cnt;
+        }
+        if (src_origin_id == (uint16_t)server.aa_origin_id && server.aa_origin_replid2[0] == '\0' &&
+            aaIsValidHex40(origin_replid2, AA_REPLID_SIZE) && !aaIsAllZeroHex40(origin_replid2)) {
+            memcpy(server.aa_origin_replid2, origin_replid2, AA_REPLID_SIZE + 1);
+            server.aa_second_replid_offset = second_replid_offset;
+        }
+        for (uint32_t i = 0; i < peer_cnt; i++) {
+            if (peers[i].origin_id == 0 || peers[i].origin_id == (uint16_t)server.aa_origin_id) continue;
+            aaKnownPeer *p = aaGetOrCreateKnownPeer(peers[i].origin_id);
+            if (!p) continue;
+            if (peers[i].hop_slot < 64 || peers[i].hop_slot == AA_HOP_SLOT_OVERFLOW) {
+                p->hop_slot = peers[i].hop_slot;
+            }
+            if (peers[i].last_acked_hlc > p->last_acked_hlc) p->last_acked_hlc = peers[i].last_acked_hlc;
+            if (peers[i].sync_gen > p->sync_gen) p->sync_gen = peers[i].sync_gen;
+            if (peers[i].reintegration_fenced) p->reintegration_fenced = 1;
+            p->active_in_quorum = peers[i].active_in_quorum ? 1 : 0;
+        }
+        for (uint32_t i = 0; i < vrepl_cnt; i++) {
+            if (vrepls[i].origin_id == 0) continue;
+            aaOriginOffset *v = aaGetOrCreateVRepl(vrepls[i].origin_id);
+            if (!v) continue;
+            int in_valid = aaIsValidHex40(vrepls[i].replid, AA_REPLID_SIZE) && !aaIsAllZeroHex40(vrepls[i].replid);
+            int cur_valid = aaIsValidHex40(v->origin_replid, strnlen(v->origin_replid, AA_REPLID_SIZE)) &&
+                            !aaIsAllZeroHex40(v->origin_replid);
+            if (vrepls[i].epoch > v->epoch) {
+                v->epoch = vrepls[i].epoch;
+                if (in_valid) memcpy(v->origin_replid, vrepls[i].replid, AA_REPLID_SIZE + 1);
+                v->offset = vrepls[i].offset;
+                v->durable_offset = vrepls[i].durable_offset;
+            } else if (vrepls[i].epoch == v->epoch) {
+                if (!cur_valid && in_valid) {
+                    memcpy(v->origin_replid, vrepls[i].replid, AA_REPLID_SIZE + 1);
+                    cur_valid = 1;
+                }
+                if (!in_valid || !cur_valid || memcmp(v->origin_replid, vrepls[i].replid, AA_REPLID_SIZE) == 0) {
+                    if (vrepls[i].offset > v->offset) v->offset = vrepls[i].offset;
+                    if (vrepls[i].durable_offset > v->durable_offset) v->durable_offset = vrepls[i].durable_offset;
+                }
+            }
+        }
+        aaMirrorSelfLineageToBacklog();
+    }
+
+    zfree(vrepls);
+    zfree(peers);
+    return C_OK;
+}
+
+/* ---------- RLE slot bitmap helpers (16384 slots) ---------- */
+
+int aaSlotBitmapTest(const uint8_t bmp[AA_SLOT_BITMAP_BYTES], int slot) {
+    if (!bmp || slot < 0 || slot >= CLUSTER_SLOTS) return 0;
+    return (bmp[slot >> 3] >> (slot & 7)) & 1;
+}
+
+void aaSlotBitmapGetSelf(uint8_t out_bmp[AA_SLOT_BITMAP_BYTES]) {
+    if (!out_bmp) return;
+    if (!server.cluster_enabled || !server.cluster || !server.cluster->myself) {
+        memset(out_bmp, 0xFF, AA_SLOT_BITMAP_BYTES);
+        return;
+    }
+    memset(out_bmp, 0, AA_SLOT_BITMAP_BYTES);
+    for (int s = 0; s < CLUSTER_SLOTS; s++) {
+        if (server.cluster->slots[s] == server.cluster->myself) {
+            out_bmp[s >> 3] |= (uint8_t)(1U << (s & 7));
+        }
+    }
+}
+
+sds aaSlotBitmapEncodeRle(const uint8_t bmp[AA_SLOT_BITMAP_BYTES]) {
+    if (!bmp) return sdsnew("empty");
+    int set_cnt = 0;
+    for (int s = 0; s < CLUSTER_SLOTS; s++) {
+        if (aaSlotBitmapTest(bmp, s)) set_cnt++;
+    }
+    if (set_cnt == 0) return sdsnew("empty");
+    if (set_cnt == CLUSTER_SLOTS) return sdsnew("all");
+
+    sds out = sdsempty();
+    int first = 1;
+    int s = 0;
+    while (s < CLUSTER_SLOTS) {
+        if (!aaSlotBitmapTest(bmp, s)) {
+            s++;
+            continue;
+        }
+        int start = s;
+        while (s + 1 < CLUSTER_SLOTS && aaSlotBitmapTest(bmp, s + 1)) s++;
+        if (!first) out = sdscatlen(out, ",", 1);
+        if (start == s) {
+            out = sdscatprintf(out, "%d", start);
+        } else {
+            out = sdscatprintf(out, "%d-%d", start, s);
+        }
+        first = 0;
+        s++;
+    }
+    return out;
+}
+
+static int aaParseSlotNum(const char *s, size_t len, int *out) {
+    uint64_t v = 0;
+    if (!aaParseStrictU64(s, len, &v) || v >= CLUSTER_SLOTS) return 0;
+    *out = (int)v;
+    return 1;
+}
+
+int aaSlotBitmapDecodeRle(const char *rle, size_t len, uint8_t out_bmp[AA_SLOT_BITMAP_BYTES]) {
+    if (!rle || len == 0 || !out_bmp) return C_ERR;
+    memset(out_bmp, 0, AA_SLOT_BITMAP_BYTES);
+
+    if (len == 5 && memcmp(rle, "empty", 5) == 0) return C_OK;
+    if (len == 3 && memcmp(rle, "all", 3) == 0) {
+        memset(out_bmp, 0xFF, AA_SLOT_BITMAP_BYTES);
+        return C_OK;
+    }
+
+    int prev_end = -1;
+    size_t pos = 0;
+    while (pos < len) {
+        size_t start = pos;
+        while (pos < len && rle[pos] != ',') pos++;
+        size_t tok_len = pos - start;
+        if (tok_len == 0) return C_ERR;
+
+        const char *tok = rle + start;
+        const char *dash = memchr(tok, '-', tok_len);
+        int a = 0, b = 0;
+        if (dash) {
+            size_t left_len = (size_t)(dash - tok);
+            size_t right_len = tok_len - left_len - 1;
+            if (left_len == 0 || right_len == 0 || memchr(dash + 1, '-', right_len) != NULL) return C_ERR;
+            if (!aaParseSlotNum(tok, left_len, &a) || !aaParseSlotNum(dash + 1, right_len, &b)) return C_ERR;
+            if (a > b) return C_ERR;
+        } else {
+            if (!aaParseSlotNum(tok, tok_len, &a)) return C_ERR;
+            b = a;
+        }
+        if (a <= prev_end) return C_ERR;
+        for (int s = a; s <= b; s++) {
+            out_bmp[s >> 3] |= (uint8_t)(1U << (s & 7));
+        }
+        prev_end = b;
+
+        if (pos < len) {
+            pos++; /* skip ',' */
+            if (pos == len) return C_ERR; /* trailing comma */
+        }
+    }
+    return C_OK;
+}

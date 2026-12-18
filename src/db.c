@@ -226,12 +226,18 @@ static void dbAddInternal(serverDb *db, robj *key, robj **valref, int update_if_
     }
 
     /* Not existing. Convert val to valkey object and insert. */
+    extern robj *objectSetKeyAndExpireWithDb(robj *o, const_sds key, long long expire, int dbid);
     robj *val = *valref;
-    val = objectSetKeyAndExpire(val, objectGetVal(key), -1);
+    val = objectSetKeyAndExpireWithDb(val, objectGetVal(key), -1, db->id);
+    if (!val) {
+        serverLog(LL_WARNING, "dbAddInternal failed to duplicate shared object for db %d", db->id);
+        return;
+    }
     /* Track hash object if it has volatile fields (for active expiry).
      * For example, this is needed when a hash is moved to a new DB (e.g. MOVE). */
     dbTrackKeyWithVolatileItems(db, val);
     initObjectLRUOrLFU(val);
+    if (server.aa_enabled) debugServerAssertWithInfo(NULL, key, val->hasembkey);
     kvstoreHashtableAdd(db->keys, dict_index, val);
     signalKeyAsReady(db, key, val->type);
     notifyKeyspaceEvent(NOTIFY_NEW, "new", key, db->id);
@@ -302,8 +308,14 @@ int dbAddRDBLoad(serverDb *db, sds key, robj **valref) {
     if (!kvstoreHashtableFindPositionForInsert(db->keys, dict_index, key, &pos, NULL)) {
         return 0;
     }
+    extern robj *objectSetKeyAndExpireWithDb(robj *o, const_sds key, long long expire, int dbid);
     robj *val = *valref;
-    val = objectSetKeyAndExpire(val, key, -1);
+    val = objectSetKeyAndExpireWithDb(val, key, -1, db->id);
+    if (!val) {
+        serverLog(LL_WARNING, "dbAddRDBLoad failed to duplicate shared object for db %d", db->id);
+        return 0;
+    }
+    if (server.aa_enabled) debugServerAssertWithInfo(NULL, NULL, val->hasembkey);
     kvstoreHashtableInsertAtPosition(db->keys, dict_index, val, &pos);
     initObjectLRUOrLFU(val);
 
@@ -382,7 +394,12 @@ static void dbSetValue(serverDb *db, robj *key, robj **valref, int overwrite, vo
         /* Replace the old value at its location in the key space. */
         objectSetLRU(val, objectGetLRU(old));
         long long expire = objectGetExpire(old);
-        new = objectSetKeyAndExpire(val, objectGetVal(key), expire);
+        extern robj *objectSetKeyAndExpireWithDb(robj *o, const_sds key, long long expire, int dbid);
+        new = objectSetKeyAndExpireWithDb(val, objectGetVal(key), expire, db->id);
+        if (!new) {
+            serverLog(LL_WARNING, "dbSetValue failed to duplicate shared object for db %d", db->id);
+            return;
+        }
         objectCopyMetadata(new, old);
         bgIteration_updateDbEntryPtr(old, new);
         *oldref = new;

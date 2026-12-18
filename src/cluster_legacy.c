@@ -42,7 +42,10 @@
 #include "cluster_legacy.h"
 #include "cluster_slot_stats.h"
 #include "cluster_migrateslots.h"
+#include "aa_lineage.h"
 #include "endianconv.h"
+
+extern bool clusterIsSlotPendingAaExportDrain(int slot);
 #include "connection.h"
 #include "connhelpers.h"
 #include "module.h"
@@ -1893,6 +1896,9 @@ void clusterReset(int hard) {
         getRandomHexChars(myself->name, CLUSTER_NAMELEN);
         clusterAddNode(myself);
         serverLog(LL_NOTICE, "Node hard reset, now I'm %.40s", myself->name);
+        if (server.aa_enabled && aaLineageConfSaveAtomic() == C_ERR) {
+            serverLog(LL_WARNING, "AA: Failed to persist lineage file during CLUSTER RESET HARD.");
+        }
     } else {
         /* If we were a replica, this means our shard_id is the shard_id of
          * the primary node, and since now we become a new empty primary, we
@@ -3654,6 +3660,10 @@ void clusterUpdateSlotsConfigWith(clusterNode *sender, uint64_t senderConfigEpoc
 
     if (delete_dirty_slots) {
         for (int j = 0; j < dirty_slots_count; j++) {
+            if (server.aa_enabled && clusterIsSlotPendingAaExportDrain(dirty_slots[j])) {
+                serverLog(LL_NOTICE, "AA: Retaining keys in dirty slot %d pending export tail drain.", dirty_slots[j]);
+                continue;
+            }
             serverLog(LL_NOTICE, "Deleting keys in dirty slot %d on node %.40s (%s) in shard %.40s", dirty_slots[j],
                       myself->name, humanNodename(myself), myself->shard_id);
             delKeysInSlot(dirty_slots[j], server.lazyfree_lazy_server_del, true, false);
@@ -7689,6 +7699,10 @@ int verifyClusterConfigWithData(void) {
                       j);
             clusterAddSlot(myself, j);
         } else if (in != slot_owner) {
+            if (server.aa_enabled && clusterIsSlotPendingAaExportDrain(j)) {
+                serverLog(LL_NOTICE, "AA: Retaining keys in slot %d pending export tail drain.", j);
+                continue;
+            }
             if (in == NULL) {
                 serverLog(LL_NOTICE,
                           "I have keys for slot %d, but the slot is "
@@ -8415,16 +8429,6 @@ unsigned int delKeysInSlot(unsigned int hashslot, int lazy, bool propagate_del, 
             }
             exitExecutionUnit();
             postExecutionUnitOperations();
-            if (server.aa_enabled && send_del_event) {
-                /* User CLUSTER FLUSHSLOT: record tombstone/slot flush epoch;
-                 * internal slot ownership cleanup (send_del_event==false) suppresses ICR_PEER. */
-                uint64_t fhlc = aaNextLocalHlc(NULL);
-                sds keystr = objectGetVal(key);
-                aaTombstoneRecord(db, keystr, sdslen(keystr), fhlc, (uint16_t)server.aa_origin_id, 0);
-                aaSetSlotFlushHlc(db, (int)hashslot, fhlc);
-                robj *sub[2] = {shared.del, key};
-                aaEmitFrame(AA_OP_TOMBSTONE, (uint16_t)db->id, 0, fhlc, (uint16_t)server.aa_origin_id, 0, 0, 0, sub, 2);
-            }
             decrRefCount(key);
             j++;
             server.dirty++;
@@ -9301,7 +9305,42 @@ int clusterCommandSpecial(client *c) {
         addReplyClusterLinksDescription(c);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "flushslot") && (c->argc == 3 || c->argc == 4)) {
         /* CLUSTER FLUSHSLOT <slot> [ASYNC|SYNC] */
+        int flush_slot = -1;
+        int valid_flush = 1;
+        uint64_t fhlc = 0;
+        if (server.aa_enabled) {
+            if (c->argc == 4 &&
+                strcasecmp(objectGetVal(c->argv[3]), "async") != 0 &&
+                strcasecmp(objectGetVal(c->argv[3]), "sync") != 0) {
+                valid_flush = 0;
+            }
+            if (valid_flush) {
+                long long tmp_slot = -1;
+                if (string2ll(objectGetVal(c->argv[2]), sdslen(objectGetVal(c->argv[2])), &tmp_slot) &&
+                    tmp_slot >= 0 && tmp_slot < CLUSTER_SLOTS) {
+                    flush_slot = (int)tmp_slot;
+                } else {
+                    valid_flush = 0;
+                }
+            }
+            if (valid_flush && flush_slot >= 0) {
+                int stalled = 0;
+                fhlc = aaNextLocalHlc(&stalled);
+                if (stalled) {
+                    addReplyError(c, "-TRYAGAIN HLC borrow budget exhausted");
+                    return 1;
+                }
+            }
+        }
+        long long prev_dirty = server.dirty;
         clusterCommandFlushslot(c);
+        if (server.aa_enabled && valid_flush && flush_slot >= 0 && fhlc > 0 && server.dirty > prev_dirty) {
+            serverDb *db;
+            forEachCreatedDb(db) {
+                aaSetSlotFlushMeta(db, flush_slot, fhlc, (uint16_t)server.aa_origin_id, ++db->aa_db_epoch);
+                aaEmitSlotFlushEpoch(db, flush_slot, fhlc, (uint16_t)server.aa_origin_id, db->aa_db_epoch);
+            }
+        }
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "migrateslots") && c->argc > 3) {
         /* CLUSTER MIGRATESLOTS SLOTSRANGE <start slot> <end slot> [<start slot> <end slot> ...] NODE <node> [SLOTSRANGE ... NODE ...] */
         clusterCommandMigrateSlots(c);

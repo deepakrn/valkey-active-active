@@ -31,6 +31,7 @@
 #include "server.h"
 #include "ordered_index.h"
 #include "rdb.h"
+#include "aa_lineage.h"
 #include "module.h"
 #include "cluster.h"
 #include "hdr_histogram.h"
@@ -782,6 +783,77 @@ int redis_check_rdb(char *rdbfilename, FILE *fp) {
             if (rdbLoadLen(rdb, NULL) == RDB_LENERR) goto eoferr;
             if (rdbLoadLen(rdb, NULL) == RDB_LENERR) goto eoferr;
             continue; /* Read type again. */
+        } else if (type == RDB_OPCODE_AA_ORIGIN_LINEAGE) {
+            uint8_t ver = 0, hist_cnt = 0, has_slot_filter = 0;
+            uint32_t peer_cnt = 0, vrepl_cnt = 0;
+            unsigned char hdr[1 + 2 + 8 + 8 + AA_REPLID_SIZE + AA_REPLID_SIZE + 8 + 8 + 1];
+            if (rioRead(rdb, hdr, sizeof(hdr)) == 0) goto eoferr;
+            ver = hdr[0];
+            if (ver != 1) {
+                rdbCheckError("Unsupported RDB_OPCODE_AA_ORIGIN_LINEAGE version %u", (unsigned)ver);
+                goto err;
+            }
+            hist_cnt = hdr[sizeof(hdr) - 1];
+            if (hist_cnt > AA_LINEAGE_HISTORY_CAP) {
+                rdbCheckError("Invalid AA lineage history count %u", (unsigned)hist_cnt);
+                goto err;
+            }
+            for (uint8_t i = 0; i < hist_cnt; i++) {
+                char hb[AA_REPLID_SIZE + 8 + 8 + 8];
+                if (rioRead(rdb, hb, sizeof(hb)) == 0) goto eoferr;
+            }
+            unsigned char pc_buf[4];
+            if (rioRead(rdb, pc_buf, sizeof(pc_buf)) == 0) goto eoferr;
+            peer_cnt = (uint32_t)pc_buf[0] | ((uint32_t)pc_buf[1] << 8) |
+                       ((uint32_t)pc_buf[2] << 16) | ((uint32_t)pc_buf[3] << 24);
+            for (uint32_t i = 0; i < peer_cnt; i++) {
+                char pb[2 + 1 + 8 + 1 + 1 + 8];
+                if (rioRead(rdb, pb, sizeof(pb)) == 0) goto eoferr;
+            }
+            unsigned char vc_buf[4];
+            if (rioRead(rdb, vc_buf, sizeof(vc_buf)) == 0) goto eoferr;
+            vrepl_cnt = (uint32_t)vc_buf[0] | ((uint32_t)vc_buf[1] << 8) |
+                        ((uint32_t)vc_buf[2] << 16) | ((uint32_t)vc_buf[3] << 24);
+            for (uint32_t i = 0; i < vrepl_cnt; i++) {
+                char vb[2 + AA_REPLID_SIZE + 8 + 8 + 8];
+                if (rioRead(rdb, vb, sizeof(vb)) == 0) goto eoferr;
+            }
+            if (rioRead(rdb, &has_slot_filter, 1) == 0) goto eoferr;
+            if (has_slot_filter > 1) {
+                rdbCheckError("Invalid AA lineage has_slot_filter flag %u", (unsigned)has_slot_filter);
+                goto err;
+            }
+            if (has_slot_filter == 1) {
+                unsigned char bmp[AA_SLOT_BITMAP_BYTES];
+                if (rioRead(rdb, bmp, sizeof(bmp)) == 0) goto eoferr;
+            }
+            uint64_t skip_len = rdbLoadLen(rdb, NULL);
+            if (skip_len == RDB_LENERR) goto eoferr;
+            char scratch[256];
+            while (skip_len > 0) {
+                size_t chunk = skip_len > sizeof(scratch) ? sizeof(scratch) : (size_t)skip_len;
+                if (rioRead(rdb, scratch, chunk) == 0) goto eoferr;
+                skip_len -= chunk;
+            }
+            continue;
+        } else if (type == RDB_OPCODE_AA_DB_EPOCH_V2) {
+            uint8_t ver = 0;
+            unsigned char bmp[AA_SLOT_BITMAP_BYTES];
+            unsigned char meta[8 + 8 + 2 + 4];
+            if (rioRead(rdb, &ver, 1) == 0) goto eoferr;
+            if (ver != 1) {
+                rdbCheckError("Unsupported RDB_OPCODE_AA_DB_EPOCH_V2 version %u", (unsigned)ver);
+                goto err;
+            }
+            if (rioRead(rdb, bmp, sizeof(bmp)) == 0) goto eoferr;
+            if (rioRead(rdb, meta, sizeof(meta)) == 0) goto eoferr;
+            uint32_t scnt = (uint32_t)meta[18] | ((uint32_t)meta[19] << 8) |
+                            ((uint32_t)meta[20] << 16) | ((uint32_t)meta[21] << 24);
+            for (uint32_t i = 0; i < scnt; i++) {
+                char sb[4 + 8 + 2 + 8];
+                if (rioRead(rdb, sb, sizeof(sb)) == 0) goto eoferr;
+            }
+            continue;
         } else if (type == RDB_OPCODE_AA_KEY_META) {
             uint8_t ver;
             uint64_t mlen;

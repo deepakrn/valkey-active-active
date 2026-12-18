@@ -433,6 +433,8 @@ mstime_t objectGetExpire(const robj *o) {
 /* This function may reallocate the value. The new allocation is returned and
  * the old object's reference counter is decremented and possibly freed. Use the
  * returned object instead of 'o' after calling this function. */
+robj *objectSetKeyAndExpireWithDb(robj *o, const_sds key, long long expire, int dbid);
+
 robj *objectSetExpire(robj *o, long long expire) {
     if (o->hasexpire) {
         /* Update existing expire field. */
@@ -442,7 +444,9 @@ robj *objectSetExpire(robj *o, long long expire) {
     } else if (expire == EXPIRY_NONE) {
         return o;
     } else {
-        return objectSetKeyAndExpire(o, objectGetKey(o), expire);
+        int dbid = (server.current_client && server.current_client->db) ? server.current_client->db->id : 0;
+        robj *res = objectSetKeyAndExpireWithDb(o, objectGetKey(o), expire, dbid);
+        return res ? res : o;
     }
 }
 
@@ -477,7 +481,7 @@ void objectUnembedVal(robj *o) {
 /* This function may reallocate the value. The new allocation is returned and
  * the old object's reference counter is decremented and possibly freed. Use the
  * returned object instead of 'o' after calling this function. */
-robj *objectSetKeyAndExpire(robj *o, const_sds key, long long expire) {
+robj *objectSetKeyAndExpireWithDb(robj *o, const_sds key, long long expire, int dbid) {
     if (objectGetType(o) == OBJ_STRING && objectGetEncoding(o) == OBJ_ENCODING_EMBSTR) {
         robj *new = createStringObjectWithKeyAndExpire(objectGetVal(o), sdslen(objectGetVal(o)), key, expire);
         objectSetLRU(new, objectGetLRU(o));
@@ -499,6 +503,30 @@ robj *objectSetKeyAndExpire(robj *o, const_sds key, long long expire) {
     } else if (objectGetType(o) == OBJ_STRING && objectGetEncoding(o) == OBJ_ENCODING_RAW) {
         /* Dup the string. */
         ptr = sdsdup(o->val_ptr);
+    } else if (objectGetType(o) == OBJ_MODULE) {
+        extern void *moduleTypeCopyValue(moduleType *mt, robj *fromkey, robj *tokey, int dbid, void *value);
+        moduleValue *mv = objectGetVal(o);
+        moduleType *mt = mv ? mv->type : NULL;
+        void *newval = NULL;
+        if (mt && (mt->copy2 || mt->copy)) {
+            robj fromk, tok;
+            const_sds fkey = objectGetKey(o);
+            initStaticStringObject(fromk, (sds)(fkey ? fkey : key));
+            initStaticStringObject(tok, (sds)key);
+            newval = moduleTypeCopyValue(mt, &fromk, &tok, dbid, mv->value);
+        }
+        if (newval != NULL) {
+            moduleValue *newmv = zmalloc(sizeof(*newmv));
+            newmv->type = mt;
+            newmv->value = newval;
+            ptr = newmv;
+        } else {
+            /* Fail closed when a shared OBJ_MODULE lacks a working copy callback. */
+            serverLog(LL_WARNING,
+                      "Cannot duplicate shared OBJ_MODULE value (refcount=%d, type=%s, db=%d); failing closed",
+                      objectGetRefcount(o), mt ? mt->name : "unknown", dbid);
+            return NULL;
+        }
     } else {
         serverAssert(objectGetType(o) != OBJ_STRING);
         /* There are multiple references to this non-string object. Most types
@@ -512,6 +540,11 @@ robj *objectSetKeyAndExpire(robj *o, const_sds key, long long expire) {
     bgIteration_updateDbEntryPtr(o, new);
     decrRefCount(o);
     return new;
+}
+
+robj *objectSetKeyAndExpire(robj *o, const_sds key, long long expire) {
+    int dbid = (server.current_client && server.current_client->db) ? server.current_client->db->id : 0;
+    return objectSetKeyAndExpireWithDb(o, key, expire, dbid);
 }
 
 /* Same as CreateRawStringObject, can return NULL if allocation fails */

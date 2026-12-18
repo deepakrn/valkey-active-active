@@ -34,6 +34,7 @@
 
 #include "hashtable.h"
 #include "server.h"
+#include "aa_lineage.h"
 #include "ordered_index.h"
 #include "lzf.h" /* LZF compression library */
 #include "zipmap.h"
@@ -1311,15 +1312,21 @@ int rdbSaveKeyValuePair(rio *rdb, robj *key, robj *val, long long expiretime, in
     int savelru = server.maxmemory_policy & MAXMEMORY_FLAG_LRU;
     int savelfu = server.maxmemory_policy & MAXMEMORY_FLAG_LFU;
 
-    /* Save Active-Active key metadata (RDB 82, opcodes 241 and 237) before key/val */
+    /* Save Active-Active key metadata (RDB 82, opcodes 241 and 237, explicit LE) before key/val */
     if (server.aa_enabled && rdbver >= RDB_VERSION_AA) {
         aaKeyMeta *aam = aaGetKeyMeta(val);
         if (aam != NULL && aam->hlc != 0) {
             uint8_t ver = 1;
+            unsigned char km_buf[12];
+            for (int i = 0; i < 8; i++) km_buf[i] = (unsigned char)((aam->hlc >> (i * 8)) & 0xFFU);
+            km_buf[8] = (unsigned char)(aam->origin_id & 0xFFU);
+            km_buf[9] = (unsigned char)((aam->origin_id >> 8) & 0xFFU);
+            km_buf[10] = (unsigned char)(aam->flags & 0xFFU);
+            km_buf[11] = (unsigned char)((aam->flags >> 8) & 0xFFU);
             if (rdbSaveType(rdb, RDB_OPCODE_AA_KEY_META) == -1) return -1;
             if (rdbWriteRaw(rdb, &ver, 1) == -1) return -1;
-            if (rdbSaveLen(rdb, sizeof(aaKeyMeta)) == -1) return -1;
-            if (rdbWriteRaw(rdb, aam, sizeof(aaKeyMeta)) == -1) return -1;
+            if (rdbSaveLen(rdb, sizeof(km_buf)) == -1) return -1;
+            if (rdbWriteRaw(rdb, km_buf, sizeof(km_buf)) == -1) return -1;
 
             if ((aam->flags & AA_KEY_FLAG_HAS_TTL_META) && dbid >= 0 && dbid < server.dbnum && server.db[dbid] != NULL) {
                 uint64_t ttl_hlc = 0;
@@ -1327,10 +1334,13 @@ int rdbSaveKeyValuePair(rio *rdb, robj *key, robj *val, long long expiretime, in
                 uint8_t persisted = 0;
                 sds kstr = objectGetVal(key);
                 if (aaTtlMetaFind(server.db[dbid], kstr, sdslen(kstr), &ttl_hlc, &ttl_orig, &persisted)) {
+                    unsigned char tm_buf[11];
+                    for (int i = 0; i < 8; i++) tm_buf[i] = (unsigned char)((ttl_hlc >> (i * 8)) & 0xFFU);
+                    tm_buf[8] = (unsigned char)(ttl_orig & 0xFFU);
+                    tm_buf[9] = (unsigned char)((ttl_orig >> 8) & 0xFFU);
+                    tm_buf[10] = persisted;
                     if (rdbSaveType(rdb, RDB_OPCODE_AA_TTL_META) == -1) return -1;
-                    if (rdbWriteRaw(rdb, &ttl_hlc, sizeof(ttl_hlc)) == -1) return -1;
-                    if (rdbWriteRaw(rdb, &ttl_orig, sizeof(ttl_orig)) == -1) return -1;
-                    if (rdbWriteRaw(rdb, &persisted, sizeof(persisted)) == -1) return -1;
+                    if (rdbWriteRaw(rdb, tm_buf, sizeof(tm_buf)) == -1) return -1;
                 }
             }
         }
@@ -1540,7 +1550,7 @@ werr:
     return -1;
 }
 
-ssize_t rdbSaveDb(rio *rdb, int dbid, int rdbflags, int rdbver, long *key_counter) {
+ssize_t rdbSaveDb(rio *rdb, int dbid, int rdbflags, int rdbver, long *key_counter, const uint8_t *slot_filter_bmp) {
     ssize_t written = 0;
     ssize_t res;
     kvstoreIterator *kvs_it = NULL;
@@ -1552,7 +1562,7 @@ ssize_t rdbSaveDb(rio *rdb, int dbid, int rdbflags, int rdbver, long *key_counte
     unsigned long long int db_size = kvstoreSize(db->keys) + kvstoreImportingSize(db->keys);
     bool has_aa_extras = server.aa_enabled && rdbver >= RDB_VERSION_AA &&
                          ((db->tombstones && kvstoreSize(db->tombstones) > 0) || db->aa_db_epoch > 0 ||
-                          db->aa_hlc_flush > 0 || db->aa_slot_flush_hlc != NULL);
+                          db->aa_hlc_flush > 0 || db->aa_slot_flush_meta != NULL);
     if (db_size == 0 && !has_aa_extras) return 0;
 
     /* Write the SELECT DB opcode */
@@ -1562,8 +1572,10 @@ ssize_t rdbSaveDb(rio *rdb, int dbid, int rdbflags, int rdbver, long *key_counte
     written += res;
 
     /* Write the RESIZE DB opcode and slot-info hints. */
-    if ((res = rdbSaveDbSizeHints(rdb, db, 1)) < 0) goto werr;
-    written += res;
+    if (!slot_filter_bmp) {
+        if ((res = rdbSaveDbSizeHints(rdb, db, 1)) < 0) goto werr;
+        written += res;
+    }
 
     kvs_it = kvstoreIteratorInit(db->keys, HASHTABLE_ITER_SAFE | HASHTABLE_ITER_PREFETCH_VALUES | HASHTABLE_ITER_INCLUDE_IMPORTING);
     /* Iterate this DB writing every entry */
@@ -1571,6 +1583,10 @@ ssize_t rdbSaveDb(rio *rdb, int dbid, int rdbflags, int rdbver, long *key_counte
     while (kvstoreIteratorNext(kvs_it, &next)) {
         robj *o = next;
         sds keystr = objectGetKey(o);
+        if (slot_filter_bmp && server.cluster_enabled) {
+            int slot = (int)keyHashSlot(keystr, (int)sdslen(keystr));
+            if (!aaSlotBitmapTest(slot_filter_bmp, slot)) continue;
+        }
         robj key;
         long long expire;
         size_t rdb_bytes_before_key = rdb->processed_bytes;
@@ -1599,7 +1615,7 @@ ssize_t rdbSaveDb(rio *rdb, int dbid, int rdbflags, int rdbver, long *key_counte
     }
     kvstoreIteratorRelease(kvs_it);
     if (server.aa_enabled && rdbver >= RDB_VERSION_AA) {
-        ssize_t extra_written = aaRdbSaveDbExtras(rdb, db, rdbver);
+        ssize_t extra_written = aaRdbSaveDbExtras(rdb, db, rdbver, slot_filter_bmp);
         if (extra_written < 0) return -1;
         written += extra_written;
     }
@@ -1618,21 +1634,32 @@ werr:
  * When the function returns C_ERR and if 'error' is not NULL, the
  * integer pointed by 'error' is set to the value of errno just after the I/O
  * error. */
-static int rdbSaveRioInternal(int req, int rdbver, rio *rdb, int *error, int rdbflags, rdbSaveInfo *rsi) {
+static int rdbSaveRioInternal(int req,
+                              int rdbver,
+                              rio *rdb,
+                              int *error,
+                              int rdbflags,
+                              rdbSaveInfo *rsi,
+                              const uint8_t *slot_filter_bmp) {
     long key_counter = 0;
 
     if (rdbWriteHeader(rdb, req, rdbver, rdbflags, rsi) == C_ERR) goto werr;
 
     /* save all databases, skip this if we're in functions-only mode */
     if (!(req & REPLICA_REQ_RDB_EXCLUDE_DATA)) {
+        /* Emit Active-Active origin lineage preamble (opcode 236) before any SELECTDB. */
+        if (server.aa_enabled && rdbver >= RDB_VERSION_AA && server.aa_proto_version == 2) {
+            if (aaRdbSaveOriginLineage(rdb, slot_filter_bmp) == C_ERR) goto werr;
+        }
         /* RDB slot import info is encoded in a required opcode since exposing
          * importing slots is a consistency problem. */
         if (clusterRDBSaveSlotImports(rdb, rdbver) == C_ERR) goto werr;
         serverDb *db;
         forEachCreatedDb(db) {
-            if (rdbSaveDb(rdb, db->id, rdbflags, rdbver, &key_counter) == -1) goto werr;
+            if (rdbSaveDb(rdb, db->id, rdbflags, rdbver, &key_counter, slot_filter_bmp) == -1) goto werr;
         }
-        if (server.aa_enabled && rdbver >= RDB_VERSION_AA) {
+        /* Suppress legacy opcode 239 when protocol version 2 emits preamble 236. */
+        if (server.aa_enabled && rdbver >= RDB_VERSION_AA && server.aa_proto_version != 2) {
             if (aaRdbSaveReplVector(rdb) == -1) goto werr;
         }
     }
@@ -1732,7 +1759,14 @@ static void rdbCompressionFree(rio *rdb, streamWriter *writer) {
  * recursively. The CRC64 trailer is zero whenever the stream is compressed or
  * rdbchecksum is disabled; the codec checksum is written only when rdbchecksum
  * is enabled. */
-int rdbSaveRio(compressionAlgo compression_algo, int req, int rdbver, rio *rdb, int *error, int rdbflags, rdbSaveInfo *rsi) {
+int rdbSaveRioWithSlotFilter(compressionAlgo compression_algo,
+                              int req,
+                              int rdbver,
+                              rio *rdb,
+                              int *error,
+                              int rdbflags,
+                              rdbSaveInfo *rsi,
+                              const uint8_t *slot_filter_bmp) {
     streamWriter compression_writer;
     bool use_streaming_compression = compression_algo != ALGO_NONE && compression_algo != ALGO_LZF;
 
@@ -1751,7 +1785,7 @@ int rdbSaveRio(compressionAlgo compression_algo, int req, int rdbver, rio *rdb, 
         rdb->cksum = 0;
     }
 
-    int retval = rdbSaveRioInternal(req, rdbver, rdb, error, rdbflags, rsi);
+    int retval = rdbSaveRioInternal(req, rdbver, rdb, error, rdbflags, rsi, slot_filter_bmp);
     if (retval == C_OK && use_streaming_compression && streamWriterFinish(&compression_writer) == C_ERR) {
         rdb->flags |= RIO_FLAG_WRITE_ERROR;
         if (error) *error = EIO;
@@ -1760,6 +1794,10 @@ int rdbSaveRio(compressionAlgo compression_algo, int req, int rdbver, rio *rdb, 
 
     if (use_streaming_compression) rdbCompressionFree(rdb, &compression_writer);
     return retval;
+}
+
+int rdbSaveRio(compressionAlgo compression_algo, int req, int rdbver, rio *rdb, int *error, int rdbflags, rdbSaveInfo *rsi) {
+    return rdbSaveRioWithSlotFilter(compression_algo, req, rdbver, rdb, error, rdbflags, rsi, NULL);
 }
 
 static int rdbSaveInternal(int req, const char *filename, rdbSaveInfo *rsi, int rdbflags) {
@@ -3974,12 +4012,17 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
         } else if (type == RDB_OPCODE_AA_KEY_META) {
             uint8_t ver = 0;
             uint64_t mlen = 0;
+            unsigned char km_buf[12];
             if (rioRead(rdb, &ver, 1) == 0) goto eoferr;
             if ((mlen = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto eoferr;
-            if (ver != 1 || mlen < sizeof(aaKeyMeta)) goto loaderr;
-            if (rioRead(rdb, &pending_aa_meta, sizeof(aaKeyMeta)) == 0) goto eoferr;
-            if (mlen > sizeof(aaKeyMeta)) {
-                size_t skip = (size_t)(mlen - sizeof(aaKeyMeta));
+            if (ver != 1 || mlen < sizeof(km_buf)) goto loaderr;
+            if (rioRead(rdb, km_buf, sizeof(km_buf)) == 0) goto eoferr;
+            pending_aa_meta.hlc = 0;
+            for (int i = 0; i < 8; i++) pending_aa_meta.hlc |= ((uint64_t)km_buf[i]) << (i * 8);
+            pending_aa_meta.origin_id = (uint16_t)km_buf[8] | ((uint16_t)km_buf[9] << 8);
+            pending_aa_meta.flags = (uint16_t)km_buf[10] | ((uint16_t)km_buf[11] << 8);
+            if (mlen > sizeof(km_buf)) {
+                size_t skip = (size_t)(mlen - sizeof(km_buf));
                 char scratch[256];
                 while (skip > 0) {
                     size_t chunk = skip > sizeof(scratch) ? sizeof(scratch) : skip;
@@ -3990,19 +4033,28 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
             has_aa_meta = 1;
             continue;
         } else if (type == RDB_OPCODE_AA_TTL_META) {
-            if (rioRead(rdb, &pending_aa_ttl.ttl_hlc, sizeof(pending_aa_ttl.ttl_hlc)) == 0) goto eoferr;
-            if (rioRead(rdb, &pending_aa_ttl.origin_id, sizeof(pending_aa_ttl.origin_id)) == 0) goto eoferr;
-            if (rioRead(rdb, &pending_aa_ttl.persisted, sizeof(pending_aa_ttl.persisted)) == 0) goto eoferr;
+            unsigned char tm_buf[11];
+            if (rioRead(rdb, tm_buf, sizeof(tm_buf)) == 0) goto eoferr;
+            pending_aa_ttl.ttl_hlc = 0;
+            for (int i = 0; i < 8; i++) pending_aa_ttl.ttl_hlc |= ((uint64_t)tm_buf[i]) << (i * 8);
+            pending_aa_ttl.origin_id = (uint16_t)tm_buf[8] | ((uint16_t)tm_buf[9] << 8);
+            pending_aa_ttl.persisted = tm_buf[10];
             has_aa_ttl = 1;
+            continue;
+        } else if (type == RDB_OPCODE_AA_ORIGIN_LINEAGE) {
+            if (aaRdbLoadOriginLineage(rdb, rdbflags) == C_ERR) goto eoferr;
+            continue;
+        } else if (type == RDB_OPCODE_AA_DB_EPOCH_V2) {
+            if (aaRdbLoadDbEpoch(rdb, db, rdbflags, 1) == C_ERR) goto eoferr;
             continue;
         } else if (type == RDB_OPCODE_AA_TOMBSTONE) {
             if (aaRdbLoadTombstone(rdb, db, rdbflags) == C_ERR) goto eoferr;
             continue;
         } else if (type == RDB_OPCODE_AA_DB_EPOCH) {
-            if (aaRdbLoadDbEpoch(rdb, db, rdbflags) == C_ERR) goto eoferr;
+            if (aaRdbLoadDbEpoch(rdb, db, rdbflags, 0) == C_ERR) goto eoferr;
             continue;
         } else if (type == RDB_OPCODE_AA_REPL_VECTOR) {
-            if (aaRdbLoadReplVector(rdb) == C_ERR) goto eoferr;
+            if (aaRdbLoadReplVector(rdb, rdbflags) == C_ERR) goto eoferr;
             continue;
         } else if (type == RDB_OPCODE_SLOT_IMPORT) {
             if (clusterRDBLoadSlotImport(rdb, rdb_loading_ctx->dbarray) == C_ERR) goto eoferr;
