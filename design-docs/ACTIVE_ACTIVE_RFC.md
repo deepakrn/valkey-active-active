@@ -3,7 +3,7 @@
 - **Status:** Work in Progress (`major-decision-pending`, Valkey 10.0 discussion)
 - **Links:** [#512] · [pes#32] · [PR #5975] · [D#4933]
 - **Scope:** `src/` replication/persistence/cluster hooks, `modules/valkey_aa_crdt/`, `tests/aa/`
-- **Style:** Architectural design doc per [`design-docs/README.md`](README.md) (byte layouts live in `src/aa_contract.h` and `src/valkeymodule.h`).
+- **Style:** Architectural design doc per [`design-docs/README.md`](README.md) (byte layouts live in `src/aa_contract.h`, `src/cluster.h`, and `src/valkeymodule.h`).
 
 > **Open Questions:** (1) Unifying transport, peer authentication, and command naming with [PR #5975]; (2) coordinating a single per-key metadata RDB opcode with [PR #4744]; (3) validating **RGA List** hooks (`#512` `R5a`); (4) adding bus-agnostic Raft Cluster v2 hooks ([PR #3543]/[PR #5469]); (5) publishing multi-region P99 benchmarks and TLA+ TLC models (`#512` c87, [#5416]).
 
@@ -13,23 +13,27 @@ Opt-in **Active-Active multi-region replication** for Valkey lets two or more re
 
 Key authorship and stream identity are strictly decoupled:
 - **Regional authorship (`region_id`, `uint16_t`, `1..65,534`):** Stored in every key's fixed 12-byte `aaKeyMeta`, tombstones, TTL provenance, and CRDT writer slots. A region's ID never changes when shards scale up or down.
-- **Logical shard stream identity (`shard_uuid`, 128-bit UUIDv4):** One random UUID per shard (generated locally on bootstrap via `getRandomBytes()`, with no global or regional integer allocator). Stream cursors, backlogs, replication envelopes, lineage files, and zombie-fencing checks key strictly on `shard_uuid`.
+- **Unified per-shard stream identity (`aaShardId`, 21 B packed tagged union):** One disjoint identifier per logical shard stream across failovers:
+  - In **Cluster Mode Enabled (CME, `cluster-enabled yes`)**, AA reuses Valkey Cluster's native 40-char lowercase hex `myself->shard_id` (`kind = AA_SHARD_ID_CLUSTER_HEX40 = 2`, 20 B raw) and native shard epoch `nodeEpoch(myself)` (`myself->replicaof ? myself->replicaof->configEpoch : myself->configEpoch`).
+  - In **standalone mode (`cluster-enabled no`)**, AA uses a random 128-bit RFC 4122 UUIDv4 (`kind = AA_SHARD_ID_UUID4 = 1`, 16 B raw + 4 zero pad bytes, 36-char lowercase text) and a persisted monotonic `failover_epoch` in `aa-lineage.conf`.
 
-Decoupling eliminates the 1,024-shard ID exhaustion limit across unbounded scale-up, scale-down, and failover cycles while keeping per-key RAM metadata at **12 bytes** (embedding a 16-byte `shard_uuid` per key would inflate `aaKeyMeta` from `12 B` to `28 B`, exceeding the 16-byte aligned `12 B + 4 B` metadata slot budget). Conflict-free types (**PN-Counters**, **Add-Wins OR-Sets**, **Field-LWW Hashes**) live in a loadable module behind `ValkeyModuleAACRDTMethodsV2` (ABI version `3`) with bounded `archived_base` compaction keyed on `(region_id, writer_epoch, replid_tag)`.
+Decoupling authorship from stream identity keeps per-key RAM metadata at **12 bytes** (embedding a 16-to-20-byte shard ID per key would exceed the 16-byte aligned `12 B + 4 B` metadata slot budget) and eliminates parallel shard-ID and epoch state in CME. Conflict-free types (**PN-Counters**, **Add-Wins OR-Sets**, **Field-LWW Hashes**) live in a loadable module behind `ValkeyModuleAACRDTMethodsV2` (ABI version `3`, core contract version `VALKEY_AA_CONTRACT_VERSION = 4`) with bounded `archived_base` compaction keyed on `(region_id, writer_epoch, replid_tag)`.
 
 ## AA Concepts Glossary
 
 | Term | Meaning |
 | :--- | :--- |
-| **`region_id`** | Stable regional authorship ID (`1..65534`), shared by all shards in one region and stored in 12 B `aaKeyMeta`. |
-| **`shard_uuid`** | Random 128-bit UUIDv4 identifying a single logical shard stream across failovers (`16 B` binary, `36`-char lowercase text). |
-| **`origin_replid` / `server.replid`** | Writer's 40-hex run ID; synced with `server.replid` on primaries, preserved on standbys. |
-| **`failover_epoch`** | Monotonic 64-bit generation persisted in `aa-lineage.conf`, RDB, and AOF. |
-| **`hop_slot` / `hop_trail`** | Loop-prevention bit (`0..63`) in `seen_mask`; `-1` maps to `255` (wire-only `shard_uuid[16]` `hop_trail`, max `64` hops = `1,024 B`). |
+| **`region_id`** | Stable regional authorship ID (`1..65,534`), shared by all shards in one region and stored in 12 B `aaKeyMeta`. |
+| **`aaShardId`** | Tagged 21 B stream identifier (`1 B kind + 20 B raw`): `kind=1` (`AA_SHARD_ID_UUID4`, 36-char standalone UUIDv4) or `kind=2` (`AA_SHARD_ID_CLUSTER_HEX40`, 40-char lowercase hex `myself->shard_id` in CME). |
+| **`origin_replid` / `server.replid`** | Writer's 40-hex run ID; synced with `server.replid` on primaries, rotated on promotion or cluster reset. |
+| **`aaCurrentEpoch()`** | Authoritative shard epoch accessor: `clusterGetMyShardEpoch()` (`nodeEpoch(myself)`) in CME, persisted `server.aa_failover_epoch` in standalone. `server.cluster->currentEpoch` never enters per-shard lineage. |
+| **`seen_mask` / `region_overflow`** | Loop-prevention visited-region state: `region_id` `1..64` sets bit `region_id - 1` in the fixed 8 B `seen_mask`; `region_id` `65..65,534` appends a wire-only 2-byte LE `uint16_t` overflow entry (max `64` entries = `128 B`, excluded from canonical offsets). |
+| **`aa_topology_fenced`** | Runtime soft-fence set on intra-region multi-primary `shard_id` overlap, strictly separate from `aaIsNodeFenced()` (zombie/quorum/sim fences). |
 | **`sync-gen`** | `FULLSYNC_AA` token; ejected peers stay fenced until load completes and `aa-ack` echoes it. |
-| **`v_repl` / `v_repl2`** | Per-`shard_uuid` offset maps; `v_repl2` encodes `<uuid>@<region_id>=<replid>:<epoch>:<offset>:<durable_offset>`. |
-| **`aa-lineage.conf` / `nodes.conf`** | `nodes.conf` stays untouched; `aa-lineage.conf` (`# AA-LINEAGE-V2`) is a CRC64 sidecar for AA lineage, fences, `retired_streams`, and `retired_writers`. |
+| **`v_repl` / `v_repl2`** | Per-`aaShardId` offset maps; `v_repl2` encodes `<shard_id>@<region_id>=<40hex>:<epoch>:<offset>:<durable_offset>`. |
+| **`aa-lineage.conf` (`# AA-LINEAGE-V3`)** | CRC64-protected sidecar storing `region_id`, `shard_id`, `epoch_mode` (`standalone`\|`cluster`), history, peer flags, `retired_streams`, and `retired_writers` (including `self_owned`). `nodes.conf` remains authoritative for CME `shard_id` and `configEpoch`. |
 | **`SPLIT_RECONCILED`** | Flag on re-broadcast winning orphans under the active run ID and epoch (keeps `v_repl[self]` clean). |
+| **`self_owned` / `is_canonical_for_writer`** | Flag on locally retired writer entries (`1` when created by local epoch bump or promotion; preserved on non-merge RDB 236 v3 loads so HA standbys inherit it). Allows the live primary holding `server.replid` to fold its own superseded slots via `OP_ARCHIVE` even when another shard is the global canonical folder. |
 | **`archived_base`** | Signed 128-bit sum of folded retired PN-Counter writer slots, separate from initial string `base_val`. |
 | **`RDBFLAGS_AA_MERGE`** | Merges snapshot entries commutatively into a live DB without wiping it. |
 | **`CCR` vs `AA`** | CCR ([#3066]/[PR #5975]): active-passive. AA ([#512]): multi-primary. |
@@ -38,7 +42,7 @@ Decoupling eliminates the 1,024-shard ID exhaustion limit across unbounded scale
 
 ## Motivation, Scope, and Non-Goals
 
-Single-primary replication breaks under concurrent multi-region writes: arrival-order divergence, destructive full syncs, deleted-key resurrection, failover forks, relay loops, and whole-key overwrites. Keying per-key metadata and streams on a single 16-bit physical shard ID also exhausts ID space under continuous autoscaling and accumulates orphaned CRDT writer slots across failovers.
+Single-primary replication breaks under concurrent multi-region writes: arrival-order divergence, destructive full syncs, deleted-key resurrection, failover forks, relay loops, and whole-key overwrites. Maintaining a parallel shard UUID, parallel persisted failover epoch, and manual operator hop slot alongside Valkey Cluster's native `myself->shard_id` and `configEpoch` also creates split-brain identity bugs and unnecessary configuration burden.
 
 **[#512] c87 (3-region cache):**
 - *Eval vs pilot (April 2027):* Evaluation prototype today; upstream targets standalone last-writer-wins (LWW) first, CRDT module second, Cluster/Raft third.
@@ -46,62 +50,62 @@ Single-primary replication breaks under concurrent multi-region writes: arrival-
 - *Long-partition catch-up:* Rolling backlogs for short blips; non-blocking `FULLSYNC_AA` plus quorum check and `sync-gen` unfence after ejection.
 - *P99 local write and 3-region visibility:* **TBD — multi-region benchmark pending**.
 
-**Goals:** Local writes without wide-area waits; strong eventual convergence; unbounded shard scale-up/scale-down with zero shard-ID allocator; incremental resume across 8 clean failovers; bounded key and CRDT memory; default-off parity when `aa-enabled no`.
+**Goals:** Local writes without wide-area waits; strong eventual convergence; native CME `shard_id` and `configEpoch` reuse with standalone UUIDv4 fallback; zero operator hop-slot assignment; incremental resume across 8 clean failovers and across non-failover `configEpoch` bumps; bounded key and CRDT memory; default-off parity when `aa-enabled no`.
 
-**Non-Goals (PA/EL — available during partitions, low-latency otherwise):** (1) No cross-region linearizability or global locks (`SET NX` and arbitrary scripts fail closed unless opted in); (2) no eviction tombstones (authoritative AA requires `noeviction`, vs [PR #5975]'s `import-mode`); (3) `PERSIST` inline revival is capped at `10240` B; (4) no cross-key atomic multi-region transactions; (5) one-way persistence boundary once `aa-enabled yes` writes RDB `82`.
+**Non-Goals (PA/EL — available during partitions, low-latency otherwise):** (1) No cross-region linearizability or global locks (`SET NX` and arbitrary scripts fail closed unless opted in); (2) no eviction tombstones (authoritative AA requires `noeviction`, vs [PR #5975]'s `import-mode`); (3) `PERSIST` inline revival is capped at `10240` B; (4) no cross-key atomic multi-region transactions; (5) one-way persistence boundary once `aa-enabled yes` writes RDB `82`; (6) a single frame relay path carries at most `64` distinct regions with `region_id >= 65` (`AA_MAX_REGION_OVERFLOW = 64`).
 
 ## User-Visible Interfaces
 
-All interfaces are gated behind `aa-enabled yes` (default `no`) unless noted. Authoritative layouts live in `src/aa_contract.h`, `src/valkeymodule.h`, and `src/config.c`.
+All interfaces are gated behind `aa-enabled yes` (default `no`) unless noted. Authoritative layouts live in `src/aa_contract.h`, `src/cluster.h`, `src/valkeymodule.h`, and `src/config.c`.
 
 | Surface | Interfaces & Defaults |
 | :--- | :--- |
-| **Core configs** | `aa-enabled` (`no`), `aa-region-id` (`0`; `1..65534` when enabled), `aa-shard-uuid` (`""`; auto-generates UUIDv4 when empty), `aa-origin-id` (`0`; deprecated alias for `aa-region-id`), `aa-proto-version` (`3`), `aa-hop-slot` (`-1`), `aa-lineage-filename` (`aa-lineage.conf`), `aa-cluster-peers` (`""`), `aa-fenced-rejoin-policy` (`destructive` \| `merge-post-gc`), `aa-fenced-rejoin-dump-path` (`""`), `aa-self-fence-on-quorum-loss` (`no`), `aa-lww-fallback-on-collections` (`no`), `aa-unsafe-nx-predicates` (`no`), `aa-allow-insecure-plaintext` (`no`) |
+| **Core configs** | `aa-enabled` (`no`), `aa-region-id` (`0`; `1..65534` when enabled), `aa-shard-uuid` (`""`; standalone-only, auto-generates UUIDv4 when empty; rejected before `clusterInit()` when `cluster-enabled yes`), `aa-origin-id` (`0`; deprecated startup alias for `aa-region-id`, aborts on conflict), `aa-proto-version` (`4`; immutable, locked to `4..4`), `aa-lineage-filename` (`aa-lineage.conf`), `aa-cluster-peers` (`""`; `host:port[:<shard_id>]`), `aa-fenced-rejoin-policy` (`destructive` \| `merge-post-gc`), `aa-fenced-rejoin-dump-path` (`""`), `aa-self-fence-on-quorum-loss` (`no`), `aa-lww-fallback-on-collections` (`no`), `aa-unsafe-nx-predicates` (`no`), `aa-allow-insecure-plaintext` (`no`) |
 | **Limits & timing configs** | `aa-max-hlc-borrow-ms` (`500`), `aa-max-clock-skew-ms` (`5000`), `aa-peer-eject-timeout-ms` (`3600000`), `aa-eject-cooldown-ms` (`5000`), `aa-emergency-eject-min-silence-ms` (`10000`), `aa-max-tombstone-bytes` (`256 MiB`), `aa-origin-backlog-size` (`16 MiB`), `aa-max-total-backlog-bytes` (`256 MiB`), `aa-max-outbound-hold-bytes` (`64 MiB`), `aa-max-concurrent-fullsyncs` (`2`), `aa-max-fullsync-rdb-bytes` (`4 GiB`), `aa-fullsync-load-budget-us` (`2000`), `aa-fullsync-load-max-keys` (`256`), `aa-ttl-inline-value-bytes` (`10240 B`), `aa-dedup-max-entries` (`65536`), `aa-expire-grace-ms` (`10000`), `aa-embed-threshold-bytes` (`128`) |
-| **Operator commands** | `AA INFO`, `AA META <key>` (reports `region=`), `AA PEER ADD <host> <port> [<shard_uuid>] [AUTH <user> <pass>]`, `AA PEER LIST`, `AA PEER DEL <host> <port>`, `AA STREAM LIST`, `AA STREAM RETIRE <shard_uuid>`, `AA EJECT <shard_uuid>`, `AA RESET-LINEAGE FORCE` |
-| **Replication & errors** | `PSYNC_AA`, `FULLSYNC_AA`, `AAFRAME`, `AA_FETCH_MISSING <key>`, `REPLCONF capa aa` (`REPLICA_CAPA_AA`), `REPLCONF aa-proto \| aa-peer \| region-id \| aa-slots \| hop-slot \| replid \| epoch`, post-handshake `REPLCONF aa-ack \| aa-skew \| aa-moved`, `CLUSTER SYNCSLOTS TAIL-FENCE <token> <max_hlc> \| REQUEST-FAILOVER`, module `AACRDT.REPLAY`, error `-AARETIRED stream retired` (`close_after_reply=1`) |
-| **`AA INFO` key fields** | `aa_region_id`, `aa_shard_uuid`, `aa_zombie_write_fenced`, `aa_self_fenced_quorum_loss`, `same_region_tie_total`, `streams_retired_count`, `streams_retired_gc_total`, `crdt_archived_slots_total`, `origin_stable_horizon`, `region_stable_horizon`, `stable_horizon_hlc`, `fullsync_load_slices`, `fullsync_load_keys`, `fullsync_load_max_slice_us`, `force_fullsync_peers`, `v_repl`, `v_repl_fsync`, `v_repl2`, `tombstone_count`, `tombstone_mem_bytes`, `aa_active_fullsyncs` |
-| **RDB & AOF formats** | RDB `82` (`RDB_VERSION_AA`; `81` when off or without `capa aa`); opcodes `235` slot-scoped flush epoch, `236` lineage preamble v2 (`132 B` hdr, `64 B` hist, `46 B` peer, `82 B` vrepl), `237` TTL metadata, `240` tombstone, `241` key metadata (`ver=1`); AOF inline `AA_OP_ORIGIN_LINEAGE` (`0x07`) v3 (`vrepl2 <uuid>@<region_id>=...`) and `AAFRAME` v3 (`96 B` header, `op_type` `0x01`–`0x07`) |
-| **Module API & types** | `VALKEYMODULE_AACRDT_VERSION` `3`, `ValkeyModuleAACRDTMethodsV2`, `ValkeyModuleAAGcHorizon` (`query_region`, `query_global_floor`, `query_writer_retired`, `alloc_fold_hlc`, `emit_archive_delta`, `is_canonical_folder`, `mark_fold_incomplete`), `ValkeyModule_UnregisterAACRDTType`, `ValkeyModule_GetKeyAAMetaDb` (declared in `src/valkeymodule.h`); `ValkeyModule_RegisterAACRDTType` and `ValkeyModule_GetKeyAAMeta` (registered via `REGISTER_API` in `src/module.c`, pending header declaration); built-in types `aa_pncnt1`, `aa_orset1`, `aa_fhash1` |
+| **Operator commands** | `AA INFO`, `AA META <key>` (reports `region=`), `AA PEER ADD <host> <port> [<shard_id>] [AUTH <user> <pass>]`, `AA PEER LIST`, `AA PEER DEL <host> <port>`, `AA STREAM LIST`, `AA STREAM RETIRE <shard_id>`, `AA EJECT <shard_id>`, `AA RESET-LINEAGE FORCE` (does not clear `aa_topology_fenced`) |
+| **Replication & errors** | `PSYNC_AA`, `FULLSYNC_AA`, `AAFRAME`, `AA_FETCH_MISSING <key>`, `REPLCONF capa aa` (`REPLICA_CAPA_AA`), `REPLCONF aa-proto 4 \| aa-peer \| region-id \| aa-slots \| replid \| epoch`, post-handshake `REPLCONF aa-ack \| aa-skew \| aa-moved`, `CLUSTER SYNCSLOTS TAIL-FENCE <token> <max_hlc> \| REQUEST-FAILOVER`, module `AACRDT.REPLAY`, errors `-AARETIRED stream retired`, `-DUPLICATE_SHARD_ID cross-region shard_id collision`, `-DUPLICATE_SHARD_ID intra-region multi-primary`, `-AAOVERFLOW_CAP path exceeds 64 regions >=65`, `-AAFENCED_ZOMBIE <region_id> <epoch>` (`close_after_reply=1` on peer control replies) |
+| **`INFO aa` & `AA INFO` fields** | Both expose `aa_region_id`, `aa_shard_id`, `aa_shard_id_kind` (`cluster_hex40` \| `uuid4` \| `none`), `aa_epoch_source` (`cluster_config_epoch` \| `standalone_persisted`), `aa_failover_epoch` (`aaCurrentEpoch()`), `aa_prev_failover_epoch`, `aa_topology_fenced`, `aa_duplicate_shard_id_total`, `aa_overflow_drop_total`, `aa_zombie_write_fenced`, `aa_self_fenced_quorum_loss`, `same_region_tie_total`, `streams_retired_count`, `streams_retired_gc_total`, `crdt_archived_slots_total`, `tombstone_count`, `tombstone_mem_bytes`, `origin_stable_horizon`, `region_stable_horizon`, `force_fullsync_peers`, `v_repl`, `v_repl_fsync`, `v_repl2`, and `aa_active_fullsyncs`. `INFO aa` additionally prints `peer%d:shard_id=...`; `AA INFO` additionally prints `fullsync_load_*`, `lww_remote_*`, `unsafe_fallback_total`, and `pfcount_suppressed_total`. |
+| **RDB & AOF formats** | RDB `82` (`RDB_VERSION_AA`; `81` when off or without `capa aa`); opcodes `235` slot-scoped flush epoch, `236` lineage preamble v3 (`138 B` hdr, `64 B` hist, `50 B` peer, `87 B` vrepl, `27 B` retired writer w/ unconditional `rw_cnt`), `237` TTL metadata, `240` tombstone, `241` key metadata (`ver=1`); legacy opcode `239` is never emitted under v4 and skipped on read when `aa_proto_version >= 3`; AOF inline `AA_OP_ORIGIN_LINEAGE` (`0x07`) v4 (`vrepl2 <shard_id>@<region_id>=...`), `#HDR:v1;...;vrepl2:...`, and `AAFRAME` v4 (`104 B` header, `op_type` `0x01`–`0x07`) |
+| **Module API & types** | `VALKEY_AA_CONTRACT_VERSION` `4`, `VALKEYMODULE_AACRDT_VERSION` `3`, `ValkeyModuleAACRDTMethodsV2`, `ValkeyModuleAAGcHorizon` (`query_region`, `query_global_floor`, `query_writer_retired`, `alloc_fold_hlc`, `emit_archive_delta`, `is_canonical_folder`, `is_canonical_for_writer`, `mark_fold_incomplete`), `ValkeyModule_UnregisterAACRDTType`, `ValkeyModule_GetKeyAAMetaDb` (declared in `src/valkeymodule.h`); `ValkeyModule_RegisterAACRDTType` and `ValkeyModule_GetKeyAAMeta` (registered via `REGISTER_API` in `src/module.c`, pending header declaration); built-in types `aa_pncnt1`, `aa_orset1`, `aa_fhash1` (`PN_STATE_VERSION` unchanged at `3`) |
 
-> **Branch-Only Compatibility & Debug Controls:** This prototype branch carries `aa-allow-v1-compat` (default `no`), read-only legacy RDB opcode `238` (while `239` is suppressed on write when `aa-proto-version >= 2` and skipped on read when `aa-proto-version == 3`, and `AAFRAME` v1/v2 headers are reject-only under v3), hidden debug config `aa-debug-sim-fenced` (alias `aa-sim-fenced`), and hidden debug config `aa-sim-fsync-hold` (test/debug-only). Upstream PRs omit these compatibility shims and debug hooks.
+> **Removed Legacy Controls & Branch-Only Flags:** The earlier v3 prototype's `aa-hop-slot`, `REPLCONF hop-slot`, `AA_FLAG_HAS_HOP_TRAIL`, and 16-byte UUID hop trail are removed from `src/` and `modules/valkey_aa_crdt/`, replaced by `seen_mask` bit `region_id - 1` (`1..64`) and the wire-only 2-byte LE overflow list (`65..65,534`). `aa-proto-version` is locked to `4..4`, and `aa-allow-v1-compat yes` is rejected both by config validation (`isValidAaAllowV1Compat`) and startup (`aaCheckPreClusterStartupConfig`) whenever `aa-enabled yes`. Deprecated `aa-origin-id` remains an explicit startup alias that aborts on conflict with `aa-region-id`. Branch-only debug controls `aa-debug-sim-fenced` (alias `aa-sim-fenced`) and `aa-sim-fsync-hold` remain hidden test/debug hooks; upstream PRs omit them along with `aa-allow-v1-compat` and legacy opcode `238`.
 
 ## Architecture and Core Replication Reuse
 
-### Diagram 1: Multi-Region Shards (`region_id` + `shard_uuid`) and Local HA Inheritance
+### Diagram 1: Multi-Region Shards (`region_id` + `aaShardId`) and Local HA Inheritance
 
 ```mermaid
 flowchart TB
-    subgraph RegA["Region 1 (region_id=1)"]
-        A1["Shard 1a<br/>shard_uuid=U1a (primary)<br/>valkey_aa_crdt.so"]
-        A1R["HA Standby<br/>inherits U1a on !is_merge"]
-        A2["Shard 1b<br/>shard_uuid=U1b (scale-out)<br/>hop_slot=255"]
-        A_D[("12 B aaKeyMeta (hlc, region_id=1)<br/>db->tombstones | db->ttl_meta<br/>aa-lineage.conf (# AA-LINEAGE-V2)")]
+    subgraph RegA["Region 1 (region_id=1, seen_mask bit 0)"]
+        A1["Shard 1a (CME primary)<br/>shard_id=CLUSTER_HEX40 (S1a)<br/>epoch=nodeEpoch(myself)<br/>valkey_aa_crdt.so"]
+        A1R["HA Standby<br/>inherits S1a on !is_merge<br/>epoch=replicaof->configEpoch"]
+        A2["Shard 1b (scale-out)<br/>shard_id=CLUSTER_HEX40 (S1b)<br/>epoch=nodeEpoch(myself)"]
+        A_D[("12 B aaKeyMeta (hlc, region_id=1)<br/>db->tombstones | db->ttl_meta<br/>aa-lineage.conf (# AA-LINEAGE-V3, cluster)<br/>nodes.conf (authoritative shard_id/epoch)")]
         A1 --- A_D
-        A1 -->|"LOCAL_HA_REPL AAFRAME v3"| A1R
+        A1 -->|"LOCAL_HA_REPL AAFRAME v4"| A1R
         A2 -.->|"TAIL-FENCE token max_hlc"| A1
     end
-    subgraph RegB["Region 2 (region_id=2)"]
-        B_P["Shard 2a<br/>shard_uuid=U2a"]
-        B_R["HA Standby<br/>inherits U2a"]
-        B_D[("12 B aaKeyMeta (hlc, region_id=2)<br/>aa-lineage.conf v2")]
+    subgraph RegB["Region 2 (region_id=2, seen_mask bit 1)"]
+        B_P["Shard 2a (standalone)<br/>shard_id=UUID4 (U2a)<br/>epoch=persisted failover_epoch"]
+        B_R["HA Standby<br/>inherits U2a on !is_merge"]
+        B_D[("12 B aaKeyMeta (hlc, region_id=2)<br/>aa-lineage.conf (# AA-LINEAGE-V3, standalone)")]
         B_P --- B_D
-        B_P -->|"LOCAL_HA_REPL AAFRAME v3"| B_R
+        B_P -->|"LOCAL_HA_REPL AAFRAME v4"| B_R
     end
-    subgraph RegC["Region 3 (region_id=3)"]
-        C_P["Shard 3a<br/>shard_uuid=U3a"]
-        C_R["HA Standby<br/>inherits U3a"]
-        C_D[("12 B aaKeyMeta (hlc, region_id=3)<br/>aa-lineage.conf v2")]
+    subgraph RegC["Region 65 (region_id=65, wire 2B LE overflow)"]
+        C_P["Shard 65a (CME)<br/>shard_id=CLUSTER_HEX40 (S65a)<br/>max 64 >=65 entries (128 B)"]
+        C_R["HA Standby<br/>inherits S65a"]
+        C_D[("12 B aaKeyMeta (hlc, region_id=65)<br/>aa-lineage.conf (# AA-LINEAGE-V3, cluster)")]
         C_P --- C_D
-        C_P -->|"LOCAL_HA_REPL AAFRAME v3"| C_R
+        C_P -->|"LOCAL_HA_REPL AAFRAME v4"| C_R
     end
-    A1 <-->|"Pull AAFRAME v3 + aa-ack (UUID), TLS"| B_P
-    A2 <-->|"Pull AAFRAME v3, retire via AA STREAM RETIRE"| B_P
-    B_P <-->|"Pull AAFRAME v3 + aa-ack (UUID), TLS"| C_P
-    A1 <-->|"Pull AAFRAME v3 + aa-ack (UUID), TLS"| C_P
+    A1 <-->|"Pull AAFRAME v4 + aa-ack (*11/*9), TLS<br/>-DUPLICATE_SHARD_ID on cross-reg match"| B_P
+    A2 <-->|"Pull AAFRAME v4, retire via AA STREAM RETIRE"| B_P
+    B_P <-->|"Pull AAFRAME v4 + overflow [65], TLS"| C_P
+    A1 <-->|"Pull AAFRAME v4 + overflow [65], TLS"| C_P
 ```
 
-Cross-region links are **pull-based** (receiver backpressure; RDB `FULLSYNC_AA` supports `SLOTS rle` filtered snapshots while live relay and `PSYNC_AA` replay remain unfiltered); Cluster Bus gossip stays intra-region. Multiple shards in the same region share `region_id` while maintaining independent 128-bit `shard_uuid` streams; scale-out shards can run with `aa-hop-slot 255` and wire-only `shard_uuid[16]` hop trails (up to `64` hops = `1,024 B`, setting no `seen_mask` bit on overflow).
+Cross-region links are **pull-based** (receiver backpressure; RDB `FULLSYNC_AA` supports `SLOTS rle` filtered snapshots while live relay and `PSYNC_AA` replay remain unfiltered); Cluster Bus gossip stays intra-region. Multiple shards in the same region share `region_id` while maintaining independent `aaShardId` streams. Disjoint `kind` tags (`1` = 36-char UUIDv4, `2` = 40-char lowercase hex cluster `shard_id`) allow CME and standalone regions to peer safely with zero ID collision.
 
 ### Diagram 2: Core Valkey Replication Reuse vs. Isolated AA State Machine
 
@@ -113,65 +117,142 @@ flowchart LR
         R3["rio + CRC64 + rdbLoadObject / slot filter"]
         R4["lazyfree per-slot async clear"]
         R5["iAmPrimary() role check"]
-        R6["aa-peer obuf limits (512mb/128mb/60s)"]
+        R6["myself->shard_id + nodeEpoch(myself)<br/>clusterSaveConfigSync() + cluster->shards"]
+        R7["aa-peer obuf limits (512mb/128mb/60s)"]
     end
     subgraph Isolated["Isolated AA State Machine"]
-        I1["aaPeerLink: N concurrent UUID pulls<br/>while writable primary"]
-        I2["aaOriginBacklog + v_repl<br/>(shard_uuid, region_id, replid, epoch, off)"]
+        I1["aaPeerLink: N concurrent aaShardId pulls<br/>while writable primary"]
+        I2["aaOriginBacklog (lazy bound_overflow)<br/>+ v_repl (aaShardId, region, replid, epoch, off)"]
         I3["aaFullSyncSender +<br/>aaIncrRdbLoadState (AA_MERGE)"]
-        I4["aaGcHorizon (region + UUID vector)<br/>+ stream retire & OP_ARCHIVE"]
-        I5["PR #5447-safe REPLCONF aa-*<br/>+ region-id + icr_peer"]
+        I4["aaGcHorizon (is_canonical_for_writer)<br/>+ stream retire & OP_ARCHIVE"]
+        I5["PR #5447-safe REPLCONF aa-proto 4<br/>+ DUPLICATE_SHARD_ID + aa_topology_fenced"]
     end
     I3 --> R1
     I3 --> R3
     I3 --> R4
     I1 --> R2
     I1 --> R5
-    I1 --> R6
+    I1 --> R7
+    I2 --> R6
     I5 --> R5
+    I5 --> R6
 ```
 
-Global `server.rdb_pipe_conns` allows only one active child and collides with HA `BGSAVE`, so AA uses the `fork()`+pipe+parent-TLS pattern (`sendBulkToReplica`) on its own `server.aa_fullsync_senders` list (`aa-max-concurrent-fullsyncs = 2`). `iAmPrimary()` gates primary-role checks in `src/aa.c`, `src/module.c`, and AA handlers in `src/replication.c`, blocking outbound cross-region links while a node is a standby. Multi-peer pulls, per-`shard_uuid` backlogs, non-destructive merge loading, and [PR #5447]-safe control frames stay isolated in AA.
+Global `server.rdb_pipe_conns` allows only one active child and collides with HA `BGSAVE`, so AA uses the `fork()`+pipe+parent-TLS pattern (`sendBulkToReplica`) on its own `server.aa_fullsync_senders` list (`aa-max-concurrent-fullsyncs = 2`). `iAmPrimary()` gates primary-role checks in `src/aa.c`, `src/module.c`, and AA handlers in `src/replication.c`, blocking outbound cross-region links while a node is a standby. In CME, AA reads `myself->shard_id` and `clusterGetMyShardEpoch()` directly and inspects `server.cluster->shards` via `clusterShardHasDuplicatePrimary()`.
 
-## Causal Identity, Same-Region Ordering, and Failover Recovery
+## Causal Identity, Loop Prevention, and Failover Recovery
 
-Four stream-level coordinates identify every canonical replication stream without integer-allocator limits: **`shard_uuid[16]`** (logical shard stream, unchanged on local HA failover), **`origin_replid`** (40-hex run ID, rotated on promotion), **`failover_epoch`** (64-bit monotonic, persisted pre-write), and **`hop_slot`** (`0..63`, or `255` with wire-only `shard_uuid[16]` `hop_trail` up to `64` hops). **`region_id`** (`1..65534`) accompanies every key and envelope solely as authorship and LWW tie-break metadata.
+### Unified `aaShardId` and Epoch Reuse
+
+Every canonical replication stream is identified by **`aaShardId`** (21 B packed: `kind` + 20 B `raw`), **`origin_replid`** (40-hex run ID, rotated on promotion or cluster reset), and **`aaCurrentEpoch()`** (`nodeEpoch(myself)` in CME; persisted `server.aa_failover_epoch` in standalone). **`region_id`** (`1..65,534`) accompanies every key and envelope solely as authorship, loop-prevention, and LWW tie-break metadata.
+
+- **Disjoint validation (`aaShardIdIsValid()`):** `AA_SHARD_ID_UUID4` (`1`) requires non-zero `raw[0..15]` and all-zero `raw[16..19]` (enforced on wire, RDB 236 v3, `rdbPeekPreambleAA()`, and `valkey-check-rdb`; newly minted standalone IDs and `aa-shard-uuid` config additionally enforce RFC 4122 v4 nibbles). `AA_SHARD_ID_CLUSTER_HEX40` (`2`) requires non-zero `raw[0..19]`. Text parsing accepts lowercase 36-char `8-4-4-4-12` (`UUID4`) or 40-char `[0-9a-f]{40}` (`CLUSTER_HEX40`) and rejects everything else.
+- **Why tagged 21 B instead of untagged 20 B or 40 B ASCII:** Tagging prevents a zero-padded 16-byte UUID from colliding with a 40-hex cluster `shard_id` ending in `00000000`, while saving 19 B per frame/record relative to 40 B ASCII and keeping `aaFrameHdrV4` at an 8-byte-aligned **104 B**.
+- **Pre-cluster mode lock (`aaCheckPreClusterStartupConfig()`):** Runs in `src/server.c` immediately before `clusterInit()` (and idempotently inside `aaCheckStartupConfig()`) to exit `1` without writing a stray `nodes.conf` if `aa-enabled yes` is combined with `cluster-enabled yes` + non-empty `aa-shard-uuid`, `aa-proto-version != 4`, `aa-allow-v1-compat yes`, or invalid/conflicting `aa-region-id` / `aa-origin-id`.
+- **Why `nodeEpoch(myself)` instead of `myself->configEpoch` or `server.cluster->currentEpoch`:** In Valkey Cluster, a replica's `myself->configEpoch` is always `0` — the shard epoch lives on `myself->replicaof->configEpoch`. `server.cluster->currentEpoch` is cluster-wide across all shards and is never mixed into per-shard lineage.
+- **Bootstrap `configEpoch == 0`:** Valid in CME on fresh clusters. `src/module.c` passes `aaCurrentEpoch()` on command intercept (never raw `server.aa_failover_epoch`) and passes wire `hdr->failover_epoch` literally on remote apply (without substituting `vr->epoch` when `0`). When `origin_region == server.aa_region_id`, replay/merge paths use `aaCurrentEpoch()` and `server.replid`; otherwise they pass `vr ? vr->epoch : 0` verbatim.
+
+### Visited-Region Loop Mask (`seen_mask`) and Overflow Sidecar
+
+- **Regions `1..64`:** Map directly to `seen_mask` bit `region_id - 1` (`bits 0..63`, `AA_REGION_MASK_BIT(reg)`).
+- **Regions `65..65,534`:** Append deduplicated 2-byte LE `uint16_t` entries in the wire-only `region_overflow` bulk string (`AA_FLAG_HAS_REGION_OVERFLOW = 1U << 5`), placed immediately after optional `prev_hlc`/`val_hlc` and before `sub_argv[0]`. Valid overflow strings have even length `2 <= L <= 128` (`AA_MAX_REGION_OVERFLOW = 64`), contain only unique values in `65..65,534`, and are rejected on non-wire paths (`is_aof_replay`, `is_slot_migration`, `is_local_ha_repl`). `aaBuildFrameRespV4()` always clears `AA_FLAG_HAS_REGION_OVERFLOW` when overflow length is `0`.
+- **Canonical byte-offset invariance:** `canon_frame` clears `AA_FLAG_LOCAL_HA_REPL | AA_FLAG_HAS_REGION_OVERFLOW` and omits the overflow bulk string from `argv` and `*<argc>`. `seen_mask` occupies a fixed 8 B inside `aaFrameHdrV4`. `aa_origin_backlogs`, `server.aof_buf`, `origin_offset`, `aaDedupContains()`, and `aaFeedLocalHaReplicasFrame()` use `canon_frame`/`canon_len` exclusively.
+- **Lazy backlog overflow sidecar:** `aaOriginBacklog` keeps nullable parallel arrays `uint16_t **bound_overflow` and `uint8_t *bound_overflow_len`, allocated only when the first frame carrying `>= 65` regions arrives (**0 B heap overhead** for `1..64`-region topologies). Arrays grow/linearize in lockstep with `bounds[]` in `aaBacklogPushBoundary()`, free evicted/reset slots, and free completely in `aaDropStreamState()`/`aaFreeServerState()`. This preserves intermediate `>= 65` hops (e.g., `67 -> 65 -> 2 -> 3 -> 66 -> 65`) across both `PSYNC_AA` (`aaBacklogReplayOtherUnseen()`) and `FULLSYNC_AA` (`aaReplayBacklogFromOffset()`).
+- **Emission and forwarding rules:** `aaEmitFrame()` always marks **`server.aa_region_id`** (not `eff_region`) so re-emitting a foreign orphan from `R65` on `R1` marks bit `0` and never loops back to `R1` or suppresses `R65`. Inbound `aaframeCommand()` drops frames whose `seen_mask` or overflow list already contains `self_reg` (skipping AOF/migration/local-HA replay), then marks `self_reg` in `canon_hdr.seen_mask` (if `1..64`). Outbound `aaSendSingleFrameToPeers()` skips self-stream, retired peers, and (except for locally authored non-`SPLIT_RECONCILED` frames sent to same-region siblings) `peer_reg == server.aa_region_id` (when `self_reg >= 65`) and any peer already present in `seen_mask` or `in_overflow`. Same-region sibling delivery clears `self_reg` from the wire `pmask` (for `1..64`) or omits `self_reg` from the wire overflow trailer (for `>= 65`), so siblings accept once and stamp `self_reg` locally without looping back.
+- **65th overflow region (fail-closed, no silent drop to `1..64` peers):** If `in_overflow` already holds `64` distinct regions `>= 65` and `self_reg >= 65` is not in it, eligible `1..64` peers still receive the frame with `in_overflow[0..63]`. Every eligible `>= 65` peer that cannot be safely loop-guarded hits `aaFailClosedOverflowPeer()`: increments `aa_overflow_drop_total`, logs `LL_WARNING`, writes `-AAOVERFLOW_CAP path exceeds 64 regions >=65\r\n` via `aaWritePeerProto()`, sets `peer->flag.close_after_reply = 1`, and coalesces `kp->force_fullsync_persisted = 1` via `aa_peer_force_fullsync_dirty` (flushed in `aaCron()` to avoid hot-path `fsync`). Receiving `-AAOVERFLOW_CAP` triggers jittered exponential backoff (`auth_backoff_ms`) to prevent tight reconnect/fork storms. `PSYNC_AA` and `FULLSYNC_AA` replay paths apply the same fail-closed handler instead of silently swallowing overflow errors.
+
+### HLC, Same-Region Ordering, and 0-RAM Tie-Break
 
 Events carry a 64-bit **HLC** (48-bit Unix ms + 16-bit logical counter), ordered primarily by `(hlc, region_id)`. Local writes exceeding 65,536/ms or NTP step-backs borrow up to `aa-max-hlc-borrow-ms` (`500` ms) before failing closed with `-TRYAGAIN`; `aaCommandGateCore()` checks `aaHlcBorrowExhausted()` before mutating `db->keys`. Incoming HLCs are checked **post-carry** against `now_ms + aa-max-clock-skew-ms` (`5000` ms); rejections send `REPLCONF aa-skew`, discard pipelined bytes, keep the cursor intact, and reconnect with jittered backoff (`500 ms`–`30 s`).
 
-**Same-region ordering and 0-RAM total-order tie-break:**
 - **Normal live slot migration:** `CLUSTER SYNCSLOTS TAIL-FENCE <token> <max_hlc>` carries the source shard's highest slot HLC. The destination calls `aaAdvanceLocalHlcPast(max_hlc)` before taking ownership so subsequent writes strictly exceed exported timestamps, aborting the migration before cutover if skew rejection, `HLC_MAX`, or borrow exhaustion prevents advancing.
-- **Equal-`(hlc, region_id)` bug or manual `CLUSTER SETSLOT` ties:** Rather than storing evictable per-key tie caches (which break associativity on long partitions), ties break deterministically with zero extra per-key RAM via `(hlc, region_id, kind_rank, payload_tie_key)`, where `kind_rank` is `FLUSH (4) > TOMBSTONE (3) > CRDT (2) > LIVE_STR (1)` (and descending `crdt_type_id` on differing CRDT types, incrementing `server.aa_type_clash_total`, exposed as `type_clash_total` in `AA INFO`), and `payload_tie_key` compares `OBJ_STRING` bytes vs canonical dump bytes plus `ABSTTL` expiry. Inline-TTL `AA_OP_LWW_BLIND` frames compare `eff_val_hlc` (not the TTL header HLC) against tombstones so a later `PEXPIRE` cannot resurrect a deleted key. On both live `aaframeCommand()` (losing `AA_OP_LWW_BLIND` with `cmp_val < 0`) and `aaMergeRdbEntry()` (`!val_is_crdt && cur_is_crdt` losing writes), `server.aa_type_clash_total++`, `aa_hooks.on_tombstone_apply(db, ..., eff_val_hlc, region_id)`, `signalModifiedKey()`, and `server.dirty++` execute symmetrically so mixed-type histories converge identically across live frames and `FULLSYNC_AA`. Each resolved same-region tie increments `same_region_tie_total`, while `AAFRAME` v3 retains `(shard_uuid, failover_epoch, origin_replid)` for stream dedup, fork detection, and audit.
+- **Equal-`(hlc, region_id)` ties:** Broken deterministically with zero extra per-key RAM via `(hlc, region_id, kind_rank, payload_tie_key)`, where `kind_rank` is `FLUSH (4) > TOMBSTONE (3) > CRDT (2) > LIVE_STR (1)` (and descending `crdt_type_id` on differing CRDT types, incrementing `type_clash_total`), and `payload_tie_key` compares `OBJ_STRING` bytes vs canonical dump bytes plus `ABSTTL` expiry. Inline-TTL `AA_OP_LWW_BLIND` frames compare `eff_val_hlc` against tombstones so a later `PEXPIRE` cannot resurrect a deleted key. On both live `aaframeCommand()` (losing `AA_OP_LWW_BLIND` with `cmp_val < 0`) and `aaMergeRdbEntry()` (`!val_is_crdt && cur_is_crdt` losing writes), `type_clash_total++`, `aa_hooks.on_tombstone_apply()`, `signalModifiedKey()`, and `server.dirty++` execute symmetrically.
 
-### Diagram 3: UUID Lineage, HA Standby Inheritance, and `SPLIT_RECONCILED`
+### Diagram 3: `aaShardId` Lineage, HA Standby Inheritance, and `SPLIT_RECONCILED`
 
 ```mermaid
 sequenceDiagram
-    participant OldP as Old Primary (U1a, reg=1, r1, ep=1)
+    participant OldP as Old Primary (S1a, reg=1, r1, ep=1)
     participant Sby as HA Standby → Primary (reg=1)
     participant PeerB as Region 2 (U2a, reg=2)
 
-    Note over Sby: Initial !is_merge RDB 236 v2 load from OldP<br/>Verifies same region_id + no pinned UUID mismatch<br/>Drops throwaway UUID, inherits U1a, persists v2
-    OldP->>PeerB: AAFRAME v3 k=v1 (U1a, reg=1, r1, ep=1, end_off=1050)
-    Note over OldP,Sby: OldP crashes before Sby sees 1050 (cutover=1000)
-    Sby->>Sby: Keep U1a · archive (r1,ep=1,0..1000) · rotate r2 · persist ep=2<br/>Stage superseded writer (1, ep=1, tag(r1)) in retired_writers
-    PeerB->>Sby: PSYNC_AA U2a (U1a: r1, ep=1, off=1050 > 1000)
-    Sby-->>PeerB: +FULLRESYNC_AA (U1a, reg=1, r2, ep=2) + reverse pull
-    PeerB->>Sby: Orphan AAFRAME v3 k=v1 (U1a, r1, ep=1, off=1050)
-    Note over Sby: Self-orphan isolated (never poison v_repl[U1a] or backlog)
+    Note over Sby: Initial !is_merge RDB 236 v3 load from OldP<br/>Checks region_id + epoch_mode + non-merge retired_writers (self_owned)<br/>CME: clusterSetMyShardIdFromSync -> clusterSaveConfigSync -> AA-LINEAGE-V3
+    OldP->>PeerB: AAFRAME v4 k=v1 (S1a, reg=1, r1, ep=1, end_off=1050)
+    Note over OldP,Sby: OldP crashes before Sby sees 1050 (cutover=1000)<br/>FORCE/TAKEOVER captures pre-bump prev_epoch + failover grace
+    Sby->>Sby: Keep S1a · archive (r1,ep=1,0..1000) · rotate r2 · ep=2 (no double bump)<br/>Stage superseded writer (1, ep=1, tag(r1), self_owned=1) in retired_writers
+    PeerB->>Sby: PSYNC_AA U2a (S1a: r1, ep=1, off=1050 > 1000)
+    Sby-->>PeerB: +FULLRESYNC_AA (S1a, reg=1, r2, ep=2) + reverse pull
+    PeerB->>Sby: Orphan AAFRAME v4 k=v1 (S1a, r1, ep=1, off=1050)
+    Note over Sby: Self-orphan isolated (never poison v_repl[S1a] or backlog)
     Sby->>Sby: Merge k=v1 (HLC/CRDT/ACI win)
-    Sby->>PeerB: Re-broadcast (U1a, r2, ep=2, new off, SPLIT_RECONCILED=1)
-    OldP->>Sby: Revived OldP sends U1a ep=1 (or sees U1a ep=2)
-    Note over Sby,OldP: All 5 zombie-fence checks match shard_uuid (never region_id)
+    Sby->>PeerB: Re-broadcast (S1a, r2, ep=2, new off, SPLIT_RECONCILED=1)
+    OldP->>Sby: Revived OldP sends S1a (reg=1, ep=1)
+    Note over Sby,OldP: Cross-region DUPLICATE_SHARD_ID runs BEFORE zombie fence<br/>Same region + same aaShardId triggers zombie fence
     Sby-->>OldP: -AAFENCED_ZOMBIE 1 2
-    Note over OldP: aa_zombie_write_fenced=1 · reject writes, EXEC, EVAL, FCALL
+    Note over OldP: aa_zombie_write_fenced=1 · blocks writes & mutating CLUSTER cmds
 ```
 
-- **HA standby `shard_uuid` inheritance:** On non-merge (`!is_merge`) live replication load (`RDBFLAGS_REPLICATION && !iAmPrimary()`) of `RDB 236` v2, a standby validates matching `region_id` and rejects any pinned `aa-shard-uuid` mismatch, then stages adoption via `aaRdb{Has,Commit,Discard}PendingStandbyAdopt()`: `server.aa_shard_uuid` updates, the throwaway bootstrap UUID drops from `aa_v_repl` and `aa_origin_backlogs`, and `# AA-LINEAGE-V2` persists atomically strictly after EOF/CRC64/stream-end checks pass (rolling back on save failure and discarding on any load error). Startup `loadDataFromDisk()` never auto-adopts or writes `aa-lineage.conf` before `aaLineageConfLoadAndReconcile()` checks for missing lineage files; when `!server.aa_enabled`, `aaRdbLoadOriginLineage()` validates framing and bounds only so offline RDB inspection and text-only AOF rewrites continue to work. Outbound cross-region links remain blocked while `!iAmPrimary()`.
-- **UUID-scoped zombie fencing:** All 5 zombie-fence checks (`fullsyncAACommand`, `psyncAACommand`, `aaframeCommand`, `aaRdbLoadOriginLineage`, and `rdbInitIncrLoadAA` preamble peek) compare `shard_uuid` via `aaUuidEq()`, never `region_id`, so distinct shards in the same region never fence one another.
-- **`aaAdvanceVReplEx` and orphan isolation:** `origin_replid` updates only when `epoch > v->epoch` (or empty init); `v->offset` and `last_contig_hlc` advance only on matching `(origin_replid, epoch)` and exact contiguous end-offset (`hdr.origin_offset == v->offset + canon_len`). Winning self-orphans and foreign-replid orphans are deduplicated and re-broadcast with `AA_FLAG_SPLIT_RECONCILED` via `aaReemitOrphanFrame()`: for winning orphan `AA_OP_CRDT_DELTA`/`AA_OP_CRDT_STATE` frames, the live CRDT key is encoded as an idempotent `AA_OP_CRDT_STATE` preserving the original `(region_id, author_epoch, replid_tag)` inside the payload regardless of the relay's `(epoch, replid)` (preventing PN-Counter double-counts). Losing canonical frames route through `relay_and_aof:` with zero DB mutation and no bogus `SPLIT_RECONCILED` emission, preserving backlog, relay, local HA, and AOF continuity.
-- **`aa-lineage.conf` v2 and fencing:** Temp file + `fsync` + rename + dir `fsync` + CRC64 with magic header `# AA-LINEAGE-V2` (legacy `# AA-LINEAGE-V1` refuses startup fail-closed with an upgrade error). Persists `region_id`, `shard_uuid`, `force_fullsync_peers`, `fenced_peers`, `retired_streams`, and `retired_writers` (space-separated entries such as `zombie_write_fenced 1`; legacy `sim_fenced 1` promotes into sticky `aa_zombie_write_fenced = 1`). Local promotion stages superseded `(region_id, prev_epoch, replid_tag)` into `retired_writers` before the single atomic save and rolls back on failure.
-- **Non-sync reloads ([#5416]):** `DEBUG RELOAD`, `DEBUG LOADAOF`, and `ValkeyModule_RdbLoad` call `aaOnNonSyncReloadLineageRotate()`.
+### CME `configEpoch` Transitions, Case 1 Relaxed Match, and Resets
+
+Because non-failover `configEpoch` bumps (`ASM`, `CLUSTER BUMPEPOCH`, `SETSLOT NODE`, gossip slot takeover, `clusterHandleConfigEpochCollision`, `CLUSTER SET-CONFIG-EPOCH`) do **not** fork the replication stream or rotate `server.replid`, AA reuses Valkey's active run ID with a relaxed Case 1 match:
+
+- **`aaBacklogMatchesLineage(b, replid, epoch, off)`:** Active branch matches when `replid == b->active_replid && epoch <= b->failover_epoch`. History entries match when `replid == h->replid && epoch <= h->failover_epoch && off in [start_offset, end_offset]`. `epoch > current_epoch` always returns `0` (and zombie-fences same `shard_id` + same `region_id`); unknown `origin_replid` returns `0` (`FORK`).
+- **Companion stream updates:** Foreign `ob->failover_epoch` advances monotonically on matching `active_replid` in `aaBacklogAppendEx()`; `aaAdvanceVReplEx()` accepts `epoch <= v->epoch` on matching `origin_replid` and contiguous `hdr.origin_offset == v->offset + canon_len`; `aaFormatVReplAckString()` checks `strcmp(kp->last_ack_replid, v->origin_replid) == 0 && v->epoch <= kp->last_ack_epoch` (`lineage_ok`); `aaAppendHistoryEntry()` deduplicates matching `replid`s in place (`max(failover_epoch)`, `max(end_offset)`).
+
+| Transition | Rotates `server.replid`? | Locking & Failure Handling |
+| :--- | :--- | :--- |
+| **ASM / `CLUSTER BUMPEPOCH` / `SETSLOT NODE` / gossip takeover** | No | Calls `clusterSaveConfigSync()` first (`bioDrainWorker(BIO_CLUSTER_SAVE)` + `fsync`); rolls back `currentEpoch` and `myself->configEpoch` on save error. On success, calls `aaOnConfigEpochBump(old_ep, new_ep)` (skipped when `takeover_pending == 1`). |
+| **`clusterHandleConfigEpochCollision()`** | No | Same `clusterSaveConfigSync()`-first order + rollback on error, then `aaOnConfigEpochBump(old_ep, new_ep)`. Warns and continues if `aa_retired_writers` hits `4,096` so collision resolution cannot wedge. |
+| **`CLUSTER SET-CONFIG-EPOCH`** | No | Same `clusterSaveConfigSync()`-first order + rollback on error, then `aaOnConfigEpochBump(0, epoch)` (no-op unless `aa_emitted_at_epoch != 0`). |
+| **`CLUSTER FAILOVER FORCE` / auto election / `TAKEOVER`** | Yes (`shiftReplicationId`) | `aaSetTakeoverPending(1, nodeEpoch(myself))` captures pre-bump `prev_epoch`; `clusterHandleReplicaFailover()` and `TAKEOVER` call `clusterSaveConfigSync()` after mutating `myself->configEpoch` and before `clusterFailoverReplaceYourPrimary()` runs `aaOnLocalPromotionPersist()`, rolling back `currentEpoch`/`myself->configEpoch` and clearing `aaSetTakeoverPending(0, 0)` on save failure. `clusterFailoverReplaceYourPrimary()` records `aa_failover_former_primary` + `aa_failover_grace_until = mstime() + max(2000, cluster_node_timeout)`. CME `aaOnLocalPromotionPersist()` never bumps `myself->configEpoch` and rolls back AA fields on save error. `aaSetTakeoverPending(0, 0)` clears unconditionally on early return, `C_ERR`, `resetManualFailover()`, and completion. |
+| **`CLUSTER RESET [SOFT\|HARD]` & `CLUSTER REPLICATE NO ONE`** | Yes (once) | Blocked under `aaIsNodeFenced()` in both `src/server.c` and `src/aa.c`. Wrapped in `aaSetResetInProgress(1)` so `shiftReplicationId()` skips `aaOnLocalPromotionPersist()`. After `myself->shard_id` regeneration and `clusterSaveConfigSync()`, calls `aaOnClusterReset(hard)` (`0` for `REPLICATE NO ONE`), aborting active fullsyncs/incremental loads, closing and freeing `aa_peer_links`/`aa_outbound_peers`, clearing tombstones, TTL metadata, flush metadata, hold queue, backlogs, `v_repl`, `known_peers`, `retired_writers`, history, `gc_floor_hlc`, and `aa_emitted_at_epoch`, rotating `server.replid` once via `changeReplicationId()`, resetting `aa_failover_epoch = 0` on `HARD` in standalone, and saving `aa-lineage.conf`. Failure of either save calls `exit(1)` (cannot safely roll back wiped state). |
+
+- **`aaOnConfigEpochBump(old_ep, new_ep)` & mid-bump crash recovery:** `aaEmitFrame()` records `aa_last_emitted_epoch = eff_epoch` and `aa_emitted_at_epoch = 1`. When `old_ep < new_ep` and `aa_emitted_at_epoch && aa_last_emitted_epoch == old_ep`, `aaOnConfigEpochBump()` stages `(self_reg, old_ep, aaReplidTag64(server.replid), last_hlc, self_owned=1)` in `aa_retired_writers`, clears `aa_emitted_at_epoch`, updates `self_b->failover_epoch` and `self_v->epoch` to `new_ep`, and calls `aaLineageConfSaveAtomic()` — rolling back `aa_retired_writers` (including `prev_self_owned`), `aa_emitted_at_epoch`, `aa_last_emitted_epoch`, `self_b->failover_epoch`, and `self_v->epoch` on error. On restart (`aaLineageConfLoadAndReconcile()`), if `sv = aaFindVRepl(&server.aa_shard_id)` has `offset > 0` and matching `server.replid`: `sv->epoch == aaCurrentEpoch()` restores `aa_emitted_at_epoch = 1`, while `sv->epoch < aaCurrentEpoch()` reconciles a crash between `clusterSaveConfigSync(new_ep)` and `aaOnConfigEpochBump(old_ep, new_ep)` by staging the superseded writer with `self_owned = 1` and persisting `aa-lineage.conf`.
+- **HA standby inheritance & `updateShardId()`:** Non-merge (`!is_merge`) live replication loads of RDB 236 v3 verify `region_id`, `epoch_mode`, and (in standalone) pinned `aa-shard-uuid`, and inherit `retired_writers` including `self_owned` (persisted post-EOF/CRC64 via `aa_pending_standby_adopt.persist_lineage` whenever `rw_cnt > 0` even if `CLUSTER REPLICATE` already updated `server.aa_shard_id`). In CME, `aaRdbCommitPendingStandbyAdopt()` calls `clusterSetMyShardIdFromSync()` -> `clusterSaveConfigSync()` -> `aaLineageConfSaveAtomic()` with full rollback on error. Both `updateShardId()` branches (`node == myself` and `myself->replicaof == node`) invoke `aaOnSelfClusterShardIdChanged()` with `clusterSaveConfigSync()` before `aaLineageConfSaveAtomic()`, restoring `old_sid` and re-calling `clusterSaveConfigSync()` on rollback.
+- **Residual POSIX dual-file note:** `nodes.conf` and `aa-lineage.conf` are separate files. Saving `nodes.conf` synchronously first prevents booting into a self-retired `configEpoch`; a power loss strictly between the two file renames on a `shard_id` change leaves `nodes.conf != aa-lineage.conf`, which fails closed on boot instead of silently corrupting lineage.
+
+## Fail-Closed Checks: Duplicate Shard IDs, Topology Fence, and Boot Matrix
+
+### Cross-Region `DUPLICATE_SHARD_ID` (Always Before Zombie Fence)
+
+Every cross-region `shard_id` collision check runs **before** self-`shard_id` zombie-fence comparisons so a misconfigured foreign-region peer carrying a higher epoch can never zombie-fence a healthy shard. Control replies write via `aaWritePeerProto()` + `close_after_reply = 1` (never `addReplyError`, so `reply_off` cannot suppress them).
+
+| Surface | Behavior on Collision |
+| :--- | :--- |
+| **`REPLCONF aa-peer` / `REPLCONF region-id`** (`src/replication.c`) | Regardless of option order, rejects `(self shard_id && peer_reg != self_reg)` or `(existing_kp->region_id != 0 && existing_kp->region_id != peer_reg)` with `-DUPLICATE_SHARD_ID cross-region shard_id collision\r\n`, creates no `aaKnownPeer`, does not fence. |
+| **`fullsyncAACommand()` & `psyncAACommand()`** (`src/aa.c`) | Re-checks both rules before zombie fencing; increments `aa_duplicate_shard_id_total`, logs `LL_WARNING`, writes `-DUPLICATE_SHARD_ID cross-region shard_id collision\r\n`, sets `close_after_reply = 1`. |
+| **Outbound `aaPeerSyncHandler()`** (`src/aa.c`) | Recognizes `-DUPLICATE_SHARD_ID` in `WAIT_REPLCONF` or `WAIT_PSYNC`, increments counter, sets `last_error = "duplicate-shard-id"`, applies jittered `auth_backoff_ms`, resets connection. |
+| **Live `aaframeCommand()`** (`src/aa.c`) | Skips AOF/migration/local-HA replay; on self `shard_id` with `hdr.region_id != self_reg`, increments counter, logs `LL_WARNING`, calls `freeClientAsync(c)` (no zombie fence). |
+| **`rdbPeekPreambleAA()`** (`src/rdb.c`) | Decodes RDB 236 v3 `aaShardId` + `src_region` plus `peers[]`/`vrepls[]`. Rejects cross-region `DUPLICATE_SHARD_ID` collisions on the header or any `peers[]`/`vrepls[]` entry (against self or `aaFindKnownPeer()`), increments counter, sets `errbuf = "duplicate-shard-id"`, and returns `NULL` before destructive `emptyData()` (no zombie fence). Compares `incoming_epoch > aaCurrentEpoch()` only when both `shard_id` and `region_id` match self. |
+| **`aaRdbLoadOriginLineage()` (`is_merge`)** (`src/aa_lineage.c`) | Rejects (`C_ERR`, no zombie fence, increments counter) on header self-collision or any `peers[]`/`vrepls[]` entry colliding across regions with self or an existing `aaKnownPeer`. |
+| **`aaRecordPeerAck()`** (`src/aa.c`) | Logs `LL_WARNING` and ignores acks carrying self `shard_id` or a mismatched `region_id`. |
+
+### Intra-Region Multi-Primary Refusal and Decoupled `aa_topology_fenced`
+
+`clusterShardHasDuplicatePrimary(shard_id, include_failed_empty, apply_failover_grace, out_p1, out_p2)` (`src/cluster_legacy.c`) scans `server.cluster->shards` and counts distinct primary nodes without `CLUSTER_NODE_HANDSHAKE | CLUSTER_NODE_MEET`.
+
+- **Boot (`clusterLoadConfig()`):** Calls `(include_failed_empty=0, apply_failover_grace=0)` on every shard bucket, excluding `nodeFailed(n) && n->numslots == 0` so legitimate post-failover restarts succeed while `PFAIL` or slot-owning `FAIL` duplicates abort with `exit(1)`.
+- **Runtime (`aa_topology_fenced`, decoupled from `aaIsNodeFenced()`):** `aaIsNodeFenced()` covers only `aa_zombie_write_fenced || aa_zombie_fenced || aa_self_fenced_quorum_loss || aa_debug_sim_fenced`. `aaCheckClusterTopology()` runs at **6 sites** (7 call lines): top of `aaCron()` (strictly before `if (aaIsNodeFenced()) return;`), `updateShardId()` (both branches), `clusterUpdateState()`, `REPLCONF aa-peer`, `psyncAACommand()`, and `fullsyncAACommand()`. It passes `apply_failover_grace=1`, excluding only the exact `server.aa_failover_former_primary` while `mstime() < server.aa_failover_grace_until` iff `n->numslots == 0 && n->configEpoch < myself->configEpoch` (a third rogue 0-slot lower-epoch primary is fenced immediately).
+- **Blast radius while `aa_topology_fenced == 1`:** Client writes/mutating commands (in both `call()` and `processCommand()` in `src/server.c`, plus `src/aa.c`) return `-DUPLICATE_SHARD_ID intra-region multi-primary\r\n`; `REPLCONF aa-peer`, `FULLSYNC_AA`, and `PSYNC_AA` return the same error via `aaWritePeerProto()` + `close_after_reply = 1`. Inbound `AAFRAME`, outbound peer pulls, `aa-ack`, `aaCron` PID reaping, `evict.c`, `expire.c`, `icr_peer`/ASM, and `CLUSTER FORGET`/`MEET`/`FAILOVER`/`RESET`, `AA`, `INFO`, `CONFIG`, and reads stay alive. `AA RESET-LINEAGE FORCE` does **not** clear `aa_topology_fenced`; only topology resolution clears it.
+- **Zombie-fenced `CLUSTER` blocklist (`aaIsNodeFenced()`):** Both `src/server.c` and `src/aa.c` block `CLUSTER FLUSHSLOT`, `CLUSTER RESET`, `CLUSTER REPLICATE`, `CLUSTER FAILOVER`, `CLUSTER BUMPEPOCH`, `CLUSTER SET-CONFIG-EPOCH`, `CLUSTER SETSLOT`, and `CLUSTER SYNCSLOTS ESTABLISH`, while leaving `FORGET`, `MEET`, `INFO`, `AA`, and `CONFIG` open.
+
+### Non-Empty Boot and Reload Mismatch Matrix
+
+| Mode | Data Dir | `aa-lineage.conf` | RDB 236 / AOF `0x07` | `nodes.conf` (`myself->shard_id`) | Outcome |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| Standalone | Empty | Missing | None | N/A | Mint UUIDv4 (or validate `aa-shard-uuid`), write V3 (`epoch_mode standalone`). **OK.** |
+| Standalone | Non-empty | Missing | Any | N/A | **Refuse (`exit(1)`).** |
+| Standalone | Any | V1/V2 or `epoch_mode cluster` | Any | N/A | **Refuse (`exit(1)`).** *(Catches `cluster-enabled yes -> no`.)* |
+| Standalone | Any | V3 (`standalone`) | None or matches | N/A | Refuse if `region_id != aa-region-id` or `aa-shard-uuid != shard_id`; else **OK.** |
+| Standalone | Non-empty | V3 (`standalone`) | Mismatched `region_id`, `shard_id`, or `epoch_mode != 1` | N/A | **Refuse (`exit(1)`).** *(Covers RDB 236 and AOF `0x07`.)* |
+| CME | Empty | Missing | None | `S` | Adopt `S` (`CLUSTER_HEX40`), write V3 (`epoch_mode cluster`, `shard_id=S`). **OK.** |
+| CME | Non-empty | Missing | Any | `S` | **Refuse (`exit(1)`).** |
+| CME | Any | V1/V2 or `epoch_mode standalone` | Any | `S` | **Refuse (`exit(1)`).** *(Catches `cluster-enabled no -> yes`.)* |
+| CME | Any | V3 (`cluster`, `S1`) | Any | `S2 != S1` | **Refuse (`exit(1)`).** *(Catches swapped/wiped `nodes.conf`.)* |
+| CME | Any | V3 (`cluster`, `S`) | Mismatched `region_id`, `shard_id`, or `epoch_mode != 2` | `S` | **Refuse (`exit(1)`).** *(Covers RDB 236 and AOF `0x07`.)* |
+| Either | Any | Self in `aa_retired_writers` | Any | Any | **Refuse (`exit(1)`).** *(Blocks boot into retired `(self_reg, cur_ep, H(self_replid))`.)* |
+
+`aaRdbLoadOriginLineage()` calls `aaStashLoadedIdentity()` (`has`, `region_id`, `shard_id`, `epoch_mode`) on `!is_merge && !is_repl_sync` and rejects `aaShardIdIsValid(&server.aa_shard_id) && !aaShardIdEq(&src_shard_id, &server.aa_shard_id)` before mutating live lineage on reload. Boot calls `aaVerifyLoadedRdbIdentity("startup")` inside `aaLineageConfLoadAndReconcile()`, and `src/debug.c` calls it on `DEBUG RELOAD` (`"debug-reload"`) and `DEBUG LOADAOF` (`"debug-loadaof"`) before `aaOnNonSyncReloadLineageRotate()`. AOF `0x07` replay inside `aaframeCommand()` verifies `hdr.region_id == server.aa_region_id` and `aaShardIdEq(&hdr.shard_id, &server.aa_shard_id)` (or calls `aaStashLoadedIdentity()` during early boot before `aaLineageConfLoadAndReconcile()` sets `server.aa_shard_id`) and guards epoch updates on `!server.cluster_enabled`. `aaCheckNonEmptyDataDir()` (`src/aa_lineage.h`) ignores `nodes.conf` (written earlier by `clusterInit()`) and treats a non-empty `appendonly.aof.manifest` or non-empty data file as non-empty.
 
 ## Non-Blocking Zero-Freeze `FULLSYNC_AA`
 
@@ -186,10 +267,10 @@ sequenceDiagram
     participant Ch as Forked RDB Child
     participant R as Receiver Main (ae)
 
-    R->>S: FULLSYNC_AA shard_uuid replid epoch [SLOTS rle]
-    Note over S: Enforce active < 2 · snapshot fork-time UUID vector + sync_gen
+    R->>S: FULLSYNC_AA shard_id replid epoch [SLOTS rle]
+    Note over S: aaCheckClusterTopology() + DUPLICATE_SHARD_ID before zombie<br/>Enforce active < 2 · snapshot fork-time aaShardId vector + sync_gen
     S->>Ch: pipe(O_NONBLOCK|O_CLOEXEC) + fork()
-    Note over Ch: Close child_info_pipe[0..1], peer & other sender FDs<br/>Write temp-aa-send-* (RDB 82, 236 v2, RDBFLAGS_AA_SENDER) -> 9B status -> exit
+    Note over Ch: Close child_info_pipe[0..1], peer & other sender FDs<br/>Write temp-aa-send-* (RDB 82, 236 v3, RDBFLAGS_AA_SENDER) -> 9B status -> exit
     C->>S: Concurrent R/W (no main-thread freeze)
     Ch-->>S: Status (ok, rdb_size)
     Note over S: checkChildrenDone() else-branch reaps PID once
@@ -197,60 +278,61 @@ sequenceDiagram
     loop AE_WRITABLE 16 KiB chunks
         S->>R: Stream via parent TLS connWrite
     end
-    S->>S: Replay fork vector → unlink tmp, count-- → attach aa_outbound_peers
+    S->>S: Replay fork vector w/ bound_overflow (-AAOVERFLOW_CAP on cap)<br/>unlink tmp, count-- → attach aa_outbound_peers
 
     Note over R: Phase A: O_CLOEXEC tmp in server.dir, aggregate cap 4 GiB, full write
     Note over R: Phase B: pause socket reads · serialize via WAIT_LOAD_SLOT
-    R->>R: Preamble: header <=82, 235/236 v2 · filtered: async keys / sync meta clear,<br/>time-sliced across ticks, non-cluster emptyData
+    R->>R: rdbPeekPreambleAA(): header <=82, 235/236 v3 (rw_cnt<=4096)<br/>Cross-reg DUPLICATE_SHARD_ID -> abort before clear (no zombie fence)
     loop 1 ms ae timer: <=2000us OR <=256 keys
         R->>R: rdbLoadSingleEntryAA() via shared rdbLoadOneItem()<br/>rioGenericUpdateChecksum + RDBFLAGS_AA_MERGE
         C->>R: Local R/W execute between slices
     end
-    R->>R: EOF: verify CRC64, commit pending_sync_* (epoch/regression guarded)<br/>unlink tmp, resume reads + trailing AAFRAME v3
-    R->>S: REPLCONF aa-ack shard_uuid ... sync-gen gen (unfence on match)
+    R->>R: EOF: verify CRC64, commit pending_sync_* (epoch/regression guarded)<br/>unlink tmp, resume reads + trailing AAFRAME v4
+    R->>S: REPLCONF aa-ack shard_id ... sync-gen gen (*11, unfence on match)
 ```
 
 - **Concurrent writes, `DEL`, and `FLUSHSLOT`:** `aaMergeRdbEntry()` merges commutatively; newer tombstones (`db->tombstones`) or flush epochs suppress older snapshot entries. Filtered destructive rejoins clear and fence only `filter_slots` via time-sliced `rdbClearStepAA()` (`HASHTABLE_ITER_SAFE` opened per slice, rewinding to `post_hdr_off` on completion).
 - **Handshake and stream safety:** Pending `c->buf`/`c->reply` replies drain before attaching the streaming write handler, and `c->flag.aa_outbound_peer` is set only after full-sync admission and temp-file/pipe setup succeed (prior to `fork()`). Outbound peer handshakes use non-blocking `link->send_buf`, enforce `WAIT_REPLCONF` `+` replies, and bound control lines (`64 KiB`) and `WAIT_PSYNC` vector lines (`1 MiB`).
-- **Start-vector commit and disk cap:** The receiver stashes `+FULLRESYNC_AA` start vectors in `pending_sync_*` (`shard_uuid`, `region_id`, `replid`, `epoch`, `offset`) and commits them post-EOF, skipping `epoch < v->epoch` and resetting `last_contig_hlc`, `last_contig_durable_hlc`, and dedup tables on lineage change or offset regression. Non-fenced peers clear `force_fullsync_persisted` after commit via `aaLineageSetPeerForceFullsync()`, which solely owns mutating and persisting that flag (so its unchanged-flag short-circuit never skips an atomic lineage save); fenced peers stay fenced until matching `sync-gen` ack. Incoming temp files enforce an aggregate `aa-max-fullsync-rdb-bytes` (`4 GiB`) cap.
+- **Start-vector commit and disk cap:** The receiver stashes `+FULLRESYNC_AA` start vectors in `pending_sync_*` (`pending_sync_ids`, regions, replids, epochs, offsets) and commits them post-EOF, skipping `epoch < v->epoch` and resetting `last_contig_hlc`, `last_contig_durable_hlc`, and dedup tables on lineage change or offset regression. Non-fenced peers clear `force_fullsync_persisted` after commit via `aaLineageSetPeerForceFullsync()`; fenced peers stay fenced until matching `sync-gen` ack. Incoming temp files enforce an aggregate `aa-max-fullsync-rdb-bytes` (`4 GiB`) cap.
 - **Disconnect and shutdown cleanup:** Runtime aborts use `AA_FS_KILL_ASYNC` (`SIGTERM` + `WNOHANG` + orphan PID tracking with no main-thread sleep); server shutdown uses bounded `AA_FS_KILL_SYNC` (`SIGTERM` 200 ms, then `SIGKILL` 1000 ms). Extra snapshots queue in `AA_PEER_STATE_WAIT_LOAD_SLOT`. `rioGenericUpdateChecksum` runs directly without re-entrant `rdbLoadProgressCallback`.
 
 ## Vector GC, Stream Retirement, and Ejection
 
-GC operates at two coupled levels: per-`shard_uuid` **offset-gated causal stability** for live streams and tombstones (bridged to `region_id` via per-tick cached `region_floors[]`), and **scale-down stream retirement** to reclaim departed shards cleanly with bounded state.
+GC operates at two coupled levels: per-`aaShardId` **offset-gated causal stability** for live streams and tombstones (bridged to `region_id` via per-tick cached `region_floors[]`), and **scale-down stream retirement** to reclaim departed shards cleanly with bounded state.
 
 ### Diagram 5: Offset-Gated Vector GC Horizon, Stream Retirement, and Region Bridge
 
 ```mermaid
 flowchart TB
-    S["Region 1 deletes k at (150, reg=1)<br/>Stream U3a write (100, reg=3) still in flight<br/>U2a acked: U1a=200, U3a=50 · U3a acked: U1a=200, U3a=100"]
+    S["Region 1 deletes k at (150, reg=1)<br/>Stream U3a write (100, reg=3) still in flight<br/>U2a acked: S1a=200, U3a=50 · U3a acked: S1a=200, U3a=100"]
     S --> Bad["BROKEN scalar min(last_acked_hlc) = 200<br/>150 <= 200 -> PURGE -> U3a (100) RESURRECTS k"]
-    S --> Good["Offset-Gated Per-UUID Horizon (ValkeyModuleAAGcHorizon)<br/>aa-ack: uuid=off@hlc (strictly p->acked_origins)<br/>Idle U3a echoed by relay U2a (acked_offset==0 && acked_hlc>0 when absent from v_repl;<br/>lineage-matched when v exists and local_off >= ack_off)<br/>horizon(U1a)=200 · horizon(U3a)=50 · region_floors[reg] = min(horizon(u in reg))"]
+    S --> Good["Offset-Gated Per-aaShardId Horizon (ValkeyModuleAAGcHorizon)<br/>aa-ack: shard_id=off@hlc (*11/*9, strictly p->acked_origins)<br/>Idle U3a echoed by relay U2a (acked_offset==0 && acked_hlc>0 when absent from v_repl;<br/>lineage_ok: replid match && v->epoch <= kp->last_ack_epoch)<br/>horizon(S1a)=200 · horizon(U3a)=50 · region_floors[reg] = min(horizon(s in reg))"]
     Good --> Check["Tombstone GC: safe_h = min(region_floors[t.reg], global_floor)<br/>Purge iff safe_h > 0 AND delete_hlc < safe_h (strict <)<br/>150 < 50 -> FALSE (tombstone retained)"]
-    Check --> Ret["AA STREAM RETIRE U1b -> persist retired_streams + retired_writers<br/>Reject reconnect: -AARETIRED (close_after_reply=1)<br/>Drain U1b from v_repl/backlog/known_peers once global_floor > retired_hlc"]
+    Check --> Ret["AA STREAM RETIRE S1b -> persist retired_streams + retired_writers<br/>Reject reconnect: -AARETIRED (close_after_reply=1)<br/>Per-entry prune via is_canonical || self_owned once global_floor > retired_hlc"]
 ```
 
-- **Idle-origin liveness:** `aaFormatVReplAckString()` emits `<self_uuid>=<self_off>@<self_hlc>` monotonically (suppressing ticks when fsync-gated with pending hold or `offset > durable_offset`). For remote streams present in `aa_v_repl`, relays echo lineage-matched entries when `local_off >= ack_off`; for idle healthy streams absent from `aa_v_repl`, relays scan `aa_known_peers` and echo entries with `acked_offset == 0 && acked_hlc > 0`, preventing a quiet shard from pinning `global_floor` at `0`.
-- **Fail-closed offset-gated lookup:** `aaComputeOriginStableHorizon(shard_uuid)` reads strictly from `p->acked_origins`, returning `0` for zero UUIDs, missing `(active peer, known stream)`, or `self` when `ack_p.acked_offset > local_off`. For remote streams trailing `ack_p.acked_offset`, contribution clamps to `last_contig_hlc` (or `last_contig_durable_hlc` when fsync-gated). Per-tick `region_floors[]` aggregates active non-retired streams per `region_id` (falling back safely to `global_floor_hlc` for retired-region keys), and tombstone GC uses strict `delete_hlc < safe_h`.
-- **Scale-down retirement (`AA STREAM RETIRE <shard_uuid>`):** Rejects `self`, unknown, and active connected peers, stages the shard's retired writer tuple into `aa_retired_writers` (capped fail-closed at `4,096` entries), and persists `retired_streams` and `retired_writers` in a single atomic `aa-lineage.conf` save with full rollback on failure. Reconnects on `REPLCONF aa-peer`, `PSYNC_AA`, or `FULLSYNC_AA` reply `-AARETIRED stream retired` with `close_after_reply=1` and stop automatic peer retries; incoming non-AOF/non-migration/non-HA canonical mutating frames from a retired `shard_uuid` route through `lost_frame = 1; goto relay_and_aof:` (keeping `v_repl` contiguous without mutating state, while still exempting `OP_ARCHIVE` and scoping `aaFindRetiredWriter()` to non-split `AA_OP_CRDT_DELTA`). Once `global_floor_hlc > retired_hlc`, the empty stream drains from `v_repl`, `aa_origin_backlogs`, and `aa_known_peers`, incrementing `streams_retired_gc_total`.
-- **Ejection and backpressure:** Self-fences for quorum loss at `50%` of `aa-peer-eject-timeout-ms` (`1 h`, when `aa-self-fence-on-quorum-loss` is enabled) and ejects silent peers at `100%` (an earlier `25%` warning log is an open gap). `aaTombstoneGcCycle()` rolls back peer flags and `aa_last_eject_mstime` if `aaLineageConfSaveAtomic()` fails. Emergency eviction at `aa-max-tombstone-bytes` (`256 MiB`) ejects at most one peer per cycle after `5 s` cooldown and `10 s` silence. Destructive rejoin checks majority quorum / highest floor, supports optional quarantine RDB dump, and unfences only after load + matching `sync-gen`. Under `appendfsync always`, `aaHoldBatch` (`64 MiB`) gates `durable_offset` in commit callbacks; inbound *data* reads pause while outbound *control* sockets stay readable.
+- **Idle-origin liveness:** `aaFormatVReplAckString()` emits `<self_shard_id>=<self_off>@<self_hlc>` monotonically (suppressing ticks when fsync-gated with pending hold or `offset > durable_offset`). For remote streams present in `aa_v_repl`, relays echo entries where `replid == kp->last_ack_replid && v->epoch <= kp->last_ack_epoch` (`lineage_ok`) and `local_off >= ack_off`; for idle healthy streams absent from `aa_v_repl`, relays scan `aa_known_peers` and echo entries with `acked_offset == 0 && acked_hlc > 0`.
+- **Fail-closed offset-gated lookup:** `aaComputeOriginStableHorizon(shard_id)` reads strictly from `p->acked_origins`, returning `0` for invalid IDs, missing `(active peer, known stream)`, or `self` when `ack_p.acked_offset > local_off`. For remote streams trailing `ack_p.acked_offset`, contribution clamps to `last_contig_hlc` (or `last_contig_durable_hlc` when fsync-gated). Per-tick `region_floors[]` aggregates active non-retired streams per `region_id` (falling back safely to `global_floor_hlc` for retired-region keys), and tombstone GC uses strict `delete_hlc < safe_h`.
+- **Scale-down retirement (`AA STREAM RETIRE <shard_id>`):** Rejects `self`, unknown, and active connected peers, stages the shard's retired writer tuple into `aa_retired_writers` (capped fail-closed at `AA_MAX_RETIRED_WRITERS = 4096` entries), and persists `retired_streams` and `retired_writers` in a single atomic `aa-lineage.conf` save with full rollback on failure. Reconnects on `REPLCONF aa-peer`, `PSYNC_AA`, or `FULLSYNC_AA` reply `-AARETIRED stream retired` with `close_after_reply=1` and stop automatic peer retries; incoming non-AOF/non-migration/non-HA canonical mutating frames from a retired `aaShardId` route through `lost_frame = 1; goto relay_and_aof:`. Once `global_floor_hlc > retired_hlc`, the empty stream drains from `v_repl`, `aa_origin_backlogs`, and `aa_known_peers`, incrementing `streams_retired_gc_total`.
+- **Owner-folded `self_owned` retirement:** `aa_retired_writers` entries carry `uint8_t self_owned` (`1` when staged locally by `aaOnConfigEpochBump()` or `aaOnLocalPromotionPersist()`, persisted in `# AA-LINEAGE-V3` and non-merge RDB 236 v3, omitted on `is_merge` so remote peers never drop in-flight non-failover deltas). The prune loop in `src/aa.c` checks `!hz_cache.is_canonical && !rw->self_owned` per entry rather than gating the whole loop on `hz_cache.is_canonical`, so a live primary folds its own superseded slots even when another region holds global canonicality — and HA standbys inherit `self_owned=1` across promotions.
+- **Ejection and backpressure:** Self-fences for quorum loss at `50%` of `aa-peer-eject-timeout-ms` (`1 h`, when `aa-self-fence-on-quorum-loss` is enabled) and ejects silent peers at `100%`. `aaTombstoneGcCycle()` rolls back peer flags and `aa_last_eject_mstime` if `aaLineageConfSaveAtomic()` fails. Emergency eviction at `aa-max-tombstone-bytes` (`256 MiB`) ejects at most one peer per cycle after `5 s` cooldown and `10 s` silence. Destructive rejoin checks majority quorum / highest floor, supports optional quarantine RDB dump, and unfences only after load + matching `sync-gen`. Under `appendfsync always`, `aaHoldBatch` (`64 MiB`, carrying `region_overflow` when present) gates `durable_offset` in commit callbacks; inbound *data* reads pause while outbound *control* sockets stay readable.
 
-## CRDT Module ABI v3 and Bounded Compaction
+## CRDT Module ABI v3 (Contract v4) and Bounded Compaction
 
-Write metadata (`aaKeyMeta`, `12 B`) lives in `robj` Slot `0`; key-level tombstones (`db->tombstones`) and TTL provenance (`db->ttl_meta`) live in **separate per-DB `kvstore`s** so eviction sampling on `db->keys` stays clean. PN-Counter writer slots and OR-Set dots key on **`(region_id, writer_epoch, replid_tag)`** (where `replid_tag` is a 64-bit FNV-1a tag matching core `aaReplidTag64`), keeping CRDT state `O(active regions)` across unbounded shard churn.
+Write metadata (`aaKeyMeta`, `12 B`) lives in `robj` Slot `0`; key-level tombstones (`db->tombstones`) and TTL provenance (`db->ttl_meta`) live in **separate per-DB `kvstore`s** so eviction sampling on `db->keys` stays clean. PN-Counter writer slots and OR-Set dots key on **`(region_id, writer_epoch, replid_tag)`** (64-bit FNV-1a tag matching core `aaReplidTag64`), keeping CRDT state `O(active regions)` across unbounded shard churn and avoiding any CRDT binary wire-format change (`PN_STATE_VERSION` stays `3`).
 
-### Diagram 6: `ValkeyModuleAACRDTMethodsV2` (ABI v3) and `OP_ARCHIVE` Compaction
+### Diagram 6: `ValkeyModuleAACRDTMethodsV2` (ABI v3, Contract v4) and `OP_ARCHIVE` Compaction
 
 ```mermaid
 flowchart TB
-    subgraph Core["src/valkeymodule.h (ABI version 3)"]
+    subgraph Core["src/valkeymodule.h (ABI v3) / src/aa_contract.h (Contract v4)"]
         ABI["ValkeyModuleAACRDTMethodsV2 (version=3)<br/>intercept_cmd · merge_delta · merge_state<br/>gc_tombstones(val, const ValkeyModuleAAGcHorizon *)<br/>slot_export_meta · on_tombstone_reset · encode_state"]
-        HZ["ValkeyModuleAAGcHorizon (two-step)<br/>query_region · query_global_floor · query_writer_retired<br/>alloc_fold_hlc · emit_archive_delta · is_canonical_folder · mark_fold_incomplete"]
+        HZ["ValkeyModuleAAGcHorizon (two-step)<br/>query_region · query_global_floor · query_writer_retired<br/>alloc_fold_hlc · emit_archive_delta · is_canonical_folder<br/>is_canonical_for_writer · mark_fold_incomplete"]
     end
-    subgraph Mod["valkey_aa_crdt.so"]
+    subgraph Mod["valkey_aa_crdt.so (AA_STATIC_ASSERT VALKEY_AA_CONTRACT_VERSION == 4)"]
         PN["PN-Counter (aa_pncnt1, PN_STATE_VERSION 3)<br/>base_val + archived_base (34 B HAS_ARCHIVED) + slots[<=4096]<br/>OP_ARCHIVE (7, 78 B LE) + transient folded[] (66 B)"]
         OR["OR-Set (aa_orset1)<br/>dotted adds + del_region · strict < GC"]
-        FH["Field-LWW Hash (aa_fhash1)<br/>per-field LWW + HF_PN OP_ARCHIVE compaction<br/>atomic rollback · val_hlc==0 decode guard"]
+        FH["Field-LWW Hash (aa_fhash1)<br/>per-field LWW + HF_PN is_canonical_for_writer forwarding<br/>atomic rollback · val_hlc==0 decode guard"]
         REP["AACRDT.REPLAY<br/>write deny-oom admin deny-script"]
     end
     RGA["Phase 2 RGA List (#512 R5a)<br/>Verify positional IDs, range/trim & LINSERT/LSET"]
@@ -263,26 +345,26 @@ flowchart TB
 ```
 
 - **Two-step `OP_ARCHIVE` compaction (PN-Counter & `HF_PN` Hash):**
-  1. Only the **canonical folder** (lowest active non-fenced `(region_id, shard_uuid)`) folds a retired `(region_id, writer_epoch, replid_tag)` slot once `query_writer_retired()` proves `global_floor_hlc > retired_hlc`.
+  1. A slot `(region_id, writer_epoch, replid_tag)` is folded when `is_canonical_for_writer()` returns non-zero (either global canonical folder or live primary owning a `self_owned=1` slot; `is_canonical_folder` remains the fallback when `is_canonical_for_writer` is `NULL`) and `query_writer_retired()` proves `global_floor_hlc > retired_hlc`. `is_canonical_for_writer` is wired across `src/aa.h`, `src/valkeymodule.h`, `src/module.c`, `modules/valkey_aa_crdt/valkey_aa_crdt.c`, `crdt_pncounter.{h,c}`, and `crdt_hash.c`.
   2. Folding mints a fresh `fold_hlc` via `alloc_fold_hlc()` (fail-closed on borrow exhaustion), reserves a transient `66 B` `folded[]` marker (carrying `max_writer_hlc`, `folded_at_hlc`, exact `folded_p`, and `folded_n`) and atomically checked-adds `(p_val - n_val)` into **`archived_base`** (kept strictly separate from initial string `base_val`, with `10^18`-scaled fixed-point bounds for float counters) **before** deleting the slot, then emits **`PN_DELTA_OP_ARCHIVE` (`7`, `78 B` packed LE, carrying trailing `uint8_t is_float`)** via `emit_archive_delta()`. Any aborted, capped, or failed fold invokes `mark_fold_incomplete()`, and `aa_crdt_gc_sweep_gen` advances only when `is_canonical && !fold_incomplete && completed_full_sweep && !fenced`.
-  3. On merge, `OP_ARCHIVE` ignores pre-reset folds via `max_writer_hlc <= (reset_hlc, reset_region)` (and `base_hlc` floor guards keep initial-string resets consistent), updates `archived_max_writer_hlc`, `archived_max_writer_region`, and `purged_max_folded_at_hlc` strictly on marker purge inside the `34 B` `HAS_ARCHIVED` section so settled `archived_base` is never wiped past its writer watermark and `pnCounterMergeObject()` reconciles async GC purge skew via exact 256-bit prefix ordering (with reset-skew bypass when `archived_max_writer <= floor`, preserving `dst->purged_max_folded_at_hlc` as `skip_folded_le_hlc` so already-purged writers still in `src->folded[]` are never re-added), never resurrects deleted/tombstoned/`HF_STR` keys or bumps LWW `val_hlc`, reconciles concurrent crossing folds with `folded_at_hlc = max(...)`, and blocks delayed pre-fold deltas matching `folded[]`. Settled `archived_base` prefix mismatches fail closed (never `max` on signed `crdt_i128`).
+  3. On merge, `OP_ARCHIVE` ignores pre-reset folds via `max_writer_hlc <= (reset_hlc, reset_region)`, updates `archived_max_writer_hlc`, `archived_max_writer_region`, and `purged_max_folded_at_hlc` strictly on marker purge inside the `34 B` `HAS_ARCHIVED` section, reconciles async GC purge skew via exact 256-bit prefix ordering (with reset-skew bypass when `archived_max_writer <= floor`, preserving `dst->purged_max_folded_at_hlc` as `skip_folded_le_hlc`), never resurrects deleted/tombstoned/`HF_STR` keys or bumps LWW `val_hlc`, reconciles concurrent crossing folds with `folded_at_hlc = max(...)`, and blocks delayed pre-fold deltas matching `folded[]`. Settled `archived_base` prefix mismatches fail closed.
   4. Transient `folded[]` markers purge strictly when **`global_floor_hlc > folded_at_hlc`**, settling back to `O(active regions)` with zero double-counting or lost counts.
-- **Lifecycle and DB coverage:** Registration rejects colliding `crdt_type_id`; `ValkeyModule_UnregisterAACRDTType` refuses unload while live keys exist. Returned `delta_frame`/`state_str` objects call `autoMemoryFreed(&ctx, VALKEYMODULE_AM_STRING, ...)` (avoiding bumping refcounts on non-AutoMemory modules while preventing the [PR #4744] `AutoMemory` hazard). Hash `HF_STR`/`HF_TOMB` → `HF_PN` promotions merge into a staging `aaPNCounter` before mutating field state (true atomic rollback on error). `crdtCommonAofRewrite()` passes the active DB ID via `ValkeyModule_GetKeyAAMetaDb` across all logical DBs (`0..databases-1`). Fenced peers with PN-Counter keys loaded use destructive rejoin (`merge-post-gc` is overridden/refused to avoid post-fold divergence). `PN_STATE_VERSION` `3` caps both `slots[]` and `folded[]` at `4,096` entries and validates v1/v2/v3 codecs strictly.
+- **Lifecycle and DB coverage:** `valkey_aa_crdt.c` asserts `VALKEY_AA_CONTRACT_VERSION == 4` at compile time. Registration rejects colliding `crdt_type_id`; `ValkeyModule_UnregisterAACRDTType` refuses unload while live keys exist. Returned `delta_frame`/`state_str` objects call `autoMemoryFreed(&ctx, VALKEYMODULE_AM_STRING, ...)`. Hash `HF_STR`/`HF_TOMB` → `HF_PN` promotions merge into a staging `aaPNCounter` before mutating field state. `crdtCommonAofRewrite()` passes the active DB ID via `ValkeyModule_GetKeyAAMetaDb` across all logical DBs (`0..databases-1`). Fenced peers with PN-Counter keys loaded use destructive rejoin. `PN_STATE_VERSION` `3` caps both `slots[]` and `folded[]` at `4,096` entries and validates v1/v2/v3 codecs strictly.
 
 ## Persistence, Cluster Slot Migration, and Security
 
-- **RDB `81`/`82`, `236` v2, and forkless guard:** `rdbEmitVersion()` emits **`81`** when off, **`82`** when on (loader accepts `<= 82`). `RDB 236` v2 uses shared constants across `aa_lineage.c`, `rdb.c`, and `valkey-check-rdb.c` (`132 B` header, `64 B` history, `46 B` peer record including `retired_hlc`, `82 B` vrepl record); legacy `RDB 239` is suppressed on write when `aa-proto-version >= 2` and skipped on read when `aa-proto-version == 3`. Because `bgIterator` walks `db->keys` only (missing `db->tombstones`/`db->ttl_meta`) and the base branch lacks [PR #6063] (`bgIteration_expediteEntryBeforeModify`), `resolveBgsaveType()` forces forked `BGSAVE` under `aa-enabled yes` and the CRDT module omits `VALKEYMODULE_OPTIONS_HANDLE_FORKLESS`.
-- **AOF and `valkey-check-rdb` bounds:** `aof-use-rdb-preamble yes` is mandatory with AA+AOF. Inline `0x07` v3 lineage writes (`vrepl2 <uuid>@<region_id>=...`) drain pending background I/O (BIO) flushes first, chain checksums on new incremental files from the base AOF's `last_checksum` when `has_checksum` is set (falling back to `0` when absent), open new/incremental AOF files with `O_APPEND`, and roll back live-file appends on `persistAofManifest()` failure using the `valkey_fstat` `pre_size` (`truncate()` + `EINTR` retry, restoring globals whenever `truncate()` succeeds and logging post-truncate `fsync()` failures separately). `valkey-check-rdb` gates AA opcodes `235`–`241` on `rdbver >= RDB_VERSION_AA` (`82`), validates `AA_LINEAGE_RDB_VER` (`2`), little-endian (LE) decoding, lowercase hex-40 `origin_replid`, slot bounds (`< CLUSTER_SLOTS` on `235`/`238`), `region_id` bounds (`1..65534` on `240`), `AA_MAX_RDB_VECTOR_ENTRIES` (`65536`), `AA_MAX_RDB_LINEAGE_SKIP_LEN` (`64 MiB`), `AA_MAX_KEY_META_LEN` (`4096`), and `ver == 1 && mlen >= 12` on `241`. `objectSetExpireWithDb()` asserts `o != NULL`.
-- **Cluster & `FLUSHSLOT`:** `CLUSTER FLUSHSLOT` emits flush metadata (`server.aa_region_id`) regardless of `server.dirty == prev_dirty` and calls `forklessSaveCancel()` before detach ([PR #4191]); live exporting slots also stream writes via `feed_mig` (`clusterFeedSlotExportJobs()`). `CLUSTER MIGRATESLOTS` validates strict nonzero `REQUEST-FAILOVER` token matches, bounds unconfirmed drain waits by `job->mf_end` when `> 0` (falling back to `CLUSTER_OPERATION_TIMEOUT` when `mf_end == 0`), and fails the migration job directly on malformed `TAIL-FENCE` frames. When `has_slot_filter == 1`, `RDB 236` v2 keeps existing local peers (skips remote peer import) and registers `v_repl` streams without overwriting `epoch`, `origin_replid`, or offsets.
+- **RDB `81`/`82`, `236` v3, and forkless guard:** `rdbEmitVersion()` emits **`81`** when off, **`82`** when on (loader accepts `<= 82`). `RDB 236` v3 uses shared constants across `aa_lineage.c`, `rdb.c`, and `valkey-check-rdb.c` (`138 B` header including `21 B` `aaShardId` + `1 B` `epoch_mode`, `64 B` history, `50 B` peer record, `87 B` vrepl record, and `27 B` retired writer record with an unconditional 4-byte LE `uint32_t rw_cnt`, emitting `0` when `slot_filter_bmp != NULL`). Legacy `RDB 239` is never emitted under v4 and is skipped on read when `server.aa_proto_version >= AA_FRAME_HDR_VERSION_V3`. Because `bgIterator` walks `db->keys` only and the base branch lacks [PR #6063], `resolveBgsaveType()` forces forked `BGSAVE` under `aa-enabled yes` and the CRDT module omits `VALKEYMODULE_OPTIONS_HANDLE_FORKLESS`.
+- **AOF and `valkey-check-rdb` bounds:** `aof-use-rdb-preamble yes` is mandatory with AA+AOF. Inline `0x07` v4 lineage writes (`aaFrameHdrV4`, `epoch = aaCurrentEpoch()`, `shard_id = server.aa_shard_id`, `vrepl2 <shard_id>@<region_id>=...`) and `#HDR:v1;len:...;vrepl:...;vrepl2:...;checksum:...` drain pending BIO flushes first, chain checksums on new incremental files from the base AOF's `last_checksum` when `has_checksum` is set, open new/incremental AOF files with `O_APPEND`, and roll back live-file appends on `persistAofManifest()` failure using `valkey_fstat` `pre_size`. `valkey-check-rdb` and `rdbPeekPreambleAA()` gate AA opcodes `235`–`241` on `rdbver >= RDB_VERSION_AA` (`82`), require `AA_LINEAGE_RDB_VER == 3`, `epoch_mode in {1, 2}`, valid `aaShardId` (incl. `UUID4` `raw[16..19] == 0`), lowercase hex-40 replids/history, `hist_cnt <= 8`, `peer_cnt <= 65536`, `vrepl_cnt <= 65536`, `rw_cnt <= AA_MAX_RETIRED_WRITERS` (`region_id` in `1..65534`, `replid_tag != 0`, `self_owned <= 1`), `has_slot_filter <= 1`, `skip_len <= AA_MAX_RDB_LINEAGE_SKIP_LEN` (`64 MiB`), `AA_MAX_KEY_META_LEN` (`4096`), and `ver == 1 && mlen >= 12` on `241`.
+- **Cluster & `FLUSHSLOT`:** `CLUSTER FLUSHSLOT` emits flush metadata (`server.aa_region_id`) regardless of `server.dirty == prev_dirty` and calls `forklessSaveCancel()` before detach ([PR #4191]); live exporting slots also stream writes via `feed_mig` (`clusterFeedSlotExportJobs()`). `CLUSTER MIGRATESLOTS` validates strict nonzero `REQUEST-FAILOVER` token matches, bounds unconfirmed drain waits by `job->mf_end` when `> 0` (falling back to `CLUSTER_OPERATION_TIMEOUT`), and fails the migration job directly on malformed `TAIL-FENCE` frames. When `has_slot_filter == 1`, `RDB 236` v3 emits `rw_cnt = 0`, keeps existing local peers, and registers `v_repl` streams without overwriting `epoch`, `origin_replid`, or offsets.
 
 ### Diagram 7: `SYNCSLOTS TAIL-FENCE <token> <max_hlc>` During Live `CLUSTER MIGRATESLOTS`
 
 ```mermaid
 sequenceDiagram
-    participant Src as Source Shard (reg=1, U1a)
-    participant Tgt as Target Shard (reg=1, U1b)
+    participant Src as Source Shard (reg=1, S1a)
+    participant Tgt as Target Shard (reg=1, S1b)
 
-    Src->>Tgt: AAFRAME v3 keys, tombstones, inline PXAT (SYNCSLOTS stream)
+    Src->>Tgt: AAFRAME v4 keys, tombstones, inline PXAT (SYNCSLOTS stream)
     Note over Src: token = ++server.aa_slot_fence_seq · max_hlc = slot max HLC
     Src->>Tgt: CLUSTER SYNCSLOTS TAIL-FENCE token max_hlc
     Src->>Tgt: CLUSTER SYNCSLOTS PAUSED
@@ -295,7 +377,7 @@ sequenceDiagram
     end
 ```
 
-- **Security:** `REPLCONF aa-*` requires `aa_enabled == 1`; pre-sync options are rejected post-handshake ([PR #5447]); `REPLCONF region-id` enforces TLS, pre-handshake ordering, strict `1..65534` bounds, non-zero `shard_uuid`, and rejects region mismatches against existing `aaKnownPeer` records (preventing `region_floors[]` spoofing). `aa-ack`/`aa-skew`/`aa-moved` require `icr_peer == 1`, exact even arity, and reject unknown trailing `aa-ack` keys. Only `PSYNC_AA`/`FULLSYNC_AA` (post-`iAmPrimary()`/ACL/fence) sets `icr_peer = 1`. Inbound peer commands (`FULLSYNC_AA`, `PSYNC_AA`, remote `AAFRAME` — exempting only `CLIENT_ID_AOF` and `c->flag.primary` — `CLUSTER SYNCSLOTS ESTABLISH`, and all AA `REPLCONF` options) enforce symmetric fail-closed `aaIsInboundTlsAllowed()`, requiring TLS (rejecting plaintext with `-ERR TLS required`) unless `aa-allow-insecure-plaintext` is set. `aa-allow-insecure-plaintext` (default `no`) is `IMMUTABLE_CONFIG | PROTECTED_CONFIG`, a non-production opt-in permitting plaintext to any host. Fenced nodes use an explicit recovery and read-only allowlist (no blanket `CMD_ADMIN` exemption), blocking `CLUSTER FLUSHSLOT`, `CLUSTER SYNCSLOTS ESTABLISH`, and non-AOF `AAFRAME`. Outbound links require `tls-replication yes` and check **TLS transport + non-empty peer cert presence before `AUTH`** inside `aaPeerSyncHandler()` (no CN/SAN/fingerprint identity match or `ccruser`/`ccrauth` credentials yet; listed in Open Gaps). `AACRDT.REPLAY` requires `write deny-oom admin deny-script` (maps to `CMD_NOSCRIPT` in `COMMAND INFO`) plus replicated/AOF/admin context.
+- **Security:** `REPLCONF aa-*` requires `aa_enabled == 1`; pre-sync options are rejected post-handshake ([PR #5447]); `REPLCONF region-id` enforces TLS, pre-handshake ordering, strict `1..65534` bounds, valid `aaShardId`, and cross-region `DUPLICATE_SHARD_ID` rejection before zombie checks. `aa-ack`/`aa-skew`/`aa-moved` require `icr_peer == 1`, exact odd `argc >= 5` on `aa-ack`, and reject unknown trailing `aa-ack` keys. Only `PSYNC_AA`/`FULLSYNC_AA` (post-`iAmPrimary()`/ACL/fence) sets `icr_peer = 1`. Inbound peer commands enforce fail-closed `aaIsInboundTlsAllowed()`, requiring TLS unless `aa-allow-insecure-plaintext` (`IMMUTABLE_CONFIG | PROTECTED_CONFIG`, default `no`) is set. Fenced nodes use an explicit recovery/read-only allowlist and the `CLUSTER` zombie blocklist. Outbound links require `tls-replication yes` and check TLS transport + non-empty peer cert presence before `AUTH` inside `aaPeerSyncHandler()`. `AACRDT.REPLAY` requires `write deny-oom admin deny-script` plus replicated/AOF/admin context.
 - **`io-threads`, defrag, ecosystem modules:** AA mutations, merges, and GC run exclusively on the main thread. Active defrag callbacks for CRDT types/`tombstones`/`ttl_meta` and secondary-index updates for `valkey-search` remain open gaps; non-CRDT modules (`valkey-json`, `valkey-bloom`) fail closed unless `aa-lww-fallback-on-collections` is enabled.
 
 ## Vanilla Valkey 9.x Upgrade, Downgrade, and Default-Off Parity
@@ -304,48 +386,48 @@ sequenceDiagram
 | :--- | :--- | :--- |
 | **RDB version** | `81` (vanilla 9.x readable) | `82` only when HA replica negotiates `REPLCONF capa aa` (`REPLICA_CAPA_AA`); vanilla `9.2.0` (`0x090200`) receives `81` |
 | **Per-client overhead** | `client->aa == NULL` (lazy-allocated only for AA peers) | Allocated lazily for AA peers |
-| **`REPLCONF aa-*` / `region-id`** | Rejected | [PR #5447] + post-handshake `icr_peer` + `aaIsInboundTlsAllowed()` |
-| **`nodes.conf` / pause** | Untouched; `!isImportSlotMigrationJob` behavior preserved | Untouched (`aa-lineage.conf` v2 sidecar) |
+| **`REPLCONF aa-*` / `region-id`** | Rejected | [PR #5447] + post-handshake `icr_peer` + `aaIsInboundTlsAllowed()` + `DUPLICATE_SHARD_ID` |
+| **`nodes.conf` / pause** | Untouched; `!isImportSlotMigrationJob` behavior preserved | Authoritative in CME (`clusterSaveConfigSync()`); sidecar `aa-lineage.conf` (`# AA-LINEAGE-V3`) |
 
-Upgrade from vanilla 9.x by taking an RDB `81` snapshot, upgrading binaries (stays `81` while off), then restarting with `aa-enabled yes`, `aa-region-id <1..65534>`, and `valkey_aa_crdt.so` (`aa-shard-uuid` auto-generates UUIDv4 on an empty directory; deprecated `aa-origin-id` warns and maps to `aa-region-id`). `replicaRdbVersion()` gates `RDB_VERSION_AA` (`82`) on the explicit `REPLICA_CAPA_AA` capability (`REPLCONF capa aa`, [PR #5975]/[#3864]), so vanilla Valkey `9.2.0` HA replicas safely receive RDB `81` over `CAPA EOF` replication. `dualChannelReplHandleHandshake()` does not yet advertise `capa aa` (listed in Open Gaps). Legacy `# AA-LINEAGE-V1` lineage files refuse startup fail-closed (no silent ID reassignment). Downgrading works directly while `aa-enabled no`; once RDB `82` / `235`–`241` is written, rollback requires restoring the RDB `81` snapshot.
+Upgrade from vanilla 9.x by taking an RDB `81` snapshot, upgrading binaries (stays `81` while off), then restarting with `aa-enabled yes`, `aa-region-id <1..65534>`, and `valkey_aa_crdt.so` (`aa-proto-version` defaults to `4`; CME adopts `myself->shard_id` and `nodeEpoch(myself)` automatically; standalone generates UUIDv4 on an empty directory; deprecated `aa-origin-id` warns and maps to `aa-region-id`). `replicaRdbVersion()` gates `RDB_VERSION_AA` (`82`) on `REPLICA_CAPA_AA`. Legacy `# AA-LINEAGE-V1` and `# AA-LINEAGE-V2` lineage files, RDB 236 v1/v2, and `AAFRAME` v1/v2/v3 headers refuse startup or frames fail-closed (no silent fallback or ID reassignment). Downgrading works directly while `aa-enabled no`; once RDB `82` / `235`–`241` is written, rollback requires restoring the RDB `81` snapshot.
 
 ## Upstream Valkey 10.0 Alignment and Alternatives
 
 | Thread | Upstream Direction | Status / Action |
 | :--- | :--- | :--- |
-| [#512] | `R1`–`R7`, Valkey 10.0, RGA lists, c87 P99 | Native LWW covers scalar keys while `aa_pncnt1`/`aa_orset1`/`aa_fhash1` address `R2` collections (non-CRDT types fail closed unless fallback is enabled); `APPEND`/ZSets/Streams/RGA Lists deferred (`PR 5`); P99 TBD. |
+| [#512] | `R1`–`R7`, Valkey 10.0, RGA lists, c87 P99 | Native LWW covers scalar keys while `aa_pncnt1`/`aa_orset1`/`aa_fhash1` address `R2` collections; `APPEND`/ZSets/Streams/RGA Lists deferred (`PR 5`); P99 TBD. |
 | [pes#32] | Out-of-band tombstones, lazy `RESTORE`, c5 reset | Uses `db->tombstones` + `prev_hlc`/`AA_FETCH_MISSING`; keeps `SPLIT_RECONCILED`. |
 | [#3066] / [PR #5975] | CCR active-passive, TLS pre-`AUTH`, `nodes.conf` `vars` | Adopted TLS-before-`AUTH` & `nodes.conf` parity; cert identity matching, `ccruser`/`ccrauth`, and command unification remain open. |
-| [#3995] / [PR #4744] | Per-key metadata API + type-length-value (TLV) RDB opcode | Fixed 12 B `aaKeyMeta` (`hlc`, `region_id`, `flags`) avoids per-write heap string parsing and avoids a 28 B UUID-per-key layout; `PR 3` coordinates a single TLV opcode. |
-| [PR #4080] / [#3494] | Opaque `robj` / `dbEntry` split | `client->aa` is lazy-allocated; `dbEntry` remains a `typedef` for `serverObject` on current upstream (`d88da811d`), so `PR 1` keeps `aaKeyMeta` in Slot `0` until the split lands. |
+| [#3995] / [PR #4744] | Per-key metadata API + TLV RDB opcode | Fixed 12 B `aaKeyMeta` (`hlc`, `region_id`, `flags`) avoids per-write heap string parsing and avoids embedding a shard ID per key; `PR 3` coordinates a single TLV opcode. |
+| [PR #4080] / [#3494] | Opaque `robj` / `dbEntry` split | `client->aa` is lazy-allocated; `dbEntry` remains a `typedef` for `serverObject` on current upstream (`d88da811d`), so `PR 1` keeps `aaKeyMeta` in Slot `0`. |
 | [#5997] / [PR #4762] | `dbSetValue()` metadata preservation | `dbSetValue()` invokes `objectCopyMetadata(new, old)` in `src/db.c`. |
-| [PR #5447] | Post-SYNC `REPLCONF` lockdown | Exact arity, `aa_enabled`, `icr_peer`, unknown-key reject, inbound TLS check, `region-id` binding. |
-| [PR #5800] / [PR #6046] | `#HDR:v1`, unified AOF, `iAmPrimary()` | `iAmPrimary()` guards AA role checks; BIO drained pre-`0x07`; align `#HDR:v1` in `PR 3`. |
+| [PR #5447] | Post-SYNC `REPLCONF` lockdown | Exact arity, `aa_enabled`, `icr_peer`, unknown-key reject, inbound TLS check, `region-id` binding, `DUPLICATE_SHARD_ID`. |
+| [PR #5800] / [PR #6046] | `#HDR:v1`, unified AOF, `iAmPrimary()` | `iAmPrimary()` guards AA role checks; BIO drained pre-`0x07`; `#HDR:v1;vrepl2:` carries `aaShardId`. |
 | [PR #3543] / [PR #5469] | Raft Cluster Bus v2 | Hooks live in `cluster_legacy.c`; `PR 6` abstracts `cluster.c` + boot guard. |
-| [PR #4191] | `FLUSHSLOT` Atomic Slot Migration (ASM) + `forklessSaveCancel` | Omits `prev_dirty` guard and calls `forklessSaveCancel()`; `replica_version` alignment in `PR 6`. |
+| [PR #4191] | `FLUSHSLOT` ASM + `forklessSaveCancel` | Omits `prev_dirty` guard, calls `forklessSaveCancel()`, syncs `nodes.conf` before `aaOnConfigEpochBump()`. |
 | [#640] / [#5957] | Core HFE `hkey` meta & 80-field cap | Separate from `aa_fhash1`; protected via forced forked `BGSAVE`. |
 | [#1754] / [#2878] / [#4604] / [#5605] / [#6000] / [PR #6063] | Forkless BGSAVE/HFE hash loss | Forced forked `BGSAVE` and `HANDLE_FORKLESS` omitted until [PR #6063] + out-of-band iteration. |
-| [#5416] | `DATASETID` + TLC (353M–415M states) | Reload lineage rotation implemented; TLC model targeted for `PR 2`. |
+| [#5416] | `DATASETID` + TLC (353M–415M states) | Reload identity check + lineage rotation implemented; TLC model targeted for `PR 2`. |
 | [#5647] / [#832] | `CLIENT PAUSE` crash / cross-slot `MULTI` | Remote applies per-key `AAFRAME`s; post-notify paths tracked. |
-| [D#4933] | Review bar, core vs module, Rust note | Drives `PR 0 + 6 PRs` split; core hooks stay C (Rust viable for tooling). |
+| [D#4933] | Review bar, core vs module, Rust note | Drives `PR 0 + 6 PRs` split; core hooks stay C. |
 
-**Key Alternatives Rejected:** 16-bit physical shard IDs in `aaKeyMeta` (exhausts ID space under scale-out/scale-down); 16-byte `shard_uuid` per key (`28 B` vs `12 B`, +16 B/key RAM tax); evictable per-key tie caches (break 3-region associativity on long partitions vs 0-RAM total order); KeyDB raw-command LWW ([D#2563] — diverges on `APPEND`/collections); blind-write `AARESTORE` ([pes#32] — WAN amplification); authoritative-primary orphan reset ([pes#32] c5 — discards acked orphans vs `SPLIT_RECONCILED`); full per-key vector clocks (unbounded growth vs HLC + vector GC); main-dict tombstones (`pes#32` c1 — hurts eviction sampling vs `db->tombstones`); external sync broker (`#512` `R1`); Phase 1 RGA Lists/ZSets/Streams (`PR 5`); asymmetric-first Cluster Mode Enabled (CME) (`PR 6` ships symmetric-first).
+**Key Alternatives Rejected:** Parallel `aa_shard_uuid` and `aa_failover_epoch` in CME (drifts from `nodes.conf` and mixes cluster-wide `currentEpoch` into per-shard lineage); untagged 20 B shard ID (zero-padded UUID could collide with hex40 cluster ID); manual `aa-hop-slot` + 16 B UUID hop trail (operator burden and `1,024 B` wire trailer vs `region_id - 1` bitmask + `128 B` 2 B LE overflow); rotating `server.replid` on every `configEpoch` bump (triggers unnecessary `FULLSYNC_AA` storms vs relaxed Case 1 match); folding `aa_topology_fenced` into `aaIsNodeFenced()` (wedges `aaCron`, emits `-AAFENCED_ZOMBIE` instead of `-DUPLICATE_SHARD_ID`, kills eviction/expiration/ASM); eager backlog overflow array allocation (`144 KiB/backlog` for `16,384` slots vs lazy `0 B` for `<= 64` regions); KeyDB raw-command LWW ([D#2563]); blind-write `AARESTORE` ([pes#32]); full per-key vector clocks; main-dict tombstones; external sync broker (`#512` `R1`).
 
-## Key Architectural Decisions & Tradeoffs (Why We Chose This Design)
+## Key Architectural Decisions & Tradeoffs
 
 | Decision | Why We Chose It & Tradeoff |
 | :--- | :--- |
-| **`region_id` in `aaKeyMeta` (`12 B`) + 128-bit `shard_uuid` per stream** | Embedding a 16-byte `shard_uuid` per key inflates metadata from `12 B` to `28 B` (breaking the 16-byte aligned `12 B + 4 B` metadata slot budget). Decoupling authorship from stream identity keeps per-key overhead at `12 B` while removing the 1,024-shard ID limit across unbounded autoscaling. |
-| **0-RAM `AA_TIE_RANK_*` total order vs evictable tie-cache** | An evictable per-key tie cache can lose tie-break entries during long partitions and violate 3-region associativity. A pure comparison over `(hlc, region_id, kind_rank, payload_tie_key)` guarantees identical convergence across all arrival orders with zero extra per-key RAM. |
-| **Offset-gated `aaComputeOriginStableHorizon()` incl. local `self`** | Checking only peer scalar acks lets a split-socket ack arriving ahead of a delayed data frame purge live tombstones and resurrect deleted keys. Including local `aa_v_repl` and comparing peer ack offsets against the contiguous received prefix prevents premature GC while keeping idle shards live. |
-| **C11 CAS loop in `aaTombstoneDestructor()`** | Lazy-free teardown can run on BIO threads concurrently with main-thread tombstone allocations. A relaxed compare-exchange loop prevents unsigned underflow on `aa_tombstone_mem` without adding mutex contention. |
-| **Valid losing `AAFRAME`s routed via `relay_and_aof:` (`lost_frame = 1`)** | Skipping relay/backlog/AOF for a losing canonical frame leaves a permanent offset gap on downstream relays, local HA replicas, and AOF restarts, stalling Vector GC. Routing through `relay_and_aof:` with `lost_frame = 1` preserves stream continuity with zero DB mutation and no bogus `SPLIT_RECONCILED` emission. |
-| **`PN_STATE_VERSION 3`: `base_val` vs `archived_base` + transient `folded[]` + `max_writer_hlc`** | Keeping folded retired writers separate from the initial string `base_val` and retaining transient `66 B` `folded[]` markers until `global_floor_hlc > folded_at_hlc` prevents concurrent-fold lost counts and late-delta double counts while avoiding scalar-horizon drops. Carrying `max_writer_hlc` in `PN_DELTA_OP_ARCHIVE (7)` blocks pre-reset writes from resurrecting a reset counter. |
-| **`REPLICA_CAPA_AA` gate on `RDB_VERSION_AA` (`82`)** | Vanilla Valkey `9.2.0` reports version `0x090200` and understands only RDB `81`. Gating RDB `82` on an explicit `REPLCONF capa aa` capability protects vanilla HA replicas attached to an AA primary. |
-| **Per-slice `HASHTABLE_ITER_SAFE` + deferred rewind in `rdbClearStepAA()`** | Holding a hashtable iterator across `ae` event-loop ticks risks iterator invalidation under concurrent client writes. Opening a fresh safe iterator per slice and rewinding `fp` only after clear completes keeps filtered-slot clears cooperative and crash-safe. |
-| **`RDBFLAGS_REPLICATION && !iAmPrimary()` gate in `aaRdbLoadOriginLineage()`** | Startup `loadDataFromDisk()` runs before `aaLineageConfLoadAndReconcile()`; unconditionally adopting an RDB's `shard_uuid` on startup would materialize a fresh `aa-lineage.conf` and bypass the missing-file safety refusal. Restricting adoption to live replication on standbys preserves fail-closed startup and automatic HA inheritance. |
-| **`fstat` `pre_size` truncate + `restore_globals = trunc_ok` in `aof.c`** | On `persistAofManifest()` failure after appending `0x07` to a live incremental AOF file, truncating to the exact `valkey_fstat` `pre_size` and restoring globals whenever `truncate()` succeeds keeps in-memory offsets and running checksums aligned with the page cache (logging any post-truncate `fsync()` error separately). |
-| **`TAIL-FENCE <token> <max_hlc>` + fail-closed migration abort** | Advancing the target shard's HLC strictly past the source slot's `max_hlc` ensures post-migration writes order after exported keys within the same `region_id`. Aborting before cutover on skew or borrow-budget failure prevents unsafe clock jumps or out-of-order writes. |
+| **`region_id` (`12 B` `aaKeyMeta`) + tagged 21 B `aaShardId`** | Keeps per-key overhead at `12 B`, avoids UUID/hex40 collisions across CME and standalone peering, and keeps `aaFrameHdrV4` 8-byte-aligned at `104 B`. |
+| **`nodeEpoch(myself)` + Case 1 relaxed match (`epoch <= cur_epoch`)** | Reuses native shard epoch (never replica `0` or cluster-wide `currentEpoch`) without rotating `server.replid` on ASM/`BUMPEPOCH`/collision. |
+| **`seen_mask` bit `region_id - 1` + lazy 2 B LE overflow sidecar** | Zero operator config, `0 B` extra backlog heap for `1..64` regions, `128 B` max trailer for `65..65,534`, full intermediate-hop preservation across `PSYNC_AA`/`FULLSYNC_AA`, bounded to `64` distinct `>= 65` regions per relay path. |
+| **`clusterSaveConfigSync()` before `aaLineageConfSaveAtomic()`** | Eliminates the `beforeSleep` crash window that could boot into a permanently retired `configEpoch`; power loss strictly between the two file renames on `shard_id` change fails closed on boot. |
+| **Decoupled `aa_topology_fenced` + bounded `aa_failover_former_primary` grace** | Keeps `aaCron`, eviction, expiration, and ASM alive during transient overlap, emits `-DUPLICATE_SHARD_ID`, avoids self-fencing during `FORCE`/`TAKEOVER`, and immediately fences equal-epoch, slot-owning, or third rogue primaries. |
+| **Owner-folded `self_owned` `retired_writers` (non-merge RDB 236 v3)** | Allows the owning primary to fold its own non-failover-bumped slots even when another region is global canonical folder, inherits cleanly across HA failovers, and avoids remote `AA_OP_CRDT_DELTA` false drops on `is_merge`. |
+| **0-RAM `AA_TIE_RANK_*` total order vs evictable tie-cache** | Guarantees identical convergence across all arrival orders with zero extra per-key RAM. |
+| **Offset-gated `aaComputeOriginStableHorizon()` incl. local `self`** | Prevents split-socket acks ahead of delayed data frames from purging live tombstones while keeping idle shards live. |
+| **Valid losing `AAFRAME`s routed via `relay_and_aof:` (`lost_frame = 1`)** | Preserves downstream offset continuity with zero DB mutation and no bogus `SPLIT_RECONCILED` emission. |
+| **`PN_STATE_VERSION 3`: `base_val` vs `archived_base` + transient `folded[]`** | Keeps CRDT binary wire format unchanged across the v4 core contract transition while preventing concurrent-fold lost counts and late-delta double counts. |
+| **`REPLICA_CAPA_AA` gate on `RDB_VERSION_AA` (`82`)** | Protects vanilla Valkey `9.2.0` HA replicas attached to an AA primary. |
 
 ## Phased Upstreaming Roadmap (`PR 0 + 6 PRs`: `PR 1`–`PR 6`)
 
@@ -358,23 +440,24 @@ flowchart LR
     P2["PR 2 (Docs + TLA+)<br/>RFC · TLC · P99 benches"]
     P3["PR 3 (~700 LOC)<br/>RDB 81/TLV · #HDR:v1 · reload rot"]
     P4["PR 4a/4b (~2.5K LOC)<br/>Split aa_*.c + src/unit/"]
-    P5["PR 5 (~500 LOC + mod)<br/>ABI v3 · OP_ARCHIVE · RGA check"]
-    P6["PR 6 (~600 LOC)<br/>cluster.c/Raft · sym->asym · TAIL-FENCE"]
+    P5["PR 5 (~500 LOC + mod)<br/>ABI v3 / Contract v4 · OP_ARCHIVE · RGA"]
+    P6["PR 6 (~600 LOC)<br/>cluster.c/Raft · native shard_id/epoch · TAIL-FENCE"]
     P0 --> P1 --> P2 --> P3 --> P4 --> P5 --> P6
 ```
 
-*Scope reconciliation:* The `PR 1`–`PR 6` core targets sum to roughly `~4.75K` LOC. The consolidated prototype branch carries a substantially larger `src/` footprint because it also includes branch-only legacy compatibility, debug/simulation configs, consolidated monolith glue (targeted for the `PR 4` split), and inline persistence/replication scaffolding.
+*Scope reconciliation:* The `PR 1`–`PR 6` core targets sum to roughly `~4.75K` LOC. The consolidated prototype branch carries a larger `src/` footprint because it also includes branch-only legacy/debug configs, consolidated monolith glue (targeted for the `PR 4` split), and inline persistence/replication scaffolding.
 
 ## Verification and Honest Open Gaps
 
 | Gate | Status |
 | :--- | :--- |
-| Standard build (`BUILD_TLS=yes`: `valkey-server`, `valkey-cli`, `valkey-check-rdb`, `valkey-check-aof`, `valkey_aa_crdt.so`) | **PASS** (`0` `__asan_init` symbols in `valkey-server` and `valkey_aa_crdt.so`; `crdt_unit_test` on disk, `3,875,800 B`) |
-| Server ASan + UBSan + LSan (`MALLOC=libc BUILD_TLS=yes OPTIMIZATION=-O1`, `detect_leaks=1:halt_on_error=1`, `__asan_init` in `valkey-server`, `valkey_aa_crdt.so`, and `crdt_unit_test`) | **PASS** (`crdt_unit_test` `7/7` suites PASS incl. `purged_max_folded_at_hlc` prefix-order, reset-skew watermark retention, & 1,000-cycle `archived_base` compaction; `tests/aa/run_aa_tests.py` `54/54 passed, 0 failed` in `95.48s`, `0` sanitizer reports, `0` leaks, `0` stray `valkey-server`; ASan Zero-Freeze `0.60s`, `134` slices, `load_keys=22,020`, `max_slice_us=2040`, sender `p99=0.87 ms max=3.45 ms` · receiver `p99=2.46 ms max=15.50 ms`; ASan big-key receiver `p50=0.28 ms p99=261.72 ms max=391.06 ms`) |
-| E2E (`tests/aa/run_aa_tests.py`: Zero-Freeze `FULLSYNC_AA`, UUID lifecycle, HA UUID inheritance, multi-shard same-region convergence, `AA STREAM RETIRE` GC, 3-region same-region ACI tie-break, live CRDT `OP_ARCHIVE` compaction, `MIGRATESLOTS` `TAIL-FENCE <max_hlc>`, split-socket vector GC, mixed-type `SET`/CRDT convergence, `SPLIT_RECONCILED` PN no-double-count, DB `0..15` AOF rewrite, `REPLCONF capa aa`, inbound TLS reject, `valkey-check-rdb`) | **PASS** (`54/54 passed, 0 failed` in `77.75s`, `0` stray `valkey-server`) |
-| Vanilla Valkey Tcl regression (`aa-enabled no`: `./runtest --clients 1 --single integration/aof-integrity`) | **PASS** (`54 passed, 0 failed` in `41s`) |
-| Zero-Freeze `FULLSYNC_AA` concurrency latency *(single-host loopback, not cross-region WAN; `22,000` initial + `200` mid-Phase-B writes + conflicting `SET`/`DEL` + `CLUSTER FLUSHSLOT 777`, `budget=2000us`, `max-keys=256`, `0.25s`, `96` slices, `22,020` loaded keys, `max_slice_us=1887` / `1.89 ms`)* | Sender: `n=111, p50=0.17 ms, p95=0.27 ms, p99=0.97 ms, max=1.50 ms` · Receiver: `n=110, p50=0.14 ms, p95=0.50 ms, p99=1.34 ms, max=3.87 ms` |
-| Single-object big-key floor *(`10 MiB` string + `50,000`-field CRDT Hash during incremental `FULLSYNC_AA`)* | Receiver: `n=22, p50=0.18 ms, p99=61.14 ms, max=75.64 ms` |
+| Standard build (`BUILD_TLS=yes`: `valkey-server`, `valkey-cli`, `valkey-check-rdb`, `valkey-check-aof`, `valkey_aa_crdt.so`) | **PASS** (`0` `__asan_init` / `0` `__ubsan_handle` in `valkey-server` and `valkey-check-rdb`; `0` `__asan_` / `0` `__ubsan_` in `valkey_aa_crdt.so`; `0` AA/CRDT warnings; `crdt_unit_test` kept on disk, `3,985,600 B`) |
+| Server ASan + UBSan + LSan (`MALLOC=libc BUILD_TLS=yes OPTIMIZATION=-O1`, `detect_leaks=1:halt_on_error=1:exitcode=42`; `valkey-server`/`valkey-check-rdb`: `__asan_init: 1`, `__ubsan_handle: 14`; `crdt_unit_test`: `__asan_init: 1`, `__ubsan_handle: 9`; `valkey_aa_crdt.so`: `__asan_` refs `27`, `__ubsan_` refs `9`; `liblua.a`: `__asan_init: 0`) | **PASS** (`crdt_unit_test` `8/8`, `ALL CRDT UNIT TESTS PASSED`; `500-int64 crdt_intset mem_usage = 4076 B (<= 4500 B vs 48000 B dict)`, `500-int64 sequential crdt_intset mem_usage = 7974 B (<= 8500 B vs 48000 B dict)`, `50-field crdt_listpack mem_usage = 2100 B (<= 2200 B vs 4800 B dict)`, `10 MB Hash 1-field (64B) HSET OP_CRDT_DELTA payload = 85 B (total AAFRAME ~ 161 B)`; `tests/aa/run_aa_tests.py` `65/65 passed, 0 failed in 160.11s`, `0` sanitizer report files, `0` stray `valkey-server`; ASan zero-freeze `0.65s`, `slices=143`, `load_keys=22020`, `max_slice_us=2041`, sender `n=269 p50=0.29ms p95=0.44ms p99=0.83ms max=3.65ms` · receiver `n=208 p50=1.11ms p95=1.53ms p99=2.07ms max=21.09ms`; ASan big-key receiver `n=35 p50=0.28ms p99=264.28ms max=394.73ms`) |
+| E2E (`tests/aa/run_aa_tests.py`, standard `BUILD_TLS=yes`: `54` migrated + `11` new tests covering native CME `shard_id`/`epoch` reuse, non-failover bump Case 1 `PSYNC_AA` + owner-folding, `FORCE`/`TAKEOVER` grace & pre-bump `prev_epoch`, `configEpoch == 0` bootstrap, `CLUSTER RESET`/`REPLICATE NO ONE`, cross-region `-DUPLICATE_SHARD_ID`, intra-region multi-primary refusal & `aa_topology_fenced`, non-empty boot/reload mismatch matrix, `seen_mask` `1..64` + overflow `65+` sidecar + `-AAOVERFLOW_CAP` backoff, cross-mode CME/standalone peering, mid-bump crash & save-failure rollback) | **PASS** (`65/65 passed, 0 failed in 137.41s`, `0` stray `valkey-server`) |
+| `valkey-check-rdb` ASan spot-check on RDB 236 v3 fixture (`ver=3`, `src_region_id=1`, `epoch_mode=2`, `failover_epoch=1`, `peer_cnt=0`, `vrepl_cnt=1`, `rw_cnt=0`) | **PASS** (`Active-Active RDB version 82 detected`, `4 keys read`, `Checksum OK`, `rc=0`, `0` sanitizer report files) |
+| Vanilla Valkey Tcl regression (`aa-enabled no`: `./runtest --clients 1 --single integration/aof-integrity`) | **PASS** (`54 passed, 0 failed` in `40 seconds`) |
+| Zero-Freeze `FULLSYNC_AA` concurrency latency *(standard `BUILD_TLS=yes`, single-host loopback, not cross-region WAN; `22000 init + 200 mid keys`, `0.26s`, `slices=96`, `load_keys=22020`, `max_slice_us=1634`)* | Sender: `n=114 p50=0.18ms p95=0.30ms p99=0.70ms max=1.66ms` · Receiver: `n=111 p50=0.18ms p95=0.52ms p99=0.79ms max=3.50ms` |
+| Single-object big-key floor *(standard `BUILD_TLS=yes`, `10MiB str + 50000 CRDT hash fields` during incremental `FULLSYNC_AA`)* | Receiver: `n=22 p50=0.16ms p99=58.25ms max=72.05ms` |
 | P99 local write/read & P99 3-region WAN visibility (`#512` c87); RAM/key off vs on | **TBD — multi-region benchmark pending** |
 | TLA+ TLC model (`#5416` bar) | Planned for `PR 2` |
 
@@ -385,14 +468,23 @@ flowchart LR
 - **Formal Verification & Benchmarks:** TLA+ TLC model checking and multi-region WAN P99/RAM benchmarks (`PR 2`).
 - **Non-Blocking / Persistence Floors:** `aaPurgeSupersededInSlots()` slicing, forked quarantine `rdbSave()` dump, `bioDrainWorker()` removal on `0x07` lineage writes, and single-object `rdbLoadObject()` atomicity floor during incremental `FULLSYNC_AA`.
 - **Security & HA Parity:** Authorized peer certificate CN/SAN/fingerprint matching plus dedicated `ccruser`/`ccrauth` credentials ([PR #5975]), and advertising `capa aa` inside `dualChannelReplHandleHandshake()`.
-- **Forkless, Cluster & Ecosystem:** `VALKEYMODULE_OPTIONS_HANDLE_FORKLESS` stays omitted until forkless snapshot iteration over `db->tombstones`/`db->ttl_meta` and [PR #6063] land; Raft `cluster-v2` hooks (`PR 6`); `valkey_aa_crdt` active defrag callbacks; `valkey-search` remote index hooks; `25%` early-warning silence log ahead of ejection; `aaPeerOriginAck` per-entry `(epoch, replid)` storage; lightweight post-GC retired-UUID tombstone guard; `v->offset` reset on future-epoch stream restart; removal of branch-only `aa-allow-v1-compat`, legacy `238`/`239`, deprecated `aa-origin-id`, and debug simulation configs in `PR 3`.
+- **Forkless, Cluster & Ecosystem:** `VALKEYMODULE_OPTIONS_HANDLE_FORKLESS` stays omitted until forkless snapshot iteration over `db->tombstones`/`db->ttl_meta` and [PR #6063] land; Raft `cluster-v2` hooks (`PR 6`); `valkey_aa_crdt` active defrag callbacks; `valkey-search` remote index hooks; `25%` early-warning silence log ahead of ejection; `aaPeerOriginAck` per-entry `(epoch, replid)` storage; lightweight post-GC retired-stream tombstone guard; `v->offset` reset on future-epoch stream restart; removal of branch-only `aa-allow-v1-compat`, legacy `238`/`239`, deprecated `aa-origin-id`, and debug simulation configs in `PR 3`.
 
 ## Appendix A: Wire & Persistence Summary
 
 Authoritative definitions live in `src/aa_contract.h`, `src/valkeymodule.h`, `modules/valkey_aa_crdt/crdt_pncounter.h`, and `src/config.c`.
-- **`AAFRAME` v3 (`96 B` packed LE header):** `ver=3`, `op_type` (`0x01`–`0x07`), `region_id` (`1..65534`), `dbid`, `flags`/`crdt_type_id`, `hlc`, `seen_mask`, `failover_epoch`, exclusive `origin_offset`, 16-byte `shard_uuid`, 40-byte `origin_replid`; optional `prev_hlc`, `val_hlc`, and wire-only `shard_uuid[16]` `hop_trail` (max `64` entries = `1,024 B`; `LOCAL_HA_REPL`/`HAS_HOP_TRAIL` excluded from canonical offsets). v1 (`24 B`) and v2 (`80 B`) headers are reject-only under v3.
-- **RDB Opcodes (`<= 241`):** `235` slot-scoped flush epoch, `236` lineage preamble v2 (`132 B` hdr, `64 B` hist, `46 B` peer w/ `retired_hlc`, `82 B` vrepl), `237` TTL metadata, `240` tombstone, `241` key metadata (`ver=1`); legacy `238` decode-only here, `239` suppressed on write when `aa-proto-version >= 2` and skipped on read when `aa-proto-version == 3`.
-- **CRDT `PN_STATE_VERSION 3` & `OP_ARCHIVE`:** `12 B` header + optional `26 B` `base_val` + optional `34 B` `HAS_ARCHIVED` (`16 B` `archived_base` + `8 B` `archived_max_writer_hlc` + `2 B` `archived_max_writer_region` + `8 B` `purged_max_folded_at_hlc`) + `2 B` `num_slots` + `slots[]` (`66 B` LE each, max `4,096`) + optional (`2 B` `num_folded` + transient `folded[]`, `66 B` LE each, max `4,096`); `PN_DELTA_OP_ARCHIVE` (`7`) is `78 B` packed LE (including trailing `uint8_t is_float`).
+
+| Surface | Exact Layout (`VALKEY_AA_CONTRACT_VERSION = 4`, `AA_FRAME_HDR_VERSION_V4 = 4`, `AA_LINEAGE_RDB_VER = 3`) |
+| :--- | :--- |
+| **`aaShardId`** | `21 B`: `[0]` `kind` (`1` = `AA_SHARD_ID_UUID4`, `2` = `AA_SHARD_ID_CLUSTER_HEX40`), `[1..20]` `raw[20]` (`UUID4`: `raw[0..15]` non-zero, `raw[16..19] == 0`; `CLUSTER_HEX40`: `raw[0..19]` non-zero). Text: 36-char lowercase UUID or 40-char lowercase hex. |
+| **`AAFRAME` (`aaFrameHdrV4`)** | **`104 B`** packed LE: `[0]` `ver` (`4`), `[1]` `op_type` (`0x01`–`0x07`), `[2..3]` `region_id` (`1..65,534`), `[4..5]` `dbid`, `[6..7]` `flags` (`[7:0]` `AA_FLAG_*`, `[15:8]` `crdt_type_id`), `[8..15]` `hlc`, `[16..23]` `seen_mask` (bit `region_id - 1` for `1..64`), `[24..31]` `failover_epoch`, `[32..39]` `origin_offset`, `[40]` `shard_id_kind`, `[41..43]` `reserved[3]` (must be `0`), `[44..63]` `shard_id_raw[20]`, `[64..103]` `origin_replid[40]`. Optional RESP args: `prev_hlc` (`8 B` LE), `val_hlc` (`8 B` LE), wire-only `region_overflow` (`2..128 B`, even, unique LE `uint16_t` in `65..65,534`, max `64`), then `sub_argv...`. `LOCAL_HA_REPL` (`1<<7`) and `HAS_REGION_OVERFLOW` (`1<<5`) are excluded from canonical offsets. Legacy `24`/`80`/`96 B` (v1/v2/v3) headers are reject-only. |
+| **RDB `236` v3 (`RDB_VERSION_AA = 82`)** | `HDR = 138 B` (`ver(1=3) + region_id(2) + shard_id(21) + epoch_mode(1: 1=standalone,2=cluster) + failover_epoch(8) + prev_failover_epoch(8) + replid(40) + replid2(40) + second_replid_off(8) + gc_floor_hlc(8) + hist_cnt(1)`), `HIST = 64 B` (`40+8+8+8`, max `8`), `PEER = 50 B` (`shard_id(21) + region_id(2) + last_acked_hlc(8) + active(1) + fenced(1) + retired(1) + sync_gen(8) + retired_hlc(8)`), `VREPL = 87 B` (`shard_id(21) + region_id(2) + replid(40) + epoch(8) + offset(8) + durable_offset(8)`), `RETIRED_WRITER = 27 B` (`uint32_t rw_cnt <= 4096` emitted unconditionally — `0` when `slot_filter_bmp != NULL` — each `region_id(2) + writer_epoch(8) + replid_tag(8) + retired_hlc(8) + self_owned(1 <= 1)`, loaded only on non-merge loads), trailing `has_slot_filter(1) + [bmp(2048)] + skip_len`. Opcodes `235`/`237`/`240`/`241` unchanged; `238` decode-only; `239` never emitted under v4 and skipped on read when `aa_proto_version >= 3`. |
+| **`aa-lineage.conf` (`# AA-LINEAGE-V3`)** | `version 3`, `region_id <1..65534>`, `shard_id <36-or-40>`, `epoch_mode <standalone\|cluster>` (`failover_epoch` and `prev_failover_epoch` required in `standalone`, forbidden in `cluster`), `origin_replid`, `origin_replid2`, `second_replid_offset`, `gc_floor_hlc`, `hist_count`, `hist <i> ...`, `force_fullsync_peers`, `fenced_peers`, `retired_streams`, `retired_writers` (`<reg>@<epoch>@<tag16>@<retired_hlc>@<self_owned:0\|1>`), `zombie_fenced`, `zombie_write_fenced`, trailing `checksum <16-hex-crc64>`. Rejects `# AA-LINEAGE-V1` and `# AA-LINEAGE-V2`. |
+| **AOF `0x07` v4 & `#HDR:v1`** | `aaFrameHdrV4` (`ver=4`, `op_type=0x07`, `epoch=aaCurrentEpoch()`, `shard_id=server.aa_shard_id`, `seen_mask=0`), `sub_argv = ["LINEAGE", "<epoch>", "<vrepl2>"]`. `#HDR:v1;len:...;vrepl:...;vrepl2:...;checksum:...` (`vrepl`: `<shard_id>=<off>`, `vrepl2`: `<shard_id>@<region_id>=<40hex>:<epoch>:<offset>:<durable_offset>`). |
+| **`REPLCONF`** | Handshake (`*13` with `aa-slots` / `*11` without): `REPLCONF aa-proto 4 aa-peer <shard_id> region-id <1..65534> replid <40hex> epoch <u64> [aa-slots <rle>]`. Ack (`*11` with `sync-gen` / `*9` without): `REPLCONF aa-ack <shard_id> <acked_hlc> <v_repl_fsync> [replid <40hex> epoch <u64>] [sync-gen <u64>]` (`v_repl_fsync`: `<shard_id>=<off>@<hlc>`). |
+| **`PSYNC_AA` / `+CONTINUE_AA`** | Req: `PSYNC_AA <peer_shard_id> <peer_replid> <peer_epoch> <count \| ?> [<sid>:<replid>:<epoch>:<off> ...]`. Reply: `+CONTINUE_AA <self_shard_id> <self_replid> <self_epoch> 1 <self_shard_id>:<self_replid>:<self_epoch>:<req_self_off>\r\n`. |
+| **`FULLSYNC_AA` / `+FULLRESYNC_AA`** | Req: `FULLSYNC_AA <peer_shard_id> <peer_replid> <peer_epoch> [SLOTS <rle>]`. Reply: `+FULLRESYNC_AA <self_shard_id> <self_replid> <self_epoch> <self_end> <SYNC\|FORK> 1 <self_shard_id>:<self_replid>:<self_epoch>:<self_end> SYNCGEN <sg>\r\n`. |
+| **CRDT `PN_STATE_VERSION 3` & `OP_ARCHIVE`** | Unchanged: `12 B` header + optional `26 B` `base_val` + optional `34 B` `HAS_ARCHIVED` (`16 B` `archived_base` + `8 B` `archived_max_writer_hlc` + `2 B` `archived_max_writer_region` + `8 B` `purged_max_folded_at_hlc`) + `2 B` `num_slots` + `slots[]` (`66 B` LE, max `4,096`) + optional (`2 B` `num_folded` + `folded[]`, `66 B` LE, max `4,096`); `PN_DELTA_OP_ARCHIVE` (`7`) is `78 B` packed LE (trailing `uint8_t is_float`). |
 
 ## Appendix B: References
 
