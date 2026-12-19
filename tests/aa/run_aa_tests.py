@@ -32,6 +32,7 @@ from aa_testlib import (  # noqa: E402
     AA_FRAME_HDR_V3_LEN,
     AA_HOP_SLOT_OVERFLOW,
     AA_OP_CRDT_DELTA,
+    AA_OP_CRDT_STATE,
     AA_OP_DB_EPOCH,
     AA_OP_LWW_BLIND,
     AA_OP_ORIGIN_LINEAGE,
@@ -4307,6 +4308,140 @@ def test_fenced_node_blocks_admin_mutating_cmds() -> None:
             assert c.cmd_str("CONFIG", "GET", "aa-debug-sim-fenced") == ["aa-debug-sim-fenced", "yes"]
 
 
+def test_mixed_type_set_crdt_convergence() -> None:
+    """Losing non-CRDT SET vs live CRDT resets identically across live AAFRAME and FULLSYNC_AA."""
+    with (
+        ValkeyNode(region_id=1, hop_slot=0, load_crdt=True) as r_live,
+        ValkeyNode(region_id=2, hop_slot=1, load_crdt=True) as r_sync,
+        ValkeyNode(region_id=3, hop_slot=2, load_crdt=True) as r_set,
+    ):
+        u1 = make_test_uuid(501)
+        u2 = make_test_uuid(502)
+        u3 = make_test_uuid(503)
+        base = hlc_pack(int(time.time() * 1000) - 200, 1)
+
+        def mk_hdr(op: int, reg: int, hlc: int, uid: str, ch: str, off: int, flags: int = 0) -> bytes:
+            return pack_aaframe_hdr_v3(
+                op, region_id=reg, dbid=0, flags=flags, hlc=hlc,
+                shard_uuid=uid, origin_replid=ch * AA_REPLID_SIZE, origin_offset=off,
+            )
+
+        # OR-Set Op1: SADD mt:s x @ (base, R1); Op2: SET mt:s "old" @ (base+100, R2); Op3: SADD mt:s y @ (base+200, R3).
+        add_x = struct.pack("<BQH", 3, 0, 0) + _encode_uleb128(1) + _encode_uleb128(1) + b"x"
+        add_y = struct.pack("<BQH", 3, 0, 0) + _encode_uleb128(1) + _encode_uleb128(1) + b"y"
+        h_s_x = mk_hdr(AA_OP_CRDT_DELTA, 1, base, u1, "1", 1, flags=2 << AA_FLAG_CRDT_TYPE_SHIFT)
+        h_s_set = mk_hdr(AA_OP_LWW_BLIND, 2, base + 100, u2, "2", 1)
+        h_s_y = mk_hdr(AA_OP_CRDT_DELTA, 3, base + 200, u3, "3", 1, flags=2 << AA_FLAG_CRDT_TYPE_SHIFT)
+
+        # PN-Counter state: base=100 @ (base+5, R1), slot +5 @ (base+20, R3), losing SET "old" @ (base+10, R2).
+        # Seed via AA_OP_CRDT_STATE (raw AA_OP_CRDT_DELTA intentionally resets past a local string base).
+        pn_state = (
+            struct.pack("<BBQH", 3, 0x02, 0, 0)
+            + struct.pack("<QH16s", base + 5, 1, (100).to_bytes(16, "little"))
+            + struct.pack("<H", 1)
+            + struct.pack(
+                "<HQQQQ16s16s",
+                3, 0, 0x3333333333333333, base + 20, 0,
+                (5).to_bytes(16, "little"), (0).to_bytes(16, "little"),
+            )
+        )
+        h_pn_state = mk_hdr(AA_OP_CRDT_STATE, 3, base + 20, u3, "3", 2, flags=1 << AA_FLAG_CRDT_TYPE_SHIFT)
+        h_pn_set = mk_hdr(AA_OP_LWW_BLIND, 2, base + 10, u2, "2", 2)
+
+        with r_live.client() as cl, r_sync.client() as cs, r_set.client() as cr:
+            # r_live applies losing SET via live AAFRAME after CRDT writes.
+            assert cl.cmd("AAFRAME", h_s_x, "mt:s", add_x) == "OK"
+            assert cl.cmd("AAFRAME", h_s_y, "mt:s", add_y) == "OK"
+            assert sorted(cl.cmd_str("SMEMBERS", "mt:s")) == ["x", "y"]
+            assert cl.cmd("AAFRAME", h_s_set, "SET", "mt:s", "old") == "OK"
+            assert cl.cmd_str("SMEMBERS", "mt:s") == ["y"], "live AAFRAME failed to reset OR-Set at losing SET hlc"
+
+            assert cl.cmd("AAFRAME", h_pn_state, "mt:pn", pn_state) == "OK"
+            assert cl.cmd_str("GET", "mt:pn") == "105"
+            assert cl.cmd("AAFRAME", h_pn_set, "SET", "mt:pn", "old") == "OK"
+            assert cl.cmd_str("GET", "mt:pn") == "5", "live AAFRAME failed to reset PN base at losing SET hlc"
+
+            # r_sync holds CRDTs and receives losing SETs via FULLSYNC_AA (aaMergeRdbEntry).
+            assert cs.cmd("AAFRAME", h_s_x, "mt:s", add_x) == "OK"
+            assert cs.cmd("AAFRAME", h_s_y, "mt:s", add_y) == "OK"
+            assert cs.cmd("AAFRAME", h_pn_state, "mt:pn", pn_state) == "OK"
+            assert cs.cmd_str("GET", "mt:pn") == "105"
+            assert cr.cmd("AAFRAME", h_s_set, "SET", "mt:s", "old") == "OK"
+            assert cr.cmd("AAFRAME", h_pn_set, "SET", "mt:pn", "old") == "OK"
+
+            u_rset = r_set.fetch_uuid()
+            assert cs.cmd("AA", "PEER", "ADD", "127.0.0.1", r_set.port, u_rset) == "OK"
+            wait_until(
+                lambda: any("state=9 " in s for s in cs.cmd_str("AA", "PEER", "LIST")),
+                timeout=8.0,
+                desc="FULLSYNC_AA mixed-type SET vs CRDT converged",
+            )
+            assert cs.cmd_str("SMEMBERS", "mt:s") == ["y"], "FULLSYNC_AA diverged from live AAFRAME on OR-Set"
+            assert cs.cmd_str("GET", "mt:pn") == "5", "FULLSYNC_AA diverged from live AAFRAME on PN-Counter"
+
+
+def test_split_reconciled_pn_no_double_count() -> None:
+    """Foreign-orphan PN-Counter re-emits idempotent AA_OP_CRDT_STATE so direct+relayed+FULLSYNC_AA sum to 5."""
+    with (
+        ValkeyNode(region_id=1, hop_slot=0, load_crdt=True, extra_args=["--aa-origin-backlog-size", "1024"]) as r1,
+        ValkeyNode(region_id=2, hop_slot=1, load_crdt=True) as r2,
+        ValkeyNode(region_id=3, hop_slot=2, load_crdt=True) as r3,
+    ):
+        u1 = r1.fetch_uuid()
+        u2 = r2.fetch_uuid()
+        u4 = make_test_uuid(404)
+        u9 = make_test_uuid(409)
+        with r1.client() as c1, r2.client() as c2, r3.client() as c3:
+            cap, _ = open_authenticated_aa_peer(r1, u4, peer_region_id=4, hop_slot=3)
+            try:
+                assert c2.cmd("AA", "PEER", "ADD", "127.0.0.1", r1.port, u1) == "OK"
+                wait_until(lambda: any("state=9 " in s for s in c2.cmd_str("AA", "PEER", "LIST")), timeout=6.0, desc="r2 online")
+                now_hlc = hlc_pack(int(time.time() * 1000) + 100, 1)
+                # Establish u9 stream with replid "1"*40 at offset 10, then trigger orphan with replid "2"*40 (eff_tag=0).
+                f1 = pack_aaframe_hdr_v3(
+                    AA_OP_LWW_BLIND, region_id=9, dbid=0, flags=0,
+                    hlc=now_hlc, shard_uuid=u9, origin_replid="1" * AA_REPLID_SIZE, origin_offset=10,
+                )
+                d_pn5 = struct.pack("<BB16sQHQQ", 5, 0, (5).to_bytes(16, "little"), 0, 0, 0, 0)
+                f2 = pack_aaframe_hdr_v3(
+                    AA_OP_CRDT_DELTA, region_id=9, dbid=0, flags=(1 << AA_FLAG_CRDT_TYPE_SHIFT),
+                    hlc=now_hlc + 1, shard_uuid=u9, origin_replid="2" * AA_REPLID_SIZE, origin_offset=10,
+                )
+                assert c1.cmd("AAFRAME", f1, "SET", "sr:base", "ok") == "OK"
+                assert c1.cmd("AAFRAME", f2, "sr:pn", d_pn5) == "OK"
+                wait_until(lambda: c2.cmd_str("GET", "sr:pn") == "5", timeout=6.0, desc="r2 received relayed sr:pn=5")
+
+                # Deliver original f2 directly onto r2 (different stream envelope from relay): must stay 5, NOT 10.
+                assert c2.cmd("AAFRAME", f2, "sr:pn", d_pn5) == "OK"
+                assert c1.cmd_str("GET", "sr:pn") == "5"
+                assert c2.cmd_str("GET", "sr:pn") == "5", "SPLIT_RECONCILED PN-Counter double-counted on direct+relayed arrival!"
+
+                # Verify relayed wire frame is idempotent AA_OP_CRDT_STATE with AA_FLAG_SPLIT_RECONCILED and region_id=9.
+                saw_state = False
+                cap.sock.settimeout(2.0)
+                for _ in range(15):
+                    reply = cap.read_reply()
+                    if isinstance(reply, list) and len(reply) >= 3 and reply[0].upper() == b"AAFRAME":
+                        if len(reply[1]) == AA_FRAME_HDR_V3_LEN and b"sr:pn" in reply:
+                            h = unpack_aaframe_hdr_v3(reply[1])
+                            if (
+                                h["op_type"] == AA_OP_CRDT_STATE
+                                and (h["flags"] & AA_FLAG_SPLIT_RECONCILED)
+                                and h["region_id"] == 9
+                            ):
+                                saw_state = True
+                                break
+                assert saw_state, "foreign-orphan CRDT delta was not re-emitted as AA_OP_CRDT_STATE w/ SPLIT_RECONCILED + region_id=9"
+
+                # Fresh r3 FULLSYNC_AA from r2 (and r1 merge) must remain 5.
+                assert c3.cmd("AA", "PEER", "ADD", "127.0.0.1", r2.port, u2) == "OK"
+                wait_until(lambda: c3.cmd_str("GET", "sr:pn") == "5", timeout=6.0, desc="r3 synced sr:pn=5")
+                assert c3.cmd("AAFRAME", f2, "sr:pn", d_pn5) == "OK"
+                assert c3.cmd_str("GET", "sr:pn") == "5", "FULLSYNC_AA + direct orphan double-counted PN-Counter!"
+            finally:
+                cap.close()
+
+
 TESTS: List[Tuple[str, Callable[[], None]]] = [
     ("mesh-hop-v1", test_mesh_v2_hop_overflow_and_v1_gate),
     ("force-fullsync", test_persisted_force_fullsync_across_restart),
@@ -4360,6 +4495,8 @@ TESTS: List[Tuple[str, Callable[[], None]]] = [
     ("inline-ttl-del-convergence", test_inline_ttl_del_convergence),
     ("fetch-missing-orphan-pn", test_fetch_missing_orphan_pn_and_fullsync_crdt),
     ("fenced-admin-block", test_fenced_node_blocks_admin_mutating_cmds),
+    ("mixed-type-set-crdt-convergence", test_mixed_type_set_crdt_convergence),
+    ("split-reconciled-pn-no-double-count", test_split_reconciled_pn_no_double_count),
 ]
 
 
