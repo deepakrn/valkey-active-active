@@ -2626,6 +2626,81 @@ static void test_epoch_bump_self_owned_archive_and_region_mask(void) {
         assert(combined == UINT64_MAX);
     }
 
+    /* 4. Backward-clock retirement guard (max_w_hlc > retired_hlc): hold and
+     *    latch mark_fold_incomplete until global_floor strictly passes max_w_hlc,
+     *    then fold once without stranding or double-counting. */
+    {
+        const uint64_t tag = 0x3333333333333333ULL;
+        aaPNCounter *a = pnCounterCreate();
+        aaPNCounter *b = pnCounterCreate();
+        crdtBuf dw;
+        assert(pnCounterApplyInt(a, 19, 5000, 1, 1, tag, &dw, &err));
+        assert(pnCounterMergeDelta(b, (const char *)dw.data, dw.len, 5000, 1, 1, tag) == 1);
+        crdtBufFree(&dw);
+
+        testTargetedWriterCtx tc = {
+            .base = {
+                .global_floor = 2000, /* > retired_hlc (1000) but <= max_w_hlc (5000) */
+                .next_hlc = 6000,
+                .is_canonical = 0,
+                .retired_hlc_val = 1000,
+                .check_exact_78 = 1,
+            },
+            .owned_region = 1,
+            .owned_epoch = 1,
+            .owned_tag = tag,
+        };
+        aaPNCounterGcOps ops = {
+            .query_global_floor = testTargetedGlobalFloor,
+            .query_writer_retired = testTargetedWriterRetired,
+            .is_canonical_folder = testTargetedIsCanonical,
+            .is_canonical_for_writer = testTargetedIsCanonicalForWriter,
+            .alloc_fold_hlc = testTargetedAllocFoldHlc,
+            .emit_archive_delta = testTargetedEmitDelta,
+            .mark_fold_incomplete = testTargetedMarkFoldIncomplete,
+            .ctx = &tc,
+        };
+
+        /* (a) Floor <= max_w_hlc: must not fold, must latch incomplete. */
+        assert(pnCounterGcArchive(a, &ops) == 0);
+        assert(tc.base.nframes == 0 && tc.base.fold_incomplete_calls == 1);
+        assert(pnCounterSlotCount(a) == 1 && pnCounterFoldedCount(a) == 0 && a->has_archived == 0);
+
+        /* (b) Missing query_global_floor: fail closed and latch incomplete. */
+        ops.query_global_floor = NULL;
+        assert(pnCounterGcArchive(a, &ops) == 0);
+        assert(tc.base.nframes == 0 && tc.base.fold_incomplete_calls == 2);
+        assert(pnCounterSlotCount(a) == 1 && pnCounterFoldedCount(a) == 0 && a->has_archived == 0);
+
+        /* (c) Floor strictly past max_w_hlc: folds cleanly and converges on peer b. */
+        ops.query_global_floor = testTargetedGlobalFloor;
+        tc.base.global_floor = 5001;
+        assert(pnCounterGcArchive(a, &ops) == 1);
+        assert(tc.base.nframes == 1 && tc.base.fold_incomplete_calls == 2);
+        assert(a->has_archived == 1 && a->archived_base == 19);
+        assert(pnCounterSlotCount(a) == 0 && pnCounterFoldedCount(a) == 1);
+        pnCounterFormatValue(a, ba, sizeof(ba));
+        assert(strcmp(ba, "19") == 0);
+
+        assert(pnCounterMergeDelta(b, (const char *)tc.base.frames[0].data,
+                                   tc.base.frames[0].len, tc.base.frames[0].fold_hlc, 1, 0, 0) == 1);
+        assert(pnCounterSlotCount(b) == 0 && pnCounterFoldedCount(b) == 1);
+        pnCounterFormatValue(b, bb, sizeof(bb));
+        assert(strcmp(bb, "19") == 0);
+
+        tc.base.global_floor = tc.base.frames[0].fold_hlc + 1;
+        assert(pnCounterGcArchive(a, &ops) == 1);
+        assert(pnCounterGcArchive(b, &ops) == 1);
+        assert(pnCounterFoldedCount(a) == 0 && pnCounterFoldedCount(b) == 0);
+        pnCounterFormatValue(a, ba, sizeof(ba));
+        pnCounterFormatValue(b, bb, sizeof(bb));
+        assert(strcmp(ba, "19") == 0 && strcmp(bb, "19") == 0);
+
+        testArchFreeFrames(&tc.base);
+        pnCounterFree(a);
+        pnCounterFree(b);
+    }
+
     printf("[PASS] test_epoch_bump_self_owned_archive_and_region_mask\n");
 }
 

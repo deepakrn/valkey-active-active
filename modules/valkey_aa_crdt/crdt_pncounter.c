@@ -1073,9 +1073,22 @@ size_t pnCounterGcArchive(aaPNCounter *c, const aaPNCounterGcOps *ops) {
             }
             uint64_t retired_hlc = ops->query_writer_retired(ops->ctx, s->region_id, s->writer_epoch, s->replid_tag);
             uint64_t max_w_hlc = (s->p_hlc > s->n_hlc) ? s->p_hlc : s->n_hlc;
-            if (retired_hlc == 0 || max_w_hlc > retired_hlc) {
+            if (retired_hlc == 0) {
                 i++;
                 continue;
+            }
+            if (max_w_hlc > retired_hlc) {
+                /* A backward clock step before retirement (e.g. mid-bump crash
+                 * recovery using boot wall time) can leave retired_hlc below
+                 * max_w_hlc. Wait until global_floor strictly passes max_w_hlc
+                 * and latch mark_fold_incomplete so the core does not prune the
+                 * retired_writers entry and strand this slot permanently. */
+                uint64_t gfloor = ops->query_global_floor ? ops->query_global_floor(ops->ctx) : 0;
+                if (gfloor <= max_w_hlc) {
+                    if (ops->mark_fold_incomplete) ops->mark_fold_incomplete(ops->ctx);
+                    i++;
+                    continue;
+                }
             }
             if (pnFindFolded(c, s->region_id, s->writer_epoch, s->replid_tag) != NULL) {
                 /* Already folded: defensively drop duplicate slot. */
