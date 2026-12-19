@@ -118,6 +118,7 @@ static void sendSyncSlotsMessage(slotMigrationJob *job, const char *subcommand);
 static void sendSyncSlotsMessageWithU64(slotMigrationJob *job, const char *subcommand, uint64_t value);
 static void sendSyncSlotsMessageWithTwoU64(slotMigrationJob *job, const char *subcommand, uint64_t v1, uint64_t v2);
 static uint64_t computeSlotRangesMaxHlcAA(list *slot_ranges);
+static int parseStrictU64AA(const char *s, size_t len, uint64_t *out);
 static void proceedWithSlotMigration(slotMigrationJob *job);
 static slotMigrationJob *createSlotExportJob(clusterNode *target_node,
                                              list *slot_ranges,
@@ -1876,18 +1877,20 @@ void clusterCommandSyncSlotsRequestFailover(client *c) {
             addReplyError(c, "-TRYAGAIN AA slot export tail not yet confirmed");
             return;
         }
-        unsigned long long confirmed_token = 0;
+        uint64_t confirmed_token = 0;
         sds tok_sds = objectGetVal(c->argv[3]);
-        if (!string2ull(tok_sds, sdslen(tok_sds), &confirmed_token)) {
+        if (parseStrictU64AA(tok_sds, sdslen(tok_sds), &confirmed_token) != C_OK) {
             addReplyError(c, "-ERR invalid tail-fence token");
             return;
         }
-        if (job->aa_tail_fence_token > 0 &&
-            (confirmed_token == 0 || confirmed_token != job->aa_tail_fence_token)) {
+        /* Fail closed unless a tail-fence token was actually emitted and the
+         * target confirms the exact nonzero token. */
+        if (job->aa_tail_fence_token == 0 || confirmed_token == 0 ||
+            confirmed_token != job->aa_tail_fence_token) {
             serverLog(LL_WARNING,
                       "AA: Holding slot migration %s in read-only drain (confirmed_token=%llu != expected=%llu).",
                       job->description,
-                      confirmed_token,
+                      (unsigned long long)confirmed_token,
                       (unsigned long long)job->aa_tail_fence_token);
             addReplyError(c, "-TRYAGAIN AA slot export tail not yet confirmed");
             return;
@@ -2191,9 +2194,20 @@ void clusterUpdateSlotExportsOnOwnershipChange(void) {
                                    "Slots are no longer owned by myself");
         } else if (migration_done) {
             if (server.aa_enabled && job->aa_tail_fence_token > 0 && !job->aa_tail_confirmed) {
-                serverLog(LL_WARNING,
-                          "AA: Slot migration %s ownership changed before export tail confirmed; keeping slot data for drain.",
-                          job->description);
+                /* Bound the unconfirmed drain wait so a missing confirmation
+                 * never pins mf_end/slot data indefinitely after ownership moves. */
+                if ((job->mf_end > 0 && mstime() >= job->mf_end) ||
+                    (job->mf_end == 0 && (server.unixtime - job->last_update) * 1000LL >= CLUSTER_OPERATION_TIMEOUT)) {
+                    serverLog(LL_WARNING,
+                              "AA: Slot migration %s export tail confirmation timed out; failing job.",
+                              job->description);
+                    finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_FAILED,
+                                           "AA export tail confirmation timed out");
+                } else {
+                    serverLog(LL_WARNING,
+                              "AA: Slot migration %s ownership changed before export tail confirmed; keeping slot data for drain.",
+                              job->description);
+                }
             } else {
                 finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_SUCCESS, NULL);
             }
@@ -2986,19 +3000,20 @@ void clusterCommandSyncSlotsTailFence(client *c) {
                                "Unexpected state machine transition");
         return;
     }
+    /* Fail the migration job directly on malformed TAIL-FENCE frames because
+     * the SYNCSLOTS import stream runs with reply_off=1. */
     if (c->argc != 5) {
-        addReplyErrorObject(c, shared.syntaxerr);
+        finishSlotMigrationJob(c->slot_migration_job, SLOT_MIGRATION_JOB_FAILED,
+                               "Malformed AA TAIL-FENCE");
         return;
     }
     uint64_t token = 0, max_hlc = 0;
     sds tok_sds = objectGetVal(c->argv[3]);
     sds hlc_sds = objectGetVal(c->argv[4]);
-    if (parseStrictU64AA(tok_sds, sdslen(tok_sds), &token) != C_OK || token == 0) {
-        addReplyError(c, "-ERR invalid tail-fence token");
-        return;
-    }
-    if (parseStrictU64AA(hlc_sds, sdslen(hlc_sds), &max_hlc) != C_OK) {
-        addReplyError(c, "-ERR invalid tail-fence max_hlc");
+    if (parseStrictU64AA(tok_sds, sdslen(tok_sds), &token) != C_OK || token == 0 ||
+        parseStrictU64AA(hlc_sds, sdslen(hlc_sds), &max_hlc) != C_OK) {
+        finishSlotMigrationJob(c->slot_migration_job, SLOT_MIGRATION_JOB_FAILED,
+                               "Malformed AA TAIL-FENCE");
         return;
     }
     /* Fail closed before ownership cutover on skew rejection, HLC overflow, or

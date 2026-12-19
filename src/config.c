@@ -3640,7 +3640,7 @@ standardConfig static_configs[] = {
     createBoolConfig("aa-lww-fallback-on-collections", NULL, MODIFIABLE_CONFIG, server.aa_lww_fallback_on_collections, 0, NULL, NULL),
     createBoolConfig("aa-unsafe-nx-predicates", NULL, MODIFIABLE_CONFIG, server.aa_unsafe_nx_predicates, 0, NULL, NULL),
     createBoolConfig("aa-debug-sim-fenced", "aa-sim-fenced", MODIFIABLE_CONFIG | HIDDEN_CONFIG | DEBUG_CONFIG, server.aa_debug_sim_fenced, 0, isValidAaDebugSimFenced, updateAaDebugSimFenced),
-    createBoolConfig("aa-allow-insecure-plaintext", NULL, MODIFIABLE_CONFIG, server.aa_allow_insecure_plaintext, 0, NULL, NULL),
+    createBoolConfig("aa-allow-insecure-plaintext", NULL, IMMUTABLE_CONFIG | PROTECTED_CONFIG, server.aa_allow_insecure_plaintext, 0, NULL, NULL),
     createBoolConfig("aa-sim-fsync-hold", NULL, MODIFIABLE_CONFIG | HIDDEN_CONFIG | DEBUG_CONFIG, server.aa_sim_fsync_hold, 0, NULL, updateAaSimFsyncHold),
 
     /* String Configs */

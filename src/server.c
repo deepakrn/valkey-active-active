@@ -5231,8 +5231,18 @@ int processCommand(client *c) {
 
     if (throttle_throttleClientIfNeeded(c)) return C_OK;
 
-    /* Reject fenced EXEC, EVAL, EVALSHA, FCALL, and mutating commands before queueing or executing. */
-    if (server.aa_enabled && aaIsFencedCommandBlocked(c)) {
+    /* Reject fenced EXEC, EVAL, EVALSHA, FCALL, mutating commands, and
+     * state-changing CLUSTER SYNCSLOTS ESTABLISH / FLUSHSLOT before queueing
+     * or executing (no CMD_ADMIN bypass). */
+    int aa_fenced_cluster_block = 0;
+    if (server.aa_enabled && aaIsNodeFenced() && c->cmd->proc == clusterCommand && c->argc >= 2) {
+        const char *sub = objectGetVal(c->argv[1]);
+        if (!strcasecmp(sub, "flushslot") ||
+            (!strcasecmp(sub, "syncslots") && c->argc >= 3 && !strcasecmp(objectGetVal(c->argv[2]), "establish"))) {
+            aa_fenced_cluster_block = 1;
+        }
+    }
+    if (server.aa_enabled && (aa_fenced_cluster_block || aaIsFencedCommandBlocked(c))) {
         if (is_exec) discardTransaction(c);
         sds zerr = sdscatprintf(sdsempty(), "-AAFENCED_ZOMBIE %d %llu\r\n",
                                 server.aa_region_id, (unsigned long long)server.aa_failover_epoch);

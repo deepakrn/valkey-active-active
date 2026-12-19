@@ -135,7 +135,7 @@ typedef enum aaFrameOpType {
     ((uint16_t)(((flags) & ~AA_FLAG_CRDT_TYPE_MASK) | (((uint16_t)(id) & 0xFFU) << AA_FLAG_CRDT_TYPE_SHIFT)))
 #define AA_FRAME_GET_CRDT_TYPE(flags) ((uint8_t)(((flags) & AA_FLAG_CRDT_TYPE_MASK) >> AA_FLAG_CRDT_TYPE_SHIFT))
 
-/* Legacy 24-byte v1 header (compat decode only) */
+/* Legacy 24-byte v1 header (retained for error rejection under v3) */
 typedef struct __attribute__((packed)) aaFrameHdr {
     uint8_t ver;        /* 0: 1 */
     uint8_t op_type;    /* 1: aaFrameOpType */

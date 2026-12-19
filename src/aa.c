@@ -1454,12 +1454,15 @@ static void aaSendSingleFrameToPeers(const char *frame,
     if (heap_buf) zfree(heap_buf);
 }
 
-static void aaBacklogReplayOtherUnseen(const aaOriginBacklog *b, client *c, uint8_t peer_hop) {
+static void aaBacklogReplayOtherUnseen(const aaOriginBacklog *b,
+                                       client *c,
+                                       uint8_t peer_hop,
+                                       uint64_t max_end_off) {
     if (!b || !c || b->bound_count == 0 || b->start_offset >= b->end_offset) return;
     uint64_t frame_start = b->start_offset;
     for (size_t i = 0; i < b->bound_count; i++) {
         uint64_t frame_end = b->bounds[(b->bound_head + i) % b->bound_cap];
-        if (frame_end <= frame_start || frame_end > b->end_offset) break;
+        if (frame_end <= frame_start || frame_end > b->end_offset || frame_end > max_end_off) break;
         size_t flen = (size_t)(frame_end - frame_start);
         sds raw = sdsnewlen(NULL, flen);
         aaBacklogCopyBytes(b, frame_start, raw, flen);
@@ -2049,6 +2052,14 @@ static int aaGcHorizonEmitArchiveDelta(const void *ctx,
     return rc;
 }
 
+static int aa_crdt_sweep_fold_incomplete = 0;
+
+static void aaGcHorizonMarkFoldIncomplete(void) {
+    /* Latch incomplete retirement folding so retired_writers are never pruned
+     * after an aborted/capped/skipped fold on the canonical folder. */
+    aa_crdt_sweep_fold_incomplete = 1;
+}
+
 static int aaGcHorizonIsCanonicalFolder(const void *ctx) {
     if (!ctx) return 0;
     const aaGcHorizonCache *cache = ctx;
@@ -2106,6 +2117,8 @@ static void aaInitGcHorizonCache(aaGcHorizon *out, aaGcHorizonCache *cache) {
     out->alloc_fold_hlc = aaGcHorizonAllocFoldHlc;
     out->emit_archive_delta = aaGcHorizonEmitArchiveDelta;
     out->is_canonical_folder = aaGcHorizonIsCanonicalFolder;
+    out->is_canonical = cache->is_canonical;
+    out->mark_fold_incomplete = aaGcHorizonMarkFoldIncomplete;
     out->ctx = cache;
 }
 
@@ -2127,6 +2140,8 @@ void aaBuildGcHorizon(aaGcHorizon *out) {
     out->alloc_fold_hlc = aaGcHorizonAllocFoldHlc;
     out->emit_archive_delta = aaGcHorizonEmitArchiveDelta;
     out->is_canonical_folder = NULL;
+    out->is_canonical = aaComputeIsCanonicalFolder();
+    out->mark_fold_incomplete = aaGcHorizonMarkFoldIncomplete;
     out->ctx = NULL;
 }
 
@@ -2394,11 +2409,12 @@ static void aaTombstoneGcCycle(void) {
         serverLog(LL_WARNING, "AA: Failed to persist retired-stream GC removal to aa-lineage.conf");
     }
 
-    /* 6. Advance sweep generation for retired CRDT writers only after a full
-     * kvstoreScan wrap across all DBs with zero fenced peers; bumping per tick
-     * would prune entries before higher DBs or later scan cursors are compacted. */
-    if (crdt_completed_full_sweep && !aaHasAnyFencedPeer() && server.aa_retired_writers &&
-        listLength(server.aa_retired_writers) > 0) {
+    /* 6. Advance sweep generation for retired CRDT writers only on the canonical
+     * folder after a full kvstoreScan wrap with zero incomplete folds and zero
+     * fenced peers; non-canonical nodes skip folding and must never prune. */
+    if (hz_cache.is_canonical && !aa_crdt_sweep_fold_incomplete &&
+        crdt_completed_full_sweep && !aaHasAnyFencedPeer() &&
+        server.aa_retired_writers && listLength(server.aa_retired_writers) > 0) {
         server.aa_crdt_gc_sweep_gen++;
         int pruned = 0;
         listRewind(server.aa_retired_writers, &li);
@@ -2415,6 +2431,10 @@ static void aaTombstoneGcCycle(void) {
         if (pruned && aaLineageConfSaveAtomic() != C_OK) {
             serverLog(LL_WARNING, "AA: Failed to persist retired-writer prune to aa-lineage.conf");
         }
+    }
+    if (crdt_completed_full_sweep) {
+        /* Reset unconditionally so a prior incomplete sweep cannot stay latched. */
+        aa_crdt_sweep_fold_incomplete = 0;
     }
     aaFreeGcHorizonCache(&hz_cache);
 }
@@ -2864,8 +2884,9 @@ int aaIsFencedCommandBlocked(client *c) {
     if (!aaIsNodeFenced()) return 0;
     if (!c || !c->cmd) return 0;
     if (c->flag.icr_peer || c->flag.primary || c->id == CLIENT_ID_AOF || c->slot_migration_job) return 0;
-    if ((c->cmd->flags & CMD_ADMIN) ||
-        c->cmd->proc == readonlyCommand || c->cmd->proc == readwriteCommand ||
+    /* Do not blanket-exempt CMD_ADMIN: fenced nodes must reject mutating cluster
+     * commands (FLUSHSLOT, SYNCSLOTS ESTABLISH) while keeping recovery commands open. */
+    if (c->cmd->proc == readonlyCommand || c->cmd->proc == readwriteCommand ||
         c->cmd->proc == aaCommand || c->cmd->proc == authCommand ||
         c->cmd->proc == pingCommand || c->cmd->proc == infoCommand ||
         c->cmd->proc == quitCommand || c->cmd->proc == resetCommand ||
@@ -2875,6 +2896,11 @@ int aaIsFencedCommandBlocked(client *c) {
         c->cmd->proc == configResetStatCommand || c->cmd->proc == configHelpCommand ||
         c->cmd->proc == configInfoCommand) {
         return 0;
+    }
+    if (c->cmd->proc == clusterCommand && c->argc >= 2 &&
+        (aaStrEq(c->argv[1], "flushslot") ||
+         (c->argc >= 3 && aaStrEq(c->argv[1], "syncslots") && aaStrEq(c->argv[2], "establish")))) {
+        return 1;
     }
     if (c->cmd->proc == execCommand || c->cmd->proc == evalCommand ||
         c->cmd->proc == evalShaCommand || c->cmd->proc == fcallCommand) {
@@ -3057,10 +3083,22 @@ int aaMergeRdbEntry(serverDb *db,
         return 0;
     }
 
-    if ((val_is_crdt || cur_is_crdt) && aa_hooks.on_fullsync_merge) {
-        if (cur != NULL && cur_meta && cur_meta->hlc != 0 &&
-            aaHlcCompare(remote_hlc, remote_reg, cur_meta->hlc, cur_meta->region_id) == 0) {
-            if (!val_is_crdt && cur_is_crdt) {
+    /* Handle non-CRDT incoming values against an existing CRDT directly so
+     * on_fullsync_merge() never receives an OBJ_STRING and aborts FULLSYNC_AA. */
+    if (!val_is_crdt && cur_is_crdt) {
+        if (cur_meta && cur_meta->hlc != 0) {
+            int hcmp = aaHlcCompare(remote_hlc, remote_reg, cur_meta->hlc, cur_meta->region_id);
+            if (hcmp < 0) {
+                server.aa_type_clash_total++;
+                if (aa_hooks.on_tombstone_apply) {
+                    aa_hooks.on_tombstone_apply(db, key, key_len, remote_hlc, remote_reg);
+                }
+                server.aa_lww_remote_lost_total++;
+                decrRefCount(val);
+                *valref = NULL;
+                return 0;
+            }
+            if (hcmp == 0) {
                 /* CRDT (rank 2) beats LIVE_STR (rank 1) on equal (hlc, region_id). */
                 aaLogSameRegionTie("rdb-str-vs-crdt", NULL, remote_reg, 0, NULL, remote_hlc, key);
                 server.aa_lww_remote_lost_total++;
@@ -3068,9 +3106,12 @@ int aaMergeRdbEntry(serverDb *db,
                 *valref = NULL;
                 return 0;
             }
-            if (val_is_crdt && !cur_is_crdt) {
-                aaLogSameRegionTie("rdb-crdt-vs-str", NULL, remote_reg, 0, NULL, remote_hlc, key);
-            }
+        }
+        /* hcmp > 0 (or uninitialized cur_meta): fall through to replace CRDT with string. */
+    } else if (val_is_crdt && aa_hooks.on_fullsync_merge) {
+        if (cur != NULL && !cur_is_crdt && cur_meta && cur_meta->hlc != 0 &&
+            aaHlcCompare(remote_hlc, remote_reg, cur_meta->hlc, cur_meta->region_id) == 0) {
+            aaLogSameRegionTie("rdb-crdt-vs-str", NULL, remote_reg, 0, NULL, remote_hlc, key);
         }
         aaKeyMeta eff_meta = {.hlc = remote_hlc, .region_id = remote_reg, .flags = remote_flags};
         if (aa_hooks.on_fullsync_merge(db, key, key_len, val, &eff_meta, expiretime) != C_OK) {
@@ -3841,8 +3882,9 @@ void aaPropagateLocalOnly(serverDb *db, robj **argv, int argc) {
 }
 
 int aaIsInboundTlsAllowed(client *c) {
-    return (!server.tls_replication || server.aa_allow_insecure_plaintext ||
-            (c && c->conn && connIsTLS(c->conn)));
+    /* Fail closed symmetrically with outbound aaConnectPeerLink(): require TLS
+     * unless aa-allow-insecure-plaintext is explicitly enabled. */
+    return (server.aa_allow_insecure_plaintext || (c && c->conn && connIsTLS(c->conn)));
 }
 
 static int aaReadUleb128(const uint8_t **pp, const uint8_t *end, uint64_t *out) {
@@ -3932,9 +3974,14 @@ void aaframeCommand(client *c) {
         return;
     }
 
-    if (c->flag.icr_peer && aaIsNodeFenced()) {
+    if (c->id != CLIENT_ID_AOF && aaIsNodeFenced()) {
         server.aa_fenced_drops_total++;
-        freeClientAsync(c);
+        if (c->flag.icr_peer) {
+            freeClientAsync(c);
+        } else if (!c->flag.reply_off) {
+            addReplyErrorFormat(c, "-AAFENCED_ZOMBIE %d %llu",
+                                server.aa_region_id, (unsigned long long)server.aa_failover_epoch);
+        }
         return;
     }
 
@@ -4147,15 +4194,25 @@ void aaframeCommand(client *c) {
      * transit, dropping it while ACKing origin_offset lets peers purge folded[]
      * while this node keeps the live slot (double-count). pnMergeArchiveDelta()
      * enforces its own reset/base floor. */
-    if (hdr.op_type == AA_OP_CRDT_DELTA && !is_aof_replay && !is_slot_migration && !is_local_ha_repl) {
-        uint8_t crdt_id = (uint8_t)AA_FRAME_GET_CRDT_TYPE(hdr.flags);
-        sds dp = (sub_argc >= 2 && sub_argv[1] && sdsEncodedObject(sub_argv[1]))
-                     ? objectGetVal(sub_argv[1])
-                     : NULL;
-        size_t dlen = dp ? sdslen(dp) : 0;
-        if (!aaIsPnArchiveDeltaFrame(crdt_id, dp, dlen) &&
+    if (!is_aof_replay && !is_slot_migration && !is_local_ha_repl) {
+        int is_pn_archive = 0;
+        if (hdr.op_type == AA_OP_CRDT_DELTA) {
+            uint8_t crdt_id = (uint8_t)AA_FRAME_GET_CRDT_TYPE(hdr.flags);
+            sds dp = (sub_argc >= 2 && sub_argv[1] && sdsEncodedObject(sub_argv[1]))
+                         ? objectGetVal(sub_argv[1])
+                         : NULL;
+            size_t dlen = dp ? sdslen(dp) : 0;
+            is_pn_archive = aaIsPnArchiveDeltaFrame(crdt_id, dp, dlen);
+        }
+        /* Drop delayed mutating frames from retired streams across all op types
+         * while keeping v_repl contiguous via relay_and_aof; keep OP_ARCHIVE exempt.
+         * SPLIT_RECONCILED preserves original region_id under a relay's (epoch, replid),
+         * so skip aaFindRetiredWriter() when is_split is set. */
+        int is_split_hdr = (hdr.flags & AA_FLAG_SPLIT_RECONCILED) != 0;
+        if (!is_pn_archive &&
             (aaIsShardUuidRetired(hdr.shard_uuid) ||
-             aaFindRetiredWriter(hdr.region_id, hdr.failover_epoch, aaReplidTag64(replid_str)) != NULL)) {
+             (hdr.op_type == AA_OP_CRDT_DELTA && !is_split_hdr &&
+              aaFindRetiredWriter(hdr.region_id, hdr.failover_epoch, aaReplidTag64(replid_str)) != NULL))) {
             server.aa_lww_remote_lost_total++;
             lost_frame = 1;
             goto relay_and_aof;
@@ -4344,11 +4401,13 @@ void aaframeCommand(client *c) {
         uint64_t tomb_hlc = 0;
         uint16_t tomb_reg = 0;
         if (aaTombstoneFind(db, ksds, klen, &tomb_hlc, &tomb_reg, NULL)) {
-            int tcmp = aaHlcCompare(hdr.hlc, hdr.region_id, tomb_hlc, tomb_reg);
+            /* Compare eff_val_hlc (not TTL hdr.hlc) so inline-TTL extensions match
+             * local DEL comparisons against km->hlc and never resurrect deleted keys. */
+            int tcmp = aaHlcCompare(eff_val_hlc, hdr.region_id, tomb_hlc, tomb_reg);
             if (tcmp <= 0) {
                 if (tcmp == 0) {
                     aaLogSameRegionTie("live-vs-tombstone", hdr.shard_uuid, hdr.region_id,
-                                       hdr.failover_epoch, replid_str, hdr.hlc, ksds);
+                                       hdr.failover_epoch, replid_str, eff_val_hlc, ksds);
                 }
                 server.aa_lww_remote_lost_total++;
                 lost_frame = 1;
@@ -4436,13 +4495,8 @@ void aaframeCommand(client *c) {
                         goto relay_and_aof;
                     }
                 } else if (cmp_val < 0) {
-                    int crdt_reset = 0;
-                    if (km->flags & AA_KEY_FLAG_IS_CRDT) {
-                        server.aa_type_clash_total++;
-                        if (aa_hooks.on_tombstone_apply) {
-                            crdt_reset = aa_hooks.on_tombstone_apply(db, ksds, klen, eff_val_hlc, hdr.region_id);
-                        }
-                    }
+                    /* Do not call on_tombstone_apply() for a losing LWW_BLIND write;
+                     * only keep the independent inline-TTL extension path below. */
                     if ((hdr.flags & AA_FLAG_HAS_VAL_HLC) &&
                         aaHlcCompare(eff_ttl_hlc, hdr.region_id, km->hlc, km->region_id) > 0) {
                         uint64_t old_ttl_hlc = 0;
@@ -4461,7 +4515,6 @@ void aaframeCommand(client *c) {
                             goto relay_and_aof;
                         }
                     }
-                    if (crdt_reset == 1) goto relay_and_aof;
                     server.aa_lww_remote_lost_total++;
                     lost_frame = 1;
                     goto relay_and_aof;
@@ -4574,8 +4627,10 @@ relay_and_aof:
                 if (!is_split) {
                     uint16_t rec_flags = (uint16_t)((hdr.flags & ~(AA_FLAG_LOCAL_HA_REPL | AA_FLAG_HAS_HOP_TRAIL)) |
                                                     AA_FLAG_SPLIT_RECONCILED);
+                    /* Preserve original author region_id on SPLIT_RECONCILED re-broadcast;
+                     * server.aa_shard_uuid identifies only the relaying stream envelope. */
                     aaEmitFrame(hdr.op_type, hdr.dbid, rec_flags, hdr.hlc,
-                                (uint16_t)server.aa_region_id, server.aa_shard_uuid,
+                                hdr.region_id, server.aa_shard_uuid,
                                 0, prev_hlc, val_hlc, sub_argv, sub_argc);
                 }
             }
@@ -4595,10 +4650,12 @@ relay_and_aof:
             return;
         }
         if (is_split) {
+            /* Only clear persisted force_fullsync when the peer already carries it,
+             * avoiding per-frame fsync churn and unknown-UUID entries in aa-lineage.conf. */
             aaKnownPeer *kp = aaFindKnownPeer(hdr.shard_uuid);
-            if (!kp || (!kp->reintegration_fenced && !kp->retired)) {
+            if (kp != NULL && kp->force_fullsync_persisted && !kp->reintegration_fenced && !kp->retired) {
                 if (aaLineageSetPeerForceFullsync(hdr.shard_uuid, hdr.region_id, 0) == C_OK) {
-                    if (kp) kp->force_fullsync_persisted = 0;
+                    kp->force_fullsync_persisted = 0;
                 } else {
                     char us[AA_UUID_STR_LEN + 1];
                     aaUuidToStr(hdr.shard_uuid, us);
@@ -4611,8 +4668,10 @@ relay_and_aof:
             if (!lost_frame && !is_split) {
                 uint16_t rec_flags = (uint16_t)((canon_hdr.flags & ~(AA_FLAG_LOCAL_HA_REPL | AA_FLAG_HAS_HOP_TRAIL)) |
                                                 AA_FLAG_SPLIT_RECONCILED);
+                /* Preserve original author region_id so CRDT slot keys and LWW ties
+                 * remain attributed to the originating region after orphan reconciliation. */
                 aaEmitFrame(canon_hdr.op_type, canon_hdr.dbid, rec_flags, canon_hdr.hlc,
-                            (uint16_t)server.aa_region_id, server.aa_shard_uuid,
+                            canon_hdr.region_id, server.aa_shard_uuid,
                             0, prev_hlc, val_hlc, sub_argv, sub_argc);
             }
             sdsfree(canon_frame);
@@ -4853,8 +4912,15 @@ static int aaReplayFromForkSnapshot(aaFullSyncSender *s, client *peer, uint8_t p
                 (!peer_replid[0] || !strcmp(b->active_replid, peer_replid))) {
                 continue;
             }
-            if (b->end_offset > fo->end_offset) {
-                aaReplayBacklogFromOffset(b, peer, fo->end_offset, b->end_offset, 0, peer_hop);
+            uint64_t replay_cap = b->end_offset;
+            if (aaIsFsyncGated()) {
+                /* Do not replay un-fsynced foreign-origin frames ahead of durable_offset. */
+                aaOriginOffset *fv = aaFindVRepl(fo->shard_uuid);
+                replay_cap = fv ? fv->durable_offset : 0;
+                if (replay_cap > b->end_offset) replay_cap = b->end_offset;
+            }
+            if (replay_cap > fo->end_offset) {
+                aaReplayBacklogFromOffset(b, peer, fo->end_offset, replay_cap, 0, peer_hop);
             }
         }
     }
@@ -4886,7 +4952,12 @@ static int aaReplayFromForkSnapshot(aaFullSyncSender *s, client *peer, uint8_t p
                     (!peer_replid[0] || !strcmp(b->active_replid, peer_replid))) {
                     continue;
                 }
-                aaBacklogReplayOtherUnseen(b, peer, peer_hop);
+                uint64_t replay_cap = UINT64_MAX;
+                if (aaIsFsyncGated()) {
+                    aaOriginOffset *fv = aaFindVRepl(b->shard_uuid);
+                    replay_cap = fv ? fv->durable_offset : 0;
+                }
+                aaBacklogReplayOtherUnseen(b, peer, peer_hop, replay_cap);
             }
         }
     }
@@ -5758,7 +5829,12 @@ void psyncAACommand(client *c) {
                     continue;
                 }
             }
-            aaBacklogReplayOtherUnseen(b, c, kp->hop_slot);
+            uint64_t replay_cap = UINT64_MAX;
+            if (aaIsFsyncGated()) {
+                aaOriginOffset *fv = aaFindVRepl(b->shard_uuid);
+                replay_cap = fv ? fv->durable_offset : 0;
+            }
+            aaBacklogReplayOtherUnseen(b, c, kp->hop_slot, replay_cap);
         }
     }
 
@@ -5998,7 +6074,7 @@ static int aaStartIncrRdbLoad(aaPeerLink *link) {
     char peer_uuid_str[AA_UUID_STR_LEN + 1];
     aaUuidToStr(link->peer_shard_uuid, peer_uuid_str);
     int has_pn = aaHasRegisteredPNCounter();
-    if ((link->force_fullsync || (kp && kp->reintegration_fenced)) &&
+    if ((link->force_fullsync || (kp && (kp->reintegration_fenced || kp->force_fullsync_persisted))) &&
         (server.aa_fenced_rejoin_policy == AA_REJOIN_DESTRUCTIVE || has_pn)) {
         if (server.aa_fenced_rejoin_policy != AA_REJOIN_DESTRUCTIVE && has_pn) {
             serverLog(LL_WARNING,
@@ -6289,7 +6365,7 @@ static void aaParseStreamStartHeader(aaPeerLink *link, const char *line_after_uu
 
 static int aaCanPerformDestructiveRejoin(aaPeerLink *link) {
     aaKnownPeer *kp = aaFindKnownPeerForLink(link);
-    if (!link->force_fullsync && (!kp || !kp->reintegration_fenced)) return 1;
+    if (!link->force_fullsync && (!kp || (!kp->reintegration_fenced && !kp->force_fullsync_persisted))) return 1;
     if (server.aa_fenced_rejoin_policy != AA_REJOIN_DESTRUCTIVE && !aaHasRegisteredPNCounter()) return 1;
 
     int total = 0, active = 0;
@@ -6302,7 +6378,10 @@ static int aaCanPerformDestructiveRejoin(aaPeerLink *link) {
         total++;
         if (p->active_in_quorum && !p->reintegration_fenced) active++;
     }
-    if (total <= 1 || (kp && kp->active_in_quorum && active * 2 > total)) return 1;
+    if (total <= 1 ||
+        ((!kp || kp->active_in_quorum || !kp->reintegration_fenced) && active * 2 > total)) {
+        return 1;
+    }
     return 0;
 }
 
@@ -6654,8 +6733,8 @@ static void aaPeerSyncHandler(connection *conn) {
             } else if (!strncmp(line, "-AAFENCED", 9)) {
                 link->force_fullsync = 1;
                 if (link->has_peer_uuid && !aaUuidIsZero(link->peer_shard_uuid)) {
-                    aaKnownPeer *kp = aaGetOrCreateKnownPeer(link->peer_shard_uuid, link->peer_region_id, 1);
-                    kp->force_fullsync_persisted = 1;
+                    /* Do not pre-set force_fullsync_persisted before aaLineageSetPeerForceFullsync(),
+                     * or its unchanged-flag short-circuit will skip aaLineageConfSaveAtomic(). */
                     if (aaLineageSetPeerForceFullsync(link->peer_shard_uuid, link->peer_region_id, 1) != C_OK) {
                         serverLog(LL_WARNING, "AA: Failed to persist force_fullsync for uuid=%s on -AAFENCED",
                                   peer_uuid_str);
@@ -7655,12 +7734,24 @@ void aaCommand(client *c) {
     }
 
     if (c->argc == 3 && aaStrEq(c->argv[1], "reset-lineage") && aaStrEq(c->argv[2], "force")) {
+        /* Snapshot all 5 fence flags so a failed atomic save leaves RAM fenced
+         * in agreement with disk instead of unfencing a zombie node. */
+        int prev_zwf = server.aa_zombie_write_fenced;
+        int prev_dsf = server.aa_debug_sim_fenced;
+        int prev_zf = server.aa_zombie_fenced;
+        int prev_sfq = server.aa_self_fenced_quorum_loss;
+        long long prev_qls = server.aa_quorum_loss_since_mstime;
         server.aa_zombie_write_fenced = 0;
         server.aa_debug_sim_fenced = 0;
         server.aa_zombie_fenced = 0;
         server.aa_self_fenced_quorum_loss = 0;
         server.aa_quorum_loss_since_mstime = 0;
         if (aaLineageConfSaveAtomic() != C_OK) {
+            server.aa_zombie_write_fenced = prev_zwf;
+            server.aa_debug_sim_fenced = prev_dsf;
+            server.aa_zombie_fenced = prev_zf;
+            server.aa_self_fenced_quorum_loss = prev_sfq;
+            server.aa_quorum_loss_since_mstime = prev_qls;
             addReplyError(c, "failed to persist aa-lineage.conf");
             return;
         }
@@ -7687,6 +7778,10 @@ void aaFetchMissingCommand(client *c) {
         } else {
             addReplyNull(c);
         }
+        return;
+    }
+    if (val->type != OBJ_STRING) {
+        addReplyError(c, "AA_FETCH_MISSING only supports string keys");
         return;
     }
     aaKeyMeta *km = aaGetKeyMeta(val);

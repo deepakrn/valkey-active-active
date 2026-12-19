@@ -9306,43 +9306,42 @@ int clusterCommandSpecial(client *c) {
         addReplyClusterLinksDescription(c);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "flushslot") && (c->argc == 3 || c->argc == 4)) {
         /* CLUSTER FLUSHSLOT <slot> [ASYNC|SYNC] */
-        int flush_slot = -1;
-        int valid_flush = 1;
-        uint64_t fhlc = 0;
         if (server.aa_enabled) {
-            if (c->argc == 4 &&
-                strcasecmp(objectGetVal(c->argv[3]), "async") != 0 &&
-                strcasecmp(objectGetVal(c->argv[3]), "sync") != 0) {
-                valid_flush = 0;
-            }
-            if (valid_flush) {
-                long long tmp_slot = -1;
-                if (string2ll(objectGetVal(c->argv[2]), sdslen(objectGetVal(c->argv[2])), &tmp_slot) &&
-                    tmp_slot >= 0 && tmp_slot < CLUSTER_SLOTS) {
-                    flush_slot = (int)tmp_slot;
+            /* Validate slot and ASYNC/SYNC before allocating HLC or emitting
+             * slot-flush metadata so failed FLUSHSLOT calls never advance epochs. */
+            int flush_slot = getSlotOrReply(c, c->argv[2]);
+            if (flush_slot == -1) return 1;
+            int lazy = server.lazyfree_lazy_user_flush;
+            if (c->argc == 4) {
+                if (!strcasecmp(objectGetVal(c->argv[3]), "async")) {
+                    lazy = 1;
+                } else if (!strcasecmp(objectGetVal(c->argv[3]), "sync")) {
+                    lazy = 0;
                 } else {
-                    valid_flush = 0;
-                }
-            }
-            if (valid_flush && flush_slot >= 0) {
-                int stalled = 0;
-                fhlc = aaNextLocalHlc(&stalled);
-                if (stalled) {
-                    addReplyError(c, "-TRYAGAIN HLC borrow budget exhausted");
+                    addReplyErrorObject(c, shared.syntaxerr);
                     return 1;
                 }
             }
-        }
-        if (server.aa_enabled && valid_flush && isForklessSaveInProgress()) {
-            forklessSaveCancel();
-        }
-        clusterCommandFlushslot(c);
-        if (server.aa_enabled && valid_flush && flush_slot >= 0 && fhlc > 0) {
-            serverDb *db;
-            forEachCreatedDb(db) {
-                aaSetSlotFlushMeta(db, flush_slot, fhlc, (uint16_t)server.aa_region_id, ++db->aa_db_epoch);
-                aaEmitSlotFlushEpoch(db, flush_slot, fhlc, (uint16_t)server.aa_region_id, db->aa_db_epoch);
+            int stalled = 0;
+            uint64_t fhlc = aaNextLocalHlc(&stalled);
+            if (stalled) {
+                addReplyError(c, "-TRYAGAIN HLC borrow budget exhausted");
+                return 1;
             }
+            if (isForklessSaveInProgress()) {
+                forklessSaveCancel();
+            }
+            delKeysInSlot((unsigned int)flush_slot, lazy, false, true);
+            addReply(c, shared.ok);
+            if (fhlc > 0) {
+                serverDb *db;
+                forEachCreatedDb(db) {
+                    aaSetSlotFlushMeta(db, flush_slot, fhlc, (uint16_t)server.aa_region_id, ++db->aa_db_epoch);
+                    aaEmitSlotFlushEpoch(db, flush_slot, fhlc, (uint16_t)server.aa_region_id, db->aa_db_epoch);
+                }
+            }
+        } else {
+            clusterCommandFlushslot(c);
         }
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "migrateslots") && c->argc > 3) {
         /* CLUSTER MIGRATESLOTS SLOTSRANGE <start slot> <end slot> [<start slot> <end slot> ...] NODE <node> [SLOTSRANGE ... NODE ...] */

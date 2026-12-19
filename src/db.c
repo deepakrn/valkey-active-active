@@ -230,8 +230,9 @@ static void dbAddInternal(serverDb *db, robj *key, robj **valref, int update_if_
     robj *val = *valref;
     val = objectSetKeyAndExpireWithDb(val, objectGetVal(key), -1, db->id);
     if (!val) {
-        serverLog(LL_WARNING, "dbAddInternal failed to duplicate shared object for db %d", db->id);
-        return;
+        /* Fail closed like object.c for uncopyable shared non-string objects:
+         * returning void would silently drop the write while callers reply +OK. */
+        serverPanic("dbAddInternal failed to duplicate shared object for db %d", db->id);
     }
     /* Track hash object if it has volatile fields (for active expiry).
      * For example, this is needed when a hash is moved to a new DB (e.g. MOVE). */
@@ -397,8 +398,9 @@ static void dbSetValue(serverDb *db, robj *key, robj **valref, int overwrite, vo
         extern robj *objectSetKeyAndExpireWithDb(robj *o, const_sds key, long long expire, int dbid);
         new = objectSetKeyAndExpireWithDb(val, objectGetVal(key), expire, db->id);
         if (!new) {
-            serverLog(LL_WARNING, "dbSetValue failed to duplicate shared object for db %d", db->id);
-            return;
+            /* Fail closed rather than silently leaving the old value in place
+             * and letting callers report success on an uncopyable shared module. */
+            serverPanic("dbSetValue failed to duplicate shared object for db %d", db->id);
         }
         objectCopyMetadata(new, old);
         bgIteration_updateDbEntryPtr(old, new);

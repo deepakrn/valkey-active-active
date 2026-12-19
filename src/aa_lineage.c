@@ -987,6 +987,14 @@ int aaLineageConfLoadAndReconcile(int data_dir_nonempty) {
     }
     memcpy(server.aa_shard_uuid, parsed_shard_uuid, AA_UUID_BYTES);
 
+    /* Reconcile self-origin AOF header epoch from any newer v_repl record
+     * loaded during AOF replay before choosing best_epoch, preserving the
+     * startup ENOENT check without reordering loadDataFromDisk(). */
+    aaOriginOffset *self_v = aaFindVRepl(server.aa_shard_uuid);
+    if (self_v && self_v->epoch > server.aa_aof_hdr_max_epoch) {
+        server.aa_aof_hdr_max_epoch = self_v->epoch;
+    }
+
     /* Reconcile monotonic failover epoch: max(conf, RDB/live, AOF HDR max, cluster currentEpoch). */
     uint64_t best_epoch = parsed_epoch;
     if (server.aa_failover_epoch > best_epoch) best_epoch = server.aa_failover_epoch;
@@ -1076,9 +1084,13 @@ fail:
 
 int aaLineageSetPeerForceFullsync(const uint8_t shard_uuid[AA_UUID_BYTES], uint16_t region_id, int force) {
     if (!shard_uuid || aaUuidIsZero(shard_uuid)) return C_ERR;
-    aaKnownPeer *p = aaGetOrCreateKnownPeer(shard_uuid, region_id, 0);
-    if (!p) return C_ERR;
-    p->force_fullsync_persisted = force ? 1 : 0;
+    int want = force ? 1 : 0;
+    /* Do not allocate permanent aaKnownPeer entries for unknown UUIDs when
+     * clearing force_fullsync, and skip fsync when the flag is unchanged. */
+    aaKnownPeer *p = want ? aaGetOrCreateKnownPeer(shard_uuid, region_id, 0) : aaFindKnownPeer(shard_uuid);
+    if (!p) return want ? C_ERR : C_OK;
+    if (p->force_fullsync_persisted == want) return C_OK;
+    p->force_fullsync_persisted = want;
     return aaLineageConfSaveAtomic();
 }
 
@@ -1199,6 +1211,47 @@ int aaOnNonSyncReloadLineageRotate(const char *reason) {
               (unsigned long long)server.aa_failover_epoch,
               server.replid);
     return rc;
+}
+
+/* ---------- Deferred standby shard_uuid adoption ---------- */
+
+static struct {
+    int pending;
+    uint8_t old_uuid[AA_UUID_BYTES];
+    uint8_t new_uuid[AA_UUID_BYTES];
+} aa_pending_standby_adopt;
+
+int aaRdbHasPendingStandbyAdopt(void) {
+    return aa_pending_standby_adopt.pending;
+}
+
+/* Commit deferred standby UUID adoption strictly after full RDB EOF and CRC64
+ * verification so a truncated or corrupt transfer cannot replace local identity
+ * or discard stream state before persisting aa-lineage.conf. */
+int aaRdbCommitPendingStandbyAdopt(void) {
+    if (!aa_pending_standby_adopt.pending) return C_OK;
+    uint8_t prev_uuid[AA_UUID_BYTES];
+    uint8_t old_uuid[AA_UUID_BYTES];
+    memcpy(prev_uuid, server.aa_shard_uuid, AA_UUID_BYTES);
+    memcpy(old_uuid, aa_pending_standby_adopt.old_uuid, AA_UUID_BYTES);
+    memcpy(server.aa_shard_uuid, aa_pending_standby_adopt.new_uuid, AA_UUID_BYTES);
+    aaMirrorSelfLineageToBacklog();
+    if (aaLineageConfSaveAtomic() == C_ERR) {
+        memcpy(server.aa_shard_uuid, prev_uuid, AA_UUID_BYTES);
+        aaMirrorSelfLineageToBacklog();
+        aa_pending_standby_adopt.pending = 0;
+        serverLog(LL_WARNING, "AA: Failed persisting adopted standby shard_uuid after RDB EOF/CRC; rolled back.");
+        return C_ERR;
+    }
+    if (!aaUuidIsZero(old_uuid) && !aaUuidEq(old_uuid, server.aa_shard_uuid)) {
+        aaDropStreamState(old_uuid);
+    }
+    aa_pending_standby_adopt.pending = 0;
+    return C_OK;
+}
+
+void aaRdbDiscardPendingStandbyAdopt(void) {
+    memset(&aa_pending_standby_adopt, 0, sizeof(aa_pending_standby_adopt));
 }
 
 /* ---------- RDB opcode 236 v2 (RDB_OPCODE_AA_ORIGIN_LINEAGE) ---------- */
@@ -1551,10 +1604,11 @@ int aaRdbLoadOriginLineage(rio *rdb, int rdbflags) {
             }
         }
         for (uint32_t i = 0; i < vrepl_cnt; i++) {
+            if (has_slot_filter) continue;
             if (aaUuidEq(vrepls[i].shard_uuid, server.aa_shard_uuid)) continue;
+            if (aaIsShardUuidRetired(vrepls[i].shard_uuid)) continue;
             aaOriginOffset *v = aaGetOrCreateVRepl(vrepls[i].shard_uuid, vrepls[i].region_id);
             if (!v) continue;
-            if (has_slot_filter) continue;
             int in_valid = aaIsValidHex40(vrepls[i].replid, AA_REPLID_SIZE) && !aaIsAllZeroHex40(vrepls[i].replid);
             int cur_valid = aaIsValidHex40(v->origin_replid, strnlen(v->origin_replid, AA_REPLID_SIZE)) &&
                             !aaIsAllZeroHex40(v->origin_replid);
@@ -1590,7 +1644,6 @@ int aaRdbLoadOriginLineage(rio *rdb, int rdbflags) {
          * aa-lineage.conf here would silently mask a missing lineage file on a
          * non-empty data directory and bypass the ENOENT boot refusal. */
         int is_repl_sync = (rdbflags & RDBFLAGS_REPLICATION) != 0;
-        int adopted_uuid = 0;
         if (server.aa_shard_uuid_cfg && server.aa_shard_uuid_cfg[0] != '\0') {
             uint8_t cfg_uuid[AA_UUID_BYTES];
             if (!aaUuidIsV4Str(server.aa_shard_uuid_cfg, strlen(server.aa_shard_uuid_cfg)) ||
@@ -1606,14 +1659,15 @@ int aaRdbLoadOriginLineage(rio *rdb, int rdbflags) {
                 return C_ERR;
             }
         } else if (is_repl_sync && !iAmPrimary() && !aaUuidEq(src_shard_uuid, server.aa_shard_uuid)) {
-            uint8_t old_uuid[AA_UUID_BYTES];
-            memcpy(old_uuid, server.aa_shard_uuid, AA_UUID_BYTES);
-            if (!aaUuidIsZero(old_uuid)) {
-                aaDropStreamState(old_uuid);
-            }
-            memcpy(server.aa_shard_uuid, src_shard_uuid, AA_UUID_BYTES);
-            adopted_uuid = 1;
+            /* Stage adoption until rdbLoadRioWithLoadingCtx() verifies EOF and
+             * CRC64 so corrupt transfers cannot mutate identity or drop streams. */
+            aa_pending_standby_adopt.pending = 1;
+            memcpy(aa_pending_standby_adopt.old_uuid, server.aa_shard_uuid, AA_UUID_BYTES);
+            memcpy(aa_pending_standby_adopt.new_uuid, src_shard_uuid, AA_UUID_BYTES);
         }
+        const uint8_t *effective_self_uuid = aa_pending_standby_adopt.pending
+                                                 ? aa_pending_standby_adopt.new_uuid
+                                                 : server.aa_shard_uuid;
 
         if (failover_epoch > server.aa_failover_epoch) {
             server.aa_failover_epoch = failover_epoch;
@@ -1639,7 +1693,7 @@ int aaRdbLoadOriginLineage(rio *rdb, int rdbflags) {
         }
         if (!has_slot_filter) {
             for (uint32_t i = 0; i < peer_cnt; i++) {
-                if (aaUuidEq(peers[i].shard_uuid, server.aa_shard_uuid)) continue;
+                if (aaUuidEq(peers[i].shard_uuid, effective_self_uuid)) continue;
                 aaKnownPeer *existing = aaFindKnownPeer(peers[i].shard_uuid);
                 if (!existing && !peers[i].retired && !peers[i].reintegration_fenced) continue;
                 aaKnownPeer *p = existing ? existing : aaGetOrCreateKnownPeer(peers[i].shard_uuid, peers[i].region_id, 0);
@@ -1661,9 +1715,10 @@ int aaRdbLoadOriginLineage(rio *rdb, int rdbflags) {
             }
         }
         for (uint32_t i = 0; i < vrepl_cnt; i++) {
+            if (has_slot_filter) continue;
+            if (aaIsShardUuidRetired(vrepls[i].shard_uuid)) continue;
             aaOriginOffset *v = aaGetOrCreateVRepl(vrepls[i].shard_uuid, vrepls[i].region_id);
             if (!v) continue;
-            if (has_slot_filter) continue;
             int in_valid = aaIsValidHex40(vrepls[i].replid, AA_REPLID_SIZE) && !aaIsAllZeroHex40(vrepls[i].replid);
             int cur_valid = aaIsValidHex40(v->origin_replid, strnlen(v->origin_replid, AA_REPLID_SIZE)) &&
                             !aaIsAllZeroHex40(v->origin_replid);
@@ -1684,14 +1739,6 @@ int aaRdbLoadOriginLineage(rio *rdb, int rdbflags) {
             }
         }
         aaMirrorSelfLineageToBacklog();
-        if (adopted_uuid) {
-            if (aaLineageConfSaveAtomic() == C_ERR) {
-                serverLog(LL_WARNING, "AA: Failed persisting adopted standby shard_uuid to aa-lineage.conf.");
-                zfree(vrepls);
-                zfree(peers);
-                return C_ERR;
-            }
-        }
     }
 
     zfree(vrepls);

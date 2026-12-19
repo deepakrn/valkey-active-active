@@ -156,6 +156,8 @@ typedef struct aaGcHorizon {
                               size_t delta_len,
                               uint64_t fold_hlc);
     int (*is_canonical_folder)(const void *ctx);
+    int is_canonical;
+    void (*mark_fold_incomplete)(void);
     const void *ctx;
 } aaGcHorizon;
 

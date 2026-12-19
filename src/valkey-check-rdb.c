@@ -62,6 +62,14 @@ static inline uint64_t vcrGetLE64(const unsigned char *src) {
     return v;
 }
 
+static int vcrIsLowerHex40(const unsigned char *s) {
+    for (int i = 0; i < AA_REPLID_SIZE; i++) {
+        unsigned char ch = s[i];
+        if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))) return 0;
+    }
+    return 1;
+}
+
 int rdbCheckMode = 0;
 int rdbCheckStats = 0;
 int rdbCheckOutput = 0;
@@ -801,6 +809,11 @@ int redis_check_rdb(char *rdbfilename, FILE *fp) {
             if (rdbLoadLen(rdb, NULL) == RDB_LENERR) goto eoferr;
             continue; /* Read type again. */
         } else if (type == RDB_OPCODE_AA_ORIGIN_LINEAGE) {
+            /* Reject AA-only opcodes in pre-82 RDB files so malformed legacy files fail cleanly. */
+            if (rdbver < RDB_VERSION_AA) {
+                rdbCheckError("Unexpected AA opcode %d in RDB version %d", type, rdbver);
+                goto err;
+            }
             uint8_t ver = 0, hist_cnt = 0, has_slot_filter = 0;
             uint32_t peer_cnt = 0, vrepl_cnt = 0;
             unsigned char hdr[AA_LINEAGE_RDB_HDR_BYTES];
@@ -876,6 +889,10 @@ int redis_check_rdb(char *rdbfilename, FILE *fp) {
                     rdbCheckError("Invalid AA lineage vrepl region_id %u", (unsigned)vreg);
                     goto err;
                 }
+                if (!vcrIsLowerHex40(vb + AA_UUID_BYTES + 2)) {
+                    rdbCheckError("Invalid AA lineage vrepl replid at index %u", (unsigned)i);
+                    goto err;
+                }
             }
             if (rioRead(rdb, &has_slot_filter, 1) == 0) goto eoferr;
             if (has_slot_filter > 1) {
@@ -899,6 +916,10 @@ int redis_check_rdb(char *rdbfilename, FILE *fp) {
             }
             continue;
         } else if (type == RDB_OPCODE_AA_DB_EPOCH_V2) {
+            if (rdbver < RDB_VERSION_AA) {
+                rdbCheckError("Unexpected AA opcode %d in RDB version %d", type, rdbver);
+                goto err;
+            }
             uint8_t ver = 0;
             unsigned char bmp[AA_SLOT_BITMAP_BYTES];
             unsigned char meta[8 + 8 + 2 + 4];
@@ -915,11 +936,20 @@ int redis_check_rdb(char *rdbfilename, FILE *fp) {
                 goto err;
             }
             for (uint32_t i = 0; i < scnt; i++) {
-                char sb[4 + 8 + 2 + 8];
+                unsigned char sb[4 + 8 + 2 + 8];
                 if (rioRead(rdb, sb, sizeof(sb)) == 0) goto eoferr;
+                uint32_t s = vcrGetLE32(sb);
+                if (s >= CLUSTER_SLOTS) {
+                    rdbCheckError("Invalid AA DB epoch v2 slot %u", (unsigned)s);
+                    goto err;
+                }
             }
             continue;
         } else if (type == RDB_OPCODE_AA_KEY_META) {
+            if (rdbver < RDB_VERSION_AA) {
+                rdbCheckError("Unexpected AA opcode %d in RDB version %d", type, rdbver);
+                goto err;
+            }
             uint8_t ver = 0;
             uint64_t mlen = 0;
             if (rioRead(rdb, &ver, 1) == 0 || (mlen = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto eoferr;
@@ -934,17 +964,34 @@ int redis_check_rdb(char *rdbfilename, FILE *fp) {
             }
             continue;
         } else if (type == RDB_OPCODE_AA_TTL_META) {
+            if (rdbver < RDB_VERSION_AA) {
+                rdbCheckError("Unexpected AA opcode %d in RDB version %d", type, rdbver);
+                goto err;
+            }
             char buf[11];
             if (rioRead(rdb, buf, sizeof(buf)) == 0) goto eoferr;
             continue;
         } else if (type == RDB_OPCODE_AA_TOMBSTONE) {
+            if (rdbver < RDB_VERSION_AA) {
+                rdbCheckError("Unexpected AA opcode %d in RDB version %d", type, rdbver);
+                goto err;
+            }
             robj *k = rdbLoadStringObject(rdb);
             if (!k) goto eoferr;
             decrRefCount(k);
-            char buf[11];
+            unsigned char buf[11];
             if (rioRead(rdb, buf, sizeof(buf)) == 0) goto eoferr;
+            uint16_t reg = vcrGetLE16(buf + 8);
+            if (reg == 0 || reg > 65534) {
+                rdbCheckError("Invalid AA tombstone region_id %u", (unsigned)reg);
+                goto err;
+            }
             continue;
         } else if (type == RDB_OPCODE_AA_DB_EPOCH) {
+            if (rdbver < RDB_VERSION_AA) {
+                rdbCheckError("Unexpected AA opcode %d in RDB version %d", type, rdbver);
+                goto err;
+            }
             unsigned char dbeb[8 + 8 + 2 + 4];
             if (rioRead(rdb, dbeb, sizeof(dbeb)) == 0) goto eoferr;
             uint64_t ep = vcrGetLE64(dbeb);
@@ -959,11 +1006,20 @@ int redis_check_rdb(char *rdbfilename, FILE *fp) {
                 goto err;
             }
             for (uint32_t i = 0; i < scnt; i++) {
-                char sb[12];
+                unsigned char sb[12];
                 if (rioRead(rdb, sb, sizeof(sb)) == 0) goto eoferr;
+                uint32_t s = vcrGetLE32(sb);
+                if (s >= CLUSTER_SLOTS) {
+                    rdbCheckError("Invalid AA DB epoch slot %u", (unsigned)s);
+                    goto err;
+                }
             }
             continue;
         } else if (type == RDB_OPCODE_AA_REPL_VECTOR) {
+            if (rdbver < RDB_VERSION_AA) {
+                rdbCheckError("Unexpected AA opcode %d in RDB version %d", type, rdbver);
+                goto err;
+            }
             unsigned char rvb[2 + 4];
             if (rioRead(rdb, rvb, sizeof(rvb)) == 0) goto eoferr;
             uint16_t lo = vcrGetLE16(rvb);
