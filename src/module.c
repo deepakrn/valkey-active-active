@@ -16038,6 +16038,7 @@ static int aaIsPnArchivePayload(uint8_t crdt_id, const char *pptr, size_t plen) 
         unsigned shift = 0;
         while (pos < plen && shift < 64) {
             uint8_t b = (uint8_t)pptr[pos++];
+            if (shift == 63 && b > 1) return 0;
             flen |= (uint64_t)(b & 0x7FU) << shift;
             if ((b & 0x80U) == 0) break;
             shift += 7;
@@ -16050,6 +16051,7 @@ static int aaIsPnArchivePayload(uint8_t crdt_id, const char *pptr, size_t plen) 
         shift = 0;
         while (pos < plen && shift < 64) {
             uint8_t b = (uint8_t)pptr[pos++];
+            if (shift == 63 && b > 1) return 0;
             in_len |= (uint64_t)(b & 0x7FU) << shift;
             if ((b & 0x80U) == 0) break;
             shift += 7;
@@ -16108,8 +16110,12 @@ static int aaCrdtOnRemoteApply(client *icr_c,
 
     aaOriginOffset *vr = aaFindVRepl(hdr->shard_uuid);
     uint64_t eff_epoch = hdr->failover_epoch ? hdr->failover_epoch : (vr ? vr->epoch : 0);
-    const char *eff_replid = hdr->origin_replid[0] ? hdr->origin_replid
-                                                   : (vr ? vr->origin_replid : "");
+    /* Copy fixed 40-byte wire origin_replid into a NUL-terminated buffer before invoking module hooks. */
+    char hdr_replid_buf[AA_REPLID_SIZE + 1];
+    memcpy(hdr_replid_buf, hdr->origin_replid, AA_REPLID_SIZE);
+    hdr_replid_buf[AA_REPLID_SIZE] = '\0';
+    const char *eff_replid = hdr_replid_buf[0] ? hdr_replid_buf
+                                               : (vr ? vr->origin_replid : "");
 
     ValkeyModuleKey *mk = VM_OpenKey(&ctx, key_obj, VALKEYMODULE_READ | VALKEYMODULE_WRITE | VALKEYMODULE_OPEN_KEY_NOEFFECTS);
     if (!mk) {
@@ -16415,6 +16421,7 @@ static void aaCrdtGcScanCb(void *privdata, void *elem, int didx) {
         .alloc_fold_hlc = aaVmGcAllocFoldHlc,
         .emit_archive_delta = aaVmGcEmitArchiveDelta,
         .is_canonical_folder = aaVmGcIsCanonicalFolder,
+        .mark_fold_incomplete = sc->core_hz->mark_fold_incomplete,
         .ctx = &kc,
     };
     moduleValue *mv = objectGetVal(o);
@@ -16565,10 +16572,25 @@ int VM_RegisterAACRDTType(ValkeyModuleCtx *ctx,
                           size_t num_read_cmds) {
     if (!ctx || !mt || !methods || methods->version != VALKEYMODULE_AACRDT_VERSION) return VALKEYMODULE_ERR;
     if (methods->crdt_type_id == 0 || methods->crdt_type_id >= AA_CRDT_MAX_TYPES) return VALKEYMODULE_ERR;
+    if (!methods->intercept_cmd || !methods->merge_delta ||
+        !methods->merge_state || !methods->encode_state) {
+        return VALKEYMODULE_ERR;
+    }
+    if ((num_write_cmds > 0 && !write_cmds) || (num_read_cmds > 0 && !read_cmds)) {
+        return VALKEYMODULE_ERR;
+    }
 
     aaCrdtEntry *e = &aa_crdt_registry[methods->crdt_type_id];
-    /* Reject collisions instead of silently overwriting an active CRDT type. */
+    /* Reject collisions instead of silently overwriting an active CRDT type or command binding. */
     if (e->active) return VALKEYMODULE_ERR;
+    for (size_t i = 0; i < num_write_cmds; i++) {
+        struct serverCommand *cmd = write_cmds[i] ? lookupCommandByCString((char *)write_cmds[i]) : NULL;
+        if (cmd && cmd->aa_crdt_write_id != 0) return VALKEYMODULE_ERR;
+    }
+    for (size_t i = 0; i < num_read_cmds; i++) {
+        struct serverCommand *cmd = read_cmds[i] ? lookupCommandByCString((char *)read_cmds[i]) : NULL;
+        if (cmd && cmd->aa_crdt_read_id != 0) return VALKEYMODULE_ERR;
+    }
     aa_crdt_count++;
     e->active = 1;
     e->module = ctx->module;

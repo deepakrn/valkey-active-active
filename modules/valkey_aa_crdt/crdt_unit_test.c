@@ -1136,7 +1136,8 @@ typedef struct testArchiveGcCtx {
     int fail_emit;
     uint64_t retire_cutoff_epoch; /* retire writers with 1 <= epoch <= cutoff */
     uint64_t retired_hlc_val;
-    int check_exact_77;
+    int check_exact_78;
+    int fold_incomplete_calls;
     testArchiveFrameRec *frames;
     size_t nframes;
     size_t capframes;
@@ -1164,11 +1165,15 @@ static int testArchAllocFoldHlc(const void *ctx, uint64_t *out_hlc) {
     *out_hlc = ac->next_hlc++;
     return 0;
 }
+static void testArchMarkFoldIncomplete(const void *ctx) {
+    ((testArchiveGcCtx *)ctx)->fold_incomplete_calls++;
+}
 static int testArchEmitDelta(const void *ctx, const char *delta, size_t delta_len, uint64_t fold_hlc) {
     testArchiveGcCtx *ac = (testArchiveGcCtx *)ctx;
     if (ac->fail_emit) return -1;
-    if (ac->check_exact_77) {
+    if (ac->check_exact_78) {
         assert(delta_len == PN_DELTA_ARCHIVE_BYTES && (uint8_t)delta[0] == PN_DELTA_OP_ARCHIVE);
+        assert((uint8_t)delta[77] <= 1);
     }
     if (ac->nframes == ac->capframes) {
         size_t nc = ac->capframes ? ac->capframes * 2 : 64;
@@ -1210,7 +1215,7 @@ static void format_i128_dec(crdt_i128 val, char *buf, size_t sz) {
     buf[n] = '\0';
 }
 
-static void test_r4_archived_base_compaction_and_tiebreak(void) {
+static void test_archived_base_compaction_and_tiebreak(void) {
     const char *err = NULL;
     char ba[128], bb[128], expected[128];
 
@@ -1246,7 +1251,7 @@ static void test_r4_archived_base_compaction_and_tiebreak(void) {
         .is_canonical = 0,
         .retire_cutoff_epoch = 998,
         .retired_hlc_val = 4000,
-        .check_exact_77 = 1,
+        .check_exact_78 = 1,
     };
     aaPNCounterGcOps ops = {
         .query_global_floor = testArchGlobalFloor,
@@ -1254,26 +1259,27 @@ static void test_r4_archived_base_compaction_and_tiebreak(void) {
         .is_canonical_folder = testArchIsCanonical,
         .alloc_fold_hlc = testArchAllocFoldHlc,
         .emit_archive_delta = testArchEmitDelta,
+        .mark_fold_incomplete = testArchMarkFoldIncomplete,
         .ctx = &ac,
     };
     /* Non-canonical folder must NOT fold any slots. */
     assert(pnCounterGcArchive(b, &ops) == 0);
-    assert(pnCounterSlotCount(b) == 1000 && ac.nframes == 0);
+    assert(pnCounterSlotCount(b) == 1000 && ac.nframes == 0 && ac.fold_incomplete_calls == 0);
 
-    /* Fail-closed on borrow exhaustion and emit failure. */
+    /* Fail-closed on borrow exhaustion and emit failure (must mark fold incomplete). */
     ac.is_canonical = 1;
     ac.fail_alloc = 1;
     assert(pnCounterGcArchive(a, &ops) == 0);
-    assert(pnCounterSlotCount(a) == 1000 && pnCounterFoldedCount(a) == 0);
+    assert(pnCounterSlotCount(a) == 1000 && pnCounterFoldedCount(a) == 0 && ac.fold_incomplete_calls == 1);
     ac.fail_alloc = 0;
     ac.fail_emit = 1;
     assert(pnCounterGcArchive(a, &ops) == 0);
-    assert(pnCounterSlotCount(a) == 1000 && pnCounterFoldedCount(a) == 0);
+    assert(pnCounterSlotCount(a) == 1000 && pnCounterFoldedCount(a) == 0 && ac.fold_incomplete_calls == 2);
     ac.fail_emit = 0;
 
-    /* Canonical folder folds 998 retired writers into exact 77 B OP_ARCHIVE frames. */
+    /* Canonical folder folds 998 retired writers into exact 78 B OP_ARCHIVE frames. */
     assert(pnCounterGcArchive(a, &ops) == 998);
-    assert(ac.nframes == 998);
+    assert(ac.nframes == 998 && ac.fold_incomplete_calls == 2);
     assert(pnCounterSlotCount(a) == 2 && pnCounterFoldedCount(a) == 998);
 
     /* Deliver all 998 OP_ARCHIVE frames to peer b. */
@@ -1352,7 +1358,7 @@ static void test_r4_archived_base_compaction_and_tiebreak(void) {
         .is_canonical = 1,
         .retire_cutoff_epoch = 998,
         .retired_hlc_val = 4000,
-        .check_exact_77 = 1,
+        .check_exact_78 = 1,
     };
     assert(pnCounterGcArchive(fa, &ops) == 998);
     uint64_t fmax_hlc = 0;
@@ -1381,10 +1387,30 @@ static void test_r4_archived_base_compaction_and_tiebreak(void) {
         fov->has_archived = 1;
         fov->archived_base = (crdt_i128)fp_max;
         crdtBuf bad_arch;
-        assert(pnCounterEncodeArchiveDelta(0, 0, 2, 2, 0x2ULL, 1, 0, 20, 50, &bad_arch));
+        assert(pnCounterEncodeArchiveDelta(0, 0, 2, 2, 0x2ULL, 1, 0, 20, 50, 1, &bad_arch));
         assert(pnCounterMergeDelta(fov, (const char *)bad_arch.data, bad_arch.len, 50, 1, 0, 0) == -1);
         crdtBufFree(&bad_arch);
         assert(fov->archived_base == (crdt_i128)fp_max && pnCounterFoldedCount(fov) == 0 && pnCounterSlotCount(fov) == 1);
+        /* Overflow during pnCounterGcArchive() must also call mark_fold_incomplete. */
+        testArchiveGcCtx ovc = {
+            .global_floor = 0,
+            .next_hlc = 100,
+            .is_canonical = 1,
+            .retire_cutoff_epoch = 1,
+            .retired_hlc_val = 50,
+            .check_exact_78 = 1,
+        };
+        aaPNCounterGcOps ovops = {
+            .query_global_floor = testArchGlobalFloor,
+            .query_writer_retired = testArchWriterRetired,
+            .is_canonical_folder = testArchIsCanonical,
+            .alloc_fold_hlc = testArchAllocFoldHlc,
+            .emit_archive_delta = testArchEmitDelta,
+            .mark_fold_incomplete = testArchMarkFoldIncomplete,
+            .ctx = &ovc,
+        };
+        assert(pnCounterGcArchive(fov, &ovops) == 0);
+        assert(ovc.fold_incomplete_calls == 1 && pnCounterSlotCount(fov) == 1);
         pnCounterFree(fov);
     }
 
@@ -1420,7 +1446,7 @@ static void test_r4_archived_base_compaction_and_tiebreak(void) {
             .is_canonical = 1,
             .retire_cutoff_epoch = 998,
             .retired_hlc_val = 5000,
-            .check_exact_77 = 0,
+            .check_exact_78 = 0,
         };
         assert(aaHashGcWithArchive(ha, testArchRegionQuery, &ops) == 998);
         assert(ac.nframes == 998);
@@ -1479,10 +1505,9 @@ static void test_r4_archived_base_compaction_and_tiebreak(void) {
     /* 4. Concurrent skewed A/C folds (fold_hlc 100 vs 90) + crossing OP_ARCHIVE race (100 vs 110). */
     {
         aaPNCounter *na = pnCounterCreate();
-        aaPNCounter *nc = pnCounterCreate();
         crdtBuf arch_w1, arch_w2;
-        assert(pnCounterEncodeArchiveDelta(0, 0, 1, 1, 0xaaULL, 10, 0, 50, 100, &arch_w1));
-        assert(pnCounterEncodeArchiveDelta(0, 0, 2, 2, 0xbbULL, 25, 0, 40, 90, &arch_w2));
+        assert(pnCounterEncodeArchiveDelta(0, 0, 1, 1, 0xaaULL, 10, 0, 50, 100, 0, &arch_w1));
+        assert(pnCounterEncodeArchiveDelta(0, 0, 2, 2, 0xbbULL, 25, 0, 40, 90, 0, &arch_w2));
         /* A folds W1 at 100 and purges W1 at gfloor=101 -> num_folded == 0! */
         assert(pnCounterMergeDelta(na, (const char *)arch_w1.data, arch_w1.len, 100, 1, 0, 0) == 1);
         testArchiveGcCtx g1 = {.global_floor = 101};
@@ -1495,14 +1520,13 @@ static void test_r4_archived_base_compaction_and_tiebreak(void) {
         crdtBufFree(&arch_w1);
         crdtBufFree(&arch_w2);
         pnCounterFree(na);
-        pnCounterFree(nc);
 
         /* Crossing race: A folds W1@100, B folds W1@110 -> both hold until global_floor > 110! */
         aaPNCounter *xa = pnCounterCreate();
         aaPNCounter *xb = pnCounterCreate();
         crdtBuf xa_f, xb_f;
-        assert(pnCounterEncodeArchiveDelta(0, 0, 1, 1, 0xaaULL, 15, 0, 50, 100, &xa_f));
-        assert(pnCounterEncodeArchiveDelta(0, 0, 1, 1, 0xaaULL, 15, 0, 50, 110, &xb_f));
+        assert(pnCounterEncodeArchiveDelta(0, 0, 1, 1, 0xaaULL, 15, 0, 50, 100, 0, &xa_f));
+        assert(pnCounterEncodeArchiveDelta(0, 0, 1, 1, 0xaaULL, 15, 0, 50, 110, 0, &xb_f));
         assert(pnCounterMergeDelta(xa, (const char *)xa_f.data, xa_f.len, 100, 1, 0, 0) == 1);
         assert(pnCounterMergeDelta(xb, (const char *)xb_f.data, xb_f.len, 110, 2, 0, 0) == 1);
         assert(pnCounterMergeDelta(xa, (const char *)xb_f.data, xb_f.len, 110, 2, 0, 0) == 1);
@@ -1521,8 +1545,8 @@ static void test_r4_archived_base_compaction_and_tiebreak(void) {
         /* Same crossing race via pnCounterMergeObject, plus settled archived_base mismatch fail-closed. */
         aaPNCounter *oa = pnCounterCreate();
         aaPNCounter *ob = pnCounterCreate();
-        assert(pnCounterEncodeArchiveDelta(0, 0, 1, 1, 0xaaULL, 7, 0, 50, 100, &xa_f));
-        assert(pnCounterEncodeArchiveDelta(0, 0, 1, 1, 0xaaULL, 7, 0, 50, 110, &xb_f));
+        assert(pnCounterEncodeArchiveDelta(0, 0, 1, 1, 0xaaULL, 7, 0, 50, 100, 0, &xa_f));
+        assert(pnCounterEncodeArchiveDelta(0, 0, 1, 1, 0xaaULL, 7, 0, 50, 110, 0, &xb_f));
         assert(pnCounterMergeDelta(oa, (const char *)xa_f.data, xa_f.len, 100, 1, 0, 0) == 1);
         assert(pnCounterMergeDelta(ob, (const char *)xb_f.data, xb_f.len, 110, 2, 0, 0) == 1);
         assert(pnCounterMergeObject(oa, ob) == 1 && oa->folded[0].folded_at_hlc == 110);
@@ -1549,13 +1573,13 @@ static void test_r4_archived_base_compaction_and_tiebreak(void) {
         aaPNCounter *rc = pnCounterCreate();
         pnCounterOnReset(rc, 80, 1);
         crdtBuf stale_arch, eq_lose, eq_win;
-        assert(pnCounterEncodeArchiveDelta(0, 0, 1, 1, 0xaaULL, 10, 0, 50, 90, &stale_arch));
+        assert(pnCounterEncodeArchiveDelta(0, 0, 1, 1, 0xaaULL, 10, 0, 50, 90, 0, &stale_arch));
         assert(pnCounterMergeDelta(rc, (const char *)stale_arch.data, stale_arch.len, 90, 1, 0, 0) == 0);
         pnCounterFormatValue(rc, ba, sizeof(ba));
         assert(strcmp(ba, "0") == 0 && pnCounterFoldedCount(rc) == 0);
-        assert(pnCounterEncodeArchiveDelta(0, 0, 1, 2, 0xbbULL, 10, 0, 80, 95, &eq_lose));
+        assert(pnCounterEncodeArchiveDelta(0, 0, 1, 2, 0xbbULL, 10, 0, 80, 95, 0, &eq_lose));
         assert(pnCounterMergeDelta(rc, (const char *)eq_lose.data, eq_lose.len, 95, 1, 0, 0) == 0);
-        assert(pnCounterEncodeArchiveDelta(0, 0, 2, 3, 0xccULL, 12, 0, 80, 96, &eq_win));
+        assert(pnCounterEncodeArchiveDelta(0, 0, 2, 3, 0xccULL, 12, 0, 80, 96, 0, &eq_win));
         assert(pnCounterMergeDelta(rc, (const char *)eq_win.data, eq_win.len, 96, 2, 0, 0) == 1);
         pnCounterFormatValue(rc, ba, sizeof(ba));
         assert(strcmp(ba, "12") == 0 && pnCounterFoldedCount(rc) == 1);
@@ -1567,8 +1591,8 @@ static void test_r4_archived_base_compaction_and_tiebreak(void) {
         /* Reset with mixed purged W1(max=50,+100) + active folded W3(max=250,+5) preserves W3. */
         aaPNCounter *mr = pnCounterCreate();
         crdtBuf f1, f3;
-        assert(pnCounterEncodeArchiveDelta(0, 0, 1, 1, 0x1ULL, 100, 0, 50, 60, &f1));
-        assert(pnCounterEncodeArchiveDelta(0, 0, 2, 3, 0x3ULL, 5, 0, 250, 260, &f3));
+        assert(pnCounterEncodeArchiveDelta(0, 0, 1, 1, 0x1ULL, 100, 0, 50, 60, 0, &f1));
+        assert(pnCounterEncodeArchiveDelta(0, 0, 2, 3, 0x3ULL, 5, 0, 250, 260, 0, &f3));
         assert(pnCounterMergeDelta(mr, (const char *)f1.data, f1.len, 60, 1, 0, 0) == 1);
         testArchiveGcCtx gx = {.global_floor = 70};
         aaPNCounterGcOps gxo = {.query_global_floor = testArchGlobalFloor, .ctx = &gx};
@@ -1588,19 +1612,22 @@ static void test_r4_archived_base_compaction_and_tiebreak(void) {
     {
         aaPNCounter *zc = pnCounterCreate();
         crdtBuf zf;
-        assert(pnCounterEncodeArchiveDelta(0, 0, 1, 1, 0xaaULL, 42, 42, 50, 60, &zf));
+        assert(pnCounterEncodeArchiveDelta(0, 0, 1, 1, 0xaaULL, 42, 42, 50, 60, 0, &zf));
         assert(pnCounterMergeDelta(zc, (const char *)zf.data, zf.len, 60, 1, 0, 0) == 1);
         crdtBufFree(&zf);
         testArchiveGcCtx gz = {.global_floor = 61};
         aaPNCounterGcOps gzo = {.query_global_floor = testArchGlobalFloor, .ctx = &gz};
         assert(pnCounterGcArchive(zc, &gzo) == 1);
         assert(zc->has_archived == 1 && zc->archived_base == 0 && pnCounterFoldedCount(zc) == 0);
+        assert(zc->archived_max_writer_hlc == 50 && zc->archived_max_writer_region == 1);
         crdtBuf zst;
         assert(pnCounterEncodeState(zc, &zst));
-        assert(zst.data[0] == 3 && (zst.data[1] & 0x08U) != 0);
+        /* ver(1)+flags(1)+reset(10)+HAS_ARCHIVED(26)+num_slots(2) == 40 B */
+        assert(zst.len == 40 && zst.data[0] == 3 && (zst.data[1] & 0x08U) != 0);
         aaPNCounter *zdec = pnCounterDecodeState((const char *)zst.data, zst.len);
         crdtBufFree(&zst);
         assert(zdec != NULL && zdec->has_archived == 1 && zdec->archived_base == 0);
+        assert(zdec->archived_max_writer_hlc == 50 && zdec->archived_max_writer_region == 1);
         pnCounterFormatValue(zdec, ba, sizeof(ba));
         assert(strcmp(ba, "0") == 0);
         pnCounterFree(zc);
@@ -1628,12 +1655,46 @@ static void test_r4_archived_base_compaction_and_tiebreak(void) {
             }
         }
 
-        /* ver=3 HAS_FOLDED=1 with num_folded=0 rejected */
+        /* ver=3 HAS_FOLDED=1 without HAS_ARCHIVED rejected */
         crdtBufInit(&bad);
         crdtBufPutU8(&bad, 3); crdtBufPutU8(&bad, 0x04U);
         crdtBufPutU64(&bad, 0); crdtBufPutU16(&bad, 0);
         crdtBufPutU16(&bad, 0); /* num_slots=0 */
+        crdtBufPutU16(&bad, 1); /* num_folded=1 */
+        crdtBufPutU16(&bad, 1); crdtBufPutU64(&bad, 1); crdtBufPutU64(&bad, 0x1ULL);
+        crdtBufPutU64(&bad, 10); crdtBufPutU64(&bad, 20);
+        crdtBufPutU64(&bad, 1); crdtBufPutU64(&bad, 0);
+        crdtBufPutU64(&bad, 0); crdtBufPutU64(&bad, 0);
+        assert(pnCounterDecodeState((const char *)bad.data, bad.len) == NULL);
+        crdtBufFree(&bad);
+
+        /* ver=3 HAS_FOLDED=1|HAS_ARCHIVED=1 with num_folded=0 rejected */
+        crdtBufInit(&bad);
+        crdtBufPutU8(&bad, 3); crdtBufPutU8(&bad, 0x0CU);
+        crdtBufPutU64(&bad, 0); crdtBufPutU16(&bad, 0);
+        crdtBufPutU64(&bad, 0); crdtBufPutU64(&bad, 0); /* archived_base=0 */
+        crdtBufPutU64(&bad, 0); crdtBufPutU16(&bad, 0); /* archived_max_writer */
+        crdtBufPutU16(&bad, 0); /* num_slots=0 */
         crdtBufPutU16(&bad, 0); /* num_folded=0 -> reject */
+        assert(pnCounterDecodeState((const char *)bad.data, bad.len) == NULL);
+        crdtBufFree(&bad);
+
+        /* ver=3 slot/folded key overlap rejected */
+        crdtBufInit(&bad);
+        crdtBufPutU8(&bad, 3); crdtBufPutU8(&bad, 0x0CU);
+        crdtBufPutU64(&bad, 0); crdtBufPutU16(&bad, 0);
+        crdtBufPutU64(&bad, 5); crdtBufPutU64(&bad, 0); /* archived_base=5 */
+        crdtBufPutU64(&bad, 0); crdtBufPutU16(&bad, 0); /* archived_max_writer */
+        crdtBufPutU16(&bad, 1); /* num_slots=1 */
+        crdtBufPutU16(&bad, 1); crdtBufPutU64(&bad, 7); crdtBufPutU64(&bad, 0x77ULL);
+        crdtBufPutU64(&bad, 10); crdtBufPutU64(&bad, 0);
+        crdtBufPutU64(&bad, 5); crdtBufPutU64(&bad, 0);
+        crdtBufPutU64(&bad, 0); crdtBufPutU64(&bad, 0);
+        crdtBufPutU16(&bad, 1); /* num_folded=1 overlapping same writer key */
+        crdtBufPutU16(&bad, 1); crdtBufPutU64(&bad, 7); crdtBufPutU64(&bad, 0x77ULL);
+        crdtBufPutU64(&bad, 10); crdtBufPutU64(&bad, 20);
+        crdtBufPutU64(&bad, 5); crdtBufPutU64(&bad, 0);
+        crdtBufPutU64(&bad, 0); crdtBufPutU64(&bad, 0);
         assert(pnCounterDecodeState((const char *)bad.data, bad.len) == NULL);
         crdtBufFree(&bad);
 
@@ -1656,18 +1717,23 @@ static void test_r4_archived_base_compaction_and_tiebreak(void) {
         assert(pnCounterDecodeState((const char *)bad.data, bad.len) == NULL);
         crdtBufFree(&bad);
 
-        /* Truncated (76 B) and overlong (78 B) OP_ARCHIVE rejected; zero region/fold_hlc rejected */
+        /* Truncated (77 B), overlong (79 B), invalid is_float (2), and zero region/fold_hlc rejected */
         aaPNCounter *tc = pnCounterCreate();
         crdtBuf af;
-        assert(pnCounterEncodeArchiveDelta(0, 0, 1, 1, 0xaaULL, 5, 0, 10, 20, &af));
+        assert(pnCounterEncodeArchiveDelta(0, 0, 1, 1, 0xaaULL, 5, 0, 10, 20, 2, &af) == 0);
+        assert(pnCounterEncodeArchiveDelta(0, 0, 1, 1, 0xaaULL, 5, 0, 10, 20, 0, &af));
+        assert(af.len == 78U);
         assert(pnCounterMergeDelta(tc, (const char *)af.data, af.len - 1, 20, 1, 0, 0) == -1);
+        af.data[77] = 2;
+        assert(pnCounterMergeDelta(tc, (const char *)af.data, af.len, 20, 1, 0, 0) == -1);
+        af.data[77] = 0;
         crdtBufPutU8(&af, 0);
         assert(pnCounterMergeDelta(tc, (const char *)af.data, af.len, 20, 1, 0, 0) == -1);
         crdtBufFree(&af);
-        assert(pnCounterEncodeArchiveDelta(0, 0, 0, 1, 0xaaULL, 5, 0, 10, 20, &af));
+        assert(pnCounterEncodeArchiveDelta(0, 0, 0, 1, 0xaaULL, 5, 0, 10, 20, 0, &af));
         assert(pnCounterMergeDelta(tc, (const char *)af.data, af.len, 20, 1, 0, 0) == -1);
         crdtBufFree(&af);
-        assert(pnCounterEncodeArchiveDelta(0, 0, 1, 1, 0xaaULL, 5, 0, 10, 0, &af));
+        assert(pnCounterEncodeArchiveDelta(0, 0, 1, 1, 0xaaULL, 5, 0, 10, 0, 0, &af));
         assert(pnCounterMergeDelta(tc, (const char *)af.data, af.len, 20, 1, 0, 0) == -1);
         crdtBufFree(&af);
         pnCounterFree(tc);
@@ -1680,8 +1746,8 @@ static void test_r4_archived_base_compaction_and_tiebreak(void) {
     {
         aaPNCounter *src = pnCounterCreate();
         crdtBuf f1, f2;
-        assert(pnCounterEncodeArchiveDelta(0, 0, 1, 1, 0x1ULL, 10, 0, 20, 30, &f1));
-        assert(pnCounterEncodeArchiveDelta(0, 0, 2, 2, 0x2ULL, 25, 0, 21, 50, &f2));
+        assert(pnCounterEncodeArchiveDelta(0, 0, 1, 1, 0x1ULL, 10, 0, 20, 30, 0, &f1));
+        assert(pnCounterEncodeArchiveDelta(0, 0, 2, 2, 0x2ULL, 25, 0, 21, 50, 0, &f2));
         assert(pnCounterMergeDelta(src, (const char *)f1.data, f1.len, 30, 1, 0, 0) == 1);
         testArchiveGcCtx g = {.global_floor = 40};
         aaPNCounterGcOps go = {.query_global_floor = testArchGlobalFloor, .ctx = &g};
@@ -1735,7 +1801,7 @@ static void test_r4_archived_base_compaction_and_tiebreak(void) {
 
         /* Pre-SET OP_ARCHIVE (max_writer_hlc=50 <= base_hlc=80) rejected despite fold_hlc=90. */
         crdtBuf pre_arch;
-        assert(pnCounterEncodeArchiveDelta(0, 0, 2, 1, 0xaaULL, 5, 0, 50, 90, &pre_arch));
+        assert(pnCounterEncodeArchiveDelta(0, 0, 2, 1, 0xaaULL, 5, 0, 50, 90, 0, &pre_arch));
         assert(pnCounterMergeDelta(bc, (const char *)pre_arch.data, pre_arch.len, 90, 2, 0, 0) == 0);
         pnCounterFormatValue(bc, ba, sizeof(ba));
         assert(strcmp(ba, "10") == 0 && pnCounterFoldedCount(bc) == 0);
@@ -1743,9 +1809,9 @@ static void test_r4_archived_base_compaction_and_tiebreak(void) {
 
         /* Equal-(base_hlc, base_region) OP_ARCHIVE rejected; strictly greater accepted. */
         crdtBuf eq_arch, gt_arch;
-        assert(pnCounterEncodeArchiveDelta(0, 0, 1, 2, 0xbbULL, 7, 0, 80, 91, &eq_arch));
+        assert(pnCounterEncodeArchiveDelta(0, 0, 1, 2, 0xbbULL, 7, 0, 80, 91, 0, &eq_arch));
         assert(pnCounterMergeDelta(bc, (const char *)eq_arch.data, eq_arch.len, 91, 1, 0, 0) == 0);
-        assert(pnCounterEncodeArchiveDelta(0, 0, 2, 3, 0xccULL, 7, 0, 80, 92, &gt_arch));
+        assert(pnCounterEncodeArchiveDelta(0, 0, 2, 3, 0xccULL, 7, 0, 80, 92, 0, &gt_arch));
         assert(pnCounterMergeDelta(bc, (const char *)gt_arch.data, gt_arch.len, 92, 2, 0, 0) == 1);
         pnCounterFormatValue(bc, ba, sizeof(ba));
         assert(strcmp(ba, "17") == 0);
@@ -1805,7 +1871,299 @@ static void test_r4_archived_base_compaction_and_tiebreak(void) {
         pnCounterFree(ov);
     }
 
-    printf("[PASS] test_r4_archived_base_compaction_and_tiebreak\n");
+    printf("[PASS] test_archived_base_compaction_and_tiebreak\n");
+}
+
+static void build_hash_pn_frame(crdtBuf *out,
+                                uint8_t raw_op,
+                                uint64_t reset_hlc,
+                                uint16_t reset_orig,
+                                const char *fld,
+                                size_t flen,
+                                const char *pbuf,
+                                size_t plen) {
+    crdtBufInit(out);
+    crdtBufPutU8(out, raw_op);
+    crdtBufPutU64(out, reset_hlc);
+    crdtBufPutU16(out, reset_orig);
+    crdtBufPutLenBytes(out, fld, flen);
+    crdtBufPutLenBytes(out, pbuf, plen);
+}
+
+static void test_crdt_edge_regressions(void) {
+    const char *err = NULL;
+    char buf[128];
+    char *got = NULL;
+    size_t gl = 0;
+
+    /* 1. HSET "42" -> HINCRBY 5 preserves base 42 via both HASH_DELTA_PN_STATE and aaHashMergeObject. */
+    {
+        const char *fld = "cnt", *v42 = "42", *v99 = "99";
+        size_t flen = 3, v42l = 2, v99l = 2;
+        int cr = 0;
+        aaHash *src_h = aaHashCreate();
+        assert(aaHashLocalSet(src_h, &fld, &flen, &v42, &v42l, 1, -1, 1000, 100, 1, NULL, &cr) == 1);
+        crdtBuf hd;
+        char ov[64]; size_t ol = 0;
+        assert(aaHashLocalIncrBy(src_h, fld, flen, 5, 1000, 200, 1, 1, 0x11ULL, &hd, ov, sizeof(ov), &ol, &err));
+        crdtBufFree(&hd);
+
+        aaHashField *sf = NULL;
+        for (size_t i = 0; i < src_h->u.dict->num_buckets; i++) {
+            for (aaHashField *p = src_h->u.dict->buckets[i]; p; p = p->next) {
+                if (p->field_len == flen && memcmp(p->field, fld, flen) == 0) sf = p;
+            }
+        }
+        assert(sf && sf->kind == HF_PN && sf->pn->has_base);
+        crdtBuf pns, hst;
+        assert(pnCounterEncodeState(sf->pn, &pns));
+        build_hash_pn_frame(&hst, 0x14U, 0, 0, fld, flen, (const char *)pns.data, pns.len);
+
+        aaHash *dst_state = aaHashCreate();
+        assert(aaHashLocalSet(dst_state, &fld, &flen, &v42, &v42l, 1, -1, 1000, 100, 1, NULL, &cr) == 1);
+        assert(aaHashMergeDelta(dst_state, (const char *)hst.data, hst.len, 200, 1, 1, 0x11ULL) >= 0);
+        assert(aaHashGet(dst_state, fld, flen, 1000, &got, &gl) && strcmp(got, "47") == 0);
+        crdt_free(got);
+
+        aaHash *dst_obj = aaHashCreate();
+        assert(aaHashLocalSet(dst_obj, &fld, &flen, &v42, &v42l, 1, -1, 1000, 100, 1, NULL, &cr) == 1);
+        assert(aaHashMergeObject(dst_obj, src_h) >= 0);
+        assert(aaHashGet(dst_obj, fld, flen, 1000, &got, &gl) && strcmp(got, "47") == 0);
+        crdt_free(got);
+
+        /* Concurrent newer HSET "99"@(150,2) must still reset old base "42"@(100,1) -> "5". */
+        aaHash *dst_conc = aaHashCreate();
+        assert(aaHashLocalSet(dst_conc, &fld, &flen, &v99, &v99l, 1, -1, 1000, 150, 2, NULL, &cr) == 1);
+        assert(aaHashMergeDelta(dst_conc, (const char *)hst.data, hst.len, 200, 1, 1, 0x11ULL) >= 0);
+        assert(aaHashGet(dst_conc, fld, flen, 1000, &got, &gl) && strcmp(got, "5") == 0);
+        crdt_free(got);
+
+        crdtBufFree(&pns);
+        crdtBufFree(&hst);
+        aaHashFree(src_h);
+        aaHashFree(dst_state);
+        aaHashFree(dst_obj);
+        aaHashFree(dst_conc);
+    }
+
+    /* 2. Hash-wrapped OP_ARCHIVE on compact listpack Hash leaves it un-upgraded and un-reset. */
+    {
+        aaHash *hlp = aaHashCreate();
+        const char *fld = "a", *val = "1";
+        size_t flen = 1, vlen = 1;
+        int cr = 0;
+        assert(aaHashLocalSet(hlp, &fld, &flen, &val, &vlen, 1, -1, 1000, 100, 1, NULL, &cr) == 1);
+        assert(!hlp->is_dict);
+        crdtBuf af, hf;
+        assert(pnCounterEncodeArchiveDelta(500, 1, 1, 1, 0xaaULL, 5, 0, 120, 600, 0, &af));
+        build_hash_pn_frame(&hf, 0x13U, 500, 1, fld, flen, (const char *)af.data, af.len);
+        assert(aaHashMergeDelta(hlp, (const char *)hf.data, hf.len, 600, 1, 0, 0) == 0);
+        assert(!hlp->is_dict && hlp->reset_hlc == 0);
+        assert(aaHashGet(hlp, fld, flen, 1000, &got, &gl) && strcmp(got, "1") == 0);
+        crdt_free(got);
+        crdtBufFree(&af);
+        crdtBufFree(&hf);
+        aaHashFree(hlp);
+    }
+
+    /* 3. OP_ARCHIVE is_float mismatches (missing-slot and existing-slot). */
+    {
+        crdt_u128 scale = (crdt_u128)PN_FP_SCALE;
+        crdt_u128 max_unscaled = (crdt_u128)PN_FP_SCALE;
+        /* Float archive onto int counter (missing slot) upgrades counter to float. */
+        aaPNCounter *c_i2f_miss = pnCounterCreate();
+        assert(pnCounterApplyInt(c_i2f_miss, 2, 10, 1, 1, 0x1ULL, NULL, &err));
+        crdtBuf af;
+        assert(pnCounterEncodeArchiveDelta(0, 0, 2, 2, 0x2ULL, scale + scale / 2, 0, 20, 50, 1, &af));
+        assert(pnCounterMergeDelta(c_i2f_miss, (const char *)af.data, af.len, 50, 2, 0, 0) == 1);
+        assert(c_i2f_miss->is_float == 1);
+        pnCounterFormatValue(c_i2f_miss, buf, sizeof(buf));
+        assert(strcmp(buf, "3.5") == 0);
+        crdtBufFree(&af);
+        pnCounterFree(c_i2f_miss);
+
+        /* Float archive onto int counter (existing slot) upgrades slot in-place cleanly. */
+        aaPNCounter *c_i2f_hit = pnCounterCreate();
+        assert(pnCounterApplyInt(c_i2f_hit, 2, 10, 1, 1, 0x1ULL, NULL, &err));
+        assert(pnCounterEncodeArchiveDelta(0, 0, 1, 1, 0x1ULL, 2 * scale, 0, 10, 50, 1, &af));
+        assert(pnCounterMergeDelta(c_i2f_hit, (const char *)af.data, af.len, 50, 1, 0, 0) == 1);
+        assert(c_i2f_hit->is_float == 1 && pnCounterSlotCount(c_i2f_hit) == 0 && pnCounterFoldedCount(c_i2f_hit) == 1);
+        pnCounterFormatValue(c_i2f_hit, buf, sizeof(buf));
+        assert(strcmp(buf, "2") == 0);
+        crdtBufFree(&af);
+        pnCounterFree(c_i2f_hit);
+
+        /* Int archive onto float counter (missing slot) scales by PN_FP_SCALE. */
+        aaPNCounter *c_f2i_miss = pnCounterCreate();
+        assert(pnCounterApplyFloatStr(c_f2i_miss, "1.5", 3, 10, 1, 1, 0x1ULL, NULL, &err));
+        assert(pnCounterEncodeArchiveDelta(0, 0, 2, 2, 0x2ULL, 3, 0, 20, 50, 0, &af));
+        assert(pnCounterMergeDelta(c_f2i_miss, (const char *)af.data, af.len, 50, 2, 0, 0) == 1);
+        pnCounterFormatValue(c_f2i_miss, buf, sizeof(buf));
+        assert(strcmp(buf, "4.5") == 0);
+        crdtBufFree(&af);
+        pnCounterFree(c_f2i_miss);
+
+        /* Int archive onto float counter (existing slot) keeps scaled slot & validates max_unscaled. */
+        aaPNCounter *c_f2i_hit = pnCounterCreate();
+        assert(pnCounterApplyFloatStr(c_f2i_hit, "2.5", 3, 10, 1, 1, 0x1ULL, NULL, &err));
+        assert(pnCounterEncodeArchiveDelta(0, 0, 1, 1, 0x1ULL, 2, 0, 10, 50, 0, &af));
+        assert(pnCounterMergeDelta(c_f2i_hit, (const char *)af.data, af.len, 50, 1, 0, 0) == 1);
+        pnCounterFormatValue(c_f2i_hit, buf, sizeof(buf));
+        assert(strcmp(buf, "2.5") == 0 && pnCounterSlotCount(c_f2i_hit) == 0);
+        crdtBufFree(&af);
+        assert(pnCounterEncodeArchiveDelta(0, 0, 1, 1, 0x1ULL, max_unscaled + 1, 0, 10, 51, 0, &af));
+        assert(pnCounterMergeDelta(c_f2i_hit, (const char *)af.data, af.len, 51, 1, 0, 0) == -1);
+        crdtBufFree(&af);
+        pnCounterFree(c_f2i_hit);
+    }
+
+    /* 4. Purged-total reconciliation & healthy active-slot merge in pnCounterMergeObject. */
+    {
+        aaPNCounter *da = pnCounterCreate();
+        aaPNCounter *sa = pnCounterCreate();
+        crdtBuf f1, f2, f3;
+        assert(pnCounterEncodeArchiveDelta(0, 0, 1, 1, 0x1ULL, 10, 0, 20, 30, 0, &f1));
+        assert(pnCounterEncodeArchiveDelta(0, 0, 2, 2, 0x2ULL, 20, 0, 21, 50, 0, &f2));
+        assert(pnCounterEncodeArchiveDelta(0, 0, 3, 3, 0x3ULL, 15, 0, 22, 35, 0, &f3));
+        assert(pnCounterMergeDelta(da, (const char *)f1.data, f1.len, 30, 1, 0, 0) == 1);
+        testArchiveGcCtx g = {.global_floor = 40};
+        aaPNCounterGcOps go = {.query_global_floor = testArchGlobalFloor, .ctx = &g};
+        assert(pnCounterGcArchive(da, &go) == 1);
+        assert(pnCounterMergeDelta(da, (const char *)f2.data, f2.len, 50, 2, 0, 0) == 1);
+        /* sa has num_folded == 0 and purged 15 != da's purged 10 -> fail closed (-1). */
+        assert(pnCounterMergeDelta(sa, (const char *)f3.data, f3.len, 35, 3, 0, 0) == 1);
+        assert(pnCounterGcArchive(sa, &go) == 1 && pnCounterFoldedCount(sa) == 0);
+        assert(pnCounterMergeObject(da, sa) == -1);
+        assert(da->archived_base == 30 && pnCounterFoldedCount(da) == 1);
+
+        /* Healthy !dst->has_archived with active non-retired slot merges src with src_purged != 0. */
+        aaPNCounter *dlive = pnCounterCreate();
+        assert(pnCounterApplyInt(dlive, 7, 100, 4, 4, 0x4ULL, NULL, &err));
+        aaPNCounter *sfull = pnCounterCreate();
+        assert(pnCounterMergeDelta(sfull, (const char *)f1.data, f1.len, 30, 1, 0, 0) == 1);
+        assert(pnCounterGcArchive(sfull, &go) == 1);
+        assert(pnCounterMergeDelta(sfull, (const char *)f2.data, f2.len, 50, 2, 0, 0) == 1);
+        assert(pnCounterMergeObject(dlive, sfull) == 1);
+        pnCounterFormatValue(dlive, buf, sizeof(buf));
+        assert(strcmp(buf, "37") == 0 && pnCounterSlotCount(dlive) == 1 && pnCounterFoldedCount(dlive) == 1);
+        assert(dlive->archived_max_writer_hlc == 20 && dlive->archived_max_writer_region == 1);
+
+        crdtBufFree(&f1); crdtBufFree(&f2); crdtBufFree(&f3);
+        pnCounterFree(da); pnCounterFree(sa); pnCounterFree(dlive); pnCounterFree(sfull);
+    }
+
+    /* 5. archived_max_writer_hlc guards settled and mixed resets. */
+    {
+        aaPNCounter *sc = pnCounterCreate();
+        crdtBuf f1, f2;
+        assert(pnCounterEncodeArchiveDelta(0, 0, 2, 1, 0x1ULL, 10, 0, 250, 260, 0, &f1));
+        assert(pnCounterMergeDelta(sc, (const char *)f1.data, f1.len, 260, 2, 0, 0) == 1);
+        testArchiveGcCtx g = {.global_floor = 261};
+        aaPNCounterGcOps go = {.query_global_floor = testArchGlobalFloor, .ctx = &g};
+        assert(pnCounterGcArchive(sc, &go) == 1 && pnCounterFoldedCount(sc) == 0);
+        /* Advancing reset_hlc 0 -> 200 returns 1, yet preserves settled archived_base (max=250). */
+        assert(pnCounterOnReset(sc, 200, 1) == 1);
+        pnCounterFormatValue(sc, buf, sizeof(buf));
+        assert(strcmp(buf, "10") == 0 && sc->has_archived == 1 && sc->reset_hlc == 200 &&
+               sc->archived_max_writer_hlc == 250 && sc->archived_max_writer_region == 2);
+        assert(pnCounterOnReset(sc, 250, 2) == 1);
+        pnCounterFormatValue(sc, buf, sizeof(buf));
+        assert(strcmp(buf, "0") == 0 && sc->has_archived == 0 && sc->archived_max_writer_hlc == 0);
+
+        /* Non-empty folded[] with purged_part != 0 and archived_max_writer_hlc > floor fails closed. */
+        sc->reset_hlc = 0; sc->reset_region = 0;
+        assert(pnCounterMergeDelta(sc, (const char *)f1.data, f1.len, 260, 2, 0, 0) == 1);
+        assert(pnCounterGcArchive(sc, &go) == 1);
+        assert(pnCounterEncodeArchiveDelta(0, 0, 1, 2, 0x2ULL, 5, 0, 300, 310, 0, &f2));
+        assert(pnCounterMergeDelta(sc, (const char *)f2.data, f2.len, 310, 1, 0, 0) == 1);
+        assert(pnCounterOnReset(sc, 200, 1) == -1);
+        assert(sc->reset_hlc == 0 && sc->archived_base == 15 && pnCounterFoldedCount(sc) == 1);
+        crdtBufFree(&f1); crdtBufFree(&f2);
+        pnCounterFree(sc);
+    }
+
+    /* 6. aaHashDecodeState preserves HPERSIST provenance (exp == -1 && ttl_hlc > 0) in dict form. */
+    {
+        crdtBuf hs;
+        crdtBufInit(&hs);
+        crdtBufPutU8(&hs, 2); /* HASH_STATE_VERSION */
+        crdtBufPutU64(&hs, 0); crdtBufPutU16(&hs, 0);
+        crdtBufPutULEB128(&hs, 1);
+        crdtBufPutLenBytes(&hs, "k", 1);
+        crdtBufPutU8(&hs, HF_STR);
+        crdtBufPutU64(&hs, 0); crdtBufPutU16(&hs, 0);
+        crdtBufPutU64(&hs, 100); crdtBufPutU16(&hs, 1);
+        crdtBufPutI64(&hs, -1);
+        crdtBufPutU64(&hs, 500); crdtBufPutU16(&hs, 2);
+        crdtBufPutLenBytes(&hs, "v", 1);
+        aaHash *dec = aaHashDecodeState((const char *)hs.data, hs.len);
+        crdtBufFree(&hs);
+        assert(dec != NULL && dec->is_dict == 1);
+        aaHashField *f = NULL;
+        for (size_t i = 0; i < dec->u.dict->num_buckets; i++) {
+            for (aaHashField *p = dec->u.dict->buckets[i]; p; p = p->next) {
+                if (p->field_len == 1 && p->field[0] == 'k') f = p;
+            }
+        }
+        assert(f && f->kind == HF_STR && f->expire_at_ms == -1 && f->ttl_hlc == 500 && f->ttl_origin == 2);
+        aaHashFree(dec);
+    }
+
+    /* 7. Failed HF_STR / HF_TOMB -> HF_PN conversions leave fields and active_count untouched. */
+    {
+        const char *fld = "f", *val = "keep";
+        size_t flen = 1, vlen = 4;
+        int cr = 0;
+        aaHash *hs = aaHashCreate();
+        /* Non-persistent expire_at_ms promotes hs into dict form without needing internal helpers. */
+        assert(aaHashLocalSet(hs, &fld, &flen, &val, &vlen, 1, 5000, 1000, 100, 1, NULL, &cr) == 1);
+        assert(hs->is_dict == 1 && hs->u.dict->active_count == 1);
+        crdtBuf bad_pn;
+        build_hash_pn_frame(&bad_pn, 0x14U, 0, 0, fld, flen, "\xFF", 1);
+        assert(aaHashMergeDelta(hs, (const char *)bad_pn.data, bad_pn.len, 200, 1, 0, 0) == -1);
+        assert(hs->u.dict->active_count == 1);
+        assert(aaHashGet(hs, fld, flen, 1000, &got, &gl) && strcmp(got, "keep") == 0);
+        crdt_free(got);
+
+        /* Also test aaHashMergeObject rollback on HF_STR and HF_TOMB. */
+        aaHash *bad_src = aaHashCreate();
+        assert(aaHashLocalIncrBy(bad_src, fld, flen, 1, 1000, 300, 1, 1, 0x1ULL, NULL, buf, sizeof(buf), &gl, &err));
+        aaHashField *bf = NULL;
+        for (size_t i = 0; i < bad_src->u.dict->num_buckets; i++) {
+            for (aaHashField *p = bad_src->u.dict->buckets[i]; p; p = p->next) {
+                if (p->field_len == flen && memcmp(p->field, fld, flen) == 0) bf = p;
+            }
+        }
+        assert(bf && bf->kind == HF_PN);
+        pnCounterFree(bf->pn);
+        bf->pn = pnCounterCreate();
+        crdtBuf f1, f2;
+        assert(pnCounterEncodeArchiveDelta(0, 0, 2, 1, 0x1ULL, 10, 0, 200, 210, 0, &f1));
+        assert(pnCounterMergeDelta(bf->pn, (const char *)f1.data, f1.len, 210, 2, 0, 0) == 1);
+        testArchiveGcCtx g = {.global_floor = 211};
+        aaPNCounterGcOps go = {.query_global_floor = testArchGlobalFloor, .ctx = &g};
+        assert(pnCounterGcArchive(bf->pn, &go) == 1);
+        assert(pnCounterEncodeArchiveDelta(0, 0, 1, 2, 0x2ULL, 5, 0, 300, 310, 0, &f2));
+        assert(pnCounterMergeDelta(bf->pn, (const char *)f2.data, f2.len, 310, 1, 0, 0) == 1);
+        assert(aaHashMergeObject(hs, bad_src) == -1);
+        assert(hs->u.dict->active_count == 1);
+        assert(aaHashGet(hs, fld, flen, 1000, &got, &gl) && strcmp(got, "keep") == 0);
+        crdt_free(got);
+
+        aaHash *ht = aaHashCreate();
+        assert(aaHashLocalSet(ht, &fld, &flen, &val, &vlen, 1, -1, 1000, 50, 1, NULL, &cr) == 1);
+        assert(aaHashLocalDel(ht, &fld, &flen, 1, 1000, 100, 1, NULL) == 1);
+        assert(ht->is_dict && ht->u.dict->active_count == 0);
+        assert(aaHashMergeDelta(ht, (const char *)bad_pn.data, bad_pn.len, 200, 1, 0, 0) == -1);
+        assert(ht->u.dict->active_count == 0);
+        assert(aaHashMergeObject(ht, bad_src) == -1);
+        assert(ht->u.dict->active_count == 0);
+
+        crdtBufFree(&bad_pn); crdtBufFree(&f1); crdtBufFree(&f2);
+        aaHashFree(hs); aaHashFree(bad_src); aaHashFree(ht);
+    }
+
+    printf("[PASS] test_crdt_edge_regressions\n");
 }
 
 int main(void) {
@@ -1814,7 +2172,8 @@ int main(void) {
     test_hash_listpack_ttl_and_clash();
     test_v2_codecs_overflow_lineage_and_tiebreaks();
     test_remediation_regressions();
-    test_r4_archived_base_compaction_and_tiebreak();
+    test_archived_base_compaction_and_tiebreak();
+    test_crdt_edge_regressions();
     printf("ALL CRDT UNIT TESTS PASSED\n");
     return 0;
 }

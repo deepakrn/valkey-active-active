@@ -16,7 +16,7 @@ typedef unsigned __int128 crdt_u128;
 #define AA_MAX_PN_FOLDED 4096U
 
 #define PN_DELTA_OP_ARCHIVE    7
-#define PN_DELTA_ARCHIVE_BYTES 77U
+#define PN_DELTA_ARCHIVE_BYTES 78U
 
 typedef struct aaPNWriterKey {
     uint16_t region_id;
@@ -58,8 +58,10 @@ typedef struct aaPNCounter {
     uint8_t has_archived;
     uint64_t base_hlc;
     uint16_t base_region;
-    crdt_i128 base_val;      /* strictly initial string value (when has_base) */
-    crdt_i128 archived_base; /* strictly sum of folded retired (p_val - n_val) (when has_archived) */
+    crdt_i128 base_val;                /* strictly initial string value (when has_base) */
+    crdt_i128 archived_base;           /* strictly sum of folded retired (p_val - n_val) (when has_archived) */
+    uint64_t archived_max_writer_hlc;  /* max writer HLC across already-purged retired writers */
+    uint16_t archived_max_writer_region;
     aaPNSlot *slots;
     uint16_t num_slots;
     uint16_t cap_slots;
@@ -80,6 +82,7 @@ typedef struct aaPNCounterGcOps {
                               const char *delta,
                               size_t delta_len,
                               uint64_t fold_hlc);
+    void (*mark_fold_incomplete)(const void *ctx);
     const void *ctx;
 } aaPNCounterGcOps;
 
@@ -127,7 +130,7 @@ int pnCounterApplyFloatStr(aaPNCounter *c,
                            crdtBuf *out_delta,
                            const char **err_msg);
 
-/* Encode exact 77-byte LE PN_DELTA_OP_ARCHIVE (7) frame. */
+/* Encode exact 78-byte LE PN_DELTA_OP_ARCHIVE (7) frame (trailing is_float byte). */
 int pnCounterEncodeArchiveDelta(uint64_t reset_hlc,
                                 uint16_t reset_region,
                                 uint16_t writer_region_id,
@@ -137,6 +140,7 @@ int pnCounterEncodeArchiveDelta(uint64_t reset_hlc,
                                 crdt_u128 n_val,
                                 uint64_t max_writer_hlc,
                                 uint64_t fold_hlc,
+                                uint8_t is_float,
                                 crdtBuf *out);
 
 /* Fold retired slots into archived_base (canonical folder only) and purge settled folded[]

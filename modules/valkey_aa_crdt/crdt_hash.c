@@ -1224,6 +1224,10 @@ static int hashWrapAllocFoldHlc(const void *ctx, uint64_t *out_fold_hlc) {
     const hashPnArchiveWrapCtx *wc = (const hashPnArchiveWrapCtx *)ctx;
     return wc->outer->alloc_fold_hlc ? wc->outer->alloc_fold_hlc(wc->outer->ctx, out_fold_hlc) : -1;
 }
+static void hashWrapMarkFoldIncomplete(const void *ctx) {
+    const hashPnArchiveWrapCtx *wc = (const hashPnArchiveWrapCtx *)ctx;
+    if (wc->outer->mark_fold_incomplete) wc->outer->mark_fold_incomplete(wc->outer->ctx);
+}
 static int hashWrapEmitArchiveDelta(const void *ctx,
                                     const char *delta,
                                     size_t delta_len,
@@ -1268,6 +1272,7 @@ size_t aaHashGcWithArchive(aaHash *h,
                     .is_canonical_folder = pn_ops->is_canonical_folder ? hashWrapIsCanonicalFolder : NULL,
                     .alloc_fold_hlc = pn_ops->alloc_fold_hlc ? hashWrapAllocFoldHlc : NULL,
                     .emit_archive_delta = pn_ops->emit_archive_delta ? hashWrapEmitArchiveDelta : NULL,
+                    .mark_fold_incomplete = pn_ops->mark_fold_incomplete ? hashWrapMarkFoldIncomplete : NULL,
                     .ctx = &wctx,
                 };
                 purged += pnCounterGcArchive(f->pn, &wops);
@@ -1403,6 +1408,26 @@ int aaHashMergeDelta(aaHash *h,
         return -1;
     }
 
+    if (op == HASH_DELTA_PN_DELTA) {
+        crdtReader peek = r;
+        const char *pfld = NULL, *ppbuf = NULL;
+        size_t pflen = 0, pplen = 0;
+        if (!crdtReadLenBytes(&peek, &pfld, &pflen) ||
+            !crdtReadLenBytes(&peek, &ppbuf, &pplen)) {
+            return -1;
+        }
+        if (pplen >= 1 && (uint8_t)ppbuf[0] == PN_DELTA_OP_ARCHIVE) {
+            /* OP_ARCHIVE only compacts an existing live HF_PN field; handle it before outer
+             * reset and dict upgrade so compact listpack hashes stay untouched and field
+             * val_hlc is never bumped to fold_hlc. */
+            if (!h->is_dict) return 0;
+            aaHashField *f = hashDictFindOrCreate(h->u.dict, pfld, pflen, 0);
+            if (!f || f->kind != HF_PN || !f->pn) return 0;
+            return pnCounterMergeDelta(f->pn, ppbuf, pplen, remote_hlc, remote_origin,
+                                       writer_epoch, replid_tag);
+        }
+    }
+
     int changed = 0;
     if (aaHlcCompare(delta_reset, delta_reset_orig, h->reset_hlc, h->reset_origin) > 0) {
         changed |= aaHashOnReset(h, delta_reset, delta_reset_orig);
@@ -1520,51 +1545,85 @@ int aaHashMergeDelta(aaHash *h,
         const char *fld = NULL, *pbuf = NULL;
         size_t flen = 0, plen = 0;
         if (!crdtReadLenBytes(&r, &fld, &flen) || !crdtReadLenBytes(&r, &pbuf, &plen)) return -1;
-        int is_pn_archive = (op == HASH_DELTA_PN_DELTA && plen >= 1 && (uint8_t)pbuf[0] == PN_DELTA_OP_ARCHIVE);
-        if (is_pn_archive) {
-            /* OP_ARCHIVE only compacts an existing live HF_PN field; never resurrect a tombstoned/missing
-             * field, never overwrite HF_STR, and never advance field val_hlc to fold_hlc. */
-            aaHashField *f = hashDictFindOrCreate(h->u.dict, fld, flen, 0);
-            if (!f || f->kind != HF_PN || !f->pn) return changed;
-            int res = pnCounterMergeDelta(f->pn, pbuf, plen, remote_hlc, remote_origin, writer_epoch, replid_tag);
-            if (res < 0) return -1;
-            return changed | res;
-        }
         if (aaHlcCompare(remote_hlc, remote_origin, h->reset_hlc, h->reset_origin) <= 0) return changed;
 
         aaHashField *f = hashDictFindOrCreate(h->u.dict, fld, flen, 1);
         if (f->tomb_hlc != 0 && aaHlcCompare(remote_hlc, remote_origin, f->tomb_hlc, f->tomb_origin) <= 0) {
             return changed;
         }
+        int res = 0;
         if (f->kind == HF_STR) {
             if (aaHlcCompare(f->val_hlc, f->val_origin, remote_hlc, remote_origin) > 0) {
                 return changed;
             }
-            /* Concurrent HSET@f->val_hlc vs HINCRBY@remote_hlc -> reset_hlc = f->val_hlc */
-            aaPNCounter *pn = pnCounterCreate();
-            pn->reset_hlc = h->reset_hlc;
-            pn->reset_region = h->reset_origin;
-            pnCounterOnReset(pn, f->val_hlc, f->val_origin);
-            if (f->tomb_hlc > 0) pnCounterOnReset(pn, f->tomb_hlc, f->tomb_origin);
+            /* Stage the transition into a new counter before freeing f->val so decode/merge
+             * failures leave the existing HF_STR field intact; skip resetting f->val_hlc when
+             * the incoming state carries that exact base (or newer) to preserve HSET->HINCRBY. */
+            aaPNCounter *staged = pnCounterCreate();
+            if (!staged) return -1;
+            staged->reset_hlc = h->reset_hlc;
+            staged->reset_region = h->reset_origin;
+            if (op == HASH_DELTA_PN_STATE) {
+                aaPNCounter *src = pnCounterDecodeState(pbuf, plen);
+                if (!src) {
+                    pnCounterFree(staged);
+                    return -1;
+                }
+                int skip_val_reset = src->has_base &&
+                                     aaHlcCompare(f->val_hlc, f->val_origin,
+                                                  src->base_hlc, src->base_region) <= 0;
+                if ((!skip_val_reset && pnCounterOnReset(staged, f->val_hlc, f->val_origin) < 0) ||
+                    (f->tomb_hlc > 0 && pnCounterOnReset(staged, f->tomb_hlc, f->tomb_origin) < 0)) {
+                    pnCounterFree(src);
+                    pnCounterFree(staged);
+                    return -1;
+                }
+                res = pnCounterMergeObject(staged, src);
+                pnCounterFree(src);
+            } else {
+                if (pnCounterOnReset(staged, f->val_hlc, f->val_origin) < 0 ||
+                    (f->tomb_hlc > 0 && pnCounterOnReset(staged, f->tomb_hlc, f->tomb_origin) < 0)) {
+                    pnCounterFree(staged);
+                    return -1;
+                }
+                res = pnCounterMergeDelta(staged, pbuf, plen, remote_hlc, remote_origin, writer_epoch, replid_tag);
+            }
+            if (res < 0) {
+                pnCounterFree(staged);
+                return -1;
+            }
             crdt_free(f->val);
             f->val = NULL;
             f->val_len = 0;
-            f->pn = pn;
+            f->pn = staged;
             f->kind = HF_PN;
             changed = 1;
         } else if (f->kind == HF_TOMB) {
-            f->pn = pnCounterCreate();
-            f->pn->reset_hlc = h->reset_hlc;
-            f->pn->reset_region = h->reset_origin;
-            if (f->tomb_hlc > 0) pnCounterOnReset(f->pn, f->tomb_hlc, f->tomb_origin);
+            aaPNCounter *staged = pnCounterCreate();
+            if (!staged) return -1;
+            staged->reset_hlc = h->reset_hlc;
+            staged->reset_region = h->reset_origin;
+            if (f->tomb_hlc > 0 && pnCounterOnReset(staged, f->tomb_hlc, f->tomb_origin) < 0) {
+                pnCounterFree(staged);
+                return -1;
+            }
+            res = (op == HASH_DELTA_PN_DELTA)
+                      ? pnCounterMergeDelta(staged, pbuf, plen, remote_hlc, remote_origin, writer_epoch, replid_tag)
+                      : pnCounterMergeState(staged, pbuf, plen, remote_hlc, remote_origin);
+            if (res < 0) {
+                pnCounterFree(staged);
+                return -1;
+            }
+            f->pn = staged;
             f->kind = HF_PN;
             h->u.dict->active_count++;
             changed = 1;
-        }
-        int res = (op == HASH_DELTA_PN_DELTA)
+        } else {
+            res = (op == HASH_DELTA_PN_DELTA)
                       ? pnCounterMergeDelta(f->pn, pbuf, plen, remote_hlc, remote_origin, writer_epoch, replid_tag)
                       : pnCounterMergeState(f->pn, pbuf, plen, remote_hlc, remote_origin);
-        if (res < 0) return -1;
+            if (res < 0) return -1;
+        }
         changed |= res;
         crdtMaxHlcUpdate(&f->val_hlc, &f->val_origin, remote_hlc, remote_origin);
         return changed;
@@ -1716,7 +1775,8 @@ aaHash *aaHashDecodeState(const char *buf, size_t len) {
             /* Reject malformed live fields with val_hlc == 0 instead of silently dropping. */
             if (vhlc == 0) goto err;
         }
-        if (!h->is_dict && kind == HF_STR && thlc == 0 && exp == -1 &&
+        /* Keep entries with ttl_hlc > 0 in dict form so HPERSIST provenance survives reload/sync. */
+        if (!h->is_dict && kind == HF_STR && thlc == 0 && exp == -1 && ttl_hlc == 0 &&
             lpCanHold(h, fld, flen, val, vlen)) {
             if (h->base_hlc == 0 && h->u.lp->num_entries == 0) {
                 h->base_hlc = vhlc;
@@ -1835,7 +1895,9 @@ int aaHashMergeObject(aaHash *dst, const aaHash *src) {
                         changed = 1;
                     }
                 } else if (df->kind == HF_PN) {
-                    changed |= pnCounterOnReset(df->pn, df->tomb_hlc, df->tomb_origin);
+                    int rrc = pnCounterOnReset(df->pn, df->tomb_hlc, df->tomb_origin);
+                    if (rrc < 0) return -1;
+                    changed |= rrc;
                 }
             }
             if (sf->kind == HF_STR) {
@@ -1845,25 +1907,55 @@ int aaHashMergeObject(aaHash *dst, const aaHash *src) {
                 if (aaHlcCompare(sf->val_hlc, sf->val_origin, dst->reset_hlc, dst->reset_origin) <= 0) continue;
                 if (df->tomb_hlc != 0 &&
                     aaHlcCompare(sf->val_hlc, sf->val_origin, df->tomb_hlc, df->tomb_origin) <= 0) continue;
+                int res = 0;
                 if (df->kind == HF_STR) {
                     if (aaHlcCompare(df->val_hlc, df->val_origin, sf->val_hlc, sf->val_origin) > 0) continue;
-                    aaPNCounter *pn = pnCounterCreate();
-                    pn->reset_hlc = dst->reset_hlc; pn->reset_region = dst->reset_origin;
-                    pnCounterOnReset(pn, df->val_hlc, df->val_origin);
-                    if (df->tomb_hlc > 0) pnCounterOnReset(pn, df->tomb_hlc, df->tomb_origin);
-                    crdt_free(df->val); df->val = NULL; df->val_len = 0;
-                    df->pn = pn; df->kind = HF_PN;
+                    /* Stage conversion and preserve base when sf->pn already carries df->val_hlc. */
+                    aaPNCounter *staged = pnCounterCreate();
+                    if (!staged) return -1;
+                    staged->reset_hlc = dst->reset_hlc;
+                    staged->reset_region = dst->reset_origin;
+                    int skip_val_reset = sf->pn && sf->pn->has_base &&
+                                         aaHlcCompare(df->val_hlc, df->val_origin,
+                                                      sf->pn->base_hlc, sf->pn->base_region) <= 0;
+                    if ((!skip_val_reset && pnCounterOnReset(staged, df->val_hlc, df->val_origin) < 0) ||
+                        (df->tomb_hlc > 0 && pnCounterOnReset(staged, df->tomb_hlc, df->tomb_origin) < 0)) {
+                        pnCounterFree(staged);
+                        return -1;
+                    }
+                    res = pnCounterMergeObject(staged, sf->pn);
+                    if (res < 0) {
+                        pnCounterFree(staged);
+                        return -1;
+                    }
+                    crdt_free(df->val);
+                    df->val = NULL;
+                    df->val_len = 0;
+                    df->pn = staged;
+                    df->kind = HF_PN;
                     changed = 1;
                 } else if (df->kind == HF_TOMB) {
-                    df->pn = pnCounterCreate();
-                    df->pn->reset_hlc = dst->reset_hlc; df->pn->reset_region = dst->reset_origin;
-                    if (df->tomb_hlc > 0) pnCounterOnReset(df->pn, df->tomb_hlc, df->tomb_origin);
+                    aaPNCounter *staged = pnCounterCreate();
+                    if (!staged) return -1;
+                    staged->reset_hlc = dst->reset_hlc;
+                    staged->reset_region = dst->reset_origin;
+                    if (df->tomb_hlc > 0 && pnCounterOnReset(staged, df->tomb_hlc, df->tomb_origin) < 0) {
+                        pnCounterFree(staged);
+                        return -1;
+                    }
+                    res = pnCounterMergeObject(staged, sf->pn);
+                    if (res < 0) {
+                        pnCounterFree(staged);
+                        return -1;
+                    }
+                    df->pn = staged;
                     df->kind = HF_PN;
                     dst->u.dict->active_count++;
                     changed = 1;
+                } else {
+                    res = pnCounterMergeObject(df->pn, sf->pn);
+                    if (res < 0) return -1;
                 }
-                int res = pnCounterMergeObject(df->pn, sf->pn);
-                if (res < 0) return -1;
                 changed |= res;
                 crdtMaxHlcUpdate(&df->val_hlc, &df->val_origin, sf->val_hlc, sf->val_origin);
                 if (aaHlcCompare(sf->ttl_hlc, sf->ttl_origin, df->ttl_hlc, df->ttl_origin) > 0) {

@@ -678,6 +678,12 @@ static int vmAdaptIsCanonicalFolder(const void *ctx) {
                ? ac->horizon->is_canonical_folder(ac->horizon->ctx)
                : 0;
 }
+static void vmAdaptMarkFoldIncomplete(const void *ctx) {
+    const vmGcAdaptCtx *ac = (const vmGcAdaptCtx *)ctx;
+    if (ac && ac->horizon && ac->horizon->mark_fold_incomplete) {
+        ac->horizon->mark_fold_incomplete();
+    }
+}
 static int vmAdaptAllocFoldHlc(const void *ctx, uint64_t *out_fold_hlc) {
     const vmGcAdaptCtx *ac = (const vmGcAdaptCtx *)ctx;
     return (ac && ac->horizon && ac->horizon->alloc_fold_hlc)
@@ -704,6 +710,7 @@ static size_t pnGcCB(void *val, const ValkeyModuleAAGcHorizon *horizon) {
         .is_canonical_folder = horizon->is_canonical_folder ? vmAdaptIsCanonicalFolder : NULL,
         .alloc_fold_hlc = horizon->alloc_fold_hlc ? vmAdaptAllocFoldHlc : NULL,
         .emit_archive_delta = horizon->emit_archive_delta ? vmAdaptEmitArchiveDelta : NULL,
+        .mark_fold_incomplete = horizon->mark_fold_incomplete ? vmAdaptMarkFoldIncomplete : NULL,
         .ctx = &ac,
     };
     return pnCounterGcArchive((aaPNCounter *)val, &ops);
@@ -1391,6 +1398,39 @@ static int hashInterceptCmd(ValkeyModuleCtx *ctx,
     return AA_INTERCEPT_PASSTHROUGH;
 }
 
+static int hashPayloadIsPnArchive(const char *pptr, size_t plen) {
+    if (!pptr || plen == 0) return 0;
+    uint8_t raw_op = (uint8_t)pptr[0];
+    if (raw_op != 0x13U && raw_op != 0x03U) return 0;
+    size_t pos = (raw_op & 0x10U) ? 11 : 9;
+    if (pos >= plen) return 0;
+    uint64_t flen = 0;
+    unsigned shift = 0;
+    while (pos < plen && shift < 64) {
+        uint8_t b = (uint8_t)pptr[pos++];
+        if (shift == 63 && b > 1) return 0;
+        flen |= (uint64_t)(b & 0x7FU) << shift;
+        if ((b & 0x80U) == 0) break;
+        shift += 7;
+        if (pos >= plen || shift >= 64) return 0;
+    }
+    if (flen > (uint64_t)(plen - pos)) return 0;
+    pos += (size_t)flen;
+    if (pos >= plen) return 0;
+    uint64_t in_len = 0;
+    shift = 0;
+    while (pos < plen && shift < 64) {
+        uint8_t b = (uint8_t)pptr[pos++];
+        if (shift == 63 && b > 1) return 0;
+        in_len |= (uint64_t)(b & 0x7FU) << shift;
+        if ((b & 0x80U) == 0) break;
+        shift += 7;
+        if (pos >= plen || shift >= 64) return 0;
+    }
+    if (in_len < 1 || in_len > (uint64_t)(plen - pos)) return 0;
+    return (uint8_t)pptr[pos] == PN_DELTA_OP_ARCHIVE;
+}
+
 static int hashMergeImpl(ValkeyModuleCtx *ctx,
                          ValkeyModuleKey *key,
                          const char *payload,
@@ -1407,6 +1447,22 @@ static int hashMergeImpl(ValkeyModuleCtx *ctx,
     uint16_t tomb_orig = 0;
     if (AA_GetKeyAAMeta && key_name) {
         AA_GetKeyAAMeta(ctx, key_name, &cur_meta, &tomb_hlc, &tomb_orig);
+    }
+
+    if (!is_state && hashPayloadIsPnArchive(payload, payload_len)) {
+        /* OP_ARCHIVE only compacts an existing live Hash HF_PN field; never resurrect
+         * missing/tombstoned keys, never promote listpack, and never bump key meta HLC. */
+        if (ktype != VALKEYMODULE_KEYTYPE_MODULE || ValkeyModule_ModuleTypeGetType(key) != HashType) {
+            return VALKEYMODULE_OK;
+        }
+        aaHash *hh = (aaHash *)ValkeyModule_ModuleTypeGetValue(key);
+        if (!hh || !hh->is_dict) return VALKEYMODULE_OK;
+        uint64_t rtag = crdtReplidTag64(origin_replid);
+        int changed = aaHashMergeDelta(hh, payload, payload_len, remote_hlc, remote_origin,
+                                       failover_epoch, rtag);
+        if (changed < 0) return VALKEYMODULE_ERR;
+        if (changed && key_name) ValkeyModule_SignalModifiedKey(ctx, key_name);
+        return VALKEYMODULE_OK;
     }
 
     aaHash *h = NULL;
@@ -1477,6 +1533,7 @@ static size_t hashGcCB(void *val, const ValkeyModuleAAGcHorizon *horizon) {
         .is_canonical_folder = horizon->is_canonical_folder ? vmAdaptIsCanonicalFolder : NULL,
         .alloc_fold_hlc = horizon->alloc_fold_hlc ? vmAdaptAllocFoldHlc : NULL,
         .emit_archive_delta = horizon->emit_archive_delta ? vmAdaptEmitArchiveDelta : NULL,
+        .mark_fold_incomplete = horizon->mark_fold_incomplete ? vmAdaptMarkFoldIncomplete : NULL,
         .ctx = &ac,
     };
     return aaHashGcWithArchive((aaHash *)val, horizon->query_region ? vmAdaptQueryRegion : NULL, &ops);
@@ -1666,7 +1723,10 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
         .on_tombstone_reset = orSetOnTombstoneReset,
         .encode_state = orSetEncodeStateCB,
     };
-    if (AA_RegisterAACRDTType(ctx, ORSetType, &set_m, set_writes, 3, set_reads, 5) != VALKEYMODULE_OK) return VALKEYMODULE_ERR;
+    if (AA_RegisterAACRDTType(ctx, ORSetType, &set_m, set_writes, 3, set_reads, 5) != VALKEYMODULE_OK) {
+        if (AA_UnregisterAACRDTType) AA_UnregisterAACRDTType(ctx);
+        return VALKEYMODULE_ERR;
+    }
 
     static const char *hash_writes[] = {
         "HSET", "HMSET", "HSETEX", "HDEL", "HINCRBY", "HINCRBYFLOAT",
@@ -1687,7 +1747,10 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
         .on_tombstone_reset = hashOnTombstoneReset,
         .encode_state = hashEncodeStateCB,
     };
-    if (AA_RegisterAACRDTType(ctx, HashType, &hash_m, hash_writes, 11, hash_reads, 9) != VALKEYMODULE_OK) return VALKEYMODULE_ERR;
+    if (AA_RegisterAACRDTType(ctx, HashType, &hash_m, hash_writes, 11, hash_reads, 9) != VALKEYMODULE_OK) {
+        if (AA_UnregisterAACRDTType) AA_UnregisterAACRDTType(ctx);
+        return VALKEYMODULE_ERR;
+    }
 
     ValkeyModule_Log(ctx, VALKEYMODULE_LOGLEVEL_NOTICE,
                      "Loaded valkey_aa_crdt.so (PN-Counter, Add-Wins OR-Set crdt_intset, Field-LWW Hash crdt_listpack)");
