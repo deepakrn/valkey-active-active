@@ -534,14 +534,16 @@ static void pnU256Add(crdtU256 *acc, crdtU256 v) {
     acc->hi += v.hi + carry;
 }
 
-/* Compute (archived_base - sum(folded[])) in exact 256-bit arithmetic so cancelling
- * retired writers or int-to-float scaling never trigger false intermediate overflow. */
-static int pnComputePurgedArchived256(const aaPNCounter *c,
+/* Compute (archived_base - sum(folded[] with folded_at_hlc > cutoff_hlc)) in exact 256-bit
+ * arithmetic. With cutoff_hlc == 0 this yields the pure already-purged portion; with a positive
+ * watermark it yields the purged prefix through cutoff_hlc for async GC skew checks. */
+static int pnComputePrefixArchived256(const aaPNCounter *c,
+                                      uint64_t cutoff_hlc,
                                       int scale_to_float,
                                       int is_dst_float,
-                                      crdt_i128 *out_purged) {
+                                      crdt_i128 *out_val) {
     if (!c->has_archived) {
-        *out_purged = 0;
+        *out_val = 0;
         return 1;
     }
     crdtU256 pos = {0, 0};
@@ -555,6 +557,7 @@ static int pnComputePurgedArchived256(const aaPNCounter *c,
         pnU256AddU128(arch_neg ? &neg : &pos, amag);
     }
     for (uint16_t i = 0; i < c->num_folded; i++) {
+        if (cutoff_hlc > 0 && c->folded[i].folded_at_hlc <= cutoff_hlc) continue;
         crdt_u128 fp = c->folded[i].folded_p;
         crdt_u128 fn = c->folded[i].folded_n;
         /* Subtract (folded_p - folded_n) == add folded_n, subtract folded_p. */
@@ -571,13 +574,52 @@ static int pnComputePurgedArchived256(const aaPNCounter *c,
     if (pnU256Cmp(pos, neg) >= 0) {
         crdtU256 diff = pnU256Sub(pos, neg);
         if (diff.hi != 0 || diff.lo > pos_lim) return 0;
-        *out_purged = (crdt_i128)diff.lo;
+        *out_val = (crdt_i128)diff.lo;
     } else {
         crdtU256 diff = pnU256Sub(neg, pos);
         if (diff.hi != 0 || diff.lo > neg_lim) return 0;
-        *out_purged = (!is_dst_float && diff.lo == (crdt_u128)CRDT_I128_MAX + 1)
-                          ? CRDT_I128_MIN
-                          : -(crdt_i128)diff.lo;
+        *out_val = (!is_dst_float && diff.lo == (crdt_u128)CRDT_I128_MAX + 1)
+                       ? CRDT_I128_MIN
+                       : -(crdt_i128)diff.lo;
+    }
+    return 1;
+}
+
+static int pnComputePurgedArchived256(const aaPNCounter *c,
+                                      int scale_to_float,
+                                      int is_dst_float,
+                                      crdt_i128 *out_purged) {
+    return pnComputePrefixArchived256(c, 0, scale_to_float, is_dst_float, out_purged);
+}
+
+static int pnAddFoldedOverCutoff256(crdt_i128 base,
+                                    const aaPNFoldedKey *folded,
+                                    uint16_t num_folded,
+                                    uint64_t cutoff_hlc,
+                                    int is_float,
+                                    crdt_i128 *out_val) {
+    crdtU256 pos = {0, 0};
+    crdtU256 neg = {0, 0};
+    int bneg = (base < 0);
+    crdt_u128 bmag = bneg ? ((crdt_u128)0 - (crdt_u128)base) : (crdt_u128)base;
+    pnU256AddU128(bneg ? &neg : &pos, bmag);
+    for (uint16_t i = 0; i < num_folded; i++) {
+        if (folded[i].folded_at_hlc <= cutoff_hlc) continue;
+        pnU256AddU128(&pos, folded[i].folded_p);
+        pnU256AddU128(&neg, folded[i].folded_n);
+    }
+    crdt_u128 pos_lim = is_float ? (crdt_u128)pnFpMaxMag() : (crdt_u128)CRDT_I128_MAX;
+    crdt_u128 neg_lim = is_float ? (crdt_u128)pnFpMaxMag() : ((crdt_u128)CRDT_I128_MAX + 1);
+    if (pnU256Cmp(pos, neg) >= 0) {
+        crdtU256 diff = pnU256Sub(pos, neg);
+        if (diff.hi != 0 || diff.lo > pos_lim) return 0;
+        *out_val = (crdt_i128)diff.lo;
+    } else {
+        crdtU256 diff = pnU256Sub(neg, pos);
+        if (diff.hi != 0 || diff.lo > neg_lim) return 0;
+        *out_val = (!is_float && diff.lo == (crdt_u128)CRDT_I128_MAX + 1)
+                       ? CRDT_I128_MIN
+                       : -(crdt_i128)diff.lo;
     }
     return 1;
 }
@@ -598,6 +640,7 @@ static int pnResetArchivedAndFolded(aaPNCounter *c, uint64_t floor_hlc, uint16_t
         c->archived_base = 0;
         c->archived_max_writer_hlc = 0;
         c->archived_max_writer_region = 0;
+        c->purged_max_folded_at_hlc = 0;
         return 1;
     }
     /* When folded[] is non-empty, fail closed if a non-zero purged portion cannot be proven
@@ -659,11 +702,13 @@ static int pnResetArchivedAndFolded(aaPNCounter *c, uint64_t floor_hlc, uint16_t
     uint8_t next_has = (kept > 0) ? 1 : 0;
     crdt_i128 next_val = (kept > 0) ? surviving_arch : 0;
     if (c->has_archived != next_has || c->archived_base != next_val ||
-        c->archived_max_writer_hlc != 0 || c->archived_max_writer_region != 0) {
+        c->archived_max_writer_hlc != 0 || c->archived_max_writer_region != 0 ||
+        c->purged_max_folded_at_hlc != 0) {
         c->has_archived = next_has;
         c->archived_base = next_val;
         c->archived_max_writer_hlc = 0;
         c->archived_max_writer_region = 0;
+        c->purged_max_folded_at_hlc = 0;
         changed = 1;
     }
     return changed;
@@ -1090,6 +1135,9 @@ size_t pnCounterGcArchive(aaPNCounter *c, const aaPNCounterGcOps *ops) {
                                      &c->archived_max_writer_region,
                                      c->folded[i].max_writer_hlc,
                                      c->folded[i].region_id);
+                    if (c->folded[i].folded_at_hlc > c->purged_max_folded_at_hlc) {
+                        c->purged_max_folded_at_hlc = c->folded[i].folded_at_hlc;
+                    }
                     actions++;
                     continue;
                 }
@@ -1125,7 +1173,8 @@ int pnCounterEncodeState(const aaPNCounter *c, crdtBuf *out) {
     if (c->has_archived) {
         if (!pnPutU128(out, (crdt_u128)c->archived_base) ||
             !crdtBufPutU64(out, c->archived_max_writer_hlc) ||
-            !crdtBufPutU16(out, c->archived_max_writer_region)) {
+            !crdtBufPutU16(out, c->archived_max_writer_region) ||
+            !crdtBufPutU64(out, c->purged_max_folded_at_hlc)) {
             crdtBufFree(out);
             return 0;
         }
@@ -1209,7 +1258,8 @@ aaPNCounter *pnCounterDecodeState(const char *buf, size_t len) {
         crdt_u128 ab = 0;
         if (!pnReadU128(&r, &ab) ||
             !crdtReadU64(&r, &c->archived_max_writer_hlc) ||
-            !crdtReadU16(&r, &c->archived_max_writer_region)) goto err;
+            !crdtReadU16(&r, &c->archived_max_writer_region) ||
+            !crdtReadU64(&r, &c->purged_max_folded_at_hlc)) goto err;
         c->archived_base = (crdt_i128)ab;
     }
     uint16_t n = 0;
@@ -1638,25 +1688,83 @@ int pnCounterMergeObject(aaPNCounter *dst, const aaPNCounter *src) {
                             aaHlcCompare(src->base_hlc, src->base_region,
                                          dst->base_hlc, dst->base_region) >= 0));
 
-    /* Reconcile archived_base and transient folded[] markers with zero double/lost counts. */
-    if (dst->has_archived && src->has_archived) {
-        /* Fail closed across all num_folded combinations when settled purged totals disagree:
-         * signed sums cannot be merged with max() because negative retired deltas lower the total. */
+    /* Reconcile archived_base and transient folded[] markers with zero double/lost counts.
+     * Purging strictly past global_floor_hlc induces a prefix order on purged_max_folded_at_hlc:
+     * when one node purged further ahead than the other, verifying the lagging node's purged
+     * prefix through the higher watermark preserves convergence while failing closed on tampering. */
+    uint64_t skip_folded_le_hlc = 0;
+    int skip_src_archived = (src->has_archived &&
+                             (!src_reset_ge_dst || !src_base_ge_dst) &&
+                             aaHlcCompare(src->archived_max_writer_hlc,
+                                          src->archived_max_writer_region,
+                                          floor_hlc, floor_region) <= 0);
+    if (!skip_src_archived && dst->has_archived && src->has_archived) {
+        uint64_t wm_d = dst->purged_max_folded_at_hlc;
+        uint64_t wm_s = src->purged_max_folded_at_hlc;
         crdt_i128 dst_purged = 0;
         crdt_i128 src_purged = 0;
         if (!pnComputePurgedArchived256(dst, 0, dst->is_float, &dst_purged) ||
-            !pnComputePurgedArchived256(src, scale_src, dst->is_float, &src_purged) ||
-            dst_purged != src_purged) {
+            !pnComputePurgedArchived256(src, scale_src, dst->is_float, &src_purged)) {
             pnSnapshotRestore(dst, &hdr_bak, slots_bak, folded_bak);
             return -1;
         }
-        if (crdtMaxHlcUpdate(&dst->archived_max_writer_hlc,
+        if (wm_d == wm_s) {
+            if (dst_purged != src_purged) {
+                pnSnapshotRestore(dst, &hdr_bak, slots_bak, folded_bak);
+                return -1;
+            }
+            if (crdtMaxHlcUpdate(&dst->archived_max_writer_hlc,
+                                 &dst->archived_max_writer_region,
+                                 src->archived_max_writer_hlc,
+                                 src->archived_max_writer_region)) {
+                changed = 1;
+            }
+        } else if (wm_d > wm_s) {
+            crdt_i128 src_prefix = 0;
+            if (!pnComputePrefixArchived256(src, wm_d, scale_src, dst->is_float, &src_prefix) ||
+                src_prefix != dst_purged) {
+                pnSnapshotRestore(dst, &hdr_bak, slots_bak, folded_bak);
+                return -1;
+            }
+            if (crdtMaxHlcUpdate(&dst->archived_max_writer_hlc,
+                                 &dst->archived_max_writer_region,
+                                 src->archived_max_writer_hlc,
+                                 src->archived_max_writer_region)) {
+                changed = 1;
+            }
+            skip_folded_le_hlc = wm_d;
+        } else {
+            crdt_i128 dst_prefix = 0;
+            crdt_i128 new_arch = 0;
+            if (!pnComputePrefixArchived256(dst, wm_s, 0, dst->is_float, &dst_prefix) ||
+                dst_prefix != src_purged ||
+                !pnAddFoldedOverCutoff256(src_purged, dst->folded, dst->num_folded,
+                                          wm_s, dst->is_float, &new_arch)) {
+                pnSnapshotRestore(dst, &hdr_bak, slots_bak, folded_bak);
+                return -1;
+            }
+            uint16_t kw = 0;
+            for (uint16_t i = 0; i < dst->num_folded; i++) {
+                if (dst->folded[i].folded_at_hlc <= wm_s) {
+                    crdtMaxHlcUpdate(&dst->archived_max_writer_hlc,
+                                     &dst->archived_max_writer_region,
+                                     dst->folded[i].max_writer_hlc,
+                                     dst->folded[i].region_id);
+                    continue;
+                }
+                dst->folded[kw++] = dst->folded[i];
+            }
+            dst->num_folded = kw;
+            dst->archived_base = new_arch;
+            dst->purged_max_folded_at_hlc = wm_s;
+            crdtMaxHlcUpdate(&dst->archived_max_writer_hlc,
                              &dst->archived_max_writer_region,
                              src->archived_max_writer_hlc,
-                             src->archived_max_writer_region)) {
+                             src->archived_max_writer_region);
+            skip_folded_le_hlc = wm_s;
             changed = 1;
         }
-    } else if (!dst->has_archived && dst->num_folded == 0 && src->has_archived) {
+    } else if (!skip_src_archived && !dst->has_archived && dst->num_folded == 0 && src->has_archived) {
         if (src->num_folded == 0) {
             if (src_reset_ge_dst && src_base_ge_dst) {
                 crdt_i128 sarch = src->archived_base;
@@ -1668,6 +1776,7 @@ int pnCounterMergeObject(aaPNCounter *dst, const aaPNCounter *src) {
                 dst->archived_base = sarch;
                 dst->archived_max_writer_hlc = src->archived_max_writer_hlc;
                 dst->archived_max_writer_region = src->archived_max_writer_region;
+                dst->purged_max_folded_at_hlc = src->purged_max_folded_at_hlc;
                 changed = 1;
             }
         } else if (dst_was_empty && src_reset_ge_dst) {
@@ -1680,6 +1789,7 @@ int pnCounterMergeObject(aaPNCounter *dst, const aaPNCounter *src) {
             dst->archived_base = sarch;
             dst->archived_max_writer_hlc = src->archived_max_writer_hlc;
             dst->archived_max_writer_region = src->archived_max_writer_region;
+            dst->purged_max_folded_at_hlc = src->purged_max_folded_at_hlc;
             if (!pnReserveFolded(dst, src->num_folded)) {
                 pnSnapshotRestore(dst, &hdr_bak, slots_bak, folded_bak);
                 return -1;
@@ -1726,6 +1836,7 @@ int pnCounterMergeObject(aaPNCounter *dst, const aaPNCounter *src) {
                 dst->archived_base = purged_part;
                 dst->archived_max_writer_hlc = src->archived_max_writer_hlc;
                 dst->archived_max_writer_region = src->archived_max_writer_region;
+                dst->purged_max_folded_at_hlc = src->purged_max_folded_at_hlc;
                 changed = 1;
             }
         }
@@ -1746,6 +1857,14 @@ int pnCounterMergeObject(aaPNCounter *dst, const aaPNCounter *src) {
 
     for (uint16_t i = 0; i < src->num_folded; i++) {
         const aaPNFoldedKey *sfk = &src->folded[i];
+        if (skip_folded_le_hlc > 0 && sfk->folded_at_hlc <= skip_folded_le_hlc) {
+            aaPNSlot *ds = pnFindOrAddSlot(dst, sfk->region_id, sfk->writer_epoch, sfk->replid_tag, 0);
+            if (ds) {
+                pnRemoveSlotAt(dst, (uint16_t)(ds - dst->slots));
+                changed = 1;
+            }
+            continue;
+        }
         if (aaHlcCompare(sfk->max_writer_hlc, sfk->region_id, floor_hlc, floor_region) <= 0) {
             continue;
         }

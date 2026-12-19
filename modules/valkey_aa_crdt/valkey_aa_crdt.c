@@ -721,7 +721,8 @@ static int pnOnTombstoneReset(ValkeyModuleCtx *ctx, ValkeyModuleKey *key, uint64
     VALKEYMODULE_NOT_USED(replid);
     if (ValkeyModule_ModuleTypeGetType(key) != PNType) return VALKEYMODULE_OK;
     aaPNCounter *c = (aaPNCounter *)ValkeyModule_ModuleTypeGetValue(key);
-    if (pnCounterOnReset(c, del_hlc, remote_origin)) {
+    /* Guard > 0 so a fail-closed (-1) reset is never treated as truthy. */
+    if (pnCounterOnReset(c, del_hlc, remote_origin) > 0) {
         ValkeyModuleString *kn = (ValkeyModuleString *)ValkeyModule_GetKeyNameFromModuleKey(key);
         if (pnCounterIsEmptyAfterReset(c)) {
             ValkeyModule_DeleteKey(key);
@@ -1011,7 +1012,8 @@ static int orSetOnTombstoneReset(ValkeyModuleCtx *ctx, ValkeyModuleKey *key, uin
     VALKEYMODULE_NOT_USED(replid);
     if (ValkeyModule_ModuleTypeGetType(key) != ORSetType) return VALKEYMODULE_OK;
     aaORSet *s = (aaORSet *)ValkeyModule_ModuleTypeGetValue(key);
-    if (orSetOnReset(s, del_hlc, remote_origin)) {
+    /* Guard > 0 so a fail-closed (-1) reset is never treated as truthy. */
+    if (orSetOnReset(s, del_hlc, remote_origin) > 0) {
         ValkeyModuleString *kn = (ValkeyModuleString *)ValkeyModule_GetKeyNameFromModuleKey(key);
         if (orSetIsLogicallyEmpty(s) && !orSetHasPendingTombstones(s)) {
             ValkeyModule_DeleteKey(key);
@@ -1544,7 +1546,8 @@ static int hashOnTombstoneReset(ValkeyModuleCtx *ctx, ValkeyModuleKey *key, uint
     VALKEYMODULE_NOT_USED(replid);
     if (ValkeyModule_ModuleTypeGetType(key) != HashType) return VALKEYMODULE_OK;
     aaHash *h = (aaHash *)ValkeyModule_ModuleTypeGetValue(key);
-    if (aaHashOnReset(h, del_hlc, remote_origin)) {
+    /* Guard > 0 so a fail-closed (-1) reset is never treated as truthy. */
+    if (aaHashOnReset(h, del_hlc, remote_origin) > 0) {
         ValkeyModuleString *kn = (ValkeyModuleString *)ValkeyModule_GetKeyNameFromModuleKey(key);
         int64_t now_ms = (int64_t)ValkeyModule_Milliseconds();
         if (aaHashIsLogicallyEmpty(h, now_ms) && (!h->is_dict || h->u.dict->total_entries == 0)) {

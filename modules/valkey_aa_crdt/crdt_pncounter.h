@@ -62,6 +62,7 @@ typedef struct aaPNCounter {
     crdt_i128 archived_base;           /* strictly sum of folded retired (p_val - n_val) (when has_archived) */
     uint64_t archived_max_writer_hlc;  /* max writer HLC across already-purged retired writers */
     uint16_t archived_max_writer_region;
+    uint64_t purged_max_folded_at_hlc; /* max fold_hlc across already-purged folded[] markers */
     aaPNSlot *slots;
     uint16_t num_slots;
     uint16_t cap_slots;

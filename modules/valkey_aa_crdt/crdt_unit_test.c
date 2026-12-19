@@ -1620,14 +1620,16 @@ static void test_archived_base_compaction_and_tiebreak(void) {
         assert(pnCounterGcArchive(zc, &gzo) == 1);
         assert(zc->has_archived == 1 && zc->archived_base == 0 && pnCounterFoldedCount(zc) == 0);
         assert(zc->archived_max_writer_hlc == 50 && zc->archived_max_writer_region == 1);
+        assert(zc->purged_max_folded_at_hlc == 60);
         crdtBuf zst;
         assert(pnCounterEncodeState(zc, &zst));
-        /* ver(1)+flags(1)+reset(10)+HAS_ARCHIVED(26)+num_slots(2) == 40 B */
-        assert(zst.len == 40 && zst.data[0] == 3 && (zst.data[1] & 0x08U) != 0);
+        /* ver(1)+flags(1)+reset(10)+HAS_ARCHIVED(34)+num_slots(2) == 48 B */
+        assert(zst.len == 48 && zst.data[0] == 3 && (zst.data[1] & 0x08U) != 0);
         aaPNCounter *zdec = pnCounterDecodeState((const char *)zst.data, zst.len);
         crdtBufFree(&zst);
         assert(zdec != NULL && zdec->has_archived == 1 && zdec->archived_base == 0);
         assert(zdec->archived_max_writer_hlc == 50 && zdec->archived_max_writer_region == 1);
+        assert(zdec->purged_max_folded_at_hlc == 60);
         pnCounterFormatValue(zdec, ba, sizeof(ba));
         assert(strcmp(ba, "0") == 0);
         pnCounterFree(zc);
@@ -1674,6 +1676,7 @@ static void test_archived_base_compaction_and_tiebreak(void) {
         crdtBufPutU64(&bad, 0); crdtBufPutU16(&bad, 0);
         crdtBufPutU64(&bad, 0); crdtBufPutU64(&bad, 0); /* archived_base=0 */
         crdtBufPutU64(&bad, 0); crdtBufPutU16(&bad, 0); /* archived_max_writer */
+        crdtBufPutU64(&bad, 0); /* purged_max_folded_at_hlc */
         crdtBufPutU16(&bad, 0); /* num_slots=0 */
         crdtBufPutU16(&bad, 0); /* num_folded=0 -> reject */
         assert(pnCounterDecodeState((const char *)bad.data, bad.len) == NULL);
@@ -1685,6 +1688,7 @@ static void test_archived_base_compaction_and_tiebreak(void) {
         crdtBufPutU64(&bad, 0); crdtBufPutU16(&bad, 0);
         crdtBufPutU64(&bad, 5); crdtBufPutU64(&bad, 0); /* archived_base=5 */
         crdtBufPutU64(&bad, 0); crdtBufPutU16(&bad, 0); /* archived_max_writer */
+        crdtBufPutU64(&bad, 0); /* purged_max_folded_at_hlc */
         crdtBufPutU16(&bad, 1); /* num_slots=1 */
         crdtBufPutU16(&bad, 1); crdtBufPutU64(&bad, 7); crdtBufPutU64(&bad, 0x77ULL);
         crdtBufPutU64(&bad, 10); crdtBufPutU64(&bad, 0);
@@ -2161,6 +2165,95 @@ static void test_crdt_edge_regressions(void) {
 
         crdtBufFree(&bad_pn); crdtBufFree(&f1); crdtBufFree(&f2);
         aaHashFree(hs); aaHashFree(bad_src); aaHashFree(ht);
+    }
+
+    /* 8. Async GC purge skew (wm_d > wm_s, wm_s > wm_d), reset skew, and prefix mismatch fail-closed. */
+    {
+        crdtBuf f1, f2, f3, f4, ftamp;
+        assert(pnCounterEncodeArchiveDelta(0, 0, 1, 1, 0x1ULL, 10, 0, 20, 60, 0, &f1));
+        assert(pnCounterEncodeArchiveDelta(0, 0, 2, 2, 0x2ULL, 20, 0, 25, 80, 0, &f2));
+        assert(pnCounterEncodeArchiveDelta(0, 0, 3, 3, 0x3ULL, 5, 0, 30, 120, 0, &f3));
+        assert(pnCounterEncodeArchiveDelta(0, 0, 4, 4, 0x4ULL, 9, 0, 35, 250, 0, &f4));
+        assert(pnCounterEncodeArchiveDelta(0, 0, 2, 2, 0x2ULL, 99, 0, 25, 80, 0, &ftamp));
+
+        /* (a) wm_d (80) > wm_s (60): exact sum 35, zero double-count, W3 stays folded. */
+        aaPNCounter *dst_hi = pnCounterCreate();
+        aaPNCounter *src_lo = pnCounterCreate();
+        testArchiveGcCtx g = {.global_floor = 81};
+        aaPNCounterGcOps go = {.query_global_floor = testArchGlobalFloor, .ctx = &g};
+        assert(pnCounterMergeDelta(dst_hi, (const char *)f1.data, f1.len, 60, 1, 0, 0) == 1);
+        assert(pnCounterMergeDelta(dst_hi, (const char *)f2.data, f2.len, 80, 2, 0, 0) == 1);
+        assert(pnCounterGcArchive(dst_hi, &go) == 2 && dst_hi->purged_max_folded_at_hlc == 80);
+        assert(pnCounterMergeDelta(dst_hi, (const char *)f3.data, f3.len, 120, 3, 0, 0) == 1);
+
+        g.global_floor = 61;
+        assert(pnCounterMergeDelta(src_lo, (const char *)f1.data, f1.len, 60, 1, 0, 0) == 1);
+        assert(pnCounterGcArchive(src_lo, &go) == 1 && src_lo->purged_max_folded_at_hlc == 60);
+        assert(pnCounterMergeDelta(src_lo, (const char *)f2.data, f2.len, 80, 2, 0, 0) == 1);
+        assert(pnCounterMergeDelta(src_lo, (const char *)f3.data, f3.len, 120, 3, 0, 0) == 1);
+
+        assert(pnCounterMergeObject(dst_hi, src_lo) == 0);
+        pnCounterFormatValue(dst_hi, buf, sizeof(buf));
+        assert(strcmp(buf, "35") == 0 && pnCounterFoldedCount(dst_hi) == 1 &&
+               dst_hi->purged_max_folded_at_hlc == 80);
+
+        /* (b) wm_s (80) > wm_d (60) with extra dst-only W4@250 (+9): exact sum 44, W2 dropped, W3/W4 kept. */
+        aaPNCounter *dst_lo = pnCounterCreate();
+        aaPNCounter *src_hi = pnCounterCreate();
+        assert(pnCounterMergeDelta(dst_lo, (const char *)f1.data, f1.len, 60, 1, 0, 0) == 1);
+        assert(pnCounterGcArchive(dst_lo, &go) == 1 && dst_lo->purged_max_folded_at_hlc == 60);
+        assert(pnCounterMergeDelta(dst_lo, (const char *)f2.data, f2.len, 80, 2, 0, 0) == 1);
+        assert(pnCounterMergeDelta(dst_lo, (const char *)f3.data, f3.len, 120, 3, 0, 0) == 1);
+        assert(pnCounterMergeDelta(dst_lo, (const char *)f4.data, f4.len, 250, 4, 0, 0) == 1);
+
+        g.global_floor = 81;
+        assert(pnCounterMergeDelta(src_hi, (const char *)f1.data, f1.len, 60, 1, 0, 0) == 1);
+        assert(pnCounterMergeDelta(src_hi, (const char *)f2.data, f2.len, 80, 2, 0, 0) == 1);
+        assert(pnCounterGcArchive(src_hi, &go) == 2 && src_hi->purged_max_folded_at_hlc == 80);
+        assert(pnCounterMergeDelta(src_hi, (const char *)f3.data, f3.len, 120, 3, 0, 0) == 1);
+
+        assert(pnCounterMergeObject(dst_lo, src_hi) == 1);
+        pnCounterFormatValue(dst_lo, buf, sizeof(buf));
+        assert(strcmp(buf, "44") == 0 && pnCounterFoldedCount(dst_lo) == 2 &&
+               dst_lo->purged_max_folded_at_hlc == 80);
+
+        /* (c) Reset skew: src behind dst reset_hlc with archived_max_writer <= floor skips cleanly. */
+        aaPNCounter *rdst = pnCounterCreate();
+        aaPNCounter *rsrc = pnCounterCreate();
+        crdtBuf fw_old, fw_new;
+        assert(pnCounterEncodeArchiveDelta(0, 0, 1, 1, 0xaaULL, 10, 0, 100, 110, 0, &fw_old));
+        assert(pnCounterEncodeArchiveDelta(0, 0, 2, 2, 0xbbULL, 50, 0, 250, 260, 0, &fw_new));
+        assert(pnCounterMergeDelta(rdst, (const char *)fw_new.data, fw_new.len, 260, 2, 0, 0) == 1);
+        g.global_floor = 261;
+        assert(pnCounterGcArchive(rdst, &go) == 1);
+        assert(pnCounterOnReset(rdst, 200, 1) == 1);
+        assert(pnCounterMergeDelta(rsrc, (const char *)fw_old.data, fw_old.len, 110, 1, 0, 0) == 1);
+        assert(pnCounterGcArchive(rsrc, &go) == 1);
+        assert(pnCounterMergeObject(rdst, rsrc) == 0);
+        pnCounterFormatValue(rdst, buf, sizeof(buf));
+        assert(strcmp(buf, "50") == 0);
+
+        /* (d) Tampered/bypassed-fenced mismatches still fail closed (-1). */
+        aaPNCounter *src_tamp = pnCounterCreate();
+        g.global_floor = 61;
+        assert(pnCounterMergeDelta(src_tamp, (const char *)f1.data, f1.len, 60, 1, 0, 0) == 1);
+        assert(pnCounterGcArchive(src_tamp, &go) == 1);
+        assert(pnCounterMergeDelta(src_tamp, (const char *)ftamp.data, ftamp.len, 80, 2, 0, 0) == 1);
+        assert(pnCounterMergeObject(dst_hi, src_tamp) == -1);
+        pnCounterFormatValue(dst_hi, buf, sizeof(buf));
+        assert(strcmp(buf, "35") == 0);
+
+        aaPNCounter *eq_a = pnCounterCreate();
+        aaPNCounter *eq_b = pnCounterCreate();
+        eq_a->has_archived = 1; eq_a->archived_base = 10; eq_a->purged_max_folded_at_hlc = 80;
+        eq_b->has_archived = 1; eq_b->archived_base = 11; eq_b->purged_max_folded_at_hlc = 80;
+        assert(pnCounterMergeObject(eq_a, eq_b) == -1 && eq_a->archived_base == 10);
+
+        crdtBufFree(&f1); crdtBufFree(&f2); crdtBufFree(&f3); crdtBufFree(&f4); crdtBufFree(&ftamp);
+        crdtBufFree(&fw_old); crdtBufFree(&fw_new);
+        pnCounterFree(dst_hi); pnCounterFree(src_lo); pnCounterFree(dst_lo); pnCounterFree(src_hi);
+        pnCounterFree(rdst); pnCounterFree(rsrc); pnCounterFree(src_tamp);
+        pnCounterFree(eq_a); pnCounterFree(eq_b);
     }
 
     printf("[PASS] test_crdt_edge_regressions\n");
