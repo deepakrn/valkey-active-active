@@ -2836,13 +2836,26 @@ int clusterBumpConfigEpochWithoutConsensus(void) {
                 serverLog(LL_WARNING, "AA: Failed to persist nodes.conf on configEpoch bump; rolling back");
                 return C_ERR;
             }
-            aaOnConfigEpochBump(prev_my, myself->configEpoch);
+            if (aaOnConfigEpochBump(prev_my, myself->configEpoch) != C_OK) {
+                uint64_t failed_epoch = myself->configEpoch;
+                server.cluster->currentEpoch = prev_cur;
+                myself->configEpoch = prev_my;
+                if (clusterSaveConfigSync() != C_OK) {
+                    serverLog(LL_WARNING,
+                              "AA: Fatal: failed to roll back nodes.conf after aa-lineage.conf bump failure (%llu->%llu)",
+                              (unsigned long long)prev_my, (unsigned long long)failed_epoch);
+                    exit(1);
+                }
+                serverLog(LL_WARNING,
+                          "AA: Rolled back nodes.conf after aa-lineage.conf bump failure (%llu->%llu)",
+                          (unsigned long long)prev_my, (unsigned long long)failed_epoch);
+                return C_ERR;
+            }
         }
         clusterDoBeforeSleep(CLUSTER_TODO_SAVE_CONFIG | CLUSTER_TODO_FSYNC_CONFIG | CLUSTER_TODO_BROADCAST_ALL);
         serverLog(LL_NOTICE, "New configEpoch set to %llu", (unsigned long long)myself->configEpoch);
         return C_OK;
     } else {
-        if (server.aa_enabled) aaSetTakeoverPending(0, 0);
         return C_ERR;
     }
 }
@@ -2911,7 +2924,21 @@ void clusterHandleConfigEpochCollision(clusterNode *sender) {
             serverLog(LL_WARNING, "AA: Failed to persist nodes.conf on configEpoch collision; rolling back");
             return;
         }
-        aaOnConfigEpochBump(prev_my, myself->configEpoch);
+        if (aaOnConfigEpochBump(prev_my, myself->configEpoch) != C_OK) {
+            uint64_t failed_epoch = myself->configEpoch;
+            server.cluster->currentEpoch = prev_cur;
+            myself->configEpoch = prev_my;
+            if (clusterSaveConfigSync() != C_OK) {
+                serverLog(LL_WARNING,
+                          "AA: Fatal: failed to roll back nodes.conf after configEpoch collision lineage failure (%llu->%llu)",
+                          (unsigned long long)prev_my, (unsigned long long)failed_epoch);
+                exit(1);
+            }
+            serverLog(LL_WARNING,
+                      "AA: Rolled back nodes.conf after configEpoch collision lineage failure (%llu->%llu)",
+                      (unsigned long long)prev_my, (unsigned long long)failed_epoch);
+            return;
+        }
     }
     clusterDoBeforeSleep(CLUSTER_TODO_SAVE_CONFIG | CLUSTER_TODO_FSYNC_CONFIG | CLUSTER_TODO_BROADCAST_ALL);
     serverLog(LL_NOTICE, "configEpoch collision with node %.40s (%s). configEpoch set to %llu", sender->name,
@@ -9476,7 +9503,19 @@ int clusterCommandSpecial(client *c) {
                     addReplyErrorFormat(c, "error saving the cluster node config: %s", strerror(errno));
                     return 1;
                 }
-                aaOnConfigEpochBump(prev_my, myself->configEpoch);
+                if (aaOnConfigEpochBump(prev_my, myself->configEpoch) != C_OK) {
+                    uint64_t failed_epoch = myself->configEpoch;
+                    server.cluster->currentEpoch = prev_cur;
+                    myself->configEpoch = prev_my;
+                    if (clusterSaveConfigSync() != C_OK) {
+                        serverLog(LL_WARNING,
+                                  "AA: Fatal: failed to roll back nodes.conf after SET-CONFIG-EPOCH lineage failure (%llu->%llu)",
+                                  (unsigned long long)prev_my, (unsigned long long)failed_epoch);
+                        exit(1);
+                    }
+                    addReplyError(c, "failed saving Active-Active lineage state for new config epoch");
+                    return 1;
+                }
             }
             serverLog(LL_NOTICE, "configEpoch set to %llu via CLUSTER SET-CONFIG-EPOCH",
                       (unsigned long long)myself->configEpoch);

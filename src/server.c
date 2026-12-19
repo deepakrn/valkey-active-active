@@ -4307,12 +4307,25 @@ void call(client *c, int flags) {
     aaCmdGateAction aa_act = AA_GATE_PASS_LOCAL_NO_AA;
     if (server.aa_enabled && !c->flag.icr_peer && !c->flag.primary && c->id != CLIENT_ID_AOF && !c->slot_migration_job) {
         int aa_zombie_block = aaIsFencedCommandBlocked(c);
+        int aa_topo_cluster_block = 0;
+        if (aaIsTopologyFenced() && c->cmd->proc == clusterCommand && c->argc >= 2) {
+            const char *sub = objectGetVal(c->argv[1]);
+            if (!strcasecmp(sub, "flushslot") ||
+                !strcasecmp(sub, "failover") ||
+                !strcasecmp(sub, "bumpepoch") ||
+                !strcasecmp(sub, "set-config-epoch") ||
+                !strcasecmp(sub, "setslot") ||
+                (!strcasecmp(sub, "syncslots") && c->argc >= 3 && !strcasecmp(objectGetVal(c->argv[2]), "establish"))) {
+                aa_topo_cluster_block = 1;
+            }
+        }
         int aa_topo_block = aaIsTopologyFenced() &&
-                            c->cmd->proc != clusterCommand && c->cmd->proc != aaCommand &&
-                            c->cmd->proc != configSetCommand && c->cmd->proc != configRewriteCommand &&
-                            (c->cmd->proc == execCommand || c->cmd->proc == evalCommand ||
-                             c->cmd->proc == evalShaCommand || c->cmd->proc == fcallCommand ||
-                             (c->cmd->flags & CMD_WRITE));
+                            (aa_topo_cluster_block ||
+                             (c->cmd->proc != clusterCommand && c->cmd->proc != aaCommand &&
+                              c->cmd->proc != configSetCommand && c->cmd->proc != configRewriteCommand &&
+                              (c->cmd->proc == execCommand || c->cmd->proc == evalCommand ||
+                               c->cmd->proc == evalShaCommand || c->cmd->proc == fcallCommand ||
+                               (c->cmd->flags & (CMD_WRITE | CMD_MAY_REPLICATE)))));
         if (aa_zombie_block || aa_topo_block) {
             if (!c->flag.reply_off) {
                 if (aaIsNodeFenced() && aa_zombie_block) {
@@ -5246,17 +5259,23 @@ int processCommand(client *c) {
     /* Reject fenced EXEC, EVAL, EVALSHA, FCALL, mutating commands, and
      * state-changing CLUSTER subcommands before queueing or executing (no CMD_ADMIN bypass). */
     int aa_fenced_cluster_block = 0;
-    if (server.aa_enabled && aaIsNodeFenced() && c->cmd->proc == clusterCommand && c->argc >= 2) {
+    int aa_topo_cluster_block = 0;
+    if (server.aa_enabled && (aaIsNodeFenced() || aaIsTopologyFenced()) &&
+        c->cmd->proc == clusterCommand && c->argc >= 2) {
         const char *sub = objectGetVal(c->argv[1]);
-        if (!strcasecmp(sub, "flushslot") ||
-            !strcasecmp(sub, "reset") ||
-            !strcasecmp(sub, "replicate") ||
-            !strcasecmp(sub, "failover") ||
-            !strcasecmp(sub, "bumpepoch") ||
-            !strcasecmp(sub, "set-config-epoch") ||
-            !strcasecmp(sub, "setslot") ||
-            (!strcasecmp(sub, "syncslots") && c->argc >= 3 && !strcasecmp(objectGetVal(c->argv[2]), "establish"))) {
+        int is_topo_sub = !strcasecmp(sub, "flushslot") ||
+                          !strcasecmp(sub, "failover") ||
+                          !strcasecmp(sub, "bumpepoch") ||
+                          !strcasecmp(sub, "set-config-epoch") ||
+                          !strcasecmp(sub, "setslot") ||
+                          (!strcasecmp(sub, "syncslots") && c->argc >= 3 &&
+                           !strcasecmp(objectGetVal(c->argv[2]), "establish"));
+        if (aaIsNodeFenced() &&
+            (is_topo_sub || !strcasecmp(sub, "reset") || !strcasecmp(sub, "replicate"))) {
             aa_fenced_cluster_block = 1;
+        }
+        if (aaIsTopologyFenced() && is_topo_sub) {
+            aa_topo_cluster_block = 1;
         }
     }
     int aa_zombie_block = server.aa_enabled && aaIsNodeFenced() &&
@@ -5264,11 +5283,12 @@ int processCommand(client *c) {
     int aa_topo_block = server.aa_enabled && aaIsTopologyFenced() &&
                         !c->flag.icr_peer && !c->flag.primary &&
                         c->id != CLIENT_ID_AOF && !c->slot_migration_job &&
-                        c->cmd->proc != clusterCommand && c->cmd->proc != aaCommand &&
-                        c->cmd->proc != configSetCommand && c->cmd->proc != configRewriteCommand &&
-                        (is_exec || is_write_command ||
-                         c->cmd->proc == evalCommand || c->cmd->proc == evalShaCommand ||
-                         c->cmd->proc == fcallCommand);
+                        (aa_topo_cluster_block ||
+                         (c->cmd->proc != clusterCommand && c->cmd->proc != aaCommand &&
+                          c->cmd->proc != configSetCommand && c->cmd->proc != configRewriteCommand &&
+                          (is_exec || is_write_command || is_may_replicate_command ||
+                           c->cmd->proc == evalCommand || c->cmd->proc == evalShaCommand ||
+                           c->cmd->proc == fcallCommand)));
     if (aa_zombie_block || aa_topo_block) {
         if (is_exec) discardTransaction(c);
         if (aa_zombie_block) {

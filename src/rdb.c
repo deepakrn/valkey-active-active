@@ -4652,6 +4652,17 @@ static int rdbPeekPreambleAA(rio *rdb,
                 !rdbAaIsLowerHex40(hdr + r1_off + AA_REPLID_SIZE)) {
                 return C_ERR;
             }
+            if (server.aa_enabled) {
+                aaKnownPeer *src_kp = aaFindKnownPeer(&src_id);
+                if ((aaShardIdEq(&src_id, &server.aa_shard_id) && src_region != (uint16_t)server.aa_region_id) ||
+                    (src_kp && src_kp->region_id != 0 && src_kp->region_id != src_region)) {
+                    *out_dup_shard_id = 1;
+                    *out_src_region = src_region;
+                    *out_src_id = src_id;
+                    *out_has_236 = 1;
+                    return C_OK;
+                }
+            }
             *out_src_region = src_region;
             *out_src_id = src_id;
             *out_failover_epoch = rdbAaGetLE64(hdr + 3 + AA_SHARD_ID_WIRE_BYTES + 1);

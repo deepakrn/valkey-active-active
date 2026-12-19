@@ -3032,7 +3032,9 @@ void shiftReplicationId(void) {
         uint64_t cutover = self_b ? self_b->end_offset : 0;
         uint64_t base_epoch = aaIsTakeoverPending() ? aaGetTakeoverPrevEpoch() : aaCurrentEpoch();
         if (aaOnLocalPromotionPersist(base_epoch, prev_replid, cutover, server.replid) != C_OK) {
-            serverLog(LL_WARNING, "AA: Failed to persist aa-lineage.conf on local promotion");
+            serverLog(LL_WARNING,
+                      "AA: Fatal: failed to persist aa-lineage.conf on local promotion; exiting to prevent split-brain");
+            exit(1);
         }
     }
     serverLog(LL_NOTICE, "Setting secondary replication ID to %s, valid up to offset: %lld. New replication ID is %s",

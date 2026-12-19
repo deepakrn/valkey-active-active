@@ -1265,17 +1265,27 @@ int aaLineageConfLoadAndReconcile(int data_dir_nonempty) {
             server.aa_last_emitted_epoch = sv->epoch;
             server.aa_emitted_at_epoch = 1;
         } else if (sv->epoch < cur_ep && aaReplidTag64(sv->origin_replid) != 0) {
-            uint64_t rhlc = sv->last_applied_hlc ? sv->last_applied_hlc : server.aa_clock.last_hlc;
-            if (aaRegisterRetiredWriter((uint16_t)server.aa_region_id, sv->epoch,
-                                        aaReplidTag64(sv->origin_replid),
-                                        rhlc, 1, /*self_owned=*/1) != C_OK) {
-                serverLog(LL_WARNING,
-                          "AA: Failed staging mid-bump retired writer (%d,%llu,%016llx) on boot.",
-                          server.aa_region_id, (unsigned long long)sv->epoch,
-                          (unsigned long long)aaReplidTag64(sv->origin_replid));
-            } else if (aaLineageConfSaveAtomic() != C_OK) {
-                serverLog(LL_WARNING, "AA: Failed persisting mid-bump retired writer on boot.");
+            uint64_t rtag = aaReplidTag64(sv->origin_replid);
+            /* Only stage/save when absent so repeated idle restarts cannot
+             * ratchet retired_hlc upward or reset sweep_gen and starve GC. */
+            if (aaFindRetiredWriter((uint16_t)server.aa_region_id, sv->epoch, rtag) == NULL) {
+                uint64_t rhlc = sv->last_applied_hlc ? sv->last_applied_hlc : server.aa_clock.last_hlc;
+                if (aaRegisterRetiredWriter((uint16_t)server.aa_region_id, sv->epoch,
+                                            rtag, rhlc, 1, /*self_owned=*/1) != C_OK) {
+                    serverLog(LL_WARNING,
+                              "AA: Failed staging mid-bump retired writer (%d,%llu,%016llx) on boot; refusing startup.",
+                              server.aa_region_id, (unsigned long long)sv->epoch,
+                              (unsigned long long)rtag);
+                    goto fail;
+                }
+                if (aaLineageConfSaveAtomic() != C_OK) {
+                    serverLog(LL_WARNING,
+                              "AA: Failed persisting mid-bump retired writer on boot; refusing startup.");
+                    goto fail;
+                }
             }
+            /* Advance in-memory self v_repl epoch so subsequent bumps track cur_ep. */
+            sv->epoch = cur_ep;
         }
     }
 
@@ -1920,16 +1930,18 @@ int aaRdbLoadOriginLineage(rio *rdb, int rdbflags) {
 
     int rc = C_OK;
     if (is_merge) {
-        /* Reject cross-region shard_id collisions BEFORE any zombie-fence check
-         * so a foreign-region peer carrying a higher epoch cannot fence self. */
-        if (aaShardIdEq(&src_shard_id, &server.aa_shard_id) &&
-            src_region_id != (uint16_t)server.aa_region_id) {
+        /* Reject cross-region shard_id collisions against self and known peers
+         * BEFORE any zombie-fence check so a colliding peer cannot fence self. */
+        aaKnownPeer *src_kp = aaFindKnownPeer(&src_shard_id);
+        if ((aaShardIdEq(&src_shard_id, &server.aa_shard_id) &&
+             src_region_id != (uint16_t)server.aa_region_id) ||
+            (src_kp && src_kp->region_id != 0 && src_kp->region_id != src_region_id)) {
             char ids[AA_SHARD_ID_STR_MAX + 1];
             aaShardIdToStr(&src_shard_id, ids);
             server.aa_duplicate_shard_id_total++;
             serverLog(LL_WARNING,
-                      "AA: DUPLICATE_SHARD_ID in RDB 236 merge header (shard_id=%s region=%u != local=%d).",
-                      ids, (unsigned)src_region_id, server.aa_region_id);
+                      "AA: DUPLICATE_SHARD_ID in RDB 236 merge header (shard_id=%s region=%u).",
+                      ids, (unsigned)src_region_id);
             rc = C_ERR;
             goto cleanup;
         }
@@ -2109,14 +2121,17 @@ int aaRdbLoadOriginLineage(rio *rdb, int rdbflags) {
                                                  ? &aa_pending_standby_adopt.new_id
                                                  : &server.aa_shard_id;
 
+        int lineage_advanced = 0;
         if (!server.cluster_enabled && failover_epoch > server.aa_failover_epoch) {
             server.aa_failover_epoch = failover_epoch;
             if (!aaIsAllZeroHex40(origin_replid)) {
                 memcpy(server.replid, origin_replid, AA_REPLID_SIZE + 1);
             }
+            lineage_advanced = 1;
         }
         if (!server.cluster_enabled && prev_failover_epoch > server.aa_prev_failover_epoch) {
             server.aa_prev_failover_epoch = prev_failover_epoch;
+            lineage_advanced = 1;
         }
         if (gc_floor_hlc > server.aa_gc_floor_hlc) {
             server.aa_gc_floor_hlc = gc_floor_hlc;
@@ -2161,9 +2176,9 @@ int aaRdbLoadOriginLineage(rio *rdb, int rdbflags) {
                     goto cleanup;
                 }
             }
-            /* Persist inherited retired_writers after EOF/CRC64 even when
-             * CLUSTER REPLICATE already matched shard_id before FULLRESYNC. */
-            if (is_repl_sync && !iAmPrimary() && rw_cnt > 0) {
+            /* Persist inherited retired_writers or advanced standalone lineage after
+             * EOF/CRC64 even when shard_id already matches before FULLRESYNC. */
+            if (is_repl_sync && !iAmPrimary() && (rw_cnt > 0 || lineage_advanced)) {
                 aa_pending_standby_adopt.persist_lineage = 1;
             }
         }
