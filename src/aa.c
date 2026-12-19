@@ -6923,6 +6923,12 @@ void aaPeerOnDisconnect(client *c) {
     }
     if (c->aa && c->aa->peer_link) {
         aaPeerLink *link = c->aa->peer_link;
+        /* link->recv_buf buffers online bytes across icr_c lifetimes; clear leftover
+         * buffers on disconnect so stale partial/pipelined bytes cannot corrupt the
+         * next reconnect handshake. */
+        if (link->recv_buf) sdsclear(link->recv_buf);
+        if (link->send_buf) sdsclear(link->send_buf);
+        link->send_off = 0;
         link->icr_client = NULL;
         link->conn = NULL;
         link->state = AA_PEER_STATE_NONE;
@@ -6950,6 +6956,7 @@ static ssize_t aaRespNextMultibulkLen(const char *buf, size_t len) {
         if (nl == p || *(nl - 1) != '\r') return -1;
         uint64_t blen = 0;
         if (aaParseU64(p, (size_t)((nl - 1) - p), &blen) != C_OK) return -1;
+        if (server.proto_max_bulk_len > 0 && blen > (uint64_t)server.proto_max_bulk_len) return -1;
         p = nl + 1;
         if (blen > (uint64_t)(end - p)) return 0;
         p += blen;
