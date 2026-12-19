@@ -1051,12 +1051,26 @@ size_t pnCounterGcArchive(aaPNCounter *c, const aaPNCounterGcOps *ops) {
     if (!c || !ops) return 0;
     size_t actions = 0;
 
-    /* Phase 1: Fold retired slots strictly on the designated canonical folder. */
-    if (ops->is_canonical_folder && ops->is_canonical_folder(ops->ctx) &&
+    /* Phase 1: Fold retired slots on the global canonical folder, or per-slot
+     * when is_canonical_for_writer permits (e.g. a live primary folding its own
+     * superseded self_owned epoch-bump slots). Keep is_canonical_folder as the
+     * fallback only when is_canonical_for_writer is NULL. */
+    int has_global_canonical = (!ops->is_canonical_for_writer &&
+                                ops->is_canonical_folder &&
+                                ops->is_canonical_folder(ops->ctx));
+    if ((ops->is_canonical_for_writer || has_global_canonical) &&
         ops->query_writer_retired && ops->alloc_fold_hlc && ops->emit_archive_delta) {
         uint16_t i = 0;
         while (i < c->num_slots) {
             const aaPNSlot *s = &c->slots[i];
+            int can_fold = ops->is_canonical_for_writer
+                               ? ops->is_canonical_for_writer(ops->ctx, s->region_id,
+                                                              s->writer_epoch, s->replid_tag)
+                               : has_global_canonical;
+            if (!can_fold) {
+                i++;
+                continue;
+            }
             uint64_t retired_hlc = ops->query_writer_retired(ops->ctx, s->region_id, s->writer_epoch, s->replid_tag);
             uint64_t max_w_hlc = (s->p_hlc > s->n_hlc) ? s->p_hlc : s->n_hlc;
             if (retired_hlc == 0 || max_w_hlc > retired_hlc) {

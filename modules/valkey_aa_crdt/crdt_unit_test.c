@@ -2287,6 +2287,348 @@ static void test_crdt_edge_regressions(void) {
     printf("[PASS] test_crdt_edge_regressions\n");
 }
 
+typedef struct testTargetedWriterCtx {
+    testArchiveGcCtx base;
+    uint16_t owned_region;
+    uint64_t owned_epoch;
+    uint64_t owned_tag;
+    uint16_t other_retired_region;
+    uint64_t other_retired_epoch;
+    uint64_t other_retired_tag;
+    int canonical_for_writer_calls;
+} testTargetedWriterCtx;
+
+static uint64_t testTargetedGlobalFloor(const void *ctx) {
+    return ((const testTargetedWriterCtx *)ctx)->base.global_floor;
+}
+static uint64_t testTargetedWriterRetired(const void *ctx,
+                                          uint16_t region_id,
+                                          uint64_t writer_epoch,
+                                          uint64_t replid_tag) {
+    const testTargetedWriterCtx *tc = (const testTargetedWriterCtx *)ctx;
+    if (region_id == tc->owned_region &&
+        writer_epoch == tc->owned_epoch &&
+        replid_tag == tc->owned_tag) {
+        return tc->base.retired_hlc_val;
+    }
+    if (region_id == tc->other_retired_region &&
+        writer_epoch == tc->other_retired_epoch &&
+        replid_tag == tc->other_retired_tag) {
+        return tc->base.retired_hlc_val;
+    }
+    return 0;
+}
+static int testTargetedIsCanonical(const void *ctx) {
+    return ((const testTargetedWriterCtx *)ctx)->base.is_canonical;
+}
+static int testTargetedIsCanonicalForWriter(const void *ctx,
+                                            uint16_t region_id,
+                                            uint64_t writer_epoch,
+                                            uint64_t replid_tag) {
+    testTargetedWriterCtx *tc = (testTargetedWriterCtx *)ctx;
+    tc->canonical_for_writer_calls++;
+    return (region_id == tc->owned_region &&
+            writer_epoch == tc->owned_epoch &&
+            replid_tag == tc->owned_tag);
+}
+static int testTargetedAllocFoldHlc(const void *ctx, uint64_t *out_hlc) {
+    return testArchAllocFoldHlc(&((testTargetedWriterCtx *)ctx)->base, out_hlc);
+}
+static void testTargetedMarkFoldIncomplete(const void *ctx) {
+    testArchMarkFoldIncomplete(&((testTargetedWriterCtx *)ctx)->base);
+}
+static int testTargetedEmitDelta(const void *ctx,
+                                 const char *delta,
+                                 size_t delta_len,
+                                 uint64_t fold_hlc) {
+    return testArchEmitDelta(&((testTargetedWriterCtx *)ctx)->base, delta, delta_len, fold_hlc);
+}
+
+static void test_epoch_bump_self_owned_archive_and_region_mask(void) {
+    const char *err = NULL;
+    char ba[128], bb[128];
+
+    /* 1. Non-failover writer_epoch bump (10 -> 11, same replid_tag) coexists,
+     *    merges out-of-order and idempotently, and archives only epoch 10
+     *    without double-counting or resurrecting the retired slot. */
+    {
+        const uint64_t tag = 0xCAFEBABE12345678ULL;
+        aaPNCounter *a = pnCounterCreate();
+        aaPNCounter *b = pnCounterCreate();
+        aaPNCounter *w10 = pnCounterCreate();
+        aaPNCounter *w11 = pnCounterCreate();
+        crdtBuf d10, d10_late, d11_p, d11_n;
+
+        assert(pnCounterApplyInt(w10, 10, 1000, 1, 10, tag, &d10, &err));
+        assert(pnCounterApplyInt(w10, 2, 1002, 1, 10, tag, &d10_late, &err));
+        assert(pnCounterApplyInt(w11, 25, 1010, 1, 11, tag, &d11_p, &err));
+        assert(pnCounterApplyInt(w11, -4, 1020, 1, 11, tag, &d11_n, &err));
+
+        /* Apply d10, d11_p, d11_n to a; apply in reverse order + duplicates to b. */
+        assert(pnCounterMergeDelta(a, (const char *)d10.data, d10.len, 1000, 1, 10, tag) == 1);
+        assert(pnCounterMergeDelta(a, (const char *)d11_p.data, d11_p.len, 1010, 1, 11, tag) == 1);
+        assert(pnCounterMergeDelta(a, (const char *)d11_n.data, d11_n.len, 1020, 1, 11, tag) == 1);
+
+        assert(pnCounterMergeDelta(b, (const char *)d11_n.data, d11_n.len, 1020, 1, 11, tag) == 1);
+        assert(pnCounterMergeDelta(b, (const char *)d11_p.data, d11_p.len, 1010, 1, 11, tag) == 1);
+        assert(pnCounterMergeDelta(b, (const char *)d10.data, d10.len, 1000, 1, 10, tag) == 1);
+        assert(pnCounterMergeDelta(b, (const char *)d10.data, d10.len, 1000, 1, 10, tag) == 0);
+        assert(pnCounterMergeDelta(b, (const char *)d11_p.data, d11_p.len, 1010, 1, 11, tag) == 0);
+
+        assert(pnCounterSlotCount(a) == 2 && pnCounterSlotCount(b) == 2);
+        pnCounterFormatValue(a, ba, sizeof(ba));
+        pnCounterFormatValue(b, bb, sizeof(bb));
+        assert(strcmp(ba, "31") == 0 && strcmp(bb, "31") == 0);
+
+        /* Encode/decode round-trip keeps both same-tag slots distinct. */
+        crdtBuf st;
+        assert(pnCounterEncodeState(a, &st));
+        aaPNCounter *rt = pnCounterDecodeState((const char *)st.data, st.len);
+        crdtBufFree(&st);
+        assert(rt != NULL && pnCounterSlotCount(rt) == 2);
+        pnCounterFormatValue(rt, ba, sizeof(ba));
+        assert(strcmp(ba, "31") == 0);
+        pnCounterFree(rt);
+
+        /* Archive strictly epoch 10 (with is_canonical_for_writer), leaving epoch 11 active. */
+        testTargetedWriterCtx tc = {
+            .base = {
+                .global_floor = 0,
+                .next_hlc = 2000,
+                .is_canonical = 0,
+                .retired_hlc_val = 1005,
+                .check_exact_78 = 1,
+            },
+            .owned_region = 1,
+            .owned_epoch = 10,
+            .owned_tag = tag,
+        };
+        aaPNCounterGcOps ops = {
+            .query_global_floor = testTargetedGlobalFloor,
+            .query_writer_retired = testTargetedWriterRetired,
+            .is_canonical_folder = testTargetedIsCanonical,
+            .is_canonical_for_writer = testTargetedIsCanonicalForWriter,
+            .alloc_fold_hlc = testTargetedAllocFoldHlc,
+            .emit_archive_delta = testTargetedEmitDelta,
+            .mark_fold_incomplete = testTargetedMarkFoldIncomplete,
+            .ctx = &tc,
+        };
+        assert(pnCounterGcArchive(a, &ops) == 1);
+        assert(tc.base.nframes == 1);
+        assert(pnCounterSlotCount(a) == 1 && pnCounterFoldedCount(a) == 1);
+        assert(a->has_archived == 1 && a->archived_base == 10);
+        pnCounterFormatValue(a, ba, sizeof(ba));
+        assert(strcmp(ba, "31") == 0);
+
+        /* Verify emitted OP_ARCHIVE frame names writer (region=1, epoch=10, tag). */
+        crdtReader ar;
+        crdtReaderInit(&ar, tc.base.frames[0].data, tc.base.frames[0].len);
+        uint8_t op = 0; uint64_t rhlc = 0, wep = 0, wtag = 0; uint16_t rreg = 0, wreg = 0;
+        assert(crdtReadU8(&ar, &op) && op == PN_DELTA_OP_ARCHIVE);
+        assert(crdtReadU64(&ar, &rhlc) && crdtReadU16(&ar, &rreg));
+        assert(crdtReadU16(&ar, &wreg) && crdtReadU64(&ar, &wep) && crdtReadU64(&ar, &wtag));
+        assert(wreg == 1 && wep == 10 && wtag == tag);
+
+        /* Deliver OP_ARCHIVE twice to b; late delta from retired epoch 10 must not resurrect a slot. */
+        assert(pnCounterMergeDelta(b, (const char *)tc.base.frames[0].data,
+                                   tc.base.frames[0].len, tc.base.frames[0].fold_hlc, 1, 0, 0) == 1);
+        assert(pnCounterMergeDelta(b, (const char *)tc.base.frames[0].data,
+                                   tc.base.frames[0].len, tc.base.frames[0].fold_hlc, 1, 0, 0) == 0);
+        assert(pnCounterMergeDelta(b, (const char *)d10_late.data, d10_late.len, 1002, 1, 10, tag) == 0);
+        assert(pnCounterSlotCount(b) == 1 && pnCounterFoldedCount(b) == 1);
+        pnCounterFormatValue(b, bb, sizeof(bb));
+        assert(strcmp(bb, "31") == 0);
+
+        /* Advance global_floor strictly past fold_hlc to purge transient folded[] markers. */
+        tc.base.global_floor = tc.base.frames[0].fold_hlc + 1;
+        assert(pnCounterGcArchive(a, &ops) == 1);
+        assert(pnCounterGcArchive(b, &ops) == 1);
+        assert(pnCounterSlotCount(a) == 1 && pnCounterFoldedCount(a) == 0);
+        assert(pnCounterSlotCount(b) == 1 && pnCounterFoldedCount(b) == 0);
+        pnCounterFormatValue(a, ba, sizeof(ba));
+        pnCounterFormatValue(b, bb, sizeof(bb));
+        assert(strcmp(ba, "31") == 0 && strcmp(bb, "31") == 0);
+
+        testArchFreeFrames(&tc.base);
+        crdtBufFree(&d10);
+        crdtBufFree(&d10_late);
+        crdtBufFree(&d11_p);
+        crdtBufFree(&d11_n);
+        pnCounterFree(w10);
+        pnCounterFree(w11);
+        pnCounterFree(a);
+        pnCounterFree(b);
+    }
+
+    /* 2. is_canonical_for_writer folds strictly self_owned slot when is_canonical == 0,
+     *    leaving non-owned retired and active slots untouched (PN-Counter + Hash HF_PN),
+     *    and overrides is_canonical_folder when non-NULL; NULL falls back cleanly.
+     *    Also exercises writer_epoch == 0 (fresh cluster configEpoch == 0) folding. */
+    {
+        const uint64_t self_tag = 0x1111111111111111ULL;
+        const uint64_t other_tag = 0x2222222222222222ULL;
+        aaPNCounter *c = pnCounterCreate();
+        assert(pnCounterApplyInt(c, 17, 2000, 1, 0, self_tag, NULL, &err));
+        assert(pnCounterApplyInt(c, 23, 2001, 2, 20, other_tag, NULL, &err));
+        assert(pnCounterApplyInt(c, 5, 2010, 1, 1, self_tag, NULL, &err));
+        assert(pnCounterSlotCount(c) == 3);
+
+        testTargetedWriterCtx tc = {
+            .base = {
+                .global_floor = 0,
+                .next_hlc = 3000,
+                .is_canonical = 0,
+                .retired_hlc_val = 2005,
+                .check_exact_78 = 1,
+            },
+            .owned_region = 1,
+            .owned_epoch = 0,
+            .owned_tag = self_tag,
+            .other_retired_region = 2,
+            .other_retired_epoch = 20,
+            .other_retired_tag = other_tag,
+        };
+        aaPNCounterGcOps ops = {
+            .query_global_floor = testTargetedGlobalFloor,
+            .query_writer_retired = testTargetedWriterRetired,
+            .is_canonical_folder = testTargetedIsCanonical,
+            .is_canonical_for_writer = testTargetedIsCanonicalForWriter,
+            .alloc_fold_hlc = testTargetedAllocFoldHlc,
+            .emit_archive_delta = testTargetedEmitDelta,
+            .mark_fold_incomplete = testTargetedMarkFoldIncomplete,
+            .ctx = &tc,
+        };
+        assert(pnCounterGcArchive(c, &ops) == 1);
+        assert(tc.canonical_for_writer_calls == 3);
+        assert(tc.base.nframes == 1);
+        assert(c->has_archived == 1 && c->archived_base == 17);
+        assert(pnCounterSlotCount(c) == 2 && pnCounterFoldedCount(c) == 1);
+        pnCounterFormatValue(c, ba, sizeof(ba));
+        assert(strcmp(ba, "45") == 0);
+
+        /* Confirm other retired slot (2, 20, other_tag) and active slot (1, 1, self_tag) stayed intact. */
+        int saw_other = 0, saw_active = 0;
+        for (uint16_t i = 0; i < c->num_slots; i++) {
+            if (c->slots[i].region_id == 2 && c->slots[i].writer_epoch == 20 &&
+                c->slots[i].replid_tag == other_tag) saw_other = 1;
+            if (c->slots[i].region_id == 1 && c->slots[i].writer_epoch == 1 &&
+                c->slots[i].replid_tag == self_tag) saw_active = 1;
+        }
+        assert(saw_other && saw_active);
+
+        /* Precedence: non-NULL is_canonical_for_writer blocks non-owned slot even when is_canonical == 1. */
+        tc.base.is_canonical = 1;
+        assert(pnCounterGcArchive(c, &ops) == 0);
+        assert(pnCounterSlotCount(c) == 2 && tc.base.nframes == 1);
+
+        /* Legacy fallback: NULL is_canonical_for_writer uses is_canonical_folder == 1. */
+        ops.is_canonical_for_writer = NULL;
+        assert(pnCounterGcArchive(c, &ops) == 1);
+        assert(tc.base.nframes == 2 && c->archived_base == 40);
+        assert(pnCounterSlotCount(c) == 1 && pnCounterFoldedCount(c) == 2);
+        pnCounterFormatValue(c, ba, sizeof(ba));
+        assert(strcmp(ba, "45") == 0);
+
+        testArchFreeFrames(&tc.base);
+        pnCounterFree(c);
+
+        /* Hash HF_PN forwarding path (exercises hashWrapIsCanonicalForWriter). */
+        aaHash *ha = aaHashCreate();
+        aaHash *hb = aaHashCreate();
+        const char *fld = "hits";
+        size_t flen = 4;
+        char ov[64]; size_t ol = 0;
+        crdtBuf d1, d2, d3;
+        assert(aaHashLocalIncrBy(ha, fld, flen, 17, 1000, 2000, 1, 0, self_tag, &d1, ov, sizeof(ov), &ol, &err));
+        assert(aaHashLocalIncrBy(ha, fld, flen, 23, 1000, 2001, 2, 20, other_tag, &d2, ov, sizeof(ov), &ol, &err));
+        assert(aaHashLocalIncrBy(ha, fld, flen, 5, 1000, 2010, 1, 1, self_tag, &d3, ov, sizeof(ov), &ol, &err));
+        assert(aaHashMergeDelta(hb, (const char *)d1.data, d1.len, 2000, 1, 0, self_tag) == 1);
+        assert(aaHashMergeDelta(hb, (const char *)d2.data, d2.len, 2001, 2, 20, other_tag) == 1);
+        assert(aaHashMergeDelta(hb, (const char *)d3.data, d3.len, 2010, 1, 1, self_tag) == 1);
+        crdtBufFree(&d1); crdtBufFree(&d2); crdtBufFree(&d3);
+
+        testTargetedWriterCtx htc = {
+            .base = {
+                .global_floor = 0,
+                .next_hlc = 4000,
+                .is_canonical = 0,
+                .retired_hlc_val = 2005,
+                .check_exact_78 = 0,
+            },
+            .owned_region = 1,
+            .owned_epoch = 0,
+            .owned_tag = self_tag,
+            .other_retired_region = 2,
+            .other_retired_epoch = 20,
+            .other_retired_tag = other_tag,
+        };
+        aaPNCounterGcOps hops = {
+            .query_global_floor = testTargetedGlobalFloor,
+            .query_writer_retired = testTargetedWriterRetired,
+            .is_canonical_folder = testTargetedIsCanonical,
+            .is_canonical_for_writer = testTargetedIsCanonicalForWriter,
+            .alloc_fold_hlc = testTargetedAllocFoldHlc,
+            .emit_archive_delta = testTargetedEmitDelta,
+            .mark_fold_incomplete = testTargetedMarkFoldIncomplete,
+            .ctx = &htc,
+        };
+        assert(aaHashGcWithArchive(ha, NULL, &hops) == 1);
+        assert(htc.base.nframes == 1 && htc.canonical_for_writer_calls == 3);
+        assert(aaHashMergeDelta(hb, (const char *)htc.base.frames[0].data,
+                                htc.base.frames[0].len, htc.base.frames[0].fold_hlc, 1, 0, 0) == 1);
+
+        char *ga = NULL, *gb = NULL; size_t gla = 0, glb = 0;
+        assert(aaHashGet(ha, fld, flen, 1000, &ga, &gla) && strcmp(ga, "45") == 0);
+        assert(aaHashGet(hb, fld, flen, 1000, &gb, &glb) && strcmp(gb, "45") == 0);
+        crdt_free(ga); crdt_free(gb);
+
+        /* Inspect the underlying HF_PN field directly to verify only self_owned slot folded. */
+        aaHashField *hf = NULL;
+        for (size_t i = 0; i < ha->u.dict->num_buckets; i++) {
+            for (aaHashField *p = ha->u.dict->buckets[i]; p; p = p->next) {
+                if (p->field_len == flen && memcmp(p->field, fld, flen) == 0) hf = p;
+            }
+        }
+        assert(hf && hf->kind == HF_PN);
+        assert(hf->pn->has_archived == 1 && hf->pn->archived_base == 17);
+        assert(pnCounterSlotCount(hf->pn) == 2 && pnCounterFoldedCount(hf->pn) == 1);
+
+        testArchFreeFrames(&htc.base);
+        aaHashFree(ha);
+        aaHashFree(hb);
+    }
+
+    /* 3. AA_REGION_MASK_BIT / AA_REGION_HAS_MASK_BIT / AA_SEEN_MASK_MAX_REGION boundary checks. */
+    {
+        assert(VALKEY_AA_CONTRACT_VERSION == 4);
+        assert(AA_SHARD_ID_WIRE_BYTES == 21U);
+        assert(AA_SEEN_MASK_MAX_REGION == 64U);
+
+        assert(!AA_REGION_HAS_MASK_BIT(0U));
+        assert(AA_REGION_HAS_MASK_BIT(1U));
+        assert(AA_REGION_HAS_MASK_BIT(64U));
+        assert(!AA_REGION_HAS_MASK_BIT(65U));
+        assert(!AA_REGION_HAS_MASK_BIT(65534U));
+        assert(!AA_REGION_HAS_MASK_BIT(65535U));
+
+        assert(AA_REGION_MASK_BIT(1U) == (1ULL << 0));
+        assert(AA_REGION_MASK_BIT(64U) == (1ULL << 63));
+        assert((AA_REGION_MASK_BIT(1U) & AA_REGION_MASK_BIT(64U)) == 0ULL);
+
+        uint64_t combined = 0ULL;
+        for (uint32_t r = 1U; r <= AA_SEEN_MASK_MAX_REGION; r++) {
+            assert(AA_REGION_HAS_MASK_BIT(r));
+            uint64_t bit = AA_REGION_MASK_BIT(r);
+            assert(bit != 0ULL && (bit & (bit - 1ULL)) == 0ULL);
+            assert((combined & bit) == 0ULL);
+            combined |= bit;
+        }
+        assert(combined == UINT64_MAX);
+    }
+
+    printf("[PASS] test_epoch_bump_self_owned_archive_and_region_mask\n");
+}
+
 int main(void) {
     test_pncounter_reset_and_float();
     test_orset_intset_and_add_wins();
@@ -2295,6 +2637,7 @@ int main(void) {
     test_remediation_regressions();
     test_archived_base_compaction_and_tiebreak();
     test_crdt_edge_regressions();
+    test_epoch_bump_self_owned_archive_and_region_mask();
     printf("ALL CRDT UNIT TESTS PASSED\n");
     return 0;
 }

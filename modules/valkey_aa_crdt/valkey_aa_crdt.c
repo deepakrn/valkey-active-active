@@ -678,6 +678,15 @@ static int vmAdaptIsCanonicalFolder(const void *ctx) {
                ? ac->horizon->is_canonical_folder(ac->horizon->ctx)
                : 0;
 }
+static int vmAdaptIsCanonicalForWriter(const void *ctx,
+                                       uint16_t region_id,
+                                       uint64_t writer_epoch,
+                                       uint64_t replid_tag) {
+    const vmGcAdaptCtx *ac = (const vmGcAdaptCtx *)ctx;
+    return (ac && ac->horizon && ac->horizon->is_canonical_for_writer)
+               ? ac->horizon->is_canonical_for_writer(ac->horizon->ctx, region_id, writer_epoch, replid_tag)
+               : 0;
+}
 static void vmAdaptMarkFoldIncomplete(const void *ctx) {
     const vmGcAdaptCtx *ac = (const vmGcAdaptCtx *)ctx;
     if (ac && ac->horizon && ac->horizon->mark_fold_incomplete) {
@@ -708,6 +717,7 @@ static size_t pnGcCB(void *val, const ValkeyModuleAAGcHorizon *horizon) {
         .query_global_floor = horizon->query_global_floor ? vmAdaptQueryGlobalFloor : NULL,
         .query_writer_retired = horizon->query_writer_retired ? vmAdaptQueryWriterRetired : NULL,
         .is_canonical_folder = horizon->is_canonical_folder ? vmAdaptIsCanonicalFolder : NULL,
+        .is_canonical_for_writer = horizon->is_canonical_for_writer ? vmAdaptIsCanonicalForWriter : NULL,
         .alloc_fold_hlc = horizon->alloc_fold_hlc ? vmAdaptAllocFoldHlc : NULL,
         .emit_archive_delta = horizon->emit_archive_delta ? vmAdaptEmitArchiveDelta : NULL,
         .mark_fold_incomplete = horizon->mark_fold_incomplete ? vmAdaptMarkFoldIncomplete : NULL,
@@ -1533,6 +1543,7 @@ static size_t hashGcCB(void *val, const ValkeyModuleAAGcHorizon *horizon) {
         .query_global_floor = horizon->query_global_floor ? vmAdaptQueryGlobalFloor : NULL,
         .query_writer_retired = horizon->query_writer_retired ? vmAdaptQueryWriterRetired : NULL,
         .is_canonical_folder = horizon->is_canonical_folder ? vmAdaptIsCanonicalFolder : NULL,
+        .is_canonical_for_writer = horizon->is_canonical_for_writer ? vmAdaptIsCanonicalForWriter : NULL,
         .alloc_fold_hlc = horizon->alloc_fold_hlc ? vmAdaptAllocFoldHlc : NULL,
         .emit_archive_delta = horizon->emit_archive_delta ? vmAdaptEmitArchiveDelta : NULL,
         .mark_fold_incomplete = horizon->mark_fold_incomplete ? vmAdaptMarkFoldIncomplete : NULL,
@@ -1683,6 +1694,10 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
     if (ValkeyModule_CreateCommand(ctx, "AACRDT.REPLAY", aacrdtReplayCommand, "write deny-oom admin deny-script", 5, 5, 1) == VALKEYMODULE_ERR) {
         return VALKEYMODULE_ERR;
     }
+
+    /* Verify shared AA core contract version at compile time before resolving APIs. */
+    AA_STATIC_ASSERT(VALKEY_AA_CONTRACT_VERSION == 4,
+                     "valkey_aa_crdt requires VALKEY_AA_CONTRACT_VERSION == 4");
 
     /* Resolve AA CRDT Core ABI pointers (graceful error if loaded on non-AA server) */
     if (ValkeyModule_GetApi("ValkeyModule_RegisterAACRDTType", (void **)&AA_RegisterAACRDTType) != VALKEYMODULE_OK ||

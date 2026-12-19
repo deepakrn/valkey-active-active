@@ -9,7 +9,7 @@
 
 #include "../../src/aa_contract.h"
 
-/* CRDT type IDs matching aaKeyMeta.flags[7:0] and aaFrameHdr.flags[15:8] */
+/* CRDT type IDs matching aaKeyMeta.flags[7:0] and aaFrameHdrV4.flags[15:8] */
 #define CRDT_TYPE_PNCOUNTER 1
 #define CRDT_TYPE_ORSET     2
 #define CRDT_TYPE_HASH      3

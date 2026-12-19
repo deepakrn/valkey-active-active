@@ -1220,6 +1220,15 @@ static int hashWrapIsCanonicalFolder(const void *ctx) {
     const hashPnArchiveWrapCtx *wc = (const hashPnArchiveWrapCtx *)ctx;
     return wc->outer->is_canonical_folder ? wc->outer->is_canonical_folder(wc->outer->ctx) : 0;
 }
+static int hashWrapIsCanonicalForWriter(const void *ctx,
+                                        uint16_t region_id,
+                                        uint64_t writer_epoch,
+                                        uint64_t replid_tag) {
+    const hashPnArchiveWrapCtx *wc = (const hashPnArchiveWrapCtx *)ctx;
+    return wc->outer->is_canonical_for_writer
+               ? wc->outer->is_canonical_for_writer(wc->outer->ctx, region_id, writer_epoch, replid_tag)
+               : 0;
+}
 static int hashWrapAllocFoldHlc(const void *ctx, uint64_t *out_fold_hlc) {
     const hashPnArchiveWrapCtx *wc = (const hashPnArchiveWrapCtx *)ctx;
     return wc->outer->alloc_fold_hlc ? wc->outer->alloc_fold_hlc(wc->outer->ctx, out_fold_hlc) : -1;
@@ -1270,6 +1279,7 @@ size_t aaHashGcWithArchive(aaHash *h,
                     .query_global_floor = pn_ops->query_global_floor ? hashWrapQueryGlobalFloor : NULL,
                     .query_writer_retired = pn_ops->query_writer_retired ? hashWrapQueryWriterRetired : NULL,
                     .is_canonical_folder = pn_ops->is_canonical_folder ? hashWrapIsCanonicalFolder : NULL,
+                    .is_canonical_for_writer = pn_ops->is_canonical_for_writer ? hashWrapIsCanonicalForWriter : NULL,
                     .alloc_fold_hlc = pn_ops->alloc_fold_hlc ? hashWrapAllocFoldHlc : NULL,
                     .emit_archive_delta = pn_ops->emit_archive_delta ? hashWrapEmitArchiveDelta : NULL,
                     .mark_fold_incomplete = pn_ops->mark_fold_incomplete ? hashWrapMarkFoldIncomplete : NULL,

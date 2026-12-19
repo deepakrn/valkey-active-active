@@ -78,6 +78,13 @@ typedef struct aaPNCounterGcOps {
                                      uint64_t writer_epoch,
                                      uint64_t replid_tag);
     int (*is_canonical_folder)(const void *ctx);
+    /* When non-NULL, overrides is_canonical_folder per writer slot so a live
+     * primary can fold its own superseded self_owned slots even when another
+     * shard is the global canonical folder. */
+    int (*is_canonical_for_writer)(const void *ctx,
+                                   uint16_t region_id,
+                                   uint64_t writer_epoch,
+                                   uint64_t replid_tag);
     int (*alloc_fold_hlc)(const void *ctx, uint64_t *out_fold_hlc);
     int (*emit_archive_delta)(const void *ctx,
                               const char *delta,
