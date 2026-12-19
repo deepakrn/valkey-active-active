@@ -65,6 +65,10 @@ AA_FLAG_FORCE_STATE = 1 << 3
 AA_FLAG_HAS_VAL_HLC = 1 << 4
 AA_FLAG_HAS_HOP_TRAIL = 1 << 5
 AA_FLAG_SPLIT_RECONCILED = 1 << 6
+AA_FLAG_CRDT_TYPE_SHIFT = 8
+
+PN_DELTA_OP_ARCHIVE = 7
+PN_DELTA_ARCHIVE_BYTES = 78
 AA_FLAG_LOCAL_HA_REPL = 1 << 7
 
 RDB_OPCODE_AA_DB_EPOCH_V2 = 235
@@ -1036,7 +1040,7 @@ def rdb_find_opcode_after_preamble(rdb_bytes: bytes, target_opcode: int) -> bool
     if target_opcode == RDB_OPCODE_AA_KEY_META:
         needle = bytes([RDB_OPCODE_AA_KEY_META, 1])
         return rdb_bytes.find(needle, 9) != -1
-    return bytes([target_opcode]) in rdb_bytes
+    raise ValueError(f"Unsupported opcode {target_opcode} for structured RDB scan")
 
 
 _CRC64_REFLECTED_POLY = 0x95AC9329AC4BC9B5
