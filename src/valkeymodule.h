@@ -1469,8 +1469,14 @@ typedef struct ValkeyModuleAAGcHorizon {
                               size_t delta_len,
                               uint64_t fold_hlc);
     /* Returns non-zero iff this node is the designated canonical folder
-     * (lowest active non-fenced (region_id, shard_uuid)). */
+     * (lowest active non-fenced (region_id, shard_id)). */
     int (*is_canonical_folder)(const void *ctx);
+    /* Returns non-zero iff this node may fold the given retired writer slot
+     * (canonical folder, or the live primary owning a self_owned slot). */
+    int (*is_canonical_for_writer)(const void *ctx,
+                                   uint16_t region_id,
+                                   uint64_t writer_epoch,
+                                   uint64_t replid_tag);
     /* Marks the current full CRDT GC sweep incomplete if a retired slot failed to fold. */
     void (*mark_fold_incomplete)(void);
     const void *ctx;

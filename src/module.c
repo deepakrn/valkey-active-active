@@ -15929,7 +15929,7 @@ int aaCrdtExecuteCommand(client *c, uint8_t crdt_type_id) {
     int had_str = (is_write && mk && mk->value && objectGetType(mk->value) == OBJ_STRING);
     ValkeyModuleString *delta_frame = NULL;
     int rc = e->methods.intercept_cmd(&ctx, mk, (ValkeyModuleString **)c->argv, c->argc, hlc,
-                                      (uint16_t)server.aa_region_id, server.aa_failover_epoch,
+                                      (uint16_t)server.aa_region_id, aaCurrentEpoch(),
                                       server.replid, &delta_frame);
 
     if (had_str && (rc == AA_INTERCEPT_EMIT_DELTA || rc == AA_INTERCEPT_EMIT_STATE) &&
@@ -15949,7 +15949,7 @@ int aaCrdtExecuteCommand(client *c, uint8_t crdt_type_id) {
         uint16_t flags = (uint16_t)AA_FRAME_SET_CRDT_TYPE(0, crdt_type_id);
         robj *sub[2] = {c->argv[1], (robj *)delta_frame};
         aaEmitFrame(op, (uint16_t)c->db->id, flags, hlc, (uint16_t)server.aa_region_id,
-                    server.aa_shard_uuid, 0, 0, 0, sub, 2);
+                    &server.aa_shard_id, 0, 0, 0, sub, 2);
     }
     if (delta_frame != NULL) decrRefCount((robj *)delta_frame);
     return rc;
@@ -15964,9 +15964,16 @@ static void aaCrdtPropagateReplay(serverDb *db,
                                     robj *payload_obj) {
     if (!db || !key_obj || !payload_obj) return;
     if (!iAmPrimary() || (!server.repl_backlog && listLength(server.replicas) == 0)) return;
-    aaOriginOffset *v = aaFindVReplByRegion(region_id);
-    uint64_t eff_epoch = (v && v->epoch) ? v->epoch : server.aa_failover_epoch;
-    const char *eff_replid = (v && v->origin_replid[0]) ? v->origin_replid : server.replid;
+    uint64_t eff_epoch;
+    const char *eff_replid;
+    if (region_id == (uint16_t)server.aa_region_id) {
+        eff_epoch = aaCurrentEpoch();
+        eff_replid = server.replid;
+    } else {
+        aaOriginOffset *v = aaFindVReplByRegion(region_id);
+        eff_epoch = v ? v->epoch : 0;
+        eff_replid = (v && v->origin_replid[0]) ? v->origin_replid : "";
+    }
     char hbuf[32], ebuf[32];
     int hlen = ull2string(hbuf, sizeof(hbuf), (unsigned long long)hlc);
     int elen = ull2string(ebuf, sizeof(ebuf), (unsigned long long)eff_epoch);
@@ -16085,7 +16092,7 @@ static int aaIsPnArchivePayload(uint8_t crdt_id, const char *pptr, size_t plen) 
 }
 
 static int aaCrdtOnRemoteApply(client *icr_c,
-                               const aaFrameHdrV3 *hdr,
+                               const aaFrameHdrV4 *hdr,
                                robj **sub_argv,
                                int sub_argc,
                                uint64_t prev_hlc,
@@ -16129,8 +16136,12 @@ static int aaCrdtOnRemoteApply(client *icr_c,
     int is_state = (hdr->op_type == AA_OP_CRDT_STATE);
     int is_pn_archive = (!is_state && aaIsPnArchivePayload(crdt_id, pptr, plen));
 
-    aaOriginOffset *vr = aaFindVRepl(hdr->shard_uuid);
-    uint64_t eff_epoch = hdr->failover_epoch ? hdr->failover_epoch : (vr ? vr->epoch : 0);
+    aaShardId hdr_sid;
+    hdr_sid.kind = hdr->shard_id_kind;
+    memcpy(hdr_sid.raw, hdr->shard_id_raw, AA_SHARD_ID_RAW_BYTES);
+    aaOriginOffset *vr = aaFindVRepl(&hdr_sid);
+    /* Pass wire failover_epoch literally; 0 is a valid CME bootstrap epoch. */
+    uint64_t eff_epoch = hdr->failover_epoch;
     /* Copy fixed 40-byte wire origin_replid into a NUL-terminated buffer before invoking module hooks. */
     char hdr_replid_buf[AA_REPLID_SIZE + 1];
     memcpy(hdr_replid_buf, hdr->origin_replid, AA_REPLID_SIZE);
@@ -16208,12 +16219,12 @@ int aaCrdtBuildSlotMigrateFrame(robj *o, int db_num, sds *out_frame) {
         robj *pxat = createStringObjectFromLongLong(exp);
         robj *sub[4] = {&kobj, (robj *)state_str, shared.pxat, pxat};
         frame = aaBuildFrameResp(AA_OP_CRDT_STATE, (uint16_t)db_num, flags, km->hlc, km->region_id,
-                                 server.aa_shard_uuid, 0, 0, 0, sub, 4);
+                                 &server.aa_shard_id, 0, 0, 0, sub, 4);
         decrRefCount(pxat);
     } else {
         robj *sub[2] = {&kobj, (robj *)state_str};
         frame = aaBuildFrameResp(AA_OP_CRDT_STATE, (uint16_t)db_num, flags, km->hlc, km->region_id,
-                                 server.aa_shard_uuid, 0, 0, 0, sub, 2);
+                                 &server.aa_shard_id, 0, 0, 0, sub, 2);
     }
     decrRefCount((robj *)state_str);
     *out_frame = frame;
@@ -16254,9 +16265,16 @@ static int aaCrdtOnFullsyncMerge(serverDb *db,
 
     const char *sptr = objectGetVal((robj *)state_str);
     size_t slen = sdslen((sds)sptr);
-    aaOriginOffset *vr = aaFindVReplByRegion(meta->region_id);
-    uint64_t eff_epoch = (vr && vr->epoch) ? vr->epoch : server.aa_failover_epoch;
-    const char *eff_replid = (vr && vr->origin_replid[0]) ? vr->origin_replid : server.replid;
+    uint64_t eff_epoch;
+    const char *eff_replid;
+    if (meta->region_id == (uint16_t)server.aa_region_id) {
+        eff_epoch = aaCurrentEpoch();
+        eff_replid = server.replid;
+    } else {
+        aaOriginOffset *vr = aaFindVReplByRegion(meta->region_id);
+        eff_epoch = vr ? vr->epoch : 0;
+        eff_replid = (vr && vr->origin_replid[0]) ? vr->origin_replid : "";
+    }
     int mrc = e->methods.merge_state(&ctx, mk, sptr, slen, meta->hlc, meta->region_id, eff_epoch, eff_replid);
 
     if (mrc == VALKEYMODULE_OK && mk->value != NULL) {
@@ -16298,9 +16316,16 @@ static int aaCrdtOnTombstoneApply(serverDb *db,
     ValkeyModuleKey *mk = VM_OpenKey(&ctx, key_obj, VALKEYMODULE_READ | VALKEYMODULE_WRITE | VALKEYMODULE_OPEN_KEY_NOEFFECTS);
     int survived = 0;
     if (mk && mk->value) {
-        aaOriginOffset *vr = aaFindVReplByRegion(region_id);
-        uint64_t eff_epoch = (vr && vr->epoch) ? vr->epoch : server.aa_failover_epoch;
-        const char *eff_replid = (vr && vr->origin_replid[0]) ? vr->origin_replid : server.replid;
+        uint64_t eff_epoch;
+        const char *eff_replid;
+        if (region_id == (uint16_t)server.aa_region_id) {
+            eff_epoch = aaCurrentEpoch();
+            eff_replid = server.replid;
+        } else {
+            aaOriginOffset *vr = aaFindVReplByRegion(region_id);
+            eff_epoch = vr ? vr->epoch : 0;
+            eff_replid = (vr && vr->origin_replid[0]) ? vr->origin_replid : "";
+        }
         e->methods.on_tombstone_reset(&ctx, mk, delete_hlc, region_id, eff_epoch, eff_replid);
         survived = (mk->value != NULL) ? 1 : 0;
     }
@@ -16421,6 +16446,16 @@ static int aaVmGcIsCanonicalFolder(const void *ctx) {
                : 0;
 }
 
+static int aaVmGcIsCanonicalForWriter(const void *ctx,
+                                      uint16_t region_id,
+                                      uint64_t writer_epoch,
+                                      uint64_t replid_tag) {
+    const aaCrdtGcKeyCtx *kc = (const aaCrdtGcKeyCtx *)ctx;
+    return (kc && kc->core_hz && kc->core_hz->is_canonical_for_writer)
+               ? kc->core_hz->is_canonical_for_writer(kc->core_hz->ctx, region_id, writer_epoch, replid_tag)
+               : 0;
+}
+
 static void aaCrdtGcScanCb(void *privdata, void *elem, int didx) {
     UNUSED(didx);
     const aaCrdtGcScanCtx *sc = (const aaCrdtGcScanCtx *)privdata;
@@ -16442,6 +16477,7 @@ static void aaCrdtGcScanCb(void *privdata, void *elem, int didx) {
         .alloc_fold_hlc = aaVmGcAllocFoldHlc,
         .emit_archive_delta = aaVmGcEmitArchiveDelta,
         .is_canonical_folder = aaVmGcIsCanonicalFolder,
+        .is_canonical_for_writer = aaVmGcIsCanonicalForWriter,
         .mark_fold_incomplete = sc->core_hz->mark_fold_incomplete,
         .ctx = &kc,
     };
@@ -16729,7 +16765,7 @@ int VM_EmitAAFrame(ValkeyModuleCtx *ctx,
     robj *pobj = createStringObject(payload ? payload : "", payload ? payload_len : 0);
     robj *sub[2] = {key_name, pobj};
     uint16_t eff_flags = (uint16_t)AA_FRAME_SET_CRDT_TYPE(flags, crdt_type_id);
-    int rc = aaEmitFrame(op_type, dbid, eff_flags, hlc, region_id, server.aa_shard_uuid, 0, 0, 0, sub, 2);
+    int rc = aaEmitFrame(op_type, dbid, eff_flags, hlc, region_id, &server.aa_shard_id, 0, 0, 0, sub, 2);
     decrRefCount(pobj);
     return (rc == C_OK) ? VALKEYMODULE_OK : VALKEYMODULE_ERR;
 }

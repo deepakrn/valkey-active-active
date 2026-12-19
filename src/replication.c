@@ -1973,7 +1973,7 @@ void replconfCommand(client *c) {
     int j;
 
     if (c->argc >= 2 && !strcasecmp(objectGetVal(c->argv[1]), "aa-ack")) {
-        /* REPLCONF aa-ack <shard_uuid> <hop_slot> <acked_hlc> <v_repl_fsync> [replid <40hex> epoch <u64>] [sync-gen <u64>] */
+        /* REPLCONF aa-ack <shard_id> <acked_hlc> <v_repl_fsync> [replid <40hex> epoch <u64>] [sync-gen <u64>] */
         if (!server.aa_enabled) {
             addReplyError(c, "Active-Active is not enabled");
             return;
@@ -1982,27 +1982,24 @@ void replconfCommand(client *c) {
             addReplyError(c, "TLS required for Active-Active peer commands");
             return;
         }
-        if (!c->flag.icr_peer || !c->aa || !c->aa->has_peer_uuid || aaUuidIsZero(c->aa->peer_shard_uuid)) {
+        if (!c->flag.icr_peer || !c->aa || !c->aa->has_peer_uuid || !aaShardIdIsValid(&c->aa->peer_shard_id)) {
             addReplyError(c, "REPLCONF aa-ack is only allowed on authenticated AA peer links");
             return;
         }
-        if (c->argc < 6 || (c->argc % 2) != 0) {
+        if (c->argc < 5 || (c->argc % 2) != 1) {
             addReplyErrorObject(c, shared.syntaxerr);
             return;
         }
-        uint8_t ack_uuid[AA_UUID_BYTES];
-        long long hop = 0;
+        aaShardId ack_id;
         unsigned long long acked = 0;
         uint64_t ack_epoch = 0, sync_gen = 0;
         const char *ack_replid = NULL;
         int ok = 0;
         sds orig_sds = objectGetVal(c->argv[2]);
-        if (aaUuidFromStr(orig_sds, sdslen(orig_sds), ack_uuid) == C_OK &&
-            getLongLongFromObject(c->argv[3], &hop) == C_OK &&
-            ((hop >= 0 && hop <= 63) || hop == AA_HOP_SLOT_OVERFLOW) &&
-            string2ull(objectGetVal(c->argv[4]), sdslen(objectGetVal(c->argv[4])), &acked)) {
+        if (aaShardIdFromStr(orig_sds, sdslen(orig_sds), &ack_id) == C_OK &&
+            string2ull(objectGetVal(c->argv[3]), sdslen(objectGetVal(c->argv[3])), &acked)) {
             ok = 1;
-            for (int k = 6; k < c->argc; k += 2) {
+            for (int k = 5; k < c->argc; k += 2) {
                 sds opt = objectGetVal(c->argv[k]);
                 sds val = objectGetVal(c->argv[k + 1]);
                 if (!strcasecmp(opt, "replid")) {
@@ -2018,18 +2015,18 @@ void replconfCommand(client *c) {
                 }
             }
         }
-        if (!ok || !aaUuidEq(ack_uuid, c->aa->peer_shard_uuid)) {
+        if (!ok || !aaShardIdEq(&ack_id, &c->aa->peer_shard_id)) {
             addReplyError(c, "invalid aa-ack arguments");
             return;
         }
-        aaRecordPeerAck(ack_uuid, c->aa->peer_region_id, (uint8_t)hop, (uint64_t)acked,
-                        objectGetVal(c->argv[5]), ack_replid, ack_epoch, sync_gen);
+        aaRecordPeerAck(&ack_id, c->aa->peer_region_id, (uint64_t)acked,
+                        objectGetVal(c->argv[4]), ack_replid, ack_epoch, sync_gen);
         if (!c->flag.reply_off) addReply(c, shared.ok);
         return;
     }
 
     if (c->argc >= 2 && !strcasecmp(objectGetVal(c->argv[1]), "aa-skew")) {
-        /* REPLCONF aa-skew <shard_uuid> <hlc> */
+        /* REPLCONF aa-skew <shard_id> <hlc> */
         if (!server.aa_enabled) {
             addReplyError(c, "Active-Active is not enabled");
             return;
@@ -2038,7 +2035,7 @@ void replconfCommand(client *c) {
             addReplyError(c, "TLS required for Active-Active peer commands");
             return;
         }
-        if (!c->flag.icr_peer || !c->aa || !c->aa->has_peer_uuid || aaUuidIsZero(c->aa->peer_shard_uuid)) {
+        if (!c->flag.icr_peer || !c->aa || !c->aa->has_peer_uuid || !aaShardIdIsValid(&c->aa->peer_shard_id)) {
             addReplyError(c, "REPLCONF aa-skew is only allowed on authenticated AA peer links");
             return;
         }
@@ -2046,20 +2043,20 @@ void replconfCommand(client *c) {
             addReplyErrorObject(c, shared.syntaxerr);
             return;
         }
-        uint8_t skew_uuid[AA_UUID_BYTES];
+        aaShardId skew_id;
         uint64_t skew_hlc = 0;
         sds orig_sds = objectGetVal(c->argv[2]);
-        if (aaUuidFromStr(orig_sds, sdslen(orig_sds), skew_uuid) != C_OK ||
-            !aaUuidEq(skew_uuid, c->aa->peer_shard_uuid) ||
+        if (aaShardIdFromStr(orig_sds, sdslen(orig_sds), &skew_id) != C_OK ||
+            !aaShardIdEq(&skew_id, &c->aa->peer_shard_id) ||
             aaParseU64Strict(objectGetVal(c->argv[3]), sdslen(objectGetVal(c->argv[3])), &skew_hlc) != C_OK) {
             addReplyError(c, "invalid aa-skew arguments");
             return;
         }
-        char uuid_str[AA_UUID_STR_LEN + 1];
-        aaUuidToStr(skew_uuid, uuid_str);
+        char sid_str[AA_SHARD_ID_STR_MAX + 1];
+        aaShardIdToStr(&skew_id, sid_str);
         server.aa_clock.skew_rejections_total++;
-        serverLog(LL_WARNING, "AA: Peer shard_uuid=%s region=%u reported clock skew rejection at hlc=%llu",
-                  uuid_str, (unsigned)c->aa->peer_region_id, (unsigned long long)skew_hlc);
+        serverLog(LL_WARNING, "AA: Peer shard_id=%s region=%u reported clock skew rejection at hlc=%llu",
+                  sid_str, (unsigned)c->aa->peer_region_id, (unsigned long long)skew_hlc);
         if (!c->flag.reply_off) addReply(c, shared.ok);
         return;
     }
@@ -2074,7 +2071,7 @@ void replconfCommand(client *c) {
             addReplyError(c, "TLS required for Active-Active peer commands");
             return;
         }
-        if (!c->flag.icr_peer || !c->aa || !c->aa->has_peer_uuid || aaUuidIsZero(c->aa->peer_shard_uuid)) {
+        if (!c->flag.icr_peer || !c->aa || !c->aa->has_peer_uuid || !aaShardIdIsValid(&c->aa->peer_shard_id)) {
             addReplyError(c, "REPLCONF aa-moved is only allowed on authenticated AA peer links");
             return;
         }
@@ -2296,7 +2293,7 @@ void replconfCommand(client *c) {
             }
             uint64_t proto_ver = 0;
             if (aaParseU64Strict(objectGetVal(c->argv[j + 1]), sdslen(objectGetVal(c->argv[j + 1])), &proto_ver) != C_OK ||
-                proto_ver != AA_FRAME_HDR_VERSION_V3) {
+                proto_ver != AA_FRAME_HDR_VERSION_V4) {
                 addReplyError(c, "unsupported aa-proto version");
                 return;
             }
@@ -2318,25 +2315,41 @@ void replconfCommand(client *c) {
                 addReplyError(c, "REPLCONF aa-peer is only allowed on primary");
                 return;
             }
-            uint8_t peer_uuid[AA_UUID_BYTES];
-            sds uv = objectGetVal(c->argv[j + 1]);
-            if (aaUuidFromStr(uv, sdslen(uv), peer_uuid) != C_OK) {
-                addReplyError(c, "invalid aa-peer shard_uuid");
+            aaCheckClusterTopology();
+            if (aaIsTopologyFenced()) {
+                static const char topo_err[] = "-DUPLICATE_SHARD_ID intra-region multi-primary\r\n";
+                aaWritePeerProto(c, topo_err, sizeof(topo_err) - 1);
+                c->flag.close_after_reply = 1;
                 return;
             }
-            if (aaIsShardUuidRetired(peer_uuid)) {
+            aaShardId peer_id;
+            sds uv = objectGetVal(c->argv[j + 1]);
+            if (aaShardIdFromStr(uv, sdslen(uv), &peer_id) != C_OK) {
+                addReplyError(c, "invalid aa-peer shard_id");
+                return;
+            }
+            if (aaIsShardIdRetired(&peer_id)) {
                 static const char retired_err[] = "-AARETIRED stream retired\r\n";
-                addReplyProto(c, retired_err, sizeof(retired_err) - 1);
+                aaWritePeerProto(c, retired_err, sizeof(retired_err) - 1);
                 c->flag.close_after_reply = 1;
                 return;
             }
             aaClientState *aas = aaEnsureClientState(c);
-            aaKnownPeer *kp = aaFindKnownPeer(peer_uuid);
-            if (kp && kp->region_id > 0 && aas->peer_region_id > 0 && kp->region_id != aas->peer_region_id) {
-                addReplyError(c, "region-id mismatch for peer");
+            aaKnownPeer *kp = aaFindKnownPeer(&peer_id);
+            if ((aas->peer_region_id > 0 && aaShardIdEq(&peer_id, &server.aa_shard_id) &&
+                 aas->peer_region_id != (uint16_t)server.aa_region_id) ||
+                (kp && kp->region_id > 0 && aas->peer_region_id > 0 && kp->region_id != aas->peer_region_id)) {
+                server.aa_duplicate_shard_id_total++;
+                char sid_str[AA_SHARD_ID_STR_MAX + 1];
+                aaShardIdToStr(&peer_id, sid_str);
+                serverLog(LL_WARNING, "AA: Rejecting REPLCONF aa-peer due to cross-region duplicate shard_id=%s region=%u",
+                          sid_str, (unsigned)aas->peer_region_id);
+                static const char dup_err[] = "-DUPLICATE_SHARD_ID cross-region shard_id collision\r\n";
+                aaWritePeerProto(c, dup_err, sizeof(dup_err) - 1);
+                c->flag.close_after_reply = 1;
                 return;
             }
-            memcpy(aas->peer_shard_uuid, peer_uuid, AA_UUID_BYTES);
+            aas->peer_shard_id = peer_id;
             aas->has_peer_uuid = 1;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "region-id")) {
             if (!server.aa_enabled) {
@@ -2359,33 +2372,22 @@ void replconfCommand(client *c) {
             }
             aaClientState *aas = aaEnsureClientState(c);
             if (aas->has_peer_uuid) {
-                aaKnownPeer *kp = aaFindKnownPeer(aas->peer_shard_uuid);
-                if (kp && kp->region_id > 0 && kp->region_id != (uint16_t)reg) {
-                    addReplyError(c, "region-id mismatch for peer");
+                aaKnownPeer *kp = aaFindKnownPeer(&aas->peer_shard_id);
+                if ((aaShardIdEq(&aas->peer_shard_id, &server.aa_shard_id) &&
+                     (uint16_t)reg != (uint16_t)server.aa_region_id) ||
+                    (kp && kp->region_id > 0 && kp->region_id != (uint16_t)reg)) {
+                    server.aa_duplicate_shard_id_total++;
+                    char sid_str[AA_SHARD_ID_STR_MAX + 1];
+                    aaShardIdToStr(&aas->peer_shard_id, sid_str);
+                    serverLog(LL_WARNING, "AA: Rejecting REPLCONF region-id due to cross-region duplicate shard_id=%s region=%llu",
+                              sid_str, (unsigned long long)reg);
+                    static const char dup_err[] = "-DUPLICATE_SHARD_ID cross-region shard_id collision\r\n";
+                    aaWritePeerProto(c, dup_err, sizeof(dup_err) - 1);
+                    c->flag.close_after_reply = 1;
                     return;
                 }
             }
             aas->peer_region_id = (uint16_t)reg;
-        } else if (!strcasecmp(objectGetVal(c->argv[j]), "hop-slot")) {
-            if (!server.aa_enabled) {
-                addReplyError(c, "Active-Active is not enabled");
-                return;
-            }
-            if (!aaIsInboundTlsAllowed(c)) {
-                addReplyError(c, "TLS required for Active-Active peer commands");
-                return;
-            }
-            if (getClientType(c) == CLIENT_TYPE_REPLICA || c->flag.aa_outbound_peer || c->flag.icr_peer) {
-                addReplyErrorFormat(c, "REPLCONF %s is not allowed after handshake", (char *)objectGetVal(c->argv[j]));
-                return;
-            }
-            long long slot = 0;
-            if (getLongLongFromObjectOrReply(c, c->argv[j + 1], &slot, NULL) != C_OK) return;
-            if (!((slot >= 0 && slot <= 63) || slot == AA_HOP_SLOT_OVERFLOW)) {
-                addReplyError(c, "invalid hop-slot (must be 0..63 or 255)");
-                return;
-            }
-            aaEnsureClientState(c)->peer_hop_slot = (uint8_t)slot;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "replid")) {
             if (!server.aa_enabled) {
                 addReplyError(c, "Active-Active is not enabled");
@@ -2453,7 +2455,7 @@ void replconfCommand(client *c) {
         }
     }
     if (c->flag.icr_peer && c->aa && c->aa->has_peer_uuid && c->aa->peer_region_id > 0) {
-        aaRegisterPeerMeta(c->aa->peer_shard_uuid, c->aa->peer_region_id, c->aa->peer_hop_slot);
+        aaRegisterPeerMeta(&c->aa->peer_shard_id, c->aa->peer_region_id);
     }
     addReply(c, shared.ok);
 }
@@ -3025,10 +3027,11 @@ void shiftReplicationId(void) {
      * byte, and is asking for the new bytes starting at offset 51. */
     server.second_replid_offset = server.primary_repl_offset + 1;
     changeReplicationId();
-    if (server.aa_enabled) {
-        aaOriginBacklog *self_b = aaFindOriginBacklog(server.aa_shard_uuid);
+    if (server.aa_enabled && !aaIsResetInProgress()) {
+        aaOriginBacklog *self_b = aaFindOriginBacklog(&server.aa_shard_id);
         uint64_t cutover = self_b ? self_b->end_offset : 0;
-        if (aaOnLocalPromotionPersist(server.aa_failover_epoch, prev_replid, cutover, server.replid) != C_OK) {
+        uint64_t base_epoch = aaIsTakeoverPending() ? aaGetTakeoverPrevEpoch() : aaCurrentEpoch();
+        if (aaOnLocalPromotionPersist(base_epoch, prev_replid, cutover, server.replid) != C_OK) {
             serverLog(LL_WARNING, "AA: Failed to persist aa-lineage.conf on local promotion");
         }
     }

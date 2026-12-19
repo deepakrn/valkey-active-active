@@ -62,6 +62,11 @@ static inline uint64_t vcrGetLE64(const unsigned char *src) {
     return v;
 }
 
+static inline void vcrGetShardId(const unsigned char *src, aaShardId *out) {
+    out->kind = src[0];
+    memcpy(out->raw, src + 1, AA_SHARD_ID_RAW_BYTES);
+}
+
 static int vcrIsLowerHex40(const unsigned char *s) {
     for (int i = 0; i < AA_REPLID_SIZE; i++) {
         unsigned char ch = s[i];
@@ -828,8 +833,21 @@ int redis_check_rdb(char *rdbfilename, FILE *fp) {
                 rdbCheckError("Invalid AA lineage src_region_id %u", (unsigned)src_region_id);
                 goto err;
             }
-            if (aaUuidIsZero(hdr + 3)) {
-                rdbCheckError("Invalid zero AA lineage src_shard_uuid");
+            aaShardId src_id;
+            vcrGetShardId(hdr + 3, &src_id);
+            if (!aaShardIdIsValid(&src_id)) {
+                rdbCheckError("Invalid AA lineage src_shard_id (kind=%u)", (unsigned)src_id.kind);
+                goto err;
+            }
+            uint8_t epoch_mode = hdr[3 + AA_SHARD_ID_WIRE_BYTES];
+            if (epoch_mode != AA_EPOCH_MODE_STANDALONE && epoch_mode != AA_EPOCH_MODE_CLUSTER) {
+                rdbCheckError("Invalid AA lineage epoch_mode %u", (unsigned)epoch_mode);
+                goto err;
+            }
+            size_t r1_off = 3 + AA_SHARD_ID_WIRE_BYTES + 1 + 16;
+            if (!vcrIsLowerHex40(hdr + r1_off) ||
+                !vcrIsLowerHex40(hdr + r1_off + AA_REPLID_SIZE)) {
+                rdbCheckError("Invalid AA lineage header replid");
                 goto err;
             }
             hist_cnt = hdr[sizeof(hdr) - 1];
@@ -838,8 +856,12 @@ int redis_check_rdb(char *rdbfilename, FILE *fp) {
                 goto err;
             }
             for (uint8_t i = 0; i < hist_cnt; i++) {
-                char hb[AA_LINEAGE_RDB_HIST_BYTES];
+                unsigned char hb[AA_LINEAGE_RDB_HIST_BYTES];
                 if (rioRead(rdb, hb, sizeof(hb)) == 0) goto eoferr;
+                if (!vcrIsLowerHex40(hb)) {
+                    rdbCheckError("Invalid AA lineage history replid at index %u", (unsigned)i);
+                    goto err;
+                }
             }
             unsigned char pc_buf[4];
             if (rioRead(rdb, pc_buf, sizeof(pc_buf)) == 0) goto eoferr;
@@ -851,21 +873,20 @@ int redis_check_rdb(char *rdbfilename, FILE *fp) {
             for (uint32_t i = 0; i < peer_cnt; i++) {
                 unsigned char pb[AA_LINEAGE_RDB_PEER_BYTES];
                 if (rioRead(rdb, pb, sizeof(pb)) == 0) goto eoferr;
-                if (aaUuidIsZero(pb)) {
-                    rdbCheckError("Invalid zero AA lineage peer shard_uuid at index %u", (unsigned)i);
+                aaShardId pid;
+                vcrGetShardId(pb, &pid);
+                if (!aaShardIdIsValid(&pid)) {
+                    rdbCheckError("Invalid AA lineage peer shard_id at index %u (kind=%u)",
+                                  (unsigned)i, (unsigned)pid.kind);
                     goto err;
                 }
-                uint16_t preg = vcrGetLE16(pb + AA_UUID_BYTES);
+                uint16_t preg = vcrGetLE16(pb + AA_SHARD_ID_WIRE_BYTES);
                 if (preg == 0 || preg > 65534) {
                     rdbCheckError("Invalid AA lineage peer region_id %u", (unsigned)preg);
                     goto err;
                 }
-                uint8_t phop = pb[AA_UUID_BYTES + 2];
-                if (phop >= 64 && phop != AA_HOP_SLOT_OVERFLOW) {
-                    rdbCheckError("Invalid AA lineage peer hop_slot %u", (unsigned)phop);
-                    goto err;
-                }
-                if (pb[AA_UUID_BYTES + 11] > 1 || pb[AA_UUID_BYTES + 12] > 1 || pb[AA_UUID_BYTES + 13] > 1) {
+                size_t flg_off = AA_SHARD_ID_WIRE_BYTES + 2 + 8;
+                if (pb[flg_off] > 1 || pb[flg_off + 1] > 1 || pb[flg_off + 2] > 1) {
                     rdbCheckError("Invalid AA lineage peer boolean flags at index %u", (unsigned)i);
                     goto err;
                 }
@@ -880,17 +901,48 @@ int redis_check_rdb(char *rdbfilename, FILE *fp) {
             for (uint32_t i = 0; i < vrepl_cnt; i++) {
                 unsigned char vb[AA_LINEAGE_RDB_VREPL_BYTES];
                 if (rioRead(rdb, vb, sizeof(vb)) == 0) goto eoferr;
-                if (aaUuidIsZero(vb)) {
-                    rdbCheckError("Invalid zero AA lineage vrepl shard_uuid at index %u", (unsigned)i);
+                aaShardId vid;
+                vcrGetShardId(vb, &vid);
+                if (!aaShardIdIsValid(&vid)) {
+                    rdbCheckError("Invalid AA lineage vrepl shard_id at index %u (kind=%u)",
+                                  (unsigned)i, (unsigned)vid.kind);
                     goto err;
                 }
-                uint16_t vreg = vcrGetLE16(vb + AA_UUID_BYTES);
+                uint16_t vreg = vcrGetLE16(vb + AA_SHARD_ID_WIRE_BYTES);
                 if (vreg == 0 || vreg > 65534) {
                     rdbCheckError("Invalid AA lineage vrepl region_id %u", (unsigned)vreg);
                     goto err;
                 }
-                if (!vcrIsLowerHex40(vb + AA_UUID_BYTES + 2)) {
+                if (!vcrIsLowerHex40(vb + AA_SHARD_ID_WIRE_BYTES + 2)) {
                     rdbCheckError("Invalid AA lineage vrepl replid at index %u", (unsigned)i);
+                    goto err;
+                }
+            }
+            unsigned char rc_buf[4];
+            if (rioRead(rdb, rc_buf, sizeof(rc_buf)) == 0) goto eoferr;
+            uint32_t rw_cnt = vcrGetLE32(rc_buf);
+            if (rw_cnt > AA_MAX_RETIRED_WRITERS) {
+                rdbCheckError("Invalid AA lineage retired_writers count %u", (unsigned)rw_cnt);
+                goto err;
+            }
+            for (uint32_t i = 0; i < rw_cnt; i++) {
+                unsigned char rb[AA_LINEAGE_RDB_RETIRED_WRITER_BYTES];
+                if (rioRead(rdb, rb, sizeof(rb)) == 0) goto eoferr;
+                uint16_t rw_reg = vcrGetLE16(rb);
+                uint64_t rw_tag = vcrGetLE64(rb + 10);
+                uint8_t rw_owned = rb[26];
+                if (rw_reg == 0 || rw_reg > 65534) {
+                    rdbCheckError("Invalid AA lineage retired_writer region_id %u at index %u",
+                                  (unsigned)rw_reg, (unsigned)i);
+                    goto err;
+                }
+                if (rw_tag == 0) {
+                    rdbCheckError("Invalid zero AA lineage retired_writer replid_tag at index %u", (unsigned)i);
+                    goto err;
+                }
+                if (rw_owned > 1) {
+                    rdbCheckError("Invalid AA lineage retired_writer self_owned %u at index %u",
+                                  (unsigned)rw_owned, (unsigned)i);
                     goto err;
                 }
             }

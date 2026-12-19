@@ -161,6 +161,14 @@ void clusterSaveConfigOrDie(bool do_fsync);
 int clusterDelSlot(int slot);
 int clusterAddSlot(clusterNode *n, int slot);
 int clusterBumpConfigEpochWithoutConsensus(void);
+uint64_t clusterGetMyShardEpoch(void);
+int clusterSaveConfigSync(void);
+int clusterShardHasDuplicatePrimary(const char *shard_id,
+                                    int include_failed_empty,
+                                    int apply_failover_grace,
+                                    char out_p1[CLUSTER_NAMELEN + 1],
+                                    char out_p2[CLUSTER_NAMELEN + 1]);
+int clusterSetMyShardIdFromSync(const char *shard_id);
 void clusterDoBeforeSleep(int flags);
 
 #endif /* __CLUSTER_H */

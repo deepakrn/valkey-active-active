@@ -42,6 +42,7 @@
 #include "cluster_legacy.h"
 #include "cluster_slot_stats.h"
 #include "cluster_migrateslots.h"
+#include "aa.h"
 #include "aa_lineage.h"
 #include "forkless.h"
 #include "endianconv.h"
@@ -1113,6 +1114,23 @@ int clusterLoadConfig(char *filename) {
     if (maxEpoch > server.cluster->currentEpoch) {
         server.cluster->currentEpoch = maxEpoch;
     }
+    /* Fail closed at boot if nodes.conf assigns two live primaries to the same shard_id. */
+    if (server.aa_enabled && server.cluster->shards) {
+        dictIterator *sdi = dictGetSafeIterator(server.cluster->shards);
+        dictEntry *sde;
+        while ((sde = dictNext(sdi)) != NULL) {
+            sds sid = dictGetKey(sde);
+            char p1[CLUSTER_NAMELEN + 1], p2[CLUSTER_NAMELEN + 1];
+            if (clusterShardHasDuplicatePrimary(sid, 0, 0, p1, p2)) {
+                serverLog(LL_WARNING,
+                          "Fatal: Active-Active refusing to boot with duplicate primary shard_id=%.40s (%s, %s)",
+                          sid, p1, p2);
+                dictReleaseIterator(sdi);
+                exit(1);
+            }
+        }
+        dictReleaseIterator(sdi);
+    }
     return C_OK;
 
 fmterr:
@@ -1293,6 +1311,76 @@ void clusterSaveConfigOrDie(bool fsync) {
 static void clusterSaveConfigBackground(bool do_fsync) {
     int res = clusterSaveConfig(true, do_fsync);
     serverAssert(res == C_OK);
+}
+
+int clusterSaveConfigSync(void) {
+    bioDrainWorker(BIO_CLUSTER_SAVE);
+    return clusterSaveConfig(false, true);
+}
+
+uint64_t clusterGetMyShardEpoch(void) {
+    if (!server.cluster || !myself) return 0;
+    return myself->replicaof ? myself->replicaof->configEpoch : myself->configEpoch;
+}
+
+int clusterShardHasDuplicatePrimary(const char *shard_id,
+                                    int include_failed_empty,
+                                    int apply_failover_grace,
+                                    char out_p1[CLUSTER_NAMELEN + 1],
+                                    char out_p2[CLUSTER_NAMELEN + 1]) {
+    if (!server.cluster || !server.cluster->shards || !shard_id) return 0;
+    sds key = sdsnewlen(shard_id, CLUSTER_NAMELEN);
+    dictEntry *de = dictFind(server.cluster->shards, key);
+    sdsfree(key);
+    if (!de) return 0;
+    list *members = dictGetVal(de);
+    if (!members || listLength(members) < 2) return 0;
+
+    mstime_t now = apply_failover_grace ? mstime() : 0;
+    int grace_active = (apply_failover_grace && myself && now < server.aa_failover_grace_until &&
+                        server.aa_failover_former_primary[0] != '\0');
+    int count = 0;
+    listIter li;
+    listNode *ln;
+    listRewind(members, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        clusterNode *n = ln->value;
+        if (!n || !nodeIsPrimary(n)) continue;
+        if (n->flags & (CLUSTER_NODE_HANDSHAKE | CLUSTER_NODE_MEET)) continue;
+        if (!include_failed_empty && nodeFailed(n) && n->numslots == 0) continue;
+        if (grace_active && n->numslots == 0 && n->configEpoch < myself->configEpoch &&
+            memcmp(n->name, server.aa_failover_former_primary, CLUSTER_NAMELEN) == 0) {
+            continue;
+        }
+        if (count == 0 && out_p1) {
+            memcpy(out_p1, n->name, CLUSTER_NAMELEN);
+            out_p1[CLUSTER_NAMELEN] = '\0';
+        } else if (count == 1 && out_p2) {
+            memcpy(out_p2, n->name, CLUSTER_NAMELEN);
+            out_p2[CLUSTER_NAMELEN] = '\0';
+        }
+        count++;
+        if (count >= 2) return 1;
+    }
+    return 0;
+}
+
+int clusterSetMyShardIdFromSync(const char *shard_id) {
+    if (!server.cluster || !myself || !shard_id) return C_ERR;
+    int all_zero = 1;
+    for (int i = 0; i < CLUSTER_NAMELEN; i++) {
+        char ch = shard_id[i];
+        int is_hex = ((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'));
+        if (!is_hex) return C_ERR;
+        if (ch != '0') all_zero = 0;
+    }
+    if (all_zero) return C_ERR;
+    if (memcmp(myself->shard_id, shard_id, CLUSTER_NAMELEN) != 0) {
+        clusterRemoveNodeFromShard(myself);
+        memcpy(myself->shard_id, shard_id, CLUSTER_NAMELEN);
+        clusterAddNodeToShard(shard_id, myself);
+    }
+    return C_OK;
 }
 
 /* Lock the cluster config using flock(), and retain the file descriptor used to
@@ -1531,19 +1619,56 @@ static void updateShardId(clusterNode *node, const char *shard_id) {
     }
 
     if (shard_id && memcmp(node->shard_id, shard_id, CLUSTER_NAMELEN) != 0) {
+        char old_sid[CLUSTER_NAMELEN];
+        memcpy(old_sid, node->shard_id, CLUSTER_NAMELEN);
         clusterRemoveNodeFromShard(node);
         memcpy(node->shard_id, shard_id, CLUSTER_NAMELEN);
         clusterAddNodeToShard(shard_id, node);
-        clusterDoBeforeSleep(CLUSTER_TODO_SAVE_CONFIG);
+        if (node == myself && server.aa_enabled && !aaIsResetInProgress()) {
+            /* Persist nodes.conf before aa-lineage.conf so a crash never leaves
+             * lineage referencing a shard_id absent from nodes.conf. */
+            int saved = (clusterSaveConfigSync() == C_OK);
+            if (!saved || aaOnSelfClusterShardIdChanged(old_sid, shard_id) != C_OK) {
+                serverLog(LL_WARNING, "AA: Failed persisting self shard_id update; rolling back");
+                clusterRemoveNodeFromShard(node);
+                memcpy(node->shard_id, old_sid, CLUSTER_NAMELEN);
+                clusterAddNodeToShard(old_sid, node);
+                if (saved && clusterSaveConfigSync() != C_OK) {
+                    serverLog(LL_WARNING, "AA: Failed rolling back nodes.conf after self shard_id lineage failure");
+                }
+                return;
+            }
+            aaCheckClusterTopology();
+        } else {
+            clusterDoBeforeSleep(CLUSTER_TODO_SAVE_CONFIG);
+        }
     }
     if (shard_id && myself != node && myself->replicaof == node) {
         if (memcmp(myself->shard_id, shard_id, CLUSTER_NAMELEN) != 0) {
             /* shard-id can diverge right after a rolling upgrade
              * from pre-7.2 releases */
+            char old_sid[CLUSTER_NAMELEN];
+            memcpy(old_sid, myself->shard_id, CLUSTER_NAMELEN);
             clusterRemoveNodeFromShard(myself);
             memcpy(myself->shard_id, shard_id, CLUSTER_NAMELEN);
             clusterAddNodeToShard(shard_id, myself);
-            clusterDoBeforeSleep(CLUSTER_TODO_SAVE_CONFIG | CLUSTER_TODO_FSYNC_CONFIG);
+            if (server.aa_enabled && !aaIsResetInProgress()) {
+                int saved = (clusterSaveConfigSync() == C_OK);
+                if (!saved || aaOnSelfClusterShardIdChanged(old_sid, shard_id) != C_OK) {
+                    serverLog(LL_WARNING, "AA: Failed persisting replica shard_id update; rolling back");
+                    clusterRemoveNodeFromShard(myself);
+                    memcpy(myself->shard_id, old_sid, CLUSTER_NAMELEN);
+                    clusterAddNodeToShard(old_sid, myself);
+                    if (saved && clusterSaveConfigSync() != C_OK) {
+                        serverLog(LL_WARNING,
+                                  "AA: Failed rolling back nodes.conf after replica shard_id lineage failure");
+                    }
+                    return;
+                }
+                aaCheckClusterTopology();
+            } else {
+                clusterDoBeforeSleep(CLUSTER_TODO_SAVE_CONFIG | CLUSTER_TODO_FSYNC_CONFIG);
+            }
         }
     }
 }
@@ -1851,6 +1976,7 @@ void clusterReset(int hard) {
     bool new_shard = false;
 
     /* Close slots, reset manual failover state. */
+    if (server.aa_enabled) aaSetResetInProgress(1);
     clusterCloseAllSlots();
     resetManualFailover();
 
@@ -1897,9 +2023,6 @@ void clusterReset(int hard) {
         getRandomHexChars(myself->name, CLUSTER_NAMELEN);
         clusterAddNode(myself);
         serverLog(LL_NOTICE, "Node hard reset, now I'm %.40s", myself->name);
-        if (server.aa_enabled && aaLineageConfSaveAtomic() == C_ERR) {
-            serverLog(LL_WARNING, "AA: Failed to persist lineage file during CLUSTER RESET HARD.");
-        }
     } else {
         /* If we were a replica, this means our shard_id is the shard_id of
          * the primary node, and since now we become a new empty primary, we
@@ -1923,6 +2046,17 @@ void clusterReset(int hard) {
     }
 
     /* Make sure to persist the new config and update the state. */
+    if (server.aa_enabled) {
+        if (clusterSaveConfigSync() != C_OK) {
+            serverLog(LL_WARNING, "Fatal: Failed to persist nodes.conf during CLUSTER RESET.");
+            exit(1);
+        }
+        if (aaOnClusterReset(hard) != C_OK) {
+            serverLog(LL_WARNING, "Fatal: Failed to persist aa-lineage.conf during CLUSTER RESET.");
+            exit(1);
+        }
+        aaSetResetInProgress(0);
+    }
     clusterDoBeforeSleep(CLUSTER_TODO_SAVE_CONFIG | CLUSTER_TODO_UPDATE_STATE | CLUSTER_TODO_FSYNC_CONFIG);
 }
 
@@ -2691,12 +2825,24 @@ int clusterBumpConfigEpochWithoutConsensus(void) {
         /* currentEpoch is now at least maxEpoch, so incrementing it and
          * adopting the result guarantees a configEpoch strictly greater
          * than every other node in a single bump. */
+        uint64_t prev_cur = server.cluster->currentEpoch;
+        uint64_t prev_my = myself->configEpoch;
         server.cluster->currentEpoch++;
         myself->configEpoch = server.cluster->currentEpoch;
+        if (server.aa_enabled && !aaIsTakeoverPending()) {
+            if (clusterSaveConfigSync() != C_OK) {
+                server.cluster->currentEpoch = prev_cur;
+                myself->configEpoch = prev_my;
+                serverLog(LL_WARNING, "AA: Failed to persist nodes.conf on configEpoch bump; rolling back");
+                return C_ERR;
+            }
+            aaOnConfigEpochBump(prev_my, myself->configEpoch);
+        }
         clusterDoBeforeSleep(CLUSTER_TODO_SAVE_CONFIG | CLUSTER_TODO_FSYNC_CONFIG | CLUSTER_TODO_BROADCAST_ALL);
         serverLog(LL_NOTICE, "New configEpoch set to %llu", (unsigned long long)myself->configEpoch);
         return C_OK;
     } else {
+        if (server.aa_enabled) aaSetTakeoverPending(0, 0);
         return C_ERR;
     }
 }
@@ -2754,8 +2900,19 @@ void clusterHandleConfigEpochCollision(clusterNode *sender) {
     /* Don't act if the colliding node has a smaller Node ID. */
     if (memcmp(sender->name, myself->name, CLUSTER_NAMELEN) <= 0) return;
     /* Get the next ID available at the best of this node knowledge. */
+    uint64_t prev_cur = server.cluster->currentEpoch;
+    uint64_t prev_my = myself->configEpoch;
     server.cluster->currentEpoch++;
     myself->configEpoch = server.cluster->currentEpoch;
+    if (server.aa_enabled) {
+        if (clusterSaveConfigSync() != C_OK) {
+            server.cluster->currentEpoch = prev_cur;
+            myself->configEpoch = prev_my;
+            serverLog(LL_WARNING, "AA: Failed to persist nodes.conf on configEpoch collision; rolling back");
+            return;
+        }
+        aaOnConfigEpochBump(prev_my, myself->configEpoch);
+    }
     clusterDoBeforeSleep(CLUSTER_TODO_SAVE_CONFIG | CLUSTER_TODO_FSYNC_CONFIG | CLUSTER_TODO_BROADCAST_ALL);
     serverLog(LL_NOTICE, "configEpoch collision with node %.40s (%s). configEpoch set to %llu", sender->name,
               humanNodename(sender), (unsigned long long)myself->configEpoch);
@@ -6426,7 +6583,17 @@ void clusterLogCantFailover(int reason) {
 void clusterFailoverReplaceYourPrimary(void) {
     clusterNode *old_primary = myself->replicaof;
 
-    if (clusterNodeIsPrimary(myself) || old_primary == NULL) return;
+    if (clusterNodeIsPrimary(myself) || old_primary == NULL) {
+        if (server.aa_enabled) aaSetTakeoverPending(0, 0);
+        return;
+    }
+
+    if (server.aa_enabled) {
+        memcpy(server.aa_failover_former_primary, old_primary->name, CLUSTER_NAMELEN);
+        mstime_t grace = server.cluster_node_timeout;
+        if (grace < 2000) grace = 2000;
+        server.aa_failover_grace_until = mstime() + grace;
+    }
 
     serverLog(LL_NOTICE, "Setting myself to primary in shard %.40s after failover; my old primary is %.40s (%s)",
               myself->shard_id, old_primary->name, humanNodename(old_primary));
@@ -6705,8 +6872,17 @@ void clusterHandleReplicaFailover(void) {
         serverLog(LL_NOTICE, "Failover election won: I'm the new primary.");
 
         /* Update my configEpoch to the epoch of the election. */
+        uint64_t prev_my_epoch = myself->configEpoch;
+        if (server.aa_enabled) aaSetTakeoverPending(1, nodeEpoch(myself));
         if (myself->configEpoch < server.cluster->failover_auth_epoch) {
             myself->configEpoch = server.cluster->failover_auth_epoch;
+            if (server.aa_enabled && clusterSaveConfigSync() != C_OK) {
+                myself->configEpoch = prev_my_epoch;
+                aaSetTakeoverPending(0, 0);
+                serverLog(LL_WARNING,
+                          "AA: Failed persisting nodes.conf after election epoch update; deferring failover");
+                return;
+            }
             clusterDoBeforeSleep(CLUSTER_TODO_SAVE_CONFIG | CLUSTER_TODO_FSYNC_CONFIG | CLUSTER_TODO_BROADCAST_ALL);
             serverLog(LL_NOTICE, "configEpoch set to %llu after successful failover",
                       (unsigned long long)myself->configEpoch);
@@ -6714,6 +6890,7 @@ void clusterHandleReplicaFailover(void) {
 
         /* Take responsibility for the cluster slots. */
         clusterFailoverReplaceYourPrimary();
+        if (server.aa_enabled) aaSetTakeoverPending(0, 0);
     } else {
         clusterLogCantFailover(CLUSTER_CANT_FAILOVER_WAITING_VOTES);
     }
@@ -6893,6 +7070,7 @@ void resetManualFailover(void) {
     server.cluster->mf_can_start = 0;
     server.cluster->mf_replica = NULL;
     server.cluster->mf_primary_offset = -1;
+    if (server.aa_enabled) aaSetTakeoverPending(0, 0);
 }
 
 /* If a manual failover timed out, abort it. */
@@ -7641,6 +7819,7 @@ void clusterUpdateState(void) {
     }
 
     if (new_state == CLUSTER_OK) server.cluster->fail_reason = CLUSTER_FAIL_NONE;
+    if (server.aa_enabled) aaCheckClusterTopology();
 }
 
 /* This function is called after the node startup in order to verify that data
@@ -9096,6 +9275,7 @@ int clusterCommandSpecial(client *c) {
             sds client = catClientInfoShortString(sdsempty(), c, server.hide_user_data_from_log);
             serverLog(LL_NOTICE, "Stop replication and turning myself into empty primary (request from '%s').", client);
             sdsfree(client);
+            if (server.aa_enabled) aaSetResetInProgress(1);
             clusterSetNodeAsPrimary(myself);
             flushAllDataAndResetRDB(server.repl_replica_lazy_flush ? EMPTYDB_ASYNC : EMPTYDB_NO_FLAGS);
             verifyClusterConfigWithData();
@@ -9108,6 +9288,17 @@ int clusterCommandSpecial(client *c) {
             updateShardId(myself, new_shard_id);
             serverLog(LL_NOTICE, "Moving myself to a new shard %.40s.", myself->shard_id);
 
+            if (server.aa_enabled) {
+                if (clusterSaveConfigSync() != C_OK) {
+                    serverLog(LL_WARNING, "Fatal: Failed to persist nodes.conf during CLUSTER REPLICATE NO ONE.");
+                    exit(1);
+                }
+                if (aaOnClusterReset(0) != C_OK) {
+                    serverLog(LL_WARNING, "Fatal: Failed to persist aa-lineage.conf during CLUSTER REPLICATE NO ONE.");
+                    exit(1);
+                }
+                aaSetResetInProgress(0);
+            }
             clusterDoBeforeSleep(CLUSTER_TODO_UPDATE_STATE | CLUSTER_TODO_SAVE_CONFIG | CLUSTER_TODO_BROADCAST_ALL);
             addReply(c, shared.ok);
             return 1;
@@ -9221,8 +9412,20 @@ int clusterCommandSpecial(client *c) {
              * consensus, claims the primary's slots, and broadcast the new
              * configuration. */
             serverLog(LL_NOTICE, "Taking over the primary (user request from '%s').", client);
-            clusterBumpConfigEpochWithoutConsensus();
+            uint64_t prev_cur = server.cluster->currentEpoch;
+            uint64_t prev_my = myself->configEpoch;
+            if (server.aa_enabled) aaSetTakeoverPending(1, nodeEpoch(myself));
+            int bumped = clusterBumpConfigEpochWithoutConsensus();
+            if (server.aa_enabled && bumped == C_OK && clusterSaveConfigSync() != C_OK) {
+                server.cluster->currentEpoch = prev_cur;
+                myself->configEpoch = prev_my;
+                aaSetTakeoverPending(0, 0);
+                sdsfree(client);
+                addReplyErrorFormat(c, "error saving the cluster node config: %s", strerror(errno));
+                return 1;
+            }
             clusterFailoverReplaceYourPrimary();
+            if (server.aa_enabled) aaSetTakeoverPending(0, 0);
         } else if (force) {
             /* If this is a forced failover, we don't need to talk with our
              * primary to agree about the offset. We just failover taking over
@@ -9262,11 +9465,22 @@ int clusterCommandSpecial(client *c) {
         } else if (myself->configEpoch != 0) {
             addReplyError(c, "Node config epoch is already non-zero");
         } else {
+            uint64_t prev_cur = server.cluster->currentEpoch;
+            uint64_t prev_my = myself->configEpoch;
             myself->configEpoch = epoch;
+            if (server.cluster->currentEpoch < (uint64_t)epoch) server.cluster->currentEpoch = epoch;
+            if (server.aa_enabled) {
+                if (clusterSaveConfigSync() != C_OK) {
+                    server.cluster->currentEpoch = prev_cur;
+                    myself->configEpoch = prev_my;
+                    addReplyErrorFormat(c, "error saving the cluster node config: %s", strerror(errno));
+                    return 1;
+                }
+                aaOnConfigEpochBump(prev_my, myself->configEpoch);
+            }
             serverLog(LL_NOTICE, "configEpoch set to %llu via CLUSTER SET-CONFIG-EPOCH",
                       (unsigned long long)myself->configEpoch);
 
-            if (server.cluster->currentEpoch < (uint64_t)epoch) server.cluster->currentEpoch = epoch;
             /* No need to fsync the config here since in the unlucky event
              * of a failure to persist the config, the conflict resolution code
              * will assign a unique config to this node. */

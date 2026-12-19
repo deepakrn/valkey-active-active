@@ -74,19 +74,21 @@ static uint64_t aof_pending_sync_batch_seq = 0;
 /* Build an AA_OP_ORIGIN_LINEAGE (0x07) frame for AOF durability and tail reconciliation. */
 static sds aaBuildOriginLineageFrame(void) {
     if (!server.aa_enabled) return NULL;
-    aaOriginBacklog *bl = aaFindOriginBacklog(server.aa_shard_uuid);
-    aaFrameHdrV3 hdr;
+    aaOriginBacklog *bl = aaFindOriginBacklog(&server.aa_shard_id);
+    uint64_t cur_ep = aaCurrentEpoch();
+    aaFrameHdrV4 hdr;
     memset(&hdr, 0, sizeof(hdr));
-    hdr.ver = AA_FRAME_HDR_VERSION_V3;
+    hdr.ver = AA_FRAME_HDR_VERSION_V4;
     hdr.op_type = AA_OP_ORIGIN_LINEAGE;
     hdr.region_id = (uint16_t)server.aa_region_id;
     hdr.dbid = 0;
     hdr.flags = 0;
     hdr.hlc = server.aa_clock.last_hlc;
     hdr.seen_mask = 0;
-    hdr.failover_epoch = server.aa_failover_epoch;
+    hdr.failover_epoch = cur_ep;
     hdr.origin_offset = bl ? bl->end_offset : 0;
-    memcpy(hdr.shard_uuid, server.aa_shard_uuid, AA_UUID_BYTES);
+    hdr.shard_id_kind = server.aa_shard_id.kind;
+    memcpy(hdr.shard_id_raw, server.aa_shard_id.raw, AA_SHARD_ID_RAW_BYTES);
     size_t rlen = strnlen(server.replid, AA_REPLID_SIZE);
     if (rlen == AA_REPLID_SIZE) {
         memcpy(hdr.origin_replid, server.replid, AA_REPLID_SIZE);
@@ -100,12 +102,12 @@ static sds aaBuildOriginLineageFrame(void) {
         vrepl2 = sdsnew("-");
     }
     char ep_buf[32];
-    int ep_len = ull2string(ep_buf, sizeof(ep_buf), (unsigned long long)server.aa_failover_epoch);
+    int ep_len = ull2string(ep_buf, sizeof(ep_buf), (unsigned long long)cur_ep);
     robj *cmd_obj = createStringObject("LINEAGE", 7);
     robj *ep_obj = createStringObject(ep_buf, ep_len);
     robj *vr_obj = createObject(OBJ_STRING, vrepl2);
     robj *sub[3] = {cmd_obj, ep_obj, vr_obj};
-    sds frame = aaBuildFrameRespV3(&hdr, 0, 0, NULL, 0, sub, 3);
+    sds frame = aaBuildFrameRespV4(&hdr, 0, 0, NULL, 0, sub, 3);
     decrRefCount(cmd_obj);
     decrRefCount(ep_obj);
     decrRefCount(vr_obj);

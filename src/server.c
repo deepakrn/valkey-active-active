@@ -4306,12 +4306,24 @@ void call(client *c, int flags) {
     uint8_t aa_crdt_id = 0;
     aaCmdGateAction aa_act = AA_GATE_PASS_LOCAL_NO_AA;
     if (server.aa_enabled && !c->flag.icr_peer && !c->flag.primary && c->id != CLIENT_ID_AOF && !c->slot_migration_job) {
-        if (aaIsFencedCommandBlocked(c)) {
+        int aa_zombie_block = aaIsFencedCommandBlocked(c);
+        int aa_topo_block = aaIsTopologyFenced() &&
+                            c->cmd->proc != clusterCommand && c->cmd->proc != aaCommand &&
+                            c->cmd->proc != configSetCommand && c->cmd->proc != configRewriteCommand &&
+                            (c->cmd->proc == execCommand || c->cmd->proc == evalCommand ||
+                             c->cmd->proc == evalShaCommand || c->cmd->proc == fcallCommand ||
+                             (c->cmd->flags & CMD_WRITE));
+        if (aa_zombie_block || aa_topo_block) {
             if (!c->flag.reply_off) {
-                sds zerr = sdscatprintf(sdsempty(), "-AAFENCED_ZOMBIE %d %llu\r\n",
-                                        server.aa_region_id, (unsigned long long)server.aa_failover_epoch);
-                addReplyProto(c, zerr, sdslen(zerr));
-                sdsfree(zerr);
+                if (aaIsNodeFenced() && aa_zombie_block) {
+                    sds zerr = sdscatprintf(sdsempty(), "-AAFENCED_ZOMBIE %d %llu\r\n",
+                                            server.aa_region_id, (unsigned long long)aaCurrentEpoch());
+                    addReplyProto(c, zerr, sdslen(zerr));
+                    sdsfree(zerr);
+                } else {
+                    static const char dup_err[] = "-DUPLICATE_SHARD_ID intra-region multi-primary\r\n";
+                    addReplyProto(c, dup_err, sizeof(dup_err) - 1);
+                }
             }
             c->duration = 0;
             c->cmd->rejected_calls++;
@@ -5232,22 +5244,42 @@ int processCommand(client *c) {
     if (throttle_throttleClientIfNeeded(c)) return C_OK;
 
     /* Reject fenced EXEC, EVAL, EVALSHA, FCALL, mutating commands, and
-     * state-changing CLUSTER SYNCSLOTS ESTABLISH / FLUSHSLOT before queueing
-     * or executing (no CMD_ADMIN bypass). */
+     * state-changing CLUSTER subcommands before queueing or executing (no CMD_ADMIN bypass). */
     int aa_fenced_cluster_block = 0;
     if (server.aa_enabled && aaIsNodeFenced() && c->cmd->proc == clusterCommand && c->argc >= 2) {
         const char *sub = objectGetVal(c->argv[1]);
         if (!strcasecmp(sub, "flushslot") ||
+            !strcasecmp(sub, "reset") ||
+            !strcasecmp(sub, "replicate") ||
+            !strcasecmp(sub, "failover") ||
+            !strcasecmp(sub, "bumpepoch") ||
+            !strcasecmp(sub, "set-config-epoch") ||
+            !strcasecmp(sub, "setslot") ||
             (!strcasecmp(sub, "syncslots") && c->argc >= 3 && !strcasecmp(objectGetVal(c->argv[2]), "establish"))) {
             aa_fenced_cluster_block = 1;
         }
     }
-    if (server.aa_enabled && (aa_fenced_cluster_block || aaIsFencedCommandBlocked(c))) {
+    int aa_zombie_block = server.aa_enabled && aaIsNodeFenced() &&
+                          (aa_fenced_cluster_block || aaIsFencedCommandBlocked(c));
+    int aa_topo_block = server.aa_enabled && aaIsTopologyFenced() &&
+                        !c->flag.icr_peer && !c->flag.primary &&
+                        c->id != CLIENT_ID_AOF && !c->slot_migration_job &&
+                        c->cmd->proc != clusterCommand && c->cmd->proc != aaCommand &&
+                        c->cmd->proc != configSetCommand && c->cmd->proc != configRewriteCommand &&
+                        (is_exec || is_write_command ||
+                         c->cmd->proc == evalCommand || c->cmd->proc == evalShaCommand ||
+                         c->cmd->proc == fcallCommand);
+    if (aa_zombie_block || aa_topo_block) {
         if (is_exec) discardTransaction(c);
-        sds zerr = sdscatprintf(sdsempty(), "-AAFENCED_ZOMBIE %d %llu\r\n",
-                                server.aa_region_id, (unsigned long long)server.aa_failover_epoch);
-        addReplyProto(c, zerr, sdslen(zerr));
-        sdsfree(zerr);
+        if (aa_zombie_block) {
+            sds zerr = sdscatprintf(sdsempty(), "-AAFENCED_ZOMBIE %d %llu\r\n",
+                                    server.aa_region_id, (unsigned long long)aaCurrentEpoch());
+            addReplyProto(c, zerr, sdslen(zerr));
+            sdsfree(zerr);
+        } else {
+            static const char dup_err[] = "-DUPLICATE_SHARD_ID intra-region multi-primary\r\n";
+            addReplyProto(c, dup_err, sizeof(dup_err) - 1);
+        }
         c->duration = 0;
         c->cmd->rejected_calls++;
         return C_OK;
@@ -6704,37 +6736,6 @@ sds genValkeyInfoStringScriptingEngines(sds info) {
  * 'defaults' is an optional null terminated list of default sections.
  * 'out_all' and 'out_everything' are optional.
  * The resulting dictionary should be released with releaseInfoSectionDict. */
-static int aaIsDataDirNonEmpty(void) {
-    struct stat st;
-    if (server.rdb_filename && server.rdb_filename[0] != '\0' &&
-        stat(server.rdb_filename, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
-        return 1;
-    }
-    if (server.aof_dirname && server.aof_dirname[0] != '\0') {
-        DIR *dir = opendir(server.aof_dirname);
-        if (dir) {
-            struct dirent *de;
-            while ((de = readdir(dir)) != NULL) {
-                const char *n = de->d_name;
-                size_t len = strlen(n);
-                int match = (len > 9 && strcmp(n + len - 9, ".base.rdb") == 0) ||
-                            (len > 9 && strcmp(n + len - 9, ".base.aof") == 0) ||
-                            (len > 9 && strcmp(n + len - 9, ".incr.aof") == 0);
-                if (!match) continue;
-                sds path = sdscatprintf(sdsempty(), "%s/%s", server.aof_dirname, n);
-                int nonempty = (stat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0);
-                sdsfree(path);
-                if (nonempty) {
-                    closedir(dir);
-                    return 1;
-                }
-            }
-            closedir(dir);
-        }
-    }
-    return 0;
-}
-
 dict *genInfoSectionDict(robj **argv, int argc, char **defaults, int *out_all, int *out_everything) {
     char *default_sections[] = {
         "server",
@@ -7286,22 +7287,29 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 if (kp->retired) retired_streams++;
             }
         }
-        char self_uuid_str[AA_UUID_STR_LEN + 1];
-        aaUuidToStr(server.aa_shard_uuid, self_uuid_str);
+        char self_id_str[AA_SHARD_ID_STR_MAX + 1];
+        aaShardIdToStr(&server.aa_shard_id, self_id_str);
+        const char *id_kind_str = server.aa_shard_id.kind == AA_SHARD_ID_CLUSTER_HEX40 ? "cluster_hex40" :
+                                  (server.aa_shard_id.kind == AA_SHARD_ID_UUID4 ? "uuid4" : "none");
+        const char *epoch_src_str = server.cluster_enabled ? "cluster_config_epoch" : "standalone_persisted";
         info = sdscatprintf(info,
                             "# Replication_AA\r\n"
                             "aa_enabled:%d\r\n"
                             "aa_proto_version:%d\r\n"
                             "aa_region_id:%d\r\n"
-                            "aa_shard_uuid:%s\r\n"
+                            "aa_shard_id:%s\r\n"
+                            "aa_shard_id_kind:%s\r\n"
+                            "aa_epoch_source:%s\r\n"
                             "aa_origin_replid:%s\r\n"
                             "aa_origin_replid2:%s\r\n"
                             "aa_second_replid_offset:%llu\r\n"
                             "aa_failover_epoch:%llu\r\n"
                             "aa_prev_failover_epoch:%llu\r\n"
-                            "aa_hop_slot:%d\r\n"
                             "aa_zombie_write_fenced:%d\r\n"
+                            "aa_topology_fenced:%d\r\n"
                             "aa_self_fenced_quorum_loss:%d\r\n"
+                            "aa_duplicate_shard_id_total:%llu\r\n"
+                            "aa_overflow_drop_total:%llu\r\n"
                             "last_hlc:%llu\r\n"
                             "local_borrowed_ms:%lld\r\n"
                             "borrow_stalls_total:%llu\r\n"
@@ -7334,15 +7342,19 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                             server.aa_enabled,
                             server.aa_proto_version,
                             server.aa_region_id,
-                            self_uuid_str,
+                            self_id_str,
+                            id_kind_str,
+                            epoch_src_str,
                             server.replid,
                             server.aa_origin_replid2[0] ? server.aa_origin_replid2 : "-",
                             (unsigned long long)server.aa_second_replid_offset,
-                            (unsigned long long)server.aa_failover_epoch,
+                            (unsigned long long)aaCurrentEpoch(),
                             (unsigned long long)server.aa_prev_failover_epoch,
-                            server.aa_hop_slot,
                             server.aa_zombie_write_fenced,
+                            server.aa_topology_fenced,
                             server.aa_self_fenced_quorum_loss,
+                            (unsigned long long)server.aa_duplicate_shard_id_total,
+                            (unsigned long long)server.aa_overflow_drop_total,
                             (unsigned long long)server.aa_clock.last_hlc,
                             (long long)server.aa_clock.local_borrowed_ms,
                             (unsigned long long)server.aa_clock.borrow_stalls_total,
@@ -7375,7 +7387,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
         {
             sds osh = sdsempty();
             osh = sdscatprintf(osh, "%s=%llu",
-                               self_uuid_str, (unsigned long long)aaComputeOriginStableHorizon(server.aa_shard_uuid));
+                               self_id_str, (unsigned long long)aaComputeOriginStableHorizon(&server.aa_shard_id));
             sds rsh = sdsempty();
             uint16_t seen_reg_stack[64];
             uint16_t *seen_regs = seen_reg_stack;
@@ -7394,16 +7406,16 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 listRewind(server.aa_known_peers, &osh_li);
                 while ((osh_ln = listNext(&osh_li)) != NULL) {
                     aaKnownPeer *kp = osh_ln->value;
-                    if (aaUuidIsZero(kp->shard_uuid)) continue;
-                    char kp_uuid[AA_UUID_STR_LEN + 1];
-                    aaUuidToStr(kp->shard_uuid, kp_uuid);
-                    if (!aaUuidEq(kp->shard_uuid, server.aa_shard_uuid)) {
+                    if (!aaShardIdIsValid(&kp->shard_id)) continue;
+                    char kp_id[AA_SHARD_ID_STR_MAX + 1];
+                    aaShardIdToStr(&kp->shard_id, kp_id);
+                    if (!aaShardIdEq(&kp->shard_id, &server.aa_shard_id)) {
                         osh = sdscatprintf(osh, ",%s=%llu",
-                                           kp_uuid, (unsigned long long)aaComputeOriginStableHorizon(kp->shard_uuid));
+                                           kp_id, (unsigned long long)aaComputeOriginStableHorizon(&kp->shard_id));
                     }
                     if (kp->force_fullsync_persisted) {
                         if (!ffs_first) ffs = sdscatlen(ffs, ",", 1);
-                        ffs = sdscat(ffs, kp_uuid);
+                        ffs = sdscat(ffs, kp_id);
                         ffs_first = 0;
                     }
                     if (kp->region_id > 0) {
@@ -7461,26 +7473,25 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
             listRewind(server.aa_peer_links, &li);
             while ((ln = listNext(&li)) != NULL) {
                 aaPeerLink *link = ln->value;
-                aaKnownPeer *kp = link->has_peer_uuid ? aaFindKnownPeer(link->peer_shard_uuid) : NULL;
-                char peer_uuid_str[AA_UUID_STR_LEN + 1];
-                if (link->has_peer_uuid && !aaUuidIsZero(link->peer_shard_uuid)) {
-                    aaUuidToStr(link->peer_shard_uuid, peer_uuid_str);
+                aaKnownPeer *kp = link->has_peer_uuid ? aaFindKnownPeer(&link->peer_shard_id) : NULL;
+                char peer_id_str[AA_SHARD_ID_STR_MAX + 1];
+                if (link->has_peer_uuid && aaShardIdIsValid(&link->peer_shard_id)) {
+                    aaShardIdToStr(&link->peer_shard_id, peer_id_str);
                 } else {
-                    peer_uuid_str[0] = '-';
-                    peer_uuid_str[1] = '\0';
+                    peer_id_str[0] = '-';
+                    peer_id_str[1] = '\0';
                 }
                 long long ack_ms = kp ? (now - kp->last_ack_mstime) : -1;
                 const char *lerr = (link->last_error && sdslen(link->last_error)) ? link->last_error :
                                    (kp && kp->last_error && sdslen(kp->last_error)) ? kp->last_error : "none";
                 info = sdscatprintf(info,
-                                    "peer%d:uuid=%s,region=%u,replid=%s,epoch=%llu,state=%d,hop_slot=%u,ack_ms=%lld,last_error=%s,fenced=%d,quorum=%d,retired=%d,obuf=%zu\r\n",
+                                    "peer%d:shard_id=%s,region=%u,replid=%s,epoch=%llu,state=%d,ack_ms=%lld,last_error=%s,fenced=%d,quorum=%d,retired=%d,obuf=%zu\r\n",
                                     idx++,
-                                    peer_uuid_str,
+                                    peer_id_str,
                                     (unsigned)link->peer_region_id,
                                     link->remote_replid[0] ? link->remote_replid : "-",
                                     (unsigned long long)link->remote_epoch,
                                     (int)link->state,
-                                    kp ? kp->hop_slot : AA_HOP_SLOT_OVERFLOW,
                                     ack_ms,
                                     lerr,
                                     kp ? kp->reintegration_fenced : 0,
@@ -8734,6 +8745,9 @@ __attribute__((weak)) int main(int argc, char **argv) {
     if (server.set_proc_title) serverSetProcTitle(NULL);
     serverAsciiArt();
     checkTcpBacklogSettings();
+    if (server.aa_enabled) {
+        aaCheckPreClusterStartupConfig();
+    }
     if (server.cluster_enabled) {
         clusterInit();
     }
@@ -8772,8 +8786,9 @@ __attribute__((weak)) int main(int argc, char **argv) {
         if (server.aa_enabled) {
             aaCheckStartupConfig();
         }
-        int aa_data_nonempty = server.aa_enabled ? aaIsDataDirNonEmpty() : 0;
+        int aa_data_nonempty = server.aa_enabled ? aaCheckNonEmptyDataDir() : 0;
         aofLoadManifestFromDisk();
+        if (server.aa_enabled) aaClearLoadedRdbIdentity();
         loadDataFromDisk();
         if (server.aa_enabled && aaLineageConfLoadAndReconcile(aa_data_nonempty) != C_OK) {
             serverLog(LL_WARNING, "AA: Failed to load or reconcile aa-lineage.conf on startup; aborting");

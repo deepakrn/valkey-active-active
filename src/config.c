@@ -2940,10 +2940,12 @@ static int isValidAofUseRdbPreamble(int val, const char **err) {
     return 1;
 }
 
-static int isValidAaHopSlot(long long val, const char **err) {
-    if (val == -1 || (val >= 0 && val <= 63) || val == AA_HOP_SLOT_OVERFLOW) return 1;
-    if (err) *err = "aa-hop-slot must be -1, 0..63, or 255";
-    return 0;
+static int isValidAaAllowV1Compat(int val, const char **err) {
+    if (val && server.aa_enabled) {
+        if (err) *err = "aa-allow-v1-compat yes is rejected when aa-enabled yes";
+        return 0;
+    }
+    return 1;
 }
 
 static int isValidAaFencedRejoinPolicy(int val, const char **err) {
@@ -3635,7 +3637,7 @@ standardConfig static_configs[] = {
     createBoolConfig("io-threads-always-active", NULL, MODIFIABLE_CONFIG | HIDDEN_CONFIG, server.io_threads_always_active, 0, NULL, NULL),
     createBoolConfig("bio-aof-offload-enabled", NULL, MODIFIABLE_CONFIG, server.bio_aof_offload_enabled, 0, NULL, updateBioAofOffloadEnabled),
     createBoolConfig("aa-enabled", NULL, IMMUTABLE_CONFIG, server.aa_enabled, 0, NULL, NULL),
-    createBoolConfig("aa-allow-v1-compat", NULL, MODIFIABLE_CONFIG, server.aa_allow_v1_compat, 0, NULL, NULL),
+    createBoolConfig("aa-allow-v1-compat", NULL, MODIFIABLE_CONFIG, server.aa_allow_v1_compat, 0, isValidAaAllowV1Compat, NULL),
     createBoolConfig("aa-self-fence-on-quorum-loss", NULL, MODIFIABLE_CONFIG, server.aa_self_fence_on_quorum_loss, 0, NULL, NULL),
     createBoolConfig("aa-lww-fallback-on-collections", NULL, MODIFIABLE_CONFIG, server.aa_lww_fallback_on_collections, 0, NULL, NULL),
     createBoolConfig("aa-unsafe-nx-predicates", NULL, MODIFIABLE_CONFIG, server.aa_unsafe_nx_predicates, 0, NULL, NULL),
@@ -3767,10 +3769,10 @@ standardConfig static_configs[] = {
     createIntConfig("hotkeys-sampling-percentage", NULL, MODIFIABLE_CONFIG, 1, 100, server.hotkeys_sampling_percentage, 1, INTEGER_CONFIG, NULL, hotkeysSamplingCallback),
     createIntConfig("hotkeys-top-k", NULL, MODIFIABLE_CONFIG, 0, 1000, server.hotkeys_top_k, 0, INTEGER_CONFIG, NULL, hotkeysTopKCallback),
     createIntConfig("hotkeys-window-seconds", NULL, MODIFIABLE_CONFIG, 1, 300, server.hotkeys_window_seconds, 1, INTEGER_CONFIG, NULL, hotkeysWindowCallback),
-    createIntConfig("aa-proto-version", NULL, IMMUTABLE_CONFIG, 1, 3, server.aa_proto_version, 3, INTEGER_CONFIG, NULL, NULL),
+    createIntConfig("aa-proto-version", NULL, IMMUTABLE_CONFIG, 4, 4, server.aa_proto_version, 4, INTEGER_CONFIG, NULL, NULL),
     createIntConfig("aa-region-id", NULL, IMMUTABLE_CONFIG, 0, 65534, server.aa_region_id, 0, INTEGER_CONFIG, NULL, NULL),
+    /* Deprecated startup alias for aa-region-id; startup aborts if both are set and conflict. */
     createIntConfig("aa-origin-id", NULL, IMMUTABLE_CONFIG, 0, 65534, server.aa_origin_id, 0, INTEGER_CONFIG, NULL, NULL),
-    createIntConfig("aa-hop-slot", NULL, IMMUTABLE_CONFIG, -1, AA_HOP_SLOT_OVERFLOW, server.aa_hop_slot, -1, INTEGER_CONFIG, isValidAaHopSlot, NULL),
     createIntConfig("aa-embed-threshold-bytes", NULL, IMMUTABLE_CONFIG, 128, 144, server.aa_embed_threshold_bytes, 128, INTEGER_CONFIG, NULL, NULL),
     createIntConfig("aa-max-concurrent-fullsyncs", NULL, MODIFIABLE_CONFIG, 1, 1024, server.aa_max_concurrent_fullsyncs, AA_MAX_CONCURRENT_FULLSYNCS_DEFAULT, INTEGER_CONFIG, NULL, NULL),
     createIntConfig("aa-fullsync-load-max-keys", NULL, MODIFIABLE_CONFIG, 1, 1000000, server.aa_fullsync_load_max_keys, AA_FULLSYNC_LOAD_MAX_KEYS_DEFAULT, INTEGER_CONFIG, NULL, NULL),

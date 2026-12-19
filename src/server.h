@@ -1033,12 +1033,12 @@ typedef struct aaLineageHistEntry {
 /* Sequenced outbound frame batch awaiting durable AOF commit */
 typedef struct aaHoldBatch {
     uint64_t seq;           /* Monotonic AOF flush batch sequence (> 0) */
-    uint8_t shard_uuid[AA_UUID_BYTES];
+    aaShardId shard_id;
     uint16_t region_id;
     uint64_t end_offset;
     uint64_t hlc_watermark;
-    uint8_t *hop_trail;
-    size_t hop_trail_len;
+    uint16_t *region_overflow;
+    size_t region_overflow_len;
     sds frame;
 } aaHoldBatch;
 
@@ -2715,8 +2715,7 @@ struct valkeyServer {
     int aa_region_id;
     int aa_origin_id; /* Deprecated config alias for aa-region-id; never read in engine logic */
     char *aa_shard_uuid_cfg;
-    uint8_t aa_shard_uuid[AA_UUID_BYTES];
-    int aa_hop_slot;
+    aaShardId aa_shard_id;
     char *aa_lineage_filename;
     char *aa_cluster_peers;
     unsigned long long aa_origin_backlog_size;
@@ -2741,6 +2740,11 @@ struct valkeyServer {
     int aa_zombie_write_fenced;
     int aa_debug_sim_fenced;
     int aa_zombie_fenced;
+    int aa_topology_fenced;
+    long long aa_failover_grace_until;
+    char aa_failover_former_primary[AA_CLUSTER_SHARD_HEX]; /* Matches CLUSTER_NAMELEN */
+    uint64_t aa_last_emitted_epoch;
+    int aa_emitted_at_epoch;
     int aa_sim_fsync_hold;
     int aa_self_fenced_quorum_loss;
     long long aa_quorum_loss_since_mstime;
@@ -2799,6 +2803,8 @@ struct valkeyServer {
     uint64_t aa_peer_tls_failures_total;
     uint64_t aa_backlog_oversize_reset_total;
     uint64_t aa_router_reroutes_total;
+    uint64_t aa_duplicate_shard_id_total;
+    uint64_t aa_overflow_drop_total;
 } ;
 
 #define MAX_KEYS_BUFFER 256
