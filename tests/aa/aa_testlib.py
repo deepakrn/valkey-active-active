@@ -29,21 +29,35 @@ CRDT_UNIT_TEST = REPO_ROOT / "modules" / "valkey_aa_crdt" / "crdt_unit_test"
 # Wire/RDB protocol constants (matching src/aa_contract.h).
 AA_UUID_BYTES = 16
 AA_UUID_STR_LEN = 36
+AA_SHARD_ID_KIND_NONE = 0
+AA_SHARD_ID_UUID4 = 1
+AA_SHARD_ID_CLUSTER_HEX40 = 2
+AA_CLUSTER_SHARD_HEX = 40
+AA_SHARD_ID_RAW_BYTES = 20
+AA_SHARD_ID_WIRE_BYTES = 21
+AA_SHARD_ID_STR_MAX = 40
+
 AA_FRAME_HDR_V1_LEN = 24
 AA_FRAME_HDR_V2_LEN = 80
 AA_FRAME_HDR_V3_LEN = 96
+AA_FRAME_HDR_V4_LEN = 104
 AA_FRAME_HDR_VERSION_V1 = 1
 AA_FRAME_HDR_VERSION_V2 = 2
 AA_FRAME_HDR_VERSION_V3 = 3
+AA_FRAME_HDR_VERSION_V4 = 4
 AA_REPLID_SIZE = 40
-AA_HOP_SLOT_OVERFLOW = 255
-AA_MAX_HOP_TRAIL_V3 = 64
+AA_SEEN_MASK_MAX_REGION = 64
+AA_MAX_REGION_OVERFLOW = 64
 
-AA_LINEAGE_RDB_VER = 2
-AA_LINEAGE_RDB_HDR_BYTES = 132
+AA_EPOCH_MODE_STANDALONE = 1
+AA_EPOCH_MODE_CLUSTER = 2
+
+AA_LINEAGE_RDB_VER = 3
+AA_LINEAGE_RDB_HDR_BYTES = 138
 AA_LINEAGE_RDB_HIST_BYTES = 64
-AA_LINEAGE_RDB_PEER_BYTES = 46
-AA_LINEAGE_RDB_VREPL_BYTES = 82
+AA_LINEAGE_RDB_PEER_BYTES = 50
+AA_LINEAGE_RDB_VREPL_BYTES = 87
+AA_LINEAGE_RDB_RETIRED_WRITER_BYTES = 27
 
 AA_TIE_RANK_LIVE_STR = 1
 AA_TIE_RANK_CRDT = 2
@@ -63,13 +77,13 @@ AA_FLAG_HAS_PREV_HLC = 1 << 1
 AA_FLAG_LOCAL_REPL_ONLY = 1 << 2
 AA_FLAG_FORCE_STATE = 1 << 3
 AA_FLAG_HAS_VAL_HLC = 1 << 4
-AA_FLAG_HAS_HOP_TRAIL = 1 << 5
+AA_FLAG_HAS_REGION_OVERFLOW = 1 << 5
 AA_FLAG_SPLIT_RECONCILED = 1 << 6
+AA_FLAG_LOCAL_HA_REPL = 1 << 7
 AA_FLAG_CRDT_TYPE_SHIFT = 8
 
 PN_DELTA_OP_ARCHIVE = 7
 PN_DELTA_ARCHIVE_BYTES = 78
-AA_FLAG_LOCAL_HA_REPL = 1 << 7
 
 RDB_OPCODE_AA_DB_EPOCH_V2 = 235
 RDB_OPCODE_AA_ORIGIN_LINEAGE = 236
@@ -84,11 +98,24 @@ def hlc_pack(ms: int, logical: int = 0) -> int:
     return ((ms & ((1 << 48) - 1)) << 16) | (logical & 0xFFFF)
 
 
+def region_mask_bit(region_id: int) -> int:
+    if not (1 <= region_id <= AA_SEEN_MASK_MAX_REGION):
+        raise ValueError(f"region_id {region_id} outside 1..{AA_SEEN_MASK_MAX_REGION}")
+    return 1 << (region_id - 1)
+
+
 def make_test_uuid(num: int) -> str:
     """Return a deterministic valid lowercase RFC 4122 UUIDv4 for tests."""
     if num <= 0:
         raise ValueError("test UUID index must be > 0")
     return f"{num:08x}-0000-4000-8000-{num:012x}"
+
+
+def make_test_cluster_shard_id(num: int) -> str:
+    """Return a deterministic valid lowercase 40-hex cluster shard_id for tests."""
+    if num <= 0:
+        raise ValueError("test cluster shard_id index must be > 0")
+    return f"c{num:039x}"
 
 
 def is_valid_uuid_v4(s: str) -> bool:
@@ -104,6 +131,20 @@ def is_valid_uuid_v4(s: str) -> bool:
     if len(raw) != AA_UUID_BYTES or raw == b"\x00" * AA_UUID_BYTES:
         return False
     return (raw[6] & 0xF0) == 0x40 and (raw[8] & 0xC0) == 0x80
+
+
+def is_valid_cluster_shard_id(s: str) -> bool:
+    if len(s) != AA_CLUSTER_SHARD_HEX or s != s.lower():
+        return False
+    try:
+        raw = bytes.fromhex(s)
+    except ValueError:
+        return False
+    return len(raw) == AA_SHARD_ID_RAW_BYTES and raw != b"\x00" * AA_SHARD_ID_RAW_BYTES
+
+
+def is_valid_shard_id(s: str) -> bool:
+    return is_valid_uuid_v4(s) or is_valid_cluster_shard_id(s)
 
 
 def uuid_to_bytes(u: str | bytes) -> bytes:
@@ -123,8 +164,37 @@ def uuid_from_bytes(b: bytes) -> str:
     return f"{h[0:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:32]}"
 
 
+def shard_id_to_kind_raw(sid: str | tuple[int, bytes]) -> tuple[int, bytes]:
+    if isinstance(sid, tuple):
+        kind, raw = sid
+        if len(raw) != AA_SHARD_ID_RAW_BYTES:
+            raise ValueError(f"shard_id raw must be {AA_SHARD_ID_RAW_BYTES} bytes")
+        return kind, raw
+    if len(sid) == AA_UUID_STR_LEN:
+        ub = uuid_to_bytes(sid)
+        return AA_SHARD_ID_UUID4, ub + b"\x00" * (AA_SHARD_ID_RAW_BYTES - AA_UUID_BYTES)
+    if len(sid) == AA_CLUSTER_SHARD_HEX:
+        if sid != sid.lower():
+            raise ValueError(f"cluster shard_id must be lowercase hex40: {sid!r}")
+        raw = bytes.fromhex(sid)
+        if len(raw) != AA_SHARD_ID_RAW_BYTES or raw == b"\x00" * AA_SHARD_ID_RAW_BYTES:
+            raise ValueError(f"invalid cluster shard_id: {sid!r}")
+        return AA_SHARD_ID_CLUSTER_HEX40, raw
+    raise ValueError(f"invalid shard_id string {sid!r}")
+
+
+def shard_id_from_kind_raw(kind: int, raw: bytes) -> str:
+    if len(raw) != AA_SHARD_ID_RAW_BYTES:
+        raise ValueError(f"shard_id raw must be {AA_SHARD_ID_RAW_BYTES} bytes")
+    if kind == AA_SHARD_ID_UUID4:
+        return uuid_from_bytes(raw[:AA_UUID_BYTES])
+    if kind == AA_SHARD_ID_CLUSTER_HEX40:
+        return raw.hex()
+    raise ValueError(f"unknown shard_id kind {kind}")
+
+
 def parse_v_repl2(vr2: str) -> dict[str, tuple[int, str, int, int, int]]:
-    """Parse `<uuid>@<region_id>=<replid>:<epoch>:<offset>:<durable_offset>[,...]`."""
+    """Parse `<shard_id>@<region_id>=<replid>:<epoch>:<offset>:<durable_offset>[,...]`."""
     out: dict[str, tuple[int, str, int, int, int]] = {}
     if not vr2:
         return out
@@ -132,12 +202,130 @@ def parse_v_repl2(vr2: str) -> dict[str, tuple[int, str, int, int, int]]:
         if "=" not in item or "@" not in item:
             continue
         lhs, rhs = item.split("=", 1)
-        u_str, reg_s = lhs.split("@", 1)
+        sid_str, reg_s = lhs.split("@", 1)
         parts = rhs.split(":")
         if len(parts) != 4:
             continue
-        out[u_str] = (int(reg_s), parts[0], int(parts[1]), int(parts[2]), int(parts[3]))
+        out[sid_str] = (int(reg_s), parts[0], int(parts[1]), int(parts[2]), int(parts[3]))
     return out
+
+
+def parse_lineage_conf_v3(path: Path, verify_checksum: bool = True) -> dict[str, Any]:
+    """Parse and validate an `# AA-LINEAGE-V3` file including `retired_writers` `@<0|1>` entries."""
+    raw = path.read_bytes()
+    text = raw.decode("utf-8")
+    lines = text.splitlines(keepends=True)
+    if not lines or lines[0] != "# AA-LINEAGE-V3\n":
+        raise ValueError(f"Expected # AA-LINEAGE-V3 header in {path}, got {lines[:1]!r}")
+    fields: dict[str, str] = {}
+    history: list[tuple[int, str, int, int, int]] = []
+    body_parts: list[str] = []
+    checksum_hex: Optional[str] = None
+    for ln in lines:
+        if ln.startswith("checksum "):
+            checksum_hex = ln.split(" ", 1)[1].strip()
+            continue
+        body_parts.append(ln)
+        stripped = ln.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        k, v = stripped.split(" ", 1)
+        if k == "hist":
+            hp = v.split()
+            history.append((int(hp[0]), hp[1], int(hp[2]), int(hp[3]), int(hp[4])))
+        else:
+            fields[k] = v
+    if verify_checksum:
+        if checksum_hex is None:
+            raise ValueError(f"Missing checksum in {path}")
+        expected = f"{crc64_valkey(''.join(body_parts).encode('utf-8'), 0):016x}"
+        if checksum_hex != expected:
+            raise ValueError(f"Checksum mismatch in {path}: got {checksum_hex}, expected {expected}")
+    if fields.get("version") != "3":
+        raise ValueError(f"Expected version 3 in {path}, got {fields.get('version')!r}")
+    mode = fields.get("epoch_mode")
+    if mode not in ("cluster", "standalone"):
+        raise ValueError(f"Invalid epoch_mode {mode!r} in {path}")
+    if mode == "cluster":
+        if "failover_epoch" in fields or "prev_failover_epoch" in fields:
+            raise ValueError(f"cluster epoch_mode must not contain failover_epoch/prev_failover_epoch in {path}")
+    else:
+        if "failover_epoch" not in fields or "prev_failover_epoch" not in fields:
+            raise ValueError(f"standalone epoch_mode missing failover_epoch/prev_failover_epoch in {path}")
+    rw_raw = fields.get("retired_writers", "-")
+    retired_writers: list[tuple[int, int, int, int, int]] = []
+    if rw_raw and rw_raw != "-":
+        for item in rw_raw.split(","):
+            parts = item.split("@")
+            if len(parts) != 5 or parts[4] not in ("0", "1"):
+                raise ValueError(f"Invalid retired_writers entry {item!r} in {path}")
+            retired_writers.append((int(parts[0]), int(parts[1]), int(parts[2], 16), int(parts[3]), int(parts[4])))
+    out: dict[str, Any] = dict(fields)
+    out["history"] = history
+    out["retired_writers_parsed"] = retired_writers
+    out["checksum"] = checksum_hex
+    return out
+
+
+def pack_aaframe_hdr_v4(
+    op_type: int,
+    region_id: int,
+    dbid: int,
+    flags: int,
+    hlc: int,
+    shard_id: str | tuple[int, bytes],
+    seen_mask: int = 0,
+    failover_epoch: int = 0,
+    origin_offset: int = 0,
+    origin_replid: bytes | str = b"0" * AA_REPLID_SIZE,
+    reserved: bytes = b"\x00\x00\x00",
+) -> bytes:
+    kind, raw = shard_id_to_kind_raw(shard_id)
+    if len(reserved) != 3:
+        raise ValueError("reserved must be exactly 3 bytes")
+    rb = origin_replid.encode("ascii") if isinstance(origin_replid, str) else origin_replid
+    if len(rb) != AA_REPLID_SIZE:
+        raise ValueError(f"origin_replid must be {AA_REPLID_SIZE} bytes")
+    return struct.pack(
+        "<BBHHHQQQQB3s20s40s",
+        AA_FRAME_HDR_VERSION_V4,
+        op_type,
+        region_id,
+        dbid,
+        flags,
+        hlc,
+        seen_mask,
+        failover_epoch,
+        origin_offset,
+        kind,
+        reserved,
+        raw,
+        rb,
+    )
+
+
+def unpack_aaframe_hdr_v4(hdr_bytes: bytes) -> dict[str, Any]:
+    if len(hdr_bytes) != AA_FRAME_HDR_V4_LEN:
+        raise ValueError(f"Expected {AA_FRAME_HDR_V4_LEN}-byte AAFRAME v4 header, got {len(hdr_bytes)}")
+    ver, op, reg, dbid, flags, hlc, seen, epoch, off, kind, reserved, raw, rb = struct.unpack(
+        "<BBHHHQQQQB3s20s40s", hdr_bytes
+    )
+    return {
+        "ver": ver,
+        "op_type": op,
+        "region_id": reg,
+        "dbid": dbid,
+        "flags": flags,
+        "hlc": hlc,
+        "seen_mask": seen,
+        "failover_epoch": epoch,
+        "origin_offset": off,
+        "shard_id_kind": kind,
+        "reserved": reserved,
+        "shard_id_raw": raw,
+        "shard_id": shard_id_from_kind_raw(kind, raw),
+        "origin_replid": rb.decode("ascii", errors="replace"),
+    }
 
 
 def pack_aaframe_hdr_v3(
@@ -152,6 +340,7 @@ def pack_aaframe_hdr_v3(
     origin_offset: int = 0,
     origin_replid: bytes | str = b"0" * AA_REPLID_SIZE,
 ) -> bytes:
+    """Legacy 96-byte v3 header packer (strictly for reject-path tests under proto v4)."""
     ub = uuid_to_bytes(shard_uuid)
     rb = origin_replid.encode("ascii") if isinstance(origin_replid, str) else origin_replid
     if len(rb) != AA_REPLID_SIZE:
@@ -470,7 +659,6 @@ class ValkeyNode:
         origin_id: int = 1,
         shard_uuid: Optional[str] = None,
         use_deprecated_origin_id: bool = False,
-        hop_slot: int = 0,
         aa_enabled: bool = True,
         load_crdt: bool = False,
         cluster_enabled: bool = False,
@@ -495,7 +683,6 @@ class ValkeyNode:
         self.origin_id = self.region_id
         self.shard_uuid_cfg = shard_uuid
         self.use_deprecated_origin_id = use_deprecated_origin_id
-        self.hop_slot = hop_slot
         self.aa_enabled = aa_enabled
         self.load_crdt = load_crdt
         self.cluster_enabled = cluster_enabled
@@ -508,7 +695,7 @@ class ValkeyNode:
         self.log_path = self.data_dir / "valkey.log"
         self.proc: Optional[subprocess.Popen[bytes]] = None
         self._stderr_path = self.data_dir / "valkey.stderr"
-        self._cached_uuid: Optional[str] = shard_uuid
+        self._cached_shard_id: Optional[str] = shard_uuid
 
     def build_cmd(self) -> list[str]:
         cmd = [
@@ -529,7 +716,6 @@ class ValkeyNode:
             cmd += [
                 "--aa-enabled", "yes",
                 id_flag, str(self.region_id),
-                "--aa-hop-slot", str(self.hop_slot),
             ]
             if self.shard_uuid_cfg is not None:
                 cmd += ["--aa-shard-uuid", self.shard_uuid_cfg]
@@ -630,16 +816,16 @@ class ValkeyNode:
         if san_err is not None:
             raise AssertionError(san_err)
 
-    def fetch_uuid(self, timeout: float = 5.0) -> str:
+    def fetch_shard_id(self, timeout: float = 5.0) -> str:
         with self.client(timeout=timeout) as c:
             if self.auth_pass is not None:
                 if self.auth_user is not None:
                     c.cmd("AUTH", self.auth_user, self.auth_pass)
                 else:
                     c.cmd("AUTH", self.auth_pass)
-            u = c.aa_info()["aa_shard_uuid"]
-            self._cached_uuid = u
-            return u
+            sid = c.aa_info()["aa_shard_id"]
+            self._cached_shard_id = sid
+            return sid
 
     def client(self, timeout: float = 5.0, use_tls: bool = False) -> RespClient:
         if use_tls:
@@ -678,7 +864,8 @@ def run_server_expect_exit(
     origin_id: int = 1,
     shard_uuid: Optional[str] = None,
     use_deprecated_origin_id: bool = False,
-    hop_slot: int = 0,
+    aa_enabled: bool = True,
+    cluster_enabled: bool = False,
     load_crdt: bool = False,
     allow_insecure_plaintext: bool = True,
     extra_args: Optional[Sequence[str]] = None,
@@ -690,7 +877,8 @@ def run_server_expect_exit(
         region_id=region_id if region_id is not None else origin_id,
         shard_uuid=shard_uuid,
         use_deprecated_origin_id=use_deprecated_origin_id,
-        hop_slot=hop_slot,
+        aa_enabled=aa_enabled,
+        cluster_enabled=cluster_enabled,
         load_crdt=load_crdt,
         allow_insecure_plaintext=allow_insecure_plaintext,
         extra_args=extra_args,
@@ -816,9 +1004,8 @@ def verify_binaries_exist() -> None:
 
 def open_authenticated_aa_peer(
     node: ValkeyNode,
-    peer_shard_uuid: str,
+    peer_shard_id: str,
     peer_region_id: int = 2,
-    hop_slot: int = 1,
     replid: Optional[str] = None,
     epoch: int = 0,
     timeout: float = 5.0,
@@ -830,37 +1017,36 @@ def open_authenticated_aa_peer(
     """
     with node.client(timeout=timeout) as info_c:
         info = info_c.aa_info()
-    target_uuid = info["aa_shard_uuid"]
+    target_sid = info["aa_shard_id"]
     target_replid = info["aa_origin_replid"]
     target_epoch = info["aa_failover_epoch"]
     vr2 = parse_v_repl2(info.get("v_repl2", ""))
-    self_off = vr2[target_uuid][3] if target_uuid in vr2 else 0
+    self_off = vr2[target_sid][3] if target_sid in vr2 else 0
     peer_replid = replid if replid is not None else f"{peer_region_id:040x}"
     c = node.client(timeout=timeout)
     try:
         assert (
             c.cmd(
                 "REPLCONF",
-                "aa-proto", "3",
-                "aa-peer", peer_shard_uuid,
+                "aa-proto", "4",
+                "aa-peer", peer_shard_id,
                 "region-id", str(peer_region_id),
-                "hop-slot", str(hop_slot),
             )
             == "OK"
         )
         c.send_raw(
             encode_resp(
                 "PSYNC_AA",
-                peer_shard_uuid,
+                peer_shard_id,
                 peer_replid,
                 str(epoch),
                 "1",
-                f"{target_uuid}:{target_replid}:{target_epoch}:{self_off}",
+                f"{target_sid}:{target_replid}:{target_epoch}:{self_off}",
             )
         )
         reply = c.read_line().decode("utf-8", errors="replace")
-        if not reply.startswith(f"+CONTINUE_AA {target_uuid} "):
-            raise AssertionError(f"Expected +CONTINUE_AA from uuid {target_uuid}, got {reply!r}")
+        if not reply.startswith(f"+CONTINUE_AA {target_sid} "):
+            raise AssertionError(f"Expected +CONTINUE_AA from shard_id {target_sid}, got {reply!r}")
         return c, reply
     except Exception:
         c.close()
@@ -930,22 +1116,22 @@ def percentile(vals: Sequence[float], pct: float) -> float:
 
 def connect_mesh(nodes: Sequence[ValkeyNode]) -> dict[ValkeyNode, str]:
     """Connect all nodes in a full bidirectional AA mesh and wait until ONLINE."""
-    uuids = {n: n.fetch_uuid() for n in nodes}
+    shard_ids = {n: n.fetch_shard_id() for n in nodes}
     for a in nodes:
         with a.client() as ca:
             for b in nodes:
                 if a is b:
                     continue
-                assert ca.cmd("AA", "PEER", "ADD", "127.0.0.1", b.port, uuids[b]) == "OK"
+                assert ca.cmd("AA", "PEER", "ADD", "127.0.0.1", b.port, shard_ids[b]) == "OK"
     expected = len(nodes) - 1
     for a in nodes:
         with a.client() as ca:
             wait_until(
                 lambda ca=ca: sum(1 for s in ca.cmd_str("AA", "PEER", "LIST") if "state=9 " in s) == expected,
                 timeout=6.0,
-                desc=f"mesh links ONLINE on region {a.region_id} uuid {uuids[a]}",
+                desc=f"mesh links ONLINE on region {a.region_id} shard_id {shard_ids[a]}",
             )
-    return uuids
+    return shard_ids
 
 
 def wait_cluster_ok(client: RespClient, timeout: float = 5.0) -> None:
@@ -1111,8 +1297,8 @@ def temp_aa_files(data_dir: Path) -> list[Path]:
     return sorted(data_dir.glob("temp-aa-*"))
 
 
-def parse_aof_aaframe_v3(buf: bytes) -> list[tuple[dict[str, Any], list[bytes]]]:
-    """Parse RESP AAFRAME v3 commands from raw AOF bytes, skipping `#HDR:` comment lines."""
+def parse_aof_aaframe_v4(buf: bytes) -> list[tuple[dict[str, Any], list[bytes]]]:
+    """Parse RESP AAFRAME v4 commands from raw AOF bytes, skipping `#HDR:` comment lines."""
     pos = 0
     n = len(buf)
     frames: list[tuple[dict[str, Any], list[bytes]]] = []
@@ -1142,14 +1328,14 @@ def parse_aof_aaframe_v3(buf: bytes) -> list[tuple[dict[str, Any], list[bytes]]]
             if buf[pos : pos + 2] != b"\r\n":
                 raise ValueError(f"Missing CRLF after bulk arg at offset {pos}")
             pos += 2
-        if args and args[0].upper() == b"AAFRAME" and len(args) >= 3 and len(args[1]) == AA_FRAME_HDR_V3_LEN:
-            hdr = unpack_aaframe_hdr_v3(args[1])
+        if args and args[0].upper() == b"AAFRAME" and len(args) >= 3 and len(args[1]) == AA_FRAME_HDR_V4_LEN:
+            hdr = unpack_aaframe_hdr_v4(args[1])
             frames.append((hdr, args[2:]))
     return frames
 
 
-def find_rdb_opcode_236_skip_len_offset(rdb_bytes: bytes) -> tuple[int, int]:
-    """Walk VALKEY082 header + opcode 236 (v2) and return `(offset, byte_len)` of `skip_len`."""
+def parse_rdb_opcode_236_v3(rdb_bytes: bytes) -> dict[str, Any]:
+    """Parse opcode 236 (v3) from a VALKEY082 RDB byte buffer."""
     if len(rdb_bytes) < 9 or rdb_bytes[:9] != b"VALKEY082":
         raise ValueError(f"Expected VALKEY082 RDB, got {rdb_bytes[:9]!r}")
     pos = 9
@@ -1162,24 +1348,81 @@ def find_rdb_opcode_236_skip_len_offset(rdb_bytes: bytes) -> tuple[int, int]:
             continue
         if op != RDB_OPCODE_AA_ORIGIN_LINEAGE:
             raise ValueError(f"Expected opcode 236 before {op}")
+        start = pos
         ver = rdb_bytes[pos]
         if ver != AA_LINEAGE_RDB_VER:
             raise ValueError(f"Unsupported opcode 236 version {ver}")
+        src_region_id = struct.unpack_from("<H", rdb_bytes, pos + 1)[0]
+        src_kind = rdb_bytes[pos + 3]
+        src_raw = rdb_bytes[pos + 4 : pos + 24]
+        epoch_mode = rdb_bytes[pos + 24]
+        failover_epoch, prev_failover_epoch = struct.unpack_from("<QQ", rdb_bytes, pos + 25)
+        r1 = rdb_bytes[pos + 41 : pos + 81].decode("ascii", errors="replace")
+        r2 = rdb_bytes[pos + 81 : pos + 121].decode("ascii", errors="replace")
+        second_off, gc_floor = struct.unpack_from("<QQ", rdb_bytes, pos + 121)
         hist_cnt = rdb_bytes[pos + AA_LINEAGE_RDB_HDR_BYTES - 1]
         pos += AA_LINEAGE_RDB_HDR_BYTES
         pos += hist_cnt * AA_LINEAGE_RDB_HIST_BYTES
+        peer_cnt_off = pos
         peer_cnt = struct.unpack_from("<I", rdb_bytes, pos)[0]
-        pos += 4 + peer_cnt * AA_LINEAGE_RDB_PEER_BYTES
+        pos += 4
+        peers_off = pos
+        pos += peer_cnt * AA_LINEAGE_RDB_PEER_BYTES
+        vrepl_cnt_off = pos
         vrepl_cnt = struct.unpack_from("<I", rdb_bytes, pos)[0]
-        pos += 4 + vrepl_cnt * AA_LINEAGE_RDB_VREPL_BYTES
+        pos += 4
+        vrepls_off = pos
+        pos += vrepl_cnt * AA_LINEAGE_RDB_VREPL_BYTES
+        rw_cnt_off = pos
+        rw_cnt = struct.unpack_from("<I", rdb_bytes, pos)[0]
+        pos += 4
+        rws_off = pos
+        pos += rw_cnt * AA_LINEAGE_RDB_RETIRED_WRITER_BYTES
+        has_filter_off = pos
         has_filter = rdb_bytes[pos]
         pos += 1
         if has_filter == 1:
             pos += 2048
         skip_start = pos
-        skip_end, _val, _is_enc = _rdb_skip_len_or_enc(rdb_bytes, pos)
-        return skip_start, skip_end - skip_start
+        skip_end, skip_val, _is_enc = _rdb_skip_len_or_enc(rdb_bytes, pos)
+        return {
+            "start": start,
+            "ver": ver,
+            "src_region_id": src_region_id,
+            "src_shard_id_kind": src_kind,
+            "src_shard_id_raw": src_raw,
+            "src_shard_id": shard_id_from_kind_raw(src_kind, src_raw),
+            "epoch_mode": epoch_mode,
+            "failover_epoch": failover_epoch,
+            "prev_failover_epoch": prev_failover_epoch,
+            "origin_replid": r1,
+            "origin_replid2": r2,
+            "second_replid_offset": second_off,
+            "gc_floor_hlc": gc_floor,
+            "hist_cnt": hist_cnt,
+            "peer_cnt": peer_cnt,
+            "peer_cnt_off": peer_cnt_off,
+            "peers_off": peers_off,
+            "vrepl_cnt": vrepl_cnt,
+            "vrepl_cnt_off": vrepl_cnt_off,
+            "vrepls_off": vrepls_off,
+            "rw_cnt": rw_cnt,
+            "rw_cnt_off": rw_cnt_off,
+            "rws_off": rws_off,
+            "has_slot_filter": has_filter,
+            "has_slot_filter_off": has_filter_off,
+            "skip_start": skip_start,
+            "skip_len_bytes": skip_end - skip_start,
+            "skip_val": skip_val,
+            "end": skip_end,
+        }
     raise ValueError("Opcode 236 not found")
+
+
+def find_rdb_opcode_236_skip_len_offset(rdb_bytes: bytes) -> tuple[int, int]:
+    """Walk VALKEY082 header + opcode 236 (v3) and return `(offset, byte_len)` of `skip_len`."""
+    meta = parse_rdb_opcode_236_v3(rdb_bytes)
+    return int(meta["skip_start"]), int(meta["skip_len_bytes"])
 
 
 def cleanup_path(path: Path) -> None:
