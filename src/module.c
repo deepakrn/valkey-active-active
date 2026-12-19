@@ -16024,6 +16024,27 @@ static int aaCrdtEncodeObjState(serverDb *db,
     return C_OK;
 }
 
+/* Encode a live CRDT object's full state as an sds payload for idempotent split-reconciliation
+ * re-broadcast; returns NULL if val is not a registered CRDT or encoding fails. */
+sds aaCrdtEncodeObjStateForAA(robj *val, uint8_t *out_crdt_type_id) {
+    if (out_crdt_type_id) *out_crdt_type_id = 0;
+    if (!val || aa_crdt_count == 0 || server.dbnum <= 0) return NULL;
+    aaCrdtEntry *e = NULL;
+    ValkeyModuleString *state_str = NULL;
+    /* Registered CRDT state encoders inspect only mk->value, not key_obj or db. */
+    if (aaCrdtEncodeObjState(server.db[0], NULL, val, &e, &state_str) != C_OK ||
+        !e || !state_str) {
+        if (state_str) decrRefCount((robj *)state_str);
+        return NULL;
+    }
+    if (out_crdt_type_id) *out_crdt_type_id = e->methods.crdt_type_id;
+    size_t slen = 0;
+    const char *sptr = VM_StringPtrLen(state_str, &slen);
+    sds out = sdsnewlen(sptr, slen);
+    decrRefCount((robj *)state_str);
+    return out;
+}
+
 static int aaIsPnArchivePayload(uint8_t crdt_id, const char *pptr, size_t plen) {
     if (!pptr || plen == 0) return 0;
     if (crdt_id == 1) return (uint8_t)pptr[0] == 7;

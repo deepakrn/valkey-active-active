@@ -3089,9 +3089,15 @@ int aaMergeRdbEntry(serverDb *db,
         if (cur_meta && cur_meta->hlc != 0) {
             int hcmp = aaHlcCompare(remote_hlc, remote_reg, cur_meta->hlc, cur_meta->region_id);
             if (hcmp < 0) {
+                /* Mirror aaframeCommand(): apply losing non-CRDT write as a CRDT
+                 * reset at remote_hlc so live AAFRAME and FULLSYNC_AA stay symmetric. */
                 server.aa_type_clash_total++;
                 if (aa_hooks.on_tombstone_apply) {
                     aa_hooks.on_tombstone_apply(db, key, key_len, remote_hlc, remote_reg);
+                    robj keyobj;
+                    initStaticStringObject(keyobj, key);
+                    signalModifiedKey(NULL, db, &keyobj);
+                    server.dirty++;
                 }
                 server.aa_lww_remote_lost_total++;
                 decrRefCount(val);
@@ -3959,6 +3965,48 @@ static int aaRdbTypeToObjType(int rdbtype) {
     }
 }
 
+static void aaReemitOrphanFrame(serverDb *db,
+                                const aaFrameHdrV3 *h,
+                                uint64_t prev_hlc,
+                                uint64_t val_hlc,
+                                robj **sub_argv,
+                                int sub_argc) {
+    uint16_t rec_flags = (uint16_t)((h->flags & ~(AA_FLAG_LOCAL_HA_REPL | AA_FLAG_HAS_HOP_TRAIL)) |
+                                    AA_FLAG_SPLIT_RECONCILED);
+    if ((h->op_type == AA_OP_CRDT_DELTA || h->op_type == AA_OP_CRDT_STATE) && sub_argc >= 1) {
+        /* Re-emit orphan CRDT mutations as idempotent AA_OP_CRDT_STATE so every
+         * writer's exact (region_id, author_epoch, replid_tag) travels inside the
+         * state payload regardless of the relay's (epoch, replid) envelope. */
+        robj *key_obj = sub_argv[0];
+        robj *live = dbFind(db, objectGetVal(key_obj));
+        if (!live) return;
+        uint8_t cid = 0;
+        sds state_sds = aaCrdtEncodeObjStateForAA(live, &cid);
+        if (!state_sds) return;
+        robj *state_obj = createStringObject(state_sds, sdslen(state_sds));
+        sdsfree(state_sds);
+        uint16_t crdt_flags = (uint16_t)AA_FRAME_SET_CRDT_TYPE(rec_flags, cid);
+        long long exp = objectGetExpire(live);
+        if (exp >= 0) {
+            robj *pxat_obj = createStringObjectFromLongLong(exp);
+            robj *state_argv[4] = {key_obj, state_obj, shared.pxat, pxat_obj};
+            aaEmitFrame(AA_OP_CRDT_STATE, h->dbid, crdt_flags, h->hlc,
+                        h->region_id, server.aa_shard_uuid, 0, 0, 0, state_argv, 4);
+            decrRefCount(pxat_obj);
+        } else {
+            robj *state_argv[2] = {key_obj, state_obj};
+            aaEmitFrame(AA_OP_CRDT_STATE, h->dbid, crdt_flags, h->hlc,
+                        h->region_id, server.aa_shard_uuid, 0, 0, 0, state_argv, 2);
+        }
+        decrRefCount(state_obj);
+        return;
+    }
+    /* Non-CRDT ops preserve original author region_id for LWW/tombstone tie-break. */
+    aaEmitFrame(h->op_type, h->dbid, rec_flags, h->hlc,
+                h->region_id, server.aa_shard_uuid,
+                0, prev_hlc, val_hlc, sub_argv, sub_argc);
+}
+
 void aaframeCommand(client *c) {
     if (!server.aa_enabled) {
         addReplyError(c, "Active-Active is not enabled");
@@ -4495,9 +4543,19 @@ void aaframeCommand(client *c) {
                         goto relay_and_aof;
                     }
                 } else if (cmp_val < 0) {
-                    /* Do not call on_tombstone_apply() for a losing LWW_BLIND write;
-                     * only keep the independent inline-TTL extension path below. */
-                    if ((hdr.flags & AA_FLAG_HAS_VAL_HLC) &&
+                    /* Apply losing non-CRDT write as a CRDT reset at eff_val_hlc (not TTL
+                     * hdr.hlc) so live AAFRAME matches aaMergeRdbEntry() and CRDT merge
+                     * semantics (e.g., SADD x@50 + SET "old"@100 + SADD y@200 -> {y}). */
+                    int crdt_survived = 1;
+                    if ((km->flags & AA_KEY_FLAG_IS_CRDT) && aa_hooks.on_tombstone_apply) {
+                        server.aa_type_clash_total++;
+                        crdt_survived = aa_hooks.on_tombstone_apply(db, ksds, klen, eff_val_hlc, hdr.region_id);
+                        signalModifiedKey(NULL, db, key);
+                        server.dirty++;
+                        cur = crdt_survived ? dbFind(db, ksds) : NULL;
+                        km = cur ? aaGetKeyMeta(cur) : NULL;
+                    }
+                    if (crdt_survived && cur && km && (hdr.flags & AA_FLAG_HAS_VAL_HLC) &&
                         aaHlcCompare(eff_ttl_hlc, hdr.region_id, km->hlc, km->region_id) > 0) {
                         uint64_t old_ttl_hlc = 0;
                         uint16_t old_ttl_reg = 0;
@@ -4625,13 +4683,7 @@ relay_and_aof:
             if (!lost_frame) {
                 server.aa_fork_sibling_merged_total++;
                 if (!is_split) {
-                    uint16_t rec_flags = (uint16_t)((hdr.flags & ~(AA_FLAG_LOCAL_HA_REPL | AA_FLAG_HAS_HOP_TRAIL)) |
-                                                    AA_FLAG_SPLIT_RECONCILED);
-                    /* Preserve original author region_id on SPLIT_RECONCILED re-broadcast;
-                     * server.aa_shard_uuid identifies only the relaying stream envelope. */
-                    aaEmitFrame(hdr.op_type, hdr.dbid, rec_flags, hdr.hlc,
-                                hdr.region_id, server.aa_shard_uuid,
-                                0, prev_hlc, val_hlc, sub_argv, sub_argc);
+                    aaReemitOrphanFrame(db, &hdr, prev_hlc, val_hlc, sub_argv, sub_argc);
                 }
             }
             sdsfree(canon_frame);
@@ -4666,13 +4718,7 @@ relay_and_aof:
         }
         if (is_foreign_orphan) {
             if (!lost_frame && !is_split) {
-                uint16_t rec_flags = (uint16_t)((canon_hdr.flags & ~(AA_FLAG_LOCAL_HA_REPL | AA_FLAG_HAS_HOP_TRAIL)) |
-                                                AA_FLAG_SPLIT_RECONCILED);
-                /* Preserve original author region_id so CRDT slot keys and LWW ties
-                 * remain attributed to the originating region after orphan reconciliation. */
-                aaEmitFrame(canon_hdr.op_type, canon_hdr.dbid, rec_flags, canon_hdr.hlc,
-                            canon_hdr.region_id, server.aa_shard_uuid,
-                            0, prev_hlc, val_hlc, sub_argv, sub_argc);
+                aaReemitOrphanFrame(db, &canon_hdr, prev_hlc, val_hlc, sub_argv, sub_argc);
             }
             sdsfree(canon_frame);
             goto done;

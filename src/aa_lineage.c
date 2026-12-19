@@ -1090,8 +1090,15 @@ int aaLineageSetPeerForceFullsync(const uint8_t shard_uuid[AA_UUID_BYTES], uint1
     aaKnownPeer *p = want ? aaGetOrCreateKnownPeer(shard_uuid, region_id, 0) : aaFindKnownPeer(shard_uuid);
     if (!p) return want ? C_ERR : C_OK;
     if (p->force_fullsync_persisted == want) return C_OK;
+    int prev = p->force_fullsync_persisted;
     p->force_fullsync_persisted = want;
-    return aaLineageConfSaveAtomic();
+    if (aaLineageConfSaveAtomic() != C_OK) {
+        /* Roll back so retries do not short-circuit past a failed persist and
+         * leave RAM diverged from aa-lineage.conf. */
+        p->force_fullsync_persisted = prev;
+        return C_ERR;
+    }
+    return C_OK;
 }
 
 int aaOnLocalPromotionPersist(uint64_t base_epoch,
@@ -1658,12 +1665,28 @@ int aaRdbLoadOriginLineage(rio *rdb, int rdbflags) {
                 zfree(peers);
                 return C_ERR;
             }
-        } else if (is_repl_sync && !iAmPrimary() && !aaUuidEq(src_shard_uuid, server.aa_shard_uuid)) {
-            /* Stage adoption until rdbLoadRioWithLoadingCtx() verifies EOF and
-             * CRC64 so corrupt transfers cannot mutate identity or drop streams. */
-            aa_pending_standby_adopt.pending = 1;
-            memcpy(aa_pending_standby_adopt.old_uuid, server.aa_shard_uuid, AA_UUID_BYTES);
-            memcpy(aa_pending_standby_adopt.new_uuid, src_shard_uuid, AA_UUID_BYTES);
+        } else if (is_repl_sync && !iAmPrimary()) {
+            /* Reject duplicate RDB 236 records with a conflicting identity rather
+             * than overwriting or ignoring a staged standby adoption. */
+            if (aa_pending_standby_adopt.pending &&
+                !aaUuidEq(src_shard_uuid, aa_pending_standby_adopt.new_uuid)) {
+                char prev_us[AA_UUID_STR_LEN + 1], new_us[AA_UUID_STR_LEN + 1];
+                aaUuidToStr(aa_pending_standby_adopt.new_uuid, prev_us);
+                aaUuidToStr(src_shard_uuid, new_us);
+                serverLog(LL_WARNING,
+                          "AA: Refusing duplicate RDB 236 load with conflicting shard_uuid=%s (pending=%s).",
+                          new_us, prev_us);
+                zfree(vrepls);
+                zfree(peers);
+                return C_ERR;
+            }
+            if (!aaUuidEq(src_shard_uuid, server.aa_shard_uuid)) {
+                /* Stage adoption until rdbLoadRioWithLoadingCtx() verifies EOF and
+                 * CRC64 so corrupt transfers cannot mutate identity or drop streams. */
+                aa_pending_standby_adopt.pending = 1;
+                memcpy(aa_pending_standby_adopt.old_uuid, server.aa_shard_uuid, AA_UUID_BYTES);
+                memcpy(aa_pending_standby_adopt.new_uuid, src_shard_uuid, AA_UUID_BYTES);
+            }
         }
         const uint8_t *effective_self_uuid = aa_pending_standby_adopt.pending
                                                  ? aa_pending_standby_adopt.new_uuid

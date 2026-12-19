@@ -428,6 +428,7 @@ const char *aaCrdtGetTypeName(const robj *o);
 uint8_t aaCrdtCheckNonAaModuleRead(struct client *c);
 int aaCrdtCronGc(const aaGcHorizon *horizon);
 int aaCrdtBuildSlotMigrateFrame(robj *o, int db_num, sds *out_frame);
+sds aaCrdtEncodeObjStateForAA(robj *val, uint8_t *out_crdt_type_id);
 void aaCrdtPropagateLocalState(struct serverDb *db, robj *key_obj, robj *crdt_val);
 int aaCrdtHasPNCounter(void);
 
