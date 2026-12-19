@@ -1698,6 +1698,10 @@ int pnCounterMergeObject(aaPNCounter *dst, const aaPNCounter *src) {
                              aaHlcCompare(src->archived_max_writer_hlc,
                                           src->archived_max_writer_region,
                                           floor_hlc, floor_region) <= 0);
+    /* Keep dst's purged watermark when skipping stale src archived history so
+     * already-purged writers still in src->folded[] are not re-added. */
+    if (skip_src_archived && dst->has_archived && dst->purged_max_folded_at_hlc > 0)
+        skip_folded_le_hlc = dst->purged_max_folded_at_hlc;
     if (!skip_src_archived && dst->has_archived && src->has_archived) {
         uint64_t wm_d = dst->purged_max_folded_at_hlc;
         uint64_t wm_s = src->purged_max_folded_at_hlc;

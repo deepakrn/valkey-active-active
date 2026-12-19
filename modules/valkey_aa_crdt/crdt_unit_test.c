@@ -2249,6 +2249,34 @@ static void test_crdt_edge_regressions(void) {
         eq_b->has_archived = 1; eq_b->archived_base = 11; eq_b->purged_max_folded_at_hlc = 80;
         assert(pnCounterMergeObject(eq_a, eq_b) == -1 && eq_a->archived_base == 10);
 
+        /* (e) Reset skew + stale src->folded[] containing already-purged W3 must not double-count. */
+        aaPNCounter *sk_dst = pnCounterCreate();
+        aaPNCounter *sk_src = pnCounterCreate();
+        crdtBuf sk_w1, sk_w3;
+        assert(pnCounterEncodeArchiveDelta(0, 0, 1, 1, 0x11ULL, 10, 0, 50, 60, 0, &sk_w1));
+        assert(pnCounterEncodeArchiveDelta(0, 0, 2, 3, 0x33ULL, 50, 0, 700, 750, 0, &sk_w3));
+        assert(pnCounterMergeDelta(sk_dst, (const char *)sk_w3.data, sk_w3.len, 750, 2, 0, 0) == 1);
+        g.global_floor = 751;
+        assert(pnCounterGcArchive(sk_dst, &go) == 1);
+        assert(pnCounterOnReset(sk_dst, 500, 1) == 1);
+        assert(sk_dst->has_archived == 1 && sk_dst->archived_base == 50 &&
+               pnCounterFoldedCount(sk_dst) == 0 && sk_dst->purged_max_folded_at_hlc == 750);
+
+        assert(pnCounterMergeDelta(sk_src, (const char *)sk_w1.data, sk_w1.len, 60, 1, 0, 0) == 1);
+        g.global_floor = 61;
+        assert(pnCounterGcArchive(sk_src, &go) == 1);
+        assert(pnCounterMergeDelta(sk_src, (const char *)sk_w3.data, sk_w3.len, 750, 2, 0, 0) == 1);
+        assert(sk_src->reset_hlc == 0 && sk_src->archived_base == 60 &&
+               sk_src->archived_max_writer_hlc == 50 && pnCounterFoldedCount(sk_src) == 1);
+
+        assert(pnCounterMergeObject(sk_dst, sk_src) == 0);
+        pnCounterFormatValue(sk_dst, buf, sizeof(buf));
+        assert(strcmp(buf, "50") == 0 && pnCounterFoldedCount(sk_dst) == 0 &&
+               sk_dst->purged_max_folded_at_hlc == 750);
+
+        crdtBufFree(&sk_w1); crdtBufFree(&sk_w3);
+        pnCounterFree(sk_dst); pnCounterFree(sk_src);
+
         crdtBufFree(&f1); crdtBufFree(&f2); crdtBufFree(&f3); crdtBufFree(&f4); crdtBufFree(&ftamp);
         crdtBufFree(&fw_old); crdtBufFree(&fw_new);
         pnCounterFree(dst_hi); pnCounterFree(src_lo); pnCounterFree(dst_lo); pnCounterFree(src_hi);
