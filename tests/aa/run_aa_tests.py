@@ -4780,10 +4780,14 @@ def test_cme_non_failover_epoch_bump_case1_psync() -> None:
                     p_syn.close()
 
                 # Post-bump write + peer ack progress (lineage_ok) converges without FULLSYNC_AA.
-                assert c1.cmd("SET", "cb:k2", "v2") == "OK"
-                wait_until(lambda: c2.cmd_str("GET", "cb:k2") == "v2", timeout=8.0, desc="post-bump write converged")
+                assert c1.cmd("SET", "cb:k3", "v3") == "OK"
+                wait_until(lambda: c2.cmd_str("GET", "cb:k3") == "v3", timeout=8.0, desc="post-bump cb:k3 converged")
+                assert int(c1.aa_info()["aa_active_fullsyncs"]) == 0
+                assert c2.aa_info()["v_repl2"].find(f"{sid1}@2={replid1}:") != -1, (
+                    f"unexpected replid/FULLSYNC_AA after non-failover bump: {c2.aa_info()['v_repl2']}"
+                )
 
-                # Restart between write at ep2 and ASM bump (ep2 -> ep3) still restores aa_emitted_at_epoch & retires ep2.
+                # Restart between write at ep2 and non-failover BUMPEPOCH (ep2 -> ep3) still restores aa_emitted_at_epoch & retires ep2.
                 assert c1.cmd("INCRBY", "cb:pn", "5") == 15
                 c1.cmd("SAVE")
             r1.stop(cleanup_dir=False)
@@ -4835,7 +4839,7 @@ def test_cme_non_failover_epoch_bump_case1_psync() -> None:
 
 
 def test_cme_failover_force_and_takeover_epoch_history() -> None:
-    """FORCE and TAKEOVER capture exact pre-bump prev_epoch, no double-bump, no self-fence, abort clears pending."""
+    """FORCE and TAKEOVER capture exact pre-bump prev_epoch, no double-bump, no self-fence, primary rejects failover."""
     # Subtest A: CLUSTER FAILOVER FORCE
     with (
         ValkeyNode(region_id=1, cluster_enabled=True, extra_args=["--repl-diskless-sync-delay", "0", "--cluster-node-timeout", "2000"]) as p1,
@@ -4884,7 +4888,6 @@ def test_cme_failover_force_and_takeover_epoch_history() -> None:
             pre_replid = cp.aa_info()["aa_origin_replid"]
             sid = cp.aa_info()["aa_shard_id"]
             wait_until(lambda: int(cr.aa_info()["aa_failover_epoch"]) == pre_ep, timeout=6.0, desc="r2 epoch synced")
-            # Start normal failover and stop primary briefly? First verify TAKEOVER after clean primary stop.
             assert p2.proc is not None
             os.kill(p2.proc.pid, signal.SIGSTOP)
             try:
@@ -4959,7 +4962,7 @@ def test_cme_boot_empty_configepoch_zero() -> None:
 
 
 def test_cme_cluster_reset_fenced_blocked_and_unfenced_new_shard() -> None:
-    """Zombie fence blocks all 8 CLUSTER cmds; unfenced HARD/SOFT + REPLICATE NO ONE rotate once with 0 bogus retired."""
+    """Zombie fence blocks 9 CLUSTER cmds; unfenced HARD/SOFT + REPLICATE NO ONE rotate once with 0 bogus retired."""
     with tempfile.TemporaryDirectory(prefix="valkey_aa_case_") as td:
         d1 = Path(td) / "n1"
         n1 = ValkeyNode(data_dir=d1, region_id=1, cluster_enabled=True, extra_args=["--repl-diskless-sync-delay", "0"])
@@ -5106,8 +5109,7 @@ def test_cross_region_duplicate_shard_id_no_zombie_fence() -> None:
                     expect_resp_error(lambda a=args: cp.cmd(*a), "DUPLICATE_SHARD_ID", f"REPLCONF {args}")
             assert c1.aa_info()["aa_zombie_write_fenced"] == "0"
 
-            # 2) PSYNC_AA & 3) FULLSYNC_AA (self sid1 with peer region_id=2 would fail at REPLCONF; also test
-            #    registered peer sid_p in region 2 presenting region 3 on REPLCONF/PSYNC_AA/FULLSYNC_AA).
+            # 2) Registered peer sid_p in region 2 presenting region 3 rejected at REPLCONF before PSYNC_AA/FULLSYNC_AA.
             sid_p = make_test_cluster_shard_id(22)
             p2, _ = open_authenticated_aa_peer(n1, sid_p, peer_region_id=2)
             p2.close()
@@ -5187,6 +5189,22 @@ def test_cross_region_duplicate_shard_id_no_zombie_fence() -> None:
                 assert c1.aa_info()["aa_zombie_write_fenced"] == "0"
                 assert c1.cmd("SET", make_key_for_slot("dup", 3), "still_ok") == "OK"
 
+            # 7) RDB 236 header src_shard_id colliding with already-known peer sid_p (region 2) at region 3
+            #    must be rejected in rdbPeekPreambleAA() before destructive emptyData().
+            b_dup_hdr = int(c1.aa_info()["aa_duplicate_shard_id_total"])
+            hdr_kp_rdb = patch_rdb_236_v3(real_rdb, src_region_id=3, src_shard_id=sid_p, failover_epoch=99)
+            hdr_kp_wire = f"+FULLRESYNC_AA {sid_p} {'2' * 40} 99 0 SYNC 1 {sid_p}:{'2' * 40}:99:0\r\n${len(hdr_kp_rdb)}\r\n"
+            with WirePeerServer(lambda conn, _i, h=hdr_kp_wire, r=hdr_kp_rdb: serve_bad(conn, _i, h, r)) as wp:
+                assert c1.cmd("AA", "PEER", "ADD", "127.0.0.1", wp.port, sid_p) == "OK"
+                wait_until(
+                    lambda bd=b_dup_hdr: int(c1.aa_info()["aa_duplicate_shard_id_total"]) > bd,
+                    timeout=6.0,
+                    desc="RDB 236 header src_shard_id known-peer cross-region DUPLICATE_SHARD_ID rejected",
+                )
+                assert c1.cmd("AA", "PEER", "DEL", "127.0.0.1", wp.port) == "OK"
+            assert c1.cmd_str("GET", make_key_for_slot("dup", 1)) == "survive"
+            assert c1.aa_info()["aa_zombie_write_fenced"] == "0"
+
 
 def _replace_shard_id_in_nodes_conf(nodes_conf: Path, old_sid: str, new_sid: str) -> None:
     txt = nodes_conf.read_text(encoding="utf-8")
@@ -5241,6 +5259,22 @@ def test_intra_region_multi_primary_shard_id_refusal() -> None:
                 )
                 assert c1.aa_info()["aa_zombie_write_fenced"] == "0"
                 expect_resp_error(lambda: c1.cmd("SET", make_key_for_slot("tf", 1), "x"), "DUPLICATE_SHARD_ID", "topo SET")
+                nid1 = c1.cmd_str("CLUSTER", "MYID")
+                for blocked_cmd in (
+                    ("CLUSTER", "FLUSHSLOT", "0"),
+                    ("CLUSTER", "SYNCSLOTS", "ESTABLISH", "NAME", "a" * 40, "SLOTSRANGE", "0", "0"),
+                    ("CLUSTER", "FAILOVER"),
+                    ("CLUSTER", "BUMPEPOCH"),
+                    ("CLUSTER", "SET-CONFIG-EPOCH", "99"),
+                    ("CLUSTER", "SETSLOT", "0", "NODE", nid1),
+                ):
+                    expect_resp_error(
+                        lambda bc=blocked_cmd: c1.cmd(*bc),
+                        "DUPLICATE_SHARD_ID",
+                        f"topo {' '.join(blocked_cmd[:2])}",
+                    )
+                # Recovery inspection stays open while topology-fenced.
+                assert nid2 in c1.cmd_str("CLUSTER", "NODES")
                 with n1.client() as cp:
                     expect_resp_error(
                         lambda: cp.cmd("REPLCONF", "aa-proto", "4", "aa-peer", make_test_cluster_shard_id(88), "region-id", "2"),
@@ -5421,7 +5455,7 @@ def test_non_empty_boot_mismatch_region_shard_id_and_epoch_mode() -> None:
 
 
 def test_region_mask_1_64_and_overflow_65_plus_offset_invariance() -> None:
-    """1..64 seen_mask, 65+ overflow sidecar replay on PSYNC_AA & FULLSYNC_AA, R1 orphan for R65, 65th cap, rejects."""
+    """1..64 seen_mask, 65+ overflow sidecar replay on PSYNC_AA (shared with FULLSYNC_AA), R1 orphan, 65th cap, rejects."""
     # Part A: 4-hop overflow sidecar (67 -> 65 -> 2 -> 3 -> 66 -> 65) + offset invariance.
     with ValkeyNode(region_id=2) as n2, ValkeyNode(region_id=3) as n3:
         s2 = n2.fetch_shard_id()
@@ -5527,7 +5561,8 @@ def test_region_mask_1_64_and_overflow_65_plus_offset_invariance() -> None:
         finally:
             cap2.close()
 
-    # Part C: 65th overflow region delivers to 1..64 peers and fails closed (-AAOVERFLOW_CAP) on >=65 peers.
+    # Part C: 65th overflow region fails closed (-AAOVERFLOW_CAP) on all non-same-region-sibling
+    # peers (including 1..64) so omitted self_reg cannot bounce back (e.g., R129 -> R2 -> R129).
     with ValkeyNode(region_id=129) as n129:
         cap_low, _ = open_authenticated_aa_peer(n129, make_test_uuid(2), peer_region_id=2)
         cap_high, _ = open_authenticated_aa_peer(n129, make_test_uuid(130), peer_region_id=130)
@@ -5541,12 +5576,12 @@ def test_region_mask_1_64_and_overflow_65_plus_offset_invariance() -> None:
                 )
                 assert c129.cmd("AAFRAME", hdr_cap, ov64, "SET", "cap:k", "val") == "OK"
                 cap_low.sock.settimeout(2.0)
-                low_msg = cap_low.read_reply()
-                assert isinstance(low_msg, list) and b"cap:k" in low_msg, "65th overflow dropped delivery to region 2!"
+                low_line = cap_low.read_line().decode("utf-8", errors="replace")
+                assert low_line.startswith("-AAOVERFLOW_CAP"), f"expected -AAOVERFLOW_CAP on 1..64 peer, got {low_line!r}"
                 cap_high.sock.settimeout(2.0)
                 high_line = cap_high.read_line().decode("utf-8", errors="replace")
                 assert high_line.startswith("-AAOVERFLOW_CAP"), f"expected -AAOVERFLOW_CAP on >=65 peer, got {high_line!r}"
-                assert int(c129.aa_info()["aa_overflow_drop_total"]) >= 1
+                assert int(c129.aa_info()["aa_overflow_drop_total"]) >= 2
         finally:
             cap_low.close()
             cap_high.close()
@@ -5819,14 +5854,32 @@ def test_v3_contract_edge_regressions() -> None:
                 c.cmd("CLUSTER", "BUMPEPOCH")
                 ep_before = int(c.aa_info()["aa_failover_epoch"])
                 assert ep_before == 1
+                assert c.cmd("SET", make_key_for_slot("sv", 1), "val") == "OK"
+                # Meet a higher-epoch peer so the second BUMPEPOCH genuinely enters clusterSaveConfigSync().
+                with ValkeyNode(region_id=1, cluster_enabled=True) as hi_peer:
+                    with hi_peer.client() as ch:
+                        ch.cmd("CLUSTER", "SET-CONFIG-EPOCH", str(ep_before + 1))
+                        c.cmd("CLUSTER", "MEET", "127.0.0.1", str(hi_peer.port), str(hi_peer.bus_port))
+                        wait_cluster_nodes(c, 2)
+                        wait_until(
+                            lambda: int(c.cmd_str("CLUSTER", "INFO").split("cluster_current_epoch:")[1].splitlines()[0]) >= ep_before + 1,
+                            timeout=6.0,
+                            desc="sv node learned currentEpoch >= ep_before + 1",
+                        )
+                        c.cmd("CLUSTER", "FORGET", ch.cmd_str("CLUSTER", "MYID"))
                 os.chmod(cfg_file, 0o444)
                 os.chmod(cfg_dir, 0o555)
                 try:
                     c.cmd("CLUSTER", "BUMPEPOCH")
+                    assert "Failed to persist nodes.conf on configEpoch bump; rolling back" in n_sv.read_log(), (
+                        f"BUMPEPOCH did not trigger clusterSaveConfigSync() rollback path:\n{n_sv.read_log_tail(800)}"
+                    )
                     assert int(c.aa_info()["aa_failover_epoch"]) == ep_before, (
                         f"configEpoch not rolled back on clusterSaveConfigSync() failure: {ep_before} -> {c.aa_info()['aa_failover_epoch']}"
                     )
                     assert parse_lineage_conf_v3(n_sv.lineage_path())["retired_writers_parsed"] == []
+                    # Delete the key written for the BUMPEPOCH rollback check so Valkey allows CLUSTER RESET HARD.
+                    assert c.cmd("DEL", make_key_for_slot("sv", 1)) == 1
                     # CLUSTER RESET HARD with unwritable nodes.conf must fail closed with exit(1).
                     try:
                         c.cmd("CLUSTER", "RESET", "HARD")
@@ -5841,6 +5894,91 @@ def test_v3_contract_edge_regressions() -> None:
                         os.chmod(cfg_file, 0o644)
         finally:
             n_sv.stop(cleanup_dir=False)
+
+
+def test_post_promotion_pre_closure_orphan_crdt_delta_reemitted() -> None:
+    """Live orphaned AA_OP_CRDT_DELTA arriving pre-closure after promotion is applied and re-emitted SPLIT_RECONCILED."""
+    with (
+        ValkeyNode(
+            region_id=1, load_crdt=True,
+            extra_args=["--repl-diskless-sync-delay", "0", "--aa-peer-eject-timeout-ms", "600000"],
+        ) as primary,
+        ValkeyNode(
+            region_id=1, load_crdt=True,
+            extra_args=["--aa-peer-eject-timeout-ms", "600000"],
+        ) as standby,
+    ):
+        with primary.client() as cp, standby.client() as cs:
+            assert cp.cmd("INCRBY", "po:pn", "5") == 5
+            p_info = cp.aa_info()
+            sid = p_info["aa_shard_id"]
+            old_ep = int(p_info["aa_failover_epoch"])
+            old_rid = p_info["aa_origin_replid"]
+            cutover_off = parse_v_repl2(p_info["v_repl2"])[sid][3]
+            cs.cmd("REPLICAOF", "127.0.0.1", str(primary.port))
+            wait_until(
+                lambda: cs.cmd_str("GET", "po:pn") == "5" and cs.aa_info()["aa_shard_id"] == sid,
+                timeout=8.0,
+                desc="standby synced primary po:pn=5 and inherited shard_id",
+            )
+            pre_promo_rid = cs.aa_info()["aa_origin_replid"]
+            cs.cmd("REPLICAOF", "NO", "ONE")
+            wait_until(
+                lambda: int(cs.aa_info()["aa_failover_epoch"]) > old_ep
+                and cs.aa_info()["aa_origin_replid"] != pre_promo_rid,
+                timeout=6.0,
+                desc="standby promoted with bumped epoch and rotated replid",
+            )
+            # Keep silent capture peer cap3 in region 3 connected so global_floor_hlc stays <= retired_hlc.
+            # Request offset 0 on the post-promotion replid (v_repl2[sid] still holds the pre-promotion cutover offset).
+            s_info = cs.aa_info()
+            new_rid = s_info["aa_origin_replid"]
+            new_ep = s_info["aa_failover_epoch"]
+            cap3 = standby.client(timeout=5.0)
+            try:
+                replconf_aa_handshake(cap3, make_test_uuid(303), 3)
+                cap3.send_raw(encode_resp("PSYNC_AA", make_test_uuid(303), "3" * 40, "0", "1", f"{sid}:{new_rid}:{new_ep}:0"))
+                rep = cap3.read_line().decode("utf-8", errors="replace")
+                assert rep.startswith(f"+CONTINUE_AA {sid} "), f"expected +CONTINUE_AA on post-promo replid off=0, got {rep!r}"
+                rw_pre = parse_lineage_conf_v3(standby.lineage_path())["retired_writers_parsed"]
+                old_tag = fnv1a64(pre_promo_rid.encode("ascii"))
+                matching_pre = [x for x in rw_pre if x[0] == 1 and x[1] == old_ep and x[2] == old_tag]
+                assert matching_pre, f"expected retired writer for promoted old epoch: {rw_pre}"
+                pre_retired_hlc = matching_pre[0][3]
+                orphan_hlc = max(pre_retired_hlc + 1000, hlc_pack(int(time.time() * 1000) + 50, 1))
+                pn_plus_7 = struct.pack("<BB16sQHQQ", 5, 0, (7).to_bytes(16, "little"), 0, 0, 0, 0)
+                orp_hdr = pack_aaframe_hdr_v4(
+                    AA_OP_CRDT_DELTA,
+                    region_id=1,
+                    dbid=0,
+                    flags=(1 << AA_FLAG_CRDT_TYPE_SHIFT),
+                    hlc=orphan_hlc,
+                    shard_id=sid,
+                    failover_epoch=old_ep,
+                    origin_offset=cutover_off + 200,
+                    origin_replid=pre_promo_rid,
+                )
+                assert cs.cmd("AAFRAME", orp_hdr, "po:pn", pn_plus_7) == "OK"
+                assert cs.cmd_str("GET", "po:pn") == "12", (
+                    "pre-closure live orphaned AA_OP_CRDT_DELTA was silently dropped after promotion!"
+                )
+                cap3.sock.settimeout(2.0)
+                saw_split = False
+                for _ in range(10):
+                    msg = cap3.read_reply()
+                    if isinstance(msg, list) and len(msg) >= 3 and msg[0].upper() == b"AAFRAME" and b"po:pn" in msg:
+                        mh = unpack_aaframe_hdr_v4(msg[1])
+                        if (mh["flags"] & AA_FLAG_SPLIT_RECONCILED) != 0 and mh["region_id"] == 1:
+                            saw_split = True
+                            break
+                assert saw_split, "pre-closure live orphaned AA_OP_CRDT_DELTA was not re-emitted with SPLIT_RECONCILED"
+                rw_post = parse_lineage_conf_v3(standby.lineage_path())["retired_writers_parsed"]
+                matching_post = [x for x in rw_post if x[0] == 1 and x[1] == old_ep and x[2] == old_tag]
+                assert matching_post and matching_post[0][3] >= orphan_hlc, (
+                    f"retired_hlc did not extend to cover pre-closure orphan ({orphan_hlc}): {matching_post}"
+                )
+            finally:
+                cap3.close()
 
 
 TESTS: List[Tuple[str, Callable[[], None]]] = [
@@ -5909,6 +6047,7 @@ TESTS: List[Tuple[str, Callable[[], None]]] = [
     ("region-mask-overflow-65plus", test_region_mask_1_64_and_overflow_65_plus_offset_invariance),
     ("cross-mode-cme-standalone", test_cross_mode_cme_and_standalone_peering),
     ("v3-contract-edge-regressions", test_v3_contract_edge_regressions),
+    ("post-promo-orphan-crdt", test_post_promotion_pre_closure_orphan_crdt_delta_reemitted),
 ]
 
 
