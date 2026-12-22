@@ -8,6 +8,17 @@ while cross-region peer traffic on `127.0.0.{2,3,4}` traverses symmetric WAN
 delay, jitter, and packet loss.
 
 No third-party Python dependencies are required (stdlib only).
+
+Note on the accompanying recorded `results.json`: the archived run included
+targeted patch overrides that differ from current script defaults:
+  - Suite 3c `FULLSYNC_AA` ran with `dataset_target_MB=3` (incompressible
+    random payload; script default is `3` in `--quick` mode, `5` otherwise)
+    and `raw_tcp_P4_0_5pct.duration_s=24.742` (script default `20.0`).
+  - Suite 4a waited `wait_end=t_start + 25.0` s total (this script now uses
+    `35.0` s so post-cap observation clears the 10 s silence gate).
+  - The archived JSON also retains `backlog_warmed`, `patch_run_utc`,
+    `fullsync_compressed_note`, `log_aa_tail`, `final_tombstone_count`,
+    `reconnect_methodology_note`, and `suite2_crdt_and_wire_raw_unwarmed`.
 """
 
 from __future__ import annotations
@@ -315,6 +326,21 @@ class RespClient:
             k, v = ln.split(":", 1)
             out[k] = v
         return out
+
+
+def _opt_int(val: Any, label: str) -> Optional[int]:
+    if val is None:
+        print(f"[WARN] {label} returned None (expected int)", file=sys.stderr, flush=True)
+        return None
+    return int(val)
+
+
+def _int_ge(val: Any, target: int) -> bool:
+    return val is not None and int(val) >= target
+
+
+def _int_eq(val: Any, target: int) -> bool:
+    return val is not None and int(val) == target
 
 
 def _decode(val: Any) -> Any:
@@ -959,7 +985,10 @@ def measure_raw_tcp_single_flow(
         srv.close()
     elapsed = time.perf_counter() - t0
     goodput_bps = received["bytes"] / elapsed if elapsed > 0 else 0.0
-    mss = ti_end.get("snd_mss", 1448) or 1448
+    mss_raw = ti_end.get("snd_mss")
+    mss: Optional[int] = int(mss_raw) if mss_raw else None
+    if mss is None:
+        print(f"[WARN] TCP_INFO snd_mss unavailable for {profile_key} (loss={loss}%)", file=sys.stderr, flush=True)
     # Note: symmetric one-way loss p => round-trip loss ~ 1 - (1 - p)^2 for data+ack?
     # TCP data flows mostly one-way, so data packet loss ~ one-way loss_pct.
     p_data = loss / 100.0
@@ -973,7 +1002,7 @@ def measure_raw_tcp_single_flow(
         "goodput_Mbps": round((goodput_bps * 8.0) / 1e6, 4),
         "tcp_info": ti_end,
         "mathis_reno_KB_s_mss1460": round(mathis_reno_bps(1460, prof["rtt_ms"], p_data, math.sqrt(1.5)) / 1000.0, 2) if p_data > 0 else None,
-        "mathis_reno_KB_s_actual_mss": round(mathis_reno_bps(mss, prof["rtt_ms"], p_data, math.sqrt(1.5)) / 1000.0, 2) if p_data > 0 else None,
+        "mathis_reno_KB_s_actual_mss": round(mathis_reno_bps(mss, prof["rtt_ms"], p_data, math.sqrt(1.5)) / 1000.0, 2) if (p_data > 0 and mss is not None) else None,
     }
 
 
@@ -1153,7 +1182,7 @@ def run_suite2(valkey_bin: Path, crdt_module: Path, netem: NetemController, quic
                 for s in range(0, n_keys, 200):
                     e = min(s + 200, n_keys)
                     c_rem.cmd_pipeline([("INCRBY", f"pnc:{i:012d}", "1") for i in range(s, e)])
-            wait_until(lambda: int(c1.cmd("GET", f"pnc:{n_keys - 1:012d}") or 0) == 3, timeout=30.0, desc="PN-Counter R=3 converge")
+            wait_until(lambda: _int_eq(c1.cmd("GET", f"pnc:{n_keys - 1:012d}"), 3), timeout=30.0, desc="PN-Counter R=3 converge")
             time.sleep(0.3)
             m1 = c1.info_section("memory")
             lat = run_sequential_latency(r1, lambda i: ("INCRBY", f"pnc:l:{i:010d}", "1"), lat_ops)
@@ -1163,9 +1192,9 @@ def run_suite2(valkey_bin: Path, crdt_module: Path, netem: NetemController, quic
             for i in range(1000):
                 c1.cmd("INCRBY", f"pnc:{i:012d}", "5")
             aof_d1 = aof_incr_bytes(r1)
-            wait_until(lambda: int(c2.cmd("GET", f"pnc:{999:012d}") or 0) >= 8, timeout=15.0, desc="PN-Counter delta sync")
+            wait_until(lambda: _int_ge(c2.cmd("GET", f"pnc:{999:012d}"), 8), timeout=15.0, desc="PN-Counter delta sync")
             tc1 = netem.peer_band_counters()
-            mem_usage_sample = int(c1.cmd("MEMORY", "USAGE", f"pnc:{0:012d}") or 0)
+            mem_usage_sample = _opt_int(c1.cmd("MEMORY", "USAGE", f"pnc:{0:012d}"), "MEMORY USAGE pnc:0")
         return {
             "throughput_r1_create": tp,
             "latency": lat,
@@ -1201,7 +1230,7 @@ def run_suite2(valkey_bin: Path, crdt_module: Path, netem: NetemController, quic
             wait_until(lambda: int(c2.cmd("SCARD", f"ors:{os_keys - 1:012d}")) == 10, timeout=30.0, desc="OR-Set converge")
             time.sleep(0.2)
             m1 = c1.info_section("memory")
-            mem_usage_sample = int(c1.cmd("MEMORY", "USAGE", f"ors:{0:012d}") or 0)
+            mem_usage_sample = _opt_int(c1.cmd("MEMORY", "USAGE", f"ors:{0:012d}"), "MEMORY USAGE ors:0")
             tp = run_pipelined_bench(r1, lambda i: ("SADD", f"ors:{i % os_keys:012d}", f"e{i:09d}"), min(n_ops, 5000), num_clients=8, pipeline=16)
             lat = run_sequential_latency(r1, lambda i: ("SADD", f"ors:l:{i % 200:010d}", f"m{i:08d}"), lat_ops)
             # Single-elem SADD wire byte delta.
@@ -1265,7 +1294,7 @@ def run_suite2(valkey_bin: Path, crdt_module: Path, netem: NetemController, quic
                 for i in range(n_upd):
                     c1.cmd("HINCRBY", key, "hcnt", "1")
                 aof_h1 = aof_incr_bytes(r1)
-                wait_until(lambda: int(c2.cmd("HGET", key, "hcnt") or 0) >= n_upd, timeout=15.0, desc=f"hash {nf} hincrby sync")
+                wait_until(lambda: _int_ge(c2.cmd("HGET", key, "hcnt"), n_upd), timeout=15.0, desc=f"hash {nf} hincrby sync")
                 lat_hset = run_sequential_latency(r1, lambda i: ("HSET", key, f"f{i % nf:05d}", val100), min(lat_ops, 500))
                 lat_hincr = run_sequential_latency(r1, lambda i: ("HINCRBY", key, "hcnt", "1"), min(lat_ops, 500))
                 delta_bytes = (aof1 - aof0) / n_upd
@@ -1274,7 +1303,7 @@ def run_suite2(valkey_bin: Path, crdt_module: Path, netem: NetemController, quic
                     "approx_logical_hash_bytes": whole_key_payload_bytes,
                     "used_bytes_total": int(m1["used_memory"]) - int(m0["used_memory"]),
                     "used_bytes_per_field": round((int(m1["used_memory"]) - int(m0["used_memory"])) / nf, 2),
-                    "memory_usage_bytes": int(c1.cmd("MEMORY", "USAGE", key) or 0),
+                    "memory_usage_bytes": _opt_int(c1.cmd("MEMORY", "USAGE", key), f"MEMORY USAGE {key}"),
                     "aof_aaframe_bytes_per_100B_hset": round(delta_bytes, 2),
                     "tc_wire_bytes_per_100B_hset_per_peer": round((tc1["bytes"] - tc0["bytes"]) / (2.0 * n_upd), 2),
                     "wire_reduction_vs_whole_hash_x": round(whole_key_payload_bytes / delta_bytes, 1) if delta_bytes > 0 else 0.0,
@@ -1329,7 +1358,8 @@ def _measure_convergence_run(
                             break
                     except socket.timeout:
                         break
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            print(f"[WARN] keyspace PSUBSCRIBE probe failed ({exc!r}); falling back to poll_get", file=sys.stderr, flush=True)
             use_psub = False
 
     if use_psub:
@@ -1520,10 +1550,10 @@ def _run_crdt_concurrent_convergence(r1: ValkeyNode, r2: ValkeyNode, ops_each: i
     expected = ops_each * 2
     with r1.client(timeout=30.0) as c1, r2.client(timeout=30.0) as c2:
         wait_until(
-            lambda: int(c1.cmd("GET", pn_key) or 0) == expected
-            and int(c2.cmd("GET", pn_key) or 0) == expected
-            and int(c1.cmd("SCARD", os_key) or 0) == expected
-            and int(c2.cmd("SCARD", os_key) or 0) == expected,
+            lambda: _int_eq(c1.cmd("GET", pn_key), expected)
+            and _int_eq(c2.cmd("GET", pn_key), expected)
+            and _int_eq(c1.cmd("SCARD", os_key), expected)
+            and _int_eq(c2.cmd("SCARD", os_key), expected),
             timeout=30.0,
             interval=0.1,
             desc="CRDT concurrent convergence",
@@ -1573,6 +1603,7 @@ def _measure_fullsync_goodput(
         tc0 = netem.peer_band_counters()
         t0 = time.perf_counter()
         completed = False
+        timeout_err: Optional[str] = None
         try:
             with r2.client(timeout=10.0) as c2:
                 ip, port = r1.peer_addr()
@@ -1585,8 +1616,10 @@ def _measure_fullsync_goodput(
                     desc=f"FULLSYNC_AA {profile_key} loss={loss}%",
                 )
             completed = True
-        except TimeoutError:
+        except TimeoutError as exc:
             completed = False
+            timeout_err = str(exc)
+            print(f"[WARN] FULLSYNC_AA {profile_key} loss={loss}% timed out: {exc}", file=sys.stderr, flush=True)
         elapsed = time.perf_counter() - t0
         tc1 = netem.peer_band_counters()
         # Use tc wire bytes if timed out, rdb_bytes if completed (plus record both).
@@ -1599,6 +1632,7 @@ def _measure_fullsync_goodput(
             "profile": profile_key,
             "one_way_loss_pct": loss,
             "completed": completed,
+            "timeout_error": timeout_err,
             "dataset_target_MB": dataset_mb,
             "rdb_bytes": rdb_bytes,
             "wire_bytes_tc": wire_bytes,
@@ -1705,6 +1739,7 @@ def run_suite3(
 
     # (c) Single-flow sustained replication throughput collapse: P3 0%, P4 0%, P4 0.5%
     print("  [Suite 3c] Single-flow FULLSYNC_AA + raw TCP goodput collapse (P3 vs P4 0% vs P4 0.5%)...", flush=True)
+    # Default non-quick target is 5 MB; archived results.json used a 3 MB incompressible patch run.
     fs_size_mb = 3 if quick else 5
     raw_dur = 10.0 if quick else 20.0
     goodput_cmp = {
@@ -1800,9 +1835,10 @@ def run_suite4(valkey_bin: Path, crdt_module: Path, netem: NetemController, quic
                     rem = batch_interval - (time.monotonic() - bt0)
                     if rem > 0:
                         time.sleep(rem)
-                # Wait past the 10s silence gate and detect real emergency ejection via log or peer state.
+                # Wait past the 10s silence gate (35s total; archived results.json ran 25.0s total)
+                # and detect real emergency ejection via log or peer state.
                 if ejected_at_s is None:
-                    wait_end = t_start + 22.0
+                    wait_end = t_start + 35.0
                     while time.monotonic() < wait_end:
                         c1.cmd("PING")
                         ai = c1.aa_info()
@@ -1895,8 +1931,8 @@ def run_suite4(valkey_bin: Path, crdt_module: Path, netem: NetemController, quic
                         next_sample = now + 2.0
                 elapsed_4b = time.monotonic() - t0
                 m1 = c1.info_section("memory")
-                mu = int(c1.cmd("MEMORY", "USAGE", "churn:orset") or 0)
-                scard = int(c1.cmd("SCARD", "churn:orset") or 0)
+                mu = _opt_int(c1.cmd("MEMORY", "USAGE", "churn:orset"), "MEMORY USAGE churn:orset")
+                scard = _opt_int(c1.cmd("SCARD", "churn:orset"), "SCARD churn:orset")
         finally:
             netem.heal_partitions()
         used_delta = int(m1["used_memory"]) - used0
@@ -1950,6 +1986,7 @@ def run_suite4(valkey_bin: Path, crdt_module: Path, netem: NetemController, quic
                             idx += 1
                             time.sleep(0.002)
                 except Exception as exc:  # noqa: BLE001
+                    print(f"[WARN] Suite 4c {label} prober error: {exc!r}", file=sys.stderr, flush=True)
                     errors.append(str(exc))
 
             th = threading.Thread(target=prober, daemon=True)
@@ -1969,6 +2006,8 @@ def run_suite4(valkey_bin: Path, crdt_module: Path, netem: NetemController, quic
             sync_s = time.perf_counter() - t_sync
             stop_evt.set()
             th.join(timeout=5.0)
+            if errors:
+                print(f"[WARN] Suite 4c {label} finished with {len(errors)} probe error(s): {errors}", file=sys.stderr, flush=True)
             with receiver.client() as cr:
                 ai = cr.aa_info()
             return {
@@ -1976,6 +2015,7 @@ def run_suite4(valkey_bin: Path, crdt_module: Path, netem: NetemController, quic
                 "sync_elapsed_s": round(sync_s, 3),
                 "receiver_client_latency": latency_stats(lats_ms),
                 "probe_errors": errors,
+                "probe_failed": bool(errors),
                 "fullsync_load_slices": int(ai.get("fullsync_load_slices", 0)),
                 "fullsync_load_keys": int(ai.get("fullsync_load_keys", 0)),
                 "fullsync_load_max_slice_us": int(ai.get("fullsync_load_max_slice_us", 0)),
