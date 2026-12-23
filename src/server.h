@@ -1326,6 +1326,7 @@ typedef struct ClientFlags {
     uint64_t priority_source : 1;          /* Client connection originated from priority-subnets */
     uint64_t forkless_managed : 1;         /* Client is owned by forkless save. Written only on the
                                             * main thread. The save thread only reads it */
+    uint64_t icr_peer : 1;                 /* Active-Active inter-cluster replication peer link */
 } ClientFlags;
 /* Ensure ClientFlags never silently grows beyond two uint64_t words.
  * If this fires, move a flag to a separate field or widen the limit. */
@@ -2670,6 +2671,11 @@ struct valkeyServer {
     uint64_t aa_unsafe_fallback_total;
     int aa_lww_fallback_on_collections;
     int aa_unsafe_nx_predicates;
+    int aa_allow_insecure_plaintext;
+    uint64_t aa_frames_recv_total;
+    uint64_t aa_lww_remote_won_total;
+    uint64_t aa_lww_remote_lost_total;
+    uint64_t aa_type_clash_total;
     unsigned long long aa_max_tombstone_bytes;
     _Atomic size_t aa_tombstone_mem;
     unsigned long long aa_ttl_inline_value_bytes;
@@ -4600,6 +4606,7 @@ void readonlyCommand(client *c);
 void readwriteCommand(client *c);
 int verifyDumpPayload(unsigned char *p, size_t len, uint16_t *rdbver_ptr);
 void dumpCommand(client *c);
+void createDumpPayload(rio *payload, robj *o, robj *keyobj, int dbid);
 void objectCommand(client *c);
 void memoryCommand(client *c);
 void clientCommand(client *c);
