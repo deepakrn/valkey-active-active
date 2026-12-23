@@ -421,6 +421,9 @@ void aaPeerTriggerOverflowCapBackoff(aaPeerLink *link, const char *detail);
 void aaConnectPeerLink(aaPeerLink *link);
 void aaCron(void);
 
+sds aaFormatVReplString(int durable_only);
+sds aaFormatVRepl2String(int durable_only);
+void aaCommand(client *c);
 void psyncAACommand(client *c);
 
 #endif /* VALKEY_AA_H */

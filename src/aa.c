@@ -3585,6 +3585,307 @@ void aaCron(void) {
     }
 }
 
+sds aaFormatVReplString(int durable_only) {
+    sds out = sdsempty();
+    if (!server.aa_v_repl) return out;
+    listIter li;
+    listNode *ln;
+    int first = 1;
+    listRewind(server.aa_v_repl, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        aaOriginOffset *v = ln->value;
+        char ustr[AA_SHARD_ID_STR_MAX + 1];
+        aaShardIdToStr(&v->shard_id, ustr);
+        uint64_t off = durable_only ? v->durable_offset : v->offset;
+        out = sdscatprintf(out, "%s%s=%llu", first ? "" : ",", ustr, (unsigned long long)off);
+        first = 0;
+    }
+    return out;
+}
+
+sds aaFormatVRepl2String(int durable_only) {
+    UNUSED(durable_only);
+    sds out = sdsempty();
+    if (!server.aa_v_repl) return out;
+    listIter li;
+    listNode *ln;
+    int first = 1;
+    listRewind(server.aa_v_repl, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        aaOriginOffset *v = ln->value;
+        char ustr[AA_SHARD_ID_STR_MAX + 1];
+        char r[AA_REPLID_SIZE + 1];
+        aaShardIdToStr(&v->shard_id, ustr);
+        aaCopyReplid(r, v->origin_replid);
+        out = sdscatprintf(out, "%s%s@%u=%s:%llu:%llu:%llu",
+                           first ? "" : ",",
+                           ustr,
+                           (unsigned)v->deployment_id,
+                           r,
+                           (unsigned long long)v->epoch,
+                           (unsigned long long)v->offset,
+                           (unsigned long long)v->durable_offset);
+        first = 0;
+    }
+    return out;
+}
+
+void aaCommand(client *c) {
+    if (c->argc >= 2 && aaStrEq(c->argv[1], "info")) {
+        size_t tombs = 0, ttl_metas = 0;
+        serverDb *db;
+        forEachCreatedDb(db) {
+            if (db->tombstones) tombs += kvstoreSize(db->tombstones);
+            if (db->ttl_meta) ttl_metas += kvstoreSize(db->ttl_meta);
+        }
+        size_t retired_cnt = 0;
+        if (server.aa_known_peers) {
+            listIter rli;
+            listNode *rln;
+            listRewind(server.aa_known_peers, &rli);
+            while ((rln = listNext(&rli)) != NULL) {
+                aaKnownPeer *kp = rln->value;
+                if (kp->retired) retired_cnt++;
+            }
+        }
+        char self_uuid_str[AA_SHARD_ID_STR_MAX + 1];
+        aaShardIdToStr(&server.aa_shard_id, self_uuid_str);
+        sds vr = aaFormatVReplString(0);
+        sds vrd = aaFormatVReplString(1);
+        sds vr2 = aaFormatVRepl2String(0);
+        const char *kind_str = (server.aa_shard_id.kind == AA_SHARD_ID_CLUSTER_HEX40)
+                                   ? "cluster_hex40"
+                                   : (server.aa_shard_id.kind == AA_SHARD_ID_UUID4 ? "uuid4" : "none");
+        const char *epoch_src = server.cluster_enabled ? "cluster_config_epoch" : "standalone_failover_epoch";
+        sds info = sdscatprintf(sdsempty(),
+                                "aa_enabled:%d\r\n"
+                                "aa_proto_version:%d\r\n"
+                                "aa_deployment_id:%d\r\n"
+                                "aa_region_id:%d\r\n"
+                                "aa_shard_id:%s\r\n"
+                                "aa_shard_id_kind:%s\r\n"
+                                "aa_epoch_source:%s\r\n"
+                                "aa_origin_replid:%s\r\n"
+                                "aa_failover_epoch:%llu\r\n"
+                                "aa_topology_fenced:%d\r\n"
+                                "aa_duplicate_shard_id_total:%llu\r\n"
+                                "aa_overflow_drop_total:%llu\r\n"
+                                "last_hlc:%llu\r\n"
+                                "local_borrowed_ms:%lld\r\n"
+                                "borrow_stalls_total:%llu\r\n"
+                                "skew_rejections_total:%llu\r\n"
+                                "tombstone_count:%zu\r\n"
+                                "tombstone_mem_bytes:%zu\r\n"
+                                "ttl_meta_count:%zu\r\n"
+                                "applied_hlc_watermark:%llu\r\n"
+                                "durable_hlc_watermark:%llu\r\n"
+                                "lww_remote_won_total:%llu\r\n"
+                                "lww_remote_lost_total:%llu\r\n"
+                                "same_deployment_tie_total:%llu\r\n"
+                                "same_region_tie_total:%llu\r\n"
+                                "streams_retired_count:%zu\r\n"
+                                "frames_sent_total:%llu\r\n"
+                                "frames_recv_total:%llu\r\n"
+                                "fork_detected_total:%llu\r\n"
+                                "aa_peer_auth_failures_total:%llu\r\n"
+                                "aa_peer_tls_failures_total:%llu\r\n"
+                                "aa_backlog_oversize_reset_total:%llu\r\n"
+                                "aa_router_reroutes_total:%llu\r\n"
+                                "unsafe_fallback_total:%llu\r\n"
+                                "pfcount_suppressed_total:%llu\r\n"
+                                "type_clash_total:%llu\r\n"
+                                "aa_backlog_total_bytes:%zu\r\n"
+                                "v_repl:%s\r\n"
+                                "v_repl_fsync:%s\r\n"
+                                "v_repl2:%s\r\n",
+                                server.aa_enabled,
+                                server.aa_proto_version,
+                                server.aa_deployment_id,
+                                server.aa_deployment_id,
+                                self_uuid_str,
+                                kind_str,
+                                epoch_src,
+                                server.replid,
+                                (unsigned long long)aaCurrentEpoch(),
+                                server.aa_topology_fenced,
+                                (unsigned long long)server.aa_duplicate_shard_id_total,
+                                (unsigned long long)server.aa_overflow_drop_total,
+                                (unsigned long long)server.aa_clock.last_hlc,
+                                (long long)server.aa_clock.local_borrowed_ms,
+                                (unsigned long long)server.aa_clock.borrow_stalls_total,
+                                (unsigned long long)server.aa_clock.skew_rejections_total,
+                                tombs,
+                                atomic_load_explicit(&server.aa_tombstone_mem, memory_order_relaxed),
+                                ttl_metas,
+                                (unsigned long long)server.aa_applied_hlc_watermark,
+                                (unsigned long long)server.aa_durable_hlc_watermark,
+                                (unsigned long long)server.aa_lww_remote_won_total,
+                                (unsigned long long)server.aa_lww_remote_lost_total,
+                                (unsigned long long)server.aa_same_deployment_tie_total,
+                                (unsigned long long)server.aa_same_deployment_tie_total,
+                                retired_cnt,
+                                (unsigned long long)server.aa_frames_sent_total,
+                                (unsigned long long)server.aa_frames_recv_total,
+                                (unsigned long long)server.aa_fork_detected_total,
+                                (unsigned long long)server.aa_peer_auth_failures_total,
+                                (unsigned long long)server.aa_peer_tls_failures_total,
+                                (unsigned long long)server.aa_backlog_oversize_reset_total,
+                                (unsigned long long)server.aa_router_reroutes_total,
+                                (unsigned long long)server.aa_unsafe_fallback_total,
+                                (unsigned long long)server.aa_pfcount_suppressed_total,
+                                (unsigned long long)server.aa_type_clash_total,
+                                server.aa_backlog_total_bytes,
+                                vr,
+                                vrd,
+                                vr2);
+        addReplyBulkSds(c, info);
+        sdsfree(vr);
+        sdsfree(vrd);
+        sdsfree(vr2);
+        return;
+    }
+
+    if (c->argc >= 2 && aaStrEq(c->argv[1], "meta") && c->argc >= 3) {
+        robj *o = dbFind(c->db, objectGetVal(c->argv[2]));
+        if (!o) {
+            uint64_t thlc = 0;
+            uint16_t treg = 0;
+            uint8_t tflags = 0;
+            sds k = objectGetVal(c->argv[2]);
+            if (aaTombstoneFind(c->db, k, sdslen(k), &thlc, &treg, &tflags)) {
+                sds rep = sdscatprintf(sdsempty(), "tombstone hlc=%llu deployment=%u flags=%u",
+                                       (unsigned long long)thlc, treg, tflags);
+                addReplyBulkSds(c, rep);
+            } else {
+                addReplyNull(c);
+            }
+            return;
+        }
+        aaKeyMeta *km = aaGetKeyMeta(o);
+        if (!km) {
+            addReplyBulkCString(c, "no-meta");
+            return;
+        }
+        sds k = objectGetVal(c->argv[2]);
+        uint64_t ttl_hlc = 0;
+        uint16_t ttl_reg = 0;
+        uint8_t persisted = 0;
+        int has_ttl = aaTtlMetaFind(c->db, k, sdslen(k), &ttl_hlc, &ttl_reg, &persisted);
+        sds rep = has_ttl
+                      ? sdscatprintf(sdsempty(),
+                                     "live hlc=%llu deployment=%u flags=%u ttl_hlc=%llu ttl_deployment=%u persisted=%u",
+                                     (unsigned long long)km->hlc, km->deployment_id, km->flags,
+                                     (unsigned long long)ttl_hlc, ttl_reg, persisted)
+                      : sdscatprintf(sdsempty(), "live hlc=%llu deployment=%u flags=%u",
+                                     (unsigned long long)km->hlc, km->deployment_id, km->flags);
+        addReplyBulkSds(c, rep);
+        return;
+    }
+
+    if (c->argc >= 3 && aaStrEq(c->argv[1], "peer")) {
+        if (aaStrEq(c->argv[2], "add") && c->argc >= 5) {
+            long port = 0;
+            if (getRangeLongFromObjectOrReply(c, c->argv[4], 1, 65535, &port, NULL) != C_OK) return;
+            aaShardId peer_uuid;
+            memset(&peer_uuid, 0, sizeof(peer_uuid));
+            int has_uuid = 0;
+            sds auth_user = NULL;
+            sds auth_pass = NULL;
+            int idx = 5;
+            if (idx < c->argc && !aaStrEq(c->argv[idx], "AUTH")) {
+                sds us = objectGetVal(c->argv[idx]);
+                if (aaShardIdFromStr(us, sdslen(us), &peer_uuid) != C_OK || !aaShardIdIsValid(&peer_uuid)) {
+                    addReplyError(c, "invalid peer shard_id");
+                    return;
+                }
+                if (aaShardIdEq(&peer_uuid, &server.aa_shard_id)) {
+                    addReplyError(c, "cannot add self shard_id as peer");
+                    return;
+                }
+                if (aaIsShardIdRetired(&peer_uuid)) {
+                    addReplyError(c, "-AARETIRED stream retired");
+                    return;
+                }
+                has_uuid = 1;
+                idx++;
+            }
+            if (idx < c->argc && aaStrEq(c->argv[idx], "AUTH")) {
+                if (idx + 2 >= c->argc) {
+                    addReplyErrorObject(c, shared.syntaxerr);
+                    return;
+                }
+                auth_user = sdsdup(objectGetVal(c->argv[idx + 1]));
+                auth_pass = sdsdup(objectGetVal(c->argv[idx + 2]));
+                idx += 3;
+            }
+            if (idx != c->argc) {
+                if (auth_user) sdsfree(auth_user);
+                if (auth_pass) sdsfree(auth_pass);
+                addReplyErrorObject(c, shared.syntaxerr);
+                return;
+            }
+
+            aaPeerLink *link = zcalloc(sizeof(*link));
+            link->host = sdsdup(objectGetVal(c->argv[3]));
+            link->port = (int)port;
+            if (has_uuid) {
+                link->peer_shard_id = peer_uuid;
+                link->has_peer_uuid = 1;
+            }
+            link->auth_user = auth_user;
+            link->auth_pass = auth_pass;
+            link->rdb_fd = -1;
+            listAddNodeTail(server.aa_peer_links, link);
+            if (has_uuid) aaGetOrCreateKnownPeer(&peer_uuid, 0, 1);
+            aaConnectPeerLink(link);
+            addReply(c, shared.ok);
+            return;
+        }
+        if (aaStrEq(c->argv[2], "list")) {
+            addReplyArrayLen(c, listLength(server.aa_peer_links));
+            listIter li;
+            listNode *ln;
+            listRewind(server.aa_peer_links, &li);
+            while ((ln = listNext(&li)) != NULL) {
+                aaPeerLink *link = ln->value;
+                char ustr[AA_SHARD_ID_STR_MAX + 1];
+                if (link->has_peer_uuid && aaShardIdIsValid(&link->peer_shard_id)) {
+                    aaShardIdToStr(&link->peer_shard_id, ustr);
+                } else {
+                    ustr[0] = '-';
+                    ustr[1] = '\0';
+                }
+                sds s = sdscatprintf(sdsempty(), "%s:%d shard_id=%s deployment=%u state=%d retired=%d last_error=%s",
+                                     link->host, link->port, ustr, (unsigned)link->peer_deployment_id,
+                                     (int)link->state, link->retired,
+                                     (link->last_error && sdslen(link->last_error)) ? link->last_error : "none");
+                addReplyBulkSds(c, s);
+            }
+            return;
+        }
+        if (aaStrEq(c->argv[2], "del") && c->argc >= 5) {
+            long port = 0;
+            if (getRangeLongFromObjectOrReply(c, c->argv[4], 1, 65535, &port, NULL) != C_OK) return;
+            listIter li;
+            listNode *ln;
+            listRewind(server.aa_peer_links, &li);
+            while ((ln = listNext(&li)) != NULL) {
+                aaPeerLink *link = ln->value;
+                if (!strcmp(link->host, objectGetVal(c->argv[3])) && link->port == (int)port) {
+                    aaFreePeerLink(link);
+                    listDelNode(server.aa_peer_links, ln);
+                    addReply(c, shared.ok);
+                    return;
+                }
+            }
+            addReply(c, shared.czero);
+            return;
+        }
+    }
+
+    addReplyError(c, "unknown AA subcommand or wrong number of arguments");
+}
+
 void psyncAACommand(client *c) {
     if (!server.aa_enabled) {
         addReplyError(c, "Active-Active is not enabled");

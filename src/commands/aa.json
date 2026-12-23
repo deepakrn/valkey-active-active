@@ -1,0 +1,19 @@
+{
+    "AA": {
+        "summary": "Manage Active-Active peers, inspect metadata, and view convergence telemetry.",
+        "group": "server",
+        "since": "10.0.0",
+        "arity": -2,
+        "function": "aaCommand",
+        "command_flags": [
+            "ADMIN",
+            "STALE",
+            "NOSCRIPT"
+        ],
+        "acl_categories": [
+            "ADMIN",
+            "DANGEROUS",
+            "SLOW"
+        ]
+    }
+}
