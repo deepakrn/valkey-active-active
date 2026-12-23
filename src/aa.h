@@ -34,7 +34,15 @@ extern hashtableType aaTtlMetaKVStoreType;
 
 /* Heap-allocated per-client Active-Active state (NULL when AA disabled/inactive) */
 typedef struct aaClientState {
+    aaShardId peer_shard_id;
+    uint16_t peer_deployment_id;
+    int has_peer_uuid;
     long long prev_expire;
+    char peer_replid[AA_REPLID_SIZE + 1];
+    uint64_t peer_epoch;
+    uint8_t peer_slots[AA_SLOT_BITMAP_BYTES];
+    int peer_has_slots;
+    uint64_t peer_proto_ver;
     uint8_t *del_exists_bmp;
     size_t del_exists_count;
 } aaClientState;
@@ -246,5 +254,7 @@ void aaAdvanceVReplEx(const aaShardId *shard_uuid,
                       uint64_t hlc,
                       int advance_offset);
 void aaSetVReplDurable(const aaShardId *shard_uuid, uint16_t deployment_id, uint64_t durable_offset);
+void aaWritePeerProto(client *c, const char *buf, size_t len);
+void aaPeerOnDisconnect(client *c);
 
 #endif /* VALKEY_AA_H */
