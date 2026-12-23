@@ -24,10 +24,14 @@ static void aaFullSyncSenderDestroy(aaFullSyncSender *s, int kill_mode);
 static int aaCanStartFullSync(client *c, const char **out_err);
 static void aaSendFullSyncRdb(client *c, const uint8_t *slot_filter_bmp, const char *mode, uint64_t sync_gen);
 static void aaTriggerReverseForkPull(const aaShardId *peer_uuid, uint16_t peer_deployment_id);
+static int aaMakeTempPath(const char *prefix, char *out, size_t out_len);
 
 static pid_t *orphan_fullsync_pids = NULL;
 static size_t orphan_fullsync_count = 0;
 static size_t orphan_fullsync_cap = 0;
+static uint64_t aa_fullsync_load_slices = 0;
+static uint64_t aa_fullsync_load_keys = 0;
+static uint64_t aa_fullsync_load_max_slice_us = 0;
 
 static void aaTrackOrphanFullSyncPid(pid_t pid) {
     if (pid <= 0) return;
@@ -512,6 +516,10 @@ void aaInitServer(void) {
     if (server.aa_max_fullsync_rdb_bytes == 0) server.aa_max_fullsync_rdb_bytes = AA_MAX_FULLSYNC_RDB_BYTES_DEFAULT;
     server.aa_active_fullsyncs = 0;
     server.aa_fullsync_senders = listCreate();
+    if (server.aa_fullsync_load_budget_us <= 0) server.aa_fullsync_load_budget_us = (long long)AA_FULLSYNC_LOAD_BUDGET_US_DEFAULT;
+    if (server.aa_fullsync_load_max_keys <= 0) server.aa_fullsync_load_max_keys = (int)AA_FULLSYNC_LOAD_MAX_KEYS_DEFAULT;
+    server.aa_incr_load = NULL;
+    server.aa_fenced_drops_total = 0;
     server.aa_router_reroutes_total = 0;
     server.aa_failover_epoch = 0;
     server.aa_prev_failover_epoch = 0;
@@ -587,6 +595,7 @@ void aaCheckStartupConfig(void) {
 
 void aaFreeServerState(void) {
     aaAbortActiveFullSyncSenders();
+    aaCancelIncrRdbLoad();
     if (server.aa_fullsync_senders) {
         listRelease(server.aa_fullsync_senders);
         server.aa_fullsync_senders = NULL;
@@ -1758,6 +1767,9 @@ void aaFreePendingSync(aaPeerLink *link) {
 }
 
 void aaPeerLinkResetConn(aaPeerLink *link) {
+    if (server.aa_incr_load && server.aa_incr_load->link == link) {
+        aaCancelIncrRdbLoad();
+    }
     if (link->icr_client) {
         client *ic = link->icr_client;
         if (ic->conn) connSetReadHandler(ic->conn, NULL);
@@ -3496,6 +3508,307 @@ void aaParseStreamStartHeader(aaPeerLink *link, const char *line_after_uuid, int
     sdsfreesplitres(parts, argc);
 }
 
+static int aaCanPerformDestructiveRejoin(aaPeerLink *link) {
+    aaKnownPeer *kp = aaFindKnownPeerForLink(link);
+    if (!link->force_fullsync && (!kp || (!kp->reintegration_fenced && !kp->force_fullsync_persisted))) return 1;
+    if (server.aa_fenced_rejoin_policy != AA_REJOIN_DESTRUCTIVE) return 1;
+
+    int total = 0, active = 0;
+    listIter li;
+    listNode *ln;
+    listRewind(server.aa_known_peers, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        aaKnownPeer *p = ln->value;
+        if (p->retired) continue;
+        total++;
+        if (p->active_in_quorum && !p->reintegration_fenced) active++;
+    }
+    if (total <= 1 ||
+        ((!kp || kp->active_in_quorum || !kp->reintegration_fenced) && active * 2 > total)) {
+        return 1;
+    }
+    return 0;
+}
+
+static void aaFreeIncrLoadResources(aaIncrRdbLoadState *loader) {
+    if (!loader) return;
+    if (loader->timer_id != AE_NOMORE && server.el) {
+        aeDeleteTimeEvent(server.el, loader->timer_id);
+        loader->timer_id = AE_NOMORE;
+    }
+    if (loader->rdb_state) {
+        rdbFreeIncrLoadAA(loader->rdb_state);
+        loader->rdb_state = NULL;
+    }
+    if (loader->tmpfile) {
+        unlink(loader->tmpfile);
+        sdsfree(loader->tmpfile);
+        loader->tmpfile = NULL;
+    }
+    if (server.aa_incr_load == loader) {
+        server.aa_incr_load = NULL;
+    }
+    zfree(loader);
+}
+
+void aaCancelIncrRdbLoad(void) {
+    aaIncrRdbLoadState *loader = server.aa_incr_load;
+    if (!loader) return;
+    loader->aborted = 1;
+    loader->link = NULL;
+    aaFreeIncrLoadResources(loader);
+}
+
+static void aaPromoteLinkToOnline(aaPeerLink *link);
+static int aaStartIncrRdbLoad(aaPeerLink *link);
+
+static void aaStartNextWaitingLoader(void) {
+    if (server.aa_incr_load != NULL || !server.aa_peer_links) return;
+    listIter li;
+    listNode *ln;
+    listRewind(server.aa_peer_links, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        aaPeerLink *cand = ln->value;
+        if (cand->state == AA_PEER_STATE_WAIT_LOAD_SLOT && cand->conn && cand->rdb_fd != -1) {
+            if (aaStartIncrRdbLoad(cand) == C_OK) return;
+            long long bo = aaNextJitteredBackoff(&cand->auth_backoff_ms);
+            cand->next_connect_mstime = mstime() + bo;
+            aaSetLinkError(cand, aaFindKnownPeerForLink(cand), "rdb-load-init-failed");
+            aaPeerLinkResetConn(cand);
+        }
+    }
+}
+
+static void aaRecordLoadSliceStats(long long slice_start_us, int keys_in_slice) {
+    aa_fullsync_load_slices++;
+    if (keys_in_slice > 0) aa_fullsync_load_keys += (uint64_t)keys_in_slice;
+    long long dur = ustime() - slice_start_us;
+    if (dur > 0 && (uint64_t)dur > aa_fullsync_load_max_slice_us) {
+        aa_fullsync_load_max_slice_us = (uint64_t)dur;
+    }
+}
+
+static long long aaIncrRdbLoadTimerProc(aeEventLoop *el, long long id, void *clientData) {
+    UNUSED(el);
+    UNUSED(id);
+    aaIncrRdbLoadState *loader = clientData;
+    if (!loader || loader != server.aa_incr_load || loader->aborted || !loader->link || !loader->link->conn) {
+        if (loader) {
+            loader->timer_id = AE_NOMORE;
+            aaFreeIncrLoadResources(loader);
+        }
+        aaStartNextWaitingLoader();
+        return AE_NOMORE;
+    }
+
+    aaPeerLink *link = loader->link;
+    char peer_uuid_str[AA_SHARD_ID_STR_MAX + 1];
+    aaShardIdToStr(&link->peer_shard_id, peer_uuid_str);
+    long long slice_start_us = ustime();
+    int keys_in_slice = 0;
+    int opcodes_in_slice = 0;
+    int max_keys = (server.aa_fullsync_load_max_keys > 0)
+                       ? server.aa_fullsync_load_max_keys
+                       : (int)AA_FULLSYNC_LOAD_MAX_KEYS_DEFAULT;
+    long long budget_us = (server.aa_fullsync_load_budget_us > 0)
+                              ? server.aa_fullsync_load_budget_us
+                              : (long long)AA_FULLSYNC_LOAD_BUDGET_US_DEFAULT;
+    const int max_opcodes = 1024;
+
+    if (loader->rdb_state->clear_pending) {
+        int clear_ops = 0;
+        int crc = rdbClearStepAA(loader->rdb_state, budget_us, max_opcodes, &clear_ops);
+        UNUSED(clear_ops);
+        if (crc == RDB_INCR_MORE) {
+            aaRecordLoadSliceStats(slice_start_us, 0);
+            return 1; /* Yield to ae event loop; do not count cleared keys. */
+        }
+        if (crc == RDB_INCR_ERR) {
+            aaRecordLoadSliceStats(slice_start_us, 0);
+            serverLog(LL_WARNING, "AA: Incremental FULLSYNC_AA filtered-slot clear failed from peer uuid=%s",
+                      peer_uuid_str);
+            loader->timer_id = AE_NOMORE;
+            aaFreeIncrLoadResources(loader);
+            long long bo = aaNextJitteredBackoff(&link->auth_backoff_ms);
+            link->next_connect_mstime = mstime() + bo;
+            aaSetLinkError(link, aaFindKnownPeerForLink(link), "rdb-clear-failed");
+            aaPeerLinkResetConn(link);
+            aaStartNextWaitingLoader();
+            return AE_NOMORE;
+        }
+        /* RDB_INCR_EOF: clear finished and fp rewound; yield if slice budget is already spent. */
+        if ((ustime() - slice_start_us) >= budget_us) {
+            aaRecordLoadSliceStats(slice_start_us, 0);
+            return 1;
+        }
+    }
+
+    while (1) {
+        int was_key = 0;
+        int rc = rdbLoadSingleEntryAA(loader->rdb_state, &was_key);
+        if (rc == RDB_INCR_MORE) {
+            if (was_key) keys_in_slice++;
+            opcodes_in_slice++;
+            if (keys_in_slice >= max_keys || opcodes_in_slice >= max_opcodes ||
+                (ustime() - slice_start_us) >= budget_us) {
+                aaRecordLoadSliceStats(slice_start_us, keys_in_slice);
+                return 1; /* Yield to ae event loop; resume in 1 ms. */
+            }
+            continue;
+        }
+        if (rc == RDB_INCR_EOF) {
+            char errbuf[256] = {0};
+            if (rdbFinishIncrLoadAA(loader->rdb_state, errbuf, sizeof(errbuf)) != C_OK) {
+                aaRecordLoadSliceStats(slice_start_us, keys_in_slice);
+                serverLog(LL_WARNING, "AA: Incremental FULLSYNC_AA EOF verify failed from peer uuid=%s: %s",
+                          peer_uuid_str, errbuf[0] ? errbuf : "checksum/eof error");
+                loader->timer_id = AE_NOMORE;
+                aaFreeIncrLoadResources(loader);
+                long long bo = aaNextJitteredBackoff(&link->auth_backoff_ms);
+                link->next_connect_mstime = mstime() + bo;
+                aaSetLinkError(link, aaFindKnownPeerForLink(link), "rdb-load-failed");
+                aaPeerLinkResetConn(link);
+                aaStartNextWaitingLoader();
+                return AE_NOMORE;
+            }
+            aaRecordLoadSliceStats(slice_start_us, keys_in_slice);
+            loader->timer_id = AE_NOMORE;
+            aaFreeIncrLoadResources(loader);
+            for (size_t i = 0; i < link->pending_sync_count; i++) {
+                uint16_t reg = link->pending_sync_deployments[i]
+                                   ? link->pending_sync_deployments[i]
+                                   : link->peer_deployment_id;
+                aaOriginOffset *v = aaGetOrCreateVRepl(&link->pending_sync_ids[i], reg);
+                uint64_t new_ep = link->pending_sync_epochs[i];
+                uint64_t new_off = link->pending_sync_offsets[i];
+                const char *new_replid = link->pending_sync_replids[i];
+                if (new_ep < v->epoch) continue; /* Never regress epoch. */
+                int lineage_changed = (new_ep > v->epoch) ||
+                                      (v->origin_replid[0] != '\0' &&
+                                       strcmp(v->origin_replid, new_replid) != 0);
+                int offset_regressed = (new_off < v->offset);
+                if (lineage_changed || offset_regressed) {
+                    v->last_contig_hlc = 0;
+                    v->last_contig_durable_hlc = 0;
+                    aaDedupReset(v);
+                }
+                if (new_ep > v->epoch) v->epoch = new_ep;
+                aaCopyReplid(v->origin_replid, new_replid);
+                v->offset = new_off;
+                if (!aaIsFsyncGated()) {
+                    v->durable_offset = new_off;
+                } else if (lineage_changed) {
+                    v->durable_offset = 0;
+                } else if (new_off < v->durable_offset) {
+                    v->durable_offset = new_off;
+                }
+            }
+            aaFreePendingSync(link);
+            link->has_synced_once = 1;
+            link->force_fullsync = 0;
+            if (link->has_peer_uuid && aaShardIdIsValid(&link->peer_shard_id)) {
+                aaKnownPeer *kp = aaGetOrCreateKnownPeer(&link->peer_shard_id, link->peer_deployment_id, 1);
+                if (!kp->reintegration_fenced && !kp->retired && kp->force_fullsync_persisted) {
+                    if (aaLineageSetPeerForceFullsync(&kp->shard_id, kp->deployment_id, 0) == C_OK) {
+                        kp->force_fullsync_persisted = 0;
+                    } else {
+                        serverLog(LL_WARNING,
+                                  "AA: Failed to clear persisted force_fullsync for uuid=%s after FULLSYNC_AA",
+                                  peer_uuid_str);
+                    }
+                }
+                /* While kp->reintegration_fenced is set, keep force_fullsync_persisted until matching sync-gen ack. */
+                kp->last_ack_mstime = mstime();
+            }
+            aaPromoteLinkToOnline(link);
+            aaStartNextWaitingLoader();
+            return AE_NOMORE;
+        }
+        /* RDB_INCR_ERR */
+        aaRecordLoadSliceStats(slice_start_us, keys_in_slice);
+        serverLog(LL_WARNING, "AA: Incremental FULLSYNC_AA RDB merge failed from peer uuid=%s",
+                  peer_uuid_str);
+        loader->timer_id = AE_NOMORE;
+        aaFreeIncrLoadResources(loader);
+        long long bo = aaNextJitteredBackoff(&link->auth_backoff_ms);
+        link->next_connect_mstime = mstime() + bo;
+        aaSetLinkError(link, aaFindKnownPeerForLink(link), "rdb-load-failed");
+        aaPeerLinkResetConn(link);
+        aaStartNextWaitingLoader();
+        return AE_NOMORE;
+    }
+}
+
+static int aaStartIncrRdbLoad(aaPeerLink *link) {
+    int is_destructive = 0;
+    int rdb_flags = RDBFLAGS_AA_MERGE;
+    aaKnownPeer *kp = aaFindKnownPeerForLink(link);
+    char peer_uuid_str[AA_SHARD_ID_STR_MAX + 1];
+    aaShardIdToStr(&link->peer_shard_id, peer_uuid_str);
+    int has_pn = 0;
+    if ((link->force_fullsync || (kp && (kp->reintegration_fenced || kp->force_fullsync_persisted))) &&
+        (server.aa_fenced_rejoin_policy == AA_REJOIN_DESTRUCTIVE || has_pn)) {
+        if (server.aa_fenced_rejoin_policy != AA_REJOIN_DESTRUCTIVE && has_pn) {
+            serverLog(LL_WARNING,
+                      "AA: Overriding merge-post-gc to destructive rejoin for peer uuid=%s (PN-Counter registered)",
+                      peer_uuid_str);
+        }
+        if (!aaCanPerformDestructiveRejoin(link)) {
+            serverLog(LL_WARNING, "AA: Destructive rejoin blocked by quorum/floor guard for peer uuid=%s",
+                      peer_uuid_str);
+            long long bo = aaNextJitteredBackoff(&link->auth_backoff_ms);
+            link->next_connect_mstime = mstime() + bo;
+            aaSetLinkError(link, kp, "rejoin-quorum-blocked");
+            return C_ERR;
+        }
+        if (server.aa_fenced_rejoin_dump_path && server.aa_fenced_rejoin_dump_path[0] != '\0') {
+            if (rdbSave(REPLICA_REQ_NONE, server.aa_fenced_rejoin_dump_path, NULL, RDBFLAGS_NONE) != C_OK) {
+                serverLog(LL_WARNING, "AA: Failed to write pre-wipe quarantine dump to %s; aborting destructive rejoin",
+                          server.aa_fenced_rejoin_dump_path);
+                long long bo = aaNextJitteredBackoff(&link->auth_backoff_ms);
+                link->next_connect_mstime = mstime() + bo;
+                aaSetLinkError(link, kp, "rejoin-dump-failed");
+                return C_ERR;
+            }
+        }
+        rdb_flags |= RDBFLAGS_EMPTY_DATA;
+        is_destructive = 1;
+    }
+
+    int fd = link->rdb_fd;
+    link->rdb_fd = -1; /* rdbInitIncrLoadAA takes ownership of fd on all paths. */
+    char errbuf[256] = {0};
+    rdbIncrLoadState *rdb_state = rdbInitIncrLoadAA(fd, rdb_flags, is_destructive,
+                                                     link->has_filter_slots,
+                                                     link->has_filter_slots ? link->filter_slots : NULL,
+                                                     errbuf, sizeof(errbuf));
+    if (!rdb_state) {
+        serverLog(LL_WARNING, "AA: Failed to initialize incremental FULLSYNC_AA load from uuid=%s: %s",
+                  peer_uuid_str, errbuf[0] ? errbuf : "unknown error");
+        return C_ERR;
+    }
+
+    aaIncrRdbLoadState *loader = zcalloc(sizeof(*loader));
+    loader->link = link;
+    loader->peer_shard_id = link->peer_shard_id;
+    loader->peer_deployment_id = link->peer_deployment_id;
+    loader->tmpfile = link->rdb_tmpfile;
+    link->rdb_tmpfile = NULL; /* Single owner of tmpfile is now loader. */
+    loader->rdb_state = rdb_state;
+    loader->is_destructive = is_destructive;
+    loader->timer_id = AE_NOMORE;
+    server.aa_incr_load = loader;
+    link->state = AA_PEER_STATE_LOADING_RDB;
+
+    loader->timer_id = aeCreateTimeEvent(server.el, 1, aaIncrRdbLoadTimerProc, loader, NULL);
+    if (loader->timer_id == AE_ERR) {
+        loader->timer_id = AE_NOMORE;
+        aaFreeIncrLoadResources(loader);
+        return C_ERR;
+    }
+    return C_OK;
+}
+
 static void aaPeerSyncHandler(connection *conn) {
     aaPeerLink *link = connGetPrivateData(conn);
     if (!link) return;
@@ -3578,6 +3891,131 @@ static void aaPeerSyncHandler(connection *conn) {
     aaShardIdToStr(&link->peer_shard_id, peer_uuid_str);
 
     while (link->state != AA_PEER_STATE_ONLINE) {
+        if (link->state == AA_PEER_STATE_RECV_RDB) {
+            if (link->rdb_expected < 0) {
+                char *crlf = strstr(link->recv_buf, "\r\n");
+                if (!crlf) {
+                    if (sdslen(link->recv_buf) > AA_PEER_MAX_CTRL_LINE_LEN) {
+                        serverLog(LL_WARNING, "AA: FULLSYNC_AA bulk header exceeded max length from uuid=%s",
+                                  peer_uuid_str);
+                        long long bo = aaNextJitteredBackoff(&link->auth_backoff_ms);
+                        link->next_connect_mstime = mstime() + bo;
+                        aaSetLinkError(link, aaFindKnownPeerForLink(link), "line-too-long");
+                        aaPeerLinkResetConn(link);
+                    }
+                    return;
+                }
+                if ((size_t)(crlf - link->recv_buf) > AA_PEER_MAX_CTRL_LINE_LEN) {
+                    serverLog(LL_WARNING, "AA: FULLSYNC_AA bulk header exceeded max length from uuid=%s",
+                              peer_uuid_str);
+                    long long bo = aaNextJitteredBackoff(&link->auth_backoff_ms);
+                    link->next_connect_mstime = mstime() + bo;
+                    aaSetLinkError(link, aaFindKnownPeerForLink(link), "line-too-long");
+                    aaPeerLinkResetConn(link);
+                    return;
+                }
+                if (link->recv_buf[0] != '$') {
+                    aaPeerLinkResetConn(link);
+                    return;
+                }
+                long long rlen = 0;
+                if (!string2ll(link->recv_buf + 1, (size_t)(crlf - (link->recv_buf + 1)), &rlen) ||
+                    rlen <= 0 || (unsigned long long)rlen > server.aa_max_fullsync_rdb_bytes) {
+                    serverLog(LL_WARNING, "AA: Rejecting FULLSYNC_AA payload size=%lld (cap=%llu) from uuid=%s",
+                              rlen, server.aa_max_fullsync_rdb_bytes, peer_uuid_str);
+                    long long bo = aaNextJitteredBackoff(&link->auth_backoff_ms);
+                    link->next_connect_mstime = mstime() + bo;
+                    aaSetLinkError(link, aaFindKnownPeerForLink(link), "fullsync-rdb-too-large");
+                    aaPeerLinkResetConn(link);
+                    return;
+                }
+                uint64_t queued = 0;
+                if (server.aa_peer_links) {
+                    listIter pli;
+                    listNode *pln;
+                    listRewind(server.aa_peer_links, &pli);
+                    while ((pln = listNext(&pli)) != NULL) {
+                        aaPeerLink *cand = pln->value;
+                        if (cand == link) continue;
+                        if ((cand->state == AA_PEER_STATE_RECV_RDB ||
+                             cand->state == AA_PEER_STATE_WAIT_LOAD_SLOT ||
+                             cand->state == AA_PEER_STATE_LOADING_RDB) &&
+                            cand->rdb_expected > 0) {
+                            if ((uint64_t)cand->rdb_expected > UINT64_MAX - queued) {
+                                queued = UINT64_MAX;
+                            } else {
+                                queued += (uint64_t)cand->rdb_expected;
+                            }
+                        }
+                    }
+                }
+                if (queued > server.aa_max_fullsync_rdb_bytes ||
+                    (uint64_t)rlen > server.aa_max_fullsync_rdb_bytes - queued) {
+                    serverLog(LL_WARNING,
+                              "AA: Rejecting FULLSYNC_AA payload size=%lld (queued=%llu cap=%llu) from uuid=%s",
+                              rlen, (unsigned long long)queued,
+                              (unsigned long long)server.aa_max_fullsync_rdb_bytes,
+                              peer_uuid_str);
+                    long long bo = aaNextJitteredBackoff(&link->auth_backoff_ms);
+                    link->next_connect_mstime = mstime() + bo;
+                    aaSetLinkError(link, aaFindKnownPeerForLink(link), "fullsync-rdb-disk-cap");
+                    aaPeerLinkResetConn(link);
+                    return;
+                }
+                link->rdb_expected = (off_t)rlen;
+                link->rdb_read = 0;
+                size_t consume = (size_t)(crlf - link->recv_buf) + 2;
+                sdsrange(link->recv_buf, consume, -1);
+
+                char path[256];
+                link->rdb_fd = aaMakeTempPath("temp-aa-fullsync", path, sizeof(path));
+                if (link->rdb_fd < 0) {
+                    long long bo = aaNextJitteredBackoff(&link->auth_backoff_ms);
+                    link->next_connect_mstime = mstime() + bo;
+                    aaSetLinkError(link, aaFindKnownPeerForLink(link), "rdb-tmpfile-failed");
+                    aaPeerLinkResetConn(link);
+                    return;
+                }
+                link->rdb_tmpfile = sdsnew(path);
+            }
+
+            if (sdslen(link->recv_buf) > 0 && link->rdb_read < link->rdb_expected) {
+                off_t rem = link->rdb_expected - link->rdb_read;
+                size_t chunk = (off_t)sdslen(link->recv_buf) > rem ? (size_t)rem : sdslen(link->recv_buf);
+                if (aaWriteAllFd(link->rdb_fd, link->recv_buf, chunk) != C_OK) {
+                    serverLog(LL_WARNING, "AA: Failed writing FULLSYNC_AA temp file %s: %s",
+                              link->rdb_tmpfile ? link->rdb_tmpfile : "?", strerror(errno));
+                    long long bo = aaNextJitteredBackoff(&link->auth_backoff_ms);
+                    link->next_connect_mstime = mstime() + bo;
+                    aaSetLinkError(link, aaFindKnownPeerForLink(link), "rdb-write-failed");
+                    aaPeerLinkResetConn(link);
+                    return;
+                }
+                link->rdb_read += (off_t)chunk;
+                sdsrange(link->recv_buf, chunk, -1);
+            }
+
+            if (link->rdb_read < link->rdb_expected) return;
+
+            /* Pause socket reads during Phase B; TCP backpressure buffers trailing AAFRAMEs safely. */
+            connSetReadHandler(link->conn, NULL);
+
+            if (server.aa_incr_load != NULL) {
+                if (server.aa_incr_load->link == link) {
+                    aaCancelIncrRdbLoad();
+                } else {
+                    link->state = AA_PEER_STATE_WAIT_LOAD_SLOT;
+                    return;
+                }
+            }
+            if (aaStartIncrRdbLoad(link) != C_OK) {
+                aaPeerLinkResetConn(link);
+                aaStartNextWaitingLoader();
+            }
+            return;
+        }
+
+
         size_t max_line = (link->state == AA_PEER_STATE_WAIT_PSYNC)
                               ? AA_PEER_MAX_VECTOR_LINE_LEN
                               : AA_PEER_MAX_CTRL_LINE_LEN;
@@ -3778,12 +4216,36 @@ static void aaPeerSyncHandler(connection *conn) {
                 sdsfree(line);
                 aaPromoteLinkToOnline(link);
                 return;
+            } else if (!strncmp(line, "+FULLRESYNC_AA ", 15)) {
+                aaShardId puuid;
+                const char *rest = line + 15;
+                const char *sp = strchr(rest, ' ');
+                if (!sp || aaShardIdFromStr(rest, (size_t)(sp - rest), &puuid) != C_OK || !aaShardIdIsValid(&puuid)) {
+                    long long bo = aaNextJitteredBackoff(&link->auth_backoff_ms);
+                    link->next_connect_mstime = mstime() + bo;
+                    aaSetLinkError(link, aaFindKnownPeerForLink(link), "invalid-fullresync-uuid");
+                    sdsfree(line);
+                    aaPeerLinkResetConn(link);
+                    return;
+                }
+                if (link->has_peer_uuid && !aaShardIdEq(&link->peer_shard_id, &puuid)) {
+                    long long bo = aaNextJitteredBackoff(&link->auth_backoff_ms);
+                    link->next_connect_mstime = mstime() + bo;
+                    aaSetLinkError(link, aaFindKnownPeerForLink(link), "peer-uuid-mismatch");
+                    sdsfree(line);
+                    aaPeerLinkResetConn(link);
+                    return;
+                }
+                link->peer_shard_id = puuid;
+                link->has_peer_uuid = 1;
+                aaShardIdToStr(&link->peer_shard_id, peer_uuid_str);
+                aaParseStreamStartHeader(link, sp + 1, 1);
+                link->state = AA_PEER_STATE_RECV_RDB;
+                link->rdb_expected = -1;
             } else {
-                /* Full RDB reception (+FULLRESYNC_AA / RECV_RDB) lands with full-sync support. */
                 long long bo = aaNextJitteredBackoff(&link->auth_backoff_ms);
                 link->next_connect_mstime = mstime() + bo;
-                aaSetLinkError(link, aaFindKnownPeerForLink(link),
-                               !strncmp(line, "+FULLRESYNC_AA ", 15) ? "fullsync-not-enabled" : line);
+                aaSetLinkError(link, aaFindKnownPeerForLink(link), line);
                 sdsfree(line);
                 aaPeerLinkResetConn(link);
                 return;
@@ -3952,6 +4414,7 @@ void aaCommand(client *c) {
                                 "frames_sent_total:%llu\r\n"
                                 "frames_recv_total:%llu\r\n"
                                 "aa_slot_filtered_total:%llu\r\n"
+                                "fenced_drops_total:%llu\r\n"
                                 "fork_detected_total:%llu\r\n"
                                 "aa_peer_auth_failures_total:%llu\r\n"
                                 "aa_peer_tls_failures_total:%llu\r\n"
@@ -3962,6 +4425,10 @@ void aaCommand(client *c) {
                                 "type_clash_total:%llu\r\n"
                                 "outbound_hold_bytes:%zu\r\n"
                                 "aa_backlog_total_bytes:%zu\r\n"
+                                "aa_active_fullsyncs:%d\r\n"
+                                "fullsync_load_slices:%llu\r\n"
+                                "fullsync_load_keys:%llu\r\n"
+                                "fullsync_load_max_slice_us:%llu\r\n"
                                 "v_repl:%s\r\n"
                                 "v_repl_fsync:%s\r\n"
                                 "v_repl2:%s\r\n",
@@ -3994,6 +4461,7 @@ void aaCommand(client *c) {
                                 (unsigned long long)server.aa_frames_sent_total,
                                 (unsigned long long)server.aa_frames_recv_total,
                                 (unsigned long long)server.aa_slot_filtered_total,
+                                (unsigned long long)server.aa_fenced_drops_total,
                                 (unsigned long long)server.aa_fork_detected_total,
                                 (unsigned long long)server.aa_peer_auth_failures_total,
                                 (unsigned long long)server.aa_peer_tls_failures_total,
@@ -4004,6 +4472,10 @@ void aaCommand(client *c) {
                                 (unsigned long long)server.aa_type_clash_total,
                                 server.aa_outbound_hold_bytes,
                                 server.aa_backlog_total_bytes,
+                                server.aa_active_fullsyncs,
+                                (unsigned long long)aa_fullsync_load_slices,
+                                (unsigned long long)aa_fullsync_load_keys,
+                                (unsigned long long)aa_fullsync_load_max_slice_us,
                                 vr,
                                 vrd,
                                 vr2);
@@ -6125,6 +6597,9 @@ static void aaSendFullSyncRdb(client *c, const uint8_t *slot_filter_bmp, const c
                     cl->conn->fd = -1;
                 }
             }
+        }
+        if (server.aa_incr_load && server.aa_incr_load->rdb_state && server.aa_incr_load->rdb_state->fp) {
+            close(fileno(server.aa_incr_load->rdb_state->fp));
         }
         serverSetProcTitle("valkey-aa-rdb-sender");
 
