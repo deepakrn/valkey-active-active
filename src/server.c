@@ -4368,6 +4368,9 @@ void call(client *c, int flags) {
             server.in_call--;
             return;
         }
+    } else if (!server.aa_enabled && c->cmd->aa_crdt_read_id) {
+        aa_crdt_id = aaCrdtCheckNonAaModuleRead(c);
+        if (aa_crdt_id) aa_act = AA_GATE_DELEGATE_CRDT;
     }
     if (server.aa_enabled && aa_act != AA_GATE_DELEGATE_CRDT) aaBeforeCommandCall(c);
 
@@ -4406,7 +4409,16 @@ void call(client *c, int flags) {
         }
     }
 
-    c->cmd->proc(c);
+    if (aa_act == AA_GATE_DELEGATE_CRDT) {
+        int crc = aaCrdtExecuteCommand(c, aa_crdt_id);
+        if (crc == AA_INTERCEPT_PASSTHROUGH) {
+            aa_act = AA_GATE_PASS_LOCAL_NO_AA;
+            if (server.aa_enabled) aaBeforeCommandCall(c);
+            c->cmd->proc(c);
+        }
+    } else {
+        c->cmd->proc(c);
+    }
 
     if (c->flag.argv_borrowed && server.enable_debug_assert) {
         robj **argv = c->original_argv ? c->original_argv : c->argv;
@@ -4531,7 +4543,7 @@ void call(client *c, int flags) {
      * propagated if needed (see propagatePendingCommands).
      * Also, module commands take care of themselves */
     if (flags & CMD_CALL_PROPAGATE && !c->flag.prevent_prop && c->cmd->proc != execCommand &&
-        !(c->cmd->flags & CMD_MODULE)) {
+        !(c->cmd->flags & CMD_MODULE) && aa_act != AA_GATE_DELEGATE_CRDT) {
         int propagate_flags = PROPAGATE_NONE;
 
         /* Check if the command operated changes in the data set. If so
