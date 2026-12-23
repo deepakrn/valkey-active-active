@@ -99,4 +99,32 @@ int orSetLocalAdd(aaORSet *s,
                   uint64_t replid_tag,
                   crdtBuf *out_delta);
 
+int orSetLocalRem(aaORSet *s,
+                  const char *const *members,
+                  const size_t *lens,
+                  size_t n,
+                  uint64_t hlc,
+                  uint16_t deployment_id,
+                  uint64_t writer_epoch,
+                  uint64_t replid_tag,
+                  crdtBuf *out_delta);
+
+int orSetLocalPop(aaORSet *s,
+                  size_t count,
+                  uint64_t hlc,
+                  uint16_t deployment_id,
+                  uint64_t writer_epoch,
+                  uint64_t replid_tag,
+                  aaORMemberSlice **out_popped,
+                  size_t *out_popped_n,
+                  crdtBuf *out_delta);
+
+/* Binary state codec (RDB & OP_CRDT_STATE); always writes v2, decodes v1 & v2 */
+int orSetEncodeState(const aaORSet *s, crdtBuf *out);
+
+int orSetOnReset(aaORSet *s, uint64_t reset_hlc, uint16_t reset_deployment);
+size_t orSetGcTombstones(aaORSet *s,
+                         uint64_t (*query_deployment)(const void *ctx, uint16_t deployment_id),
+                         const void *ctx);
+
 #endif /* CRDT_ORSET_H */
