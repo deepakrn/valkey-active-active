@@ -2689,11 +2689,15 @@ struct valkeyServer {
     unsigned long long aa_ttl_inline_value_bytes;
     unsigned long long aa_origin_backlog_size;
     unsigned long long aa_max_total_backlog_bytes;
+    unsigned long long aa_dedup_max_entries;
     aaLineageHistEntry aa_lineage_history[AA_LINEAGE_HISTORY_CAP];
     int aa_lineage_hist_head;
     int aa_lineage_hist_count;
     list *aa_origin_backlogs;
     size_t aa_backlog_total_bytes;
+    list *aa_v_repl;
+    uint64_t aa_applied_hlc_watermark;
+    uint64_t aa_durable_hlc_watermark;
     uint64_t aa_backlog_oversize_reset_total;
     long long aa_expire_grace_ms;
     long long aa_max_hlc_borrow_ms;
