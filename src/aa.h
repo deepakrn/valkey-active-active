@@ -482,6 +482,7 @@ typedef struct aaIncrRdbLoadState {
 
 void aaCancelIncrRdbLoad(void);
 void aaCommand(client *c);
+void aaFetchMissingCommand(struct client *c);
 void psyncAACommand(client *c);
 
 #endif /* VALKEY_AA_H */
