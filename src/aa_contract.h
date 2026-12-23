@@ -268,6 +268,54 @@ static inline int aaHlcCompare(uint64_t hlc_a, uint16_t deployment_a, uint64_t h
     return 0;
 }
 
+/* Command classification result from on_command_gate */
+typedef enum aaCmdGateAction {
+    AA_GATE_PASS_LOCAL_NO_AA = 0,  /* Reads, local-only admin, PFCOUNT */
+    AA_GATE_ALLOW_LWW = 1,         /* Blind writes, TTLs, DEL, UNLINK, FLUSH* */
+    AA_GATE_DELEGATE_CRDT = 2,     /* Delegated to registered CRDT module */
+    AA_GATE_ALLOW_OPTIN_LWW = 3,   /* Unsafe fallback opt-in */
+    AA_GATE_REJECT_FAIL_CLOSED = 4 /* Reject with -ERR / -EXECABORT */
+} aaCmdGateAction;
+
+/* Return codes for ValkeyModuleAACRDTMethodsV2.intercept_cmd */
+#define AA_INTERCEPT_PASSTHROUGH (-1)
+#define AA_INTERCEPT_HANDLED_NO_SYNC 0
+#define AA_INTERCEPT_EMIT_DELTA 1
+#define AA_INTERCEPT_EMIT_STATE 2
+
+/* Forward declarations for core hooks (zero core header coupling in shared contract) */
+struct client;
+struct serverDb;
+struct serverObject;
+
+/* Core CRDT dispatch hook table (NULL when no CRDT module is loaded; bound via module ABI) */
+typedef struct valkey_aa_hooks {
+    aaCmdGateAction (*on_command_gate)(struct client *c, bool is_multi_queue, uint8_t *out_crdt_type_id);
+    int (*on_local_mutation)(struct client *c, int dbid, struct serverObject **argv, int argc, int slot, uint64_t hlc);
+    int (*on_remote_apply)(struct serverDb *db,
+                           const char *key,
+                           size_t key_len,
+                           uint8_t op_type,
+                           uint8_t crdt_type_id,
+                           uint64_t hlc,
+                           uint16_t deployment_id,
+                           uint16_t flags,
+                           const char *payload,
+                           size_t payload_len,
+                           long long expire_ms);
+    int (*on_fullsync_merge)(struct serverDb *db,
+                             const char *key,
+                             size_t key_len,
+                             struct serverObject *val,
+                             const aaKeyMeta *meta,
+                             long long expire_ms);
+    int (*on_tombstone_apply)(struct serverDb *db,
+                              const char *key,
+                              size_t key_len,
+                              uint64_t delete_hlc,
+                              uint16_t deployment_id);
+} valkey_aa_hooks;
+
 #ifdef __cplusplus
 }
 #endif
