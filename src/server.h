@@ -2697,6 +2697,7 @@ struct valkeyServer {
     bool aa_deployment_id_set; /* Distinguish an explicit zero from the default. */
     bool aa_deployment_id_conflict;
     char *aa_shard_uuid_cfg;
+    char *aa_cluster_peers;
     aaShardId aa_shard_id;
     int aa_topology_fenced;
     mstime_t aa_failover_grace_until;
@@ -2729,6 +2730,9 @@ struct valkeyServer {
     list *aa_origin_backlogs;
     size_t aa_backlog_total_bytes;
     list *aa_v_repl;
+    list *aa_known_peers;
+    list *aa_retired_writers;
+    list *aa_peer_links;
     list *aa_outbound_peers;
     uint64_t aa_applied_hlc_watermark;
     uint64_t aa_durable_hlc_watermark;
