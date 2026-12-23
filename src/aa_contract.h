@@ -13,6 +13,9 @@ extern "C" {
 #define AA_STATIC_ASSERT(cond, msg) _Static_assert((cond), msg)
 #endif
 
+/* Versioned contract between Active-Active core engine and loadable CRDT modules (valkey_aa_hooks). */
+#define VALKEY_AA_CONTRACT_VERSION 4
+
 /* 128-bit standalone shard stream UUID constants */
 #define AA_UUID_BYTES 16
 #define AA_UUID_STR_LEN 36 /* Canonical lowercase RFC 4122: "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx" */
@@ -333,17 +336,12 @@ struct serverObject;
 typedef struct valkey_aa_hooks {
     aaCmdGateAction (*on_command_gate)(struct client *c, bool is_multi_queue, uint8_t *out_crdt_type_id);
     int (*on_local_mutation)(struct client *c, int dbid, struct serverObject **argv, int argc, int slot, uint64_t hlc);
-    int (*on_remote_apply)(struct serverDb *db,
-                           const char *key,
-                           size_t key_len,
-                           uint8_t op_type,
-                           uint8_t crdt_type_id,
-                           uint64_t hlc,
-                           uint16_t deployment_id,
-                           uint16_t flags,
-                           const char *payload,
-                           size_t payload_len,
-                           long long expire_ms);
+    int (*on_remote_apply)(struct client *icr_c,
+                           const aaFrameHdrV4 *hdr,
+                           struct serverObject **argv,
+                           int argc,
+                           uint64_t prev_hlc,
+                           uint64_t val_hlc);
     int (*on_fullsync_merge)(struct serverDb *db,
                              const char *key,
                              size_t key_len,

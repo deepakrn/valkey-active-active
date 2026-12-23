@@ -1437,6 +1437,95 @@ typedef struct ValkeyModuleReplyHandlersV1 {
 
 #define ValkeyModuleReplyHandlers ValkeyModuleReplyHandlersV1
 
+#ifndef VALKEYMODULE_AACRDT_VERSION
+#define VALKEYMODULE_AACRDT_VERSION 3
+
+#ifndef AA_INTERCEPT_PASSTHROUGH
+#define AA_INTERCEPT_PASSTHROUGH (-1)
+#define AA_INTERCEPT_HANDLED_NO_SYNC 0
+#define AA_INTERCEPT_EMIT_DELTA 1
+#define AA_INTERCEPT_EMIT_STATE 2
+#endif
+
+typedef struct ValkeyModuleAAGcHorizon {
+    uint64_t version; /* 1 */
+    /* C source-API member renamed from query_region; binary ABI layout/offset/signature unchanged. */
+    uint64_t (*query_deployment)(const void *ctx, uint16_t deployment_id); /* returns 0 if unsafe to GC */
+    uint64_t (*query_global_floor)(const void *ctx);              /* returns 0 if unsafe */
+    /* Returns retired_hlc > 0 iff (deployment_id, writer_epoch, replid_tag) is retired/superseded
+     * AND global_floor_hlc > retired_hlc (so zero in-flight deltas can arrive). */
+    uint64_t (*query_writer_retired)(const void *ctx,
+                                     uint16_t deployment_id,
+                                     uint64_t writer_epoch,
+                                     uint64_t replid_tag);
+    /* Mints a fresh aaNextLocalHlc(); returns 0 (C_OK) or -1 (C_ERR) if borrow exhausted. */
+    int (*alloc_fold_hlc)(const void *ctx, uint64_t *out_fold_hlc);
+    /* Emits AA_OP_CRDT_DELTA carrying encoded OP_ARCHIVE stamped with fold_hlc. */
+    int (*emit_archive_delta)(const void *ctx,
+                              int dbid,
+                              const char *key,
+                              size_t key_len,
+                              uint8_t crdt_type_id,
+                              const char *delta,
+                              size_t delta_len,
+                              uint64_t fold_hlc);
+    /* Returns non-zero iff this node is the designated canonical folder
+     * (lowest active non-fenced (deployment_id, shard_id)). */
+    int (*is_canonical_folder)(const void *ctx);
+    /* Returns non-zero iff this node may fold the given retired writer slot
+     * (canonical folder, or the live primary owning a self_owned slot). */
+    int (*is_canonical_for_writer)(const void *ctx,
+                                   uint16_t deployment_id,
+                                   uint64_t writer_epoch,
+                                   uint64_t replid_tag);
+    /* Marks the current full CRDT GC sweep incomplete if a retired slot failed to fold. */
+    void (*mark_fold_incomplete)(void);
+    const void *ctx;
+} ValkeyModuleAAGcHorizon;
+
+typedef struct ValkeyModuleAACRDTMethodsV2 {
+    uint64_t version;        /* Must equal VALKEYMODULE_AACRDT_VERSION (3) */
+    uint8_t crdt_type_id;    /* 1..255 matching aaKeyMeta.flags[7:0] */
+    const char *type_name;
+    int (*intercept_cmd)(ValkeyModuleCtx *ctx,
+                         ValkeyModuleKey *key,
+                         ValkeyModuleString **argv,
+                         int argc,
+                         uint64_t hlc,
+                         uint16_t deployment_id,
+                         uint64_t failover_epoch,
+                         const char *origin_replid,
+                         ValkeyModuleString **out_delta_frame);
+    int (*merge_delta)(ValkeyModuleCtx *ctx,
+                       ValkeyModuleKey *key,
+                       const char *delta,
+                       size_t delta_len,
+                       uint64_t remote_hlc,
+                       uint16_t remote_deployment,
+                       uint64_t failover_epoch,
+                       const char *origin_replid);
+    int (*merge_state)(ValkeyModuleCtx *ctx,
+                       ValkeyModuleKey *key,
+                       const char *state,
+                       size_t state_len,
+                       uint64_t remote_hlc,
+                       uint16_t remote_deployment,
+                       uint64_t failover_epoch,
+                       const char *origin_replid);
+    size_t (*gc_tombstones)(void *crdt_val, const ValkeyModuleAAGcHorizon *horizon);
+    void (*slot_export_meta)(ValkeyModuleIO *io, void *crdt_val);
+    int (*on_tombstone_reset)(ValkeyModuleCtx *ctx,
+                              ValkeyModuleKey *key,
+                              uint64_t del_hlc,
+                              uint16_t remote_deployment,
+                              uint64_t failover_epoch,
+                              const char *origin_replid);
+    int (*encode_state)(ValkeyModuleCtx *ctx,
+                        ValkeyModuleKey *key,
+                        ValkeyModuleString **out_state);
+} ValkeyModuleAACRDTMethodsV2;
+#endif /* VALKEYMODULE_AACRDT_VERSION */
+
 /* ------------------------- End of common defines ------------------------ */
 
 /* ----------- The rest of the defines are only for modules ----------------- */
@@ -2361,6 +2450,14 @@ VALKEYMODULE_API int (*ValkeyModule_ACLCheckKeyPrefixPermissions)(ValkeyModuleUs
                                                                   const char *key,
                                                                   size_t len,
                                                                   unsigned int flags) VALKEYMODULE_ATTR;
+struct aaKeyMeta;
+VALKEYMODULE_API int (*ValkeyModule_UnregisterAACRDTType)(ValkeyModuleCtx *ctx) VALKEYMODULE_ATTR;
+VALKEYMODULE_API int (*ValkeyModule_GetKeyAAMetaDb)(ValkeyModuleCtx *ctx,
+                                                    int dbid,
+                                                    ValkeyModuleString *key_name,
+                                                    struct aaKeyMeta *out_meta,
+                                                    uint64_t *out_tomb_hlc,
+                                                    uint16_t *out_tomb_deployment) VALKEYMODULE_ATTR;
 
 #define ValkeyModule_IsAOFClient(id) ((id) == UINT64_MAX)
 /* This is included inline inside each Valkey module. */
@@ -2748,6 +2845,8 @@ static int ValkeyModule_Init(ValkeyModuleCtx *ctx, const char *name, int ver, in
     VALKEYMODULE_GET_API(ScriptingEngineDebuggerFlushLogs);
     VALKEYMODULE_GET_API(ScriptingEngineDebuggerProcessCommands);
     VALKEYMODULE_GET_API(ACLCheckKeyPrefixPermissions);
+    VALKEYMODULE_GET_API(UnregisterAACRDTType);
+    VALKEYMODULE_GET_API(GetKeyAAMetaDb);
 
     if (ValkeyModule_IsModuleNameBusy && ValkeyModule_IsModuleNameBusy(name)) return VALKEYMODULE_ERR;
     ValkeyModule_SetModuleAttribs(ctx, name, ver, apiver);
