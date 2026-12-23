@@ -106,10 +106,57 @@ int aaHashLocalDel(aaHash *h,
                    uint16_t deployment_id,
                    crdtBuf *out_delta);
 
+int aaHashLocalIncrBy(aaHash *h,
+                      const char *field,
+                      size_t flen,
+                      int64_t delta,
+                      int64_t now_ms,
+                      uint64_t hlc,
+                      uint16_t deployment_id,
+                      uint64_t writer_epoch,
+                      uint64_t replid_tag,
+                      crdtBuf *out_delta,
+                      char *out_buf,
+                      size_t out_buf_sz,
+                      size_t *out_len,
+                      const char **err_msg);
+
+int aaHashLocalIncrByFloat(aaHash *h,
+                           const char *field,
+                           size_t flen,
+                           const char *incr_str,
+                           size_t incr_len,
+                           int64_t now_ms,
+                           uint64_t hlc,
+                           uint16_t deployment_id,
+                           uint64_t writer_epoch,
+                           uint64_t replid_tag,
+                           crdtBuf *out_delta,
+                           char *out_buf,
+                           size_t out_buf_sz,
+                           size_t *out_len,
+                           const char **err_msg);
+
 /* Field TTL flags matching Valkey HEXPIRE */
 #define AA_HEXPIRE_NX (1U << 0)
 #define AA_HEXPIRE_XX (1U << 1)
 #define AA_HEXPIRE_GT (1U << 2)
 #define AA_HEXPIRE_LT (1U << 3)
+
+/* out_results[i] receives Valkey HEXPIRE/HPERSIST return codes (-2, 0, 1, 2 or -1 for HPERSIST). */
+int aaHashLocalExpire(aaHash *h,
+                      const char *const *fields,
+                      const size_t *flens,
+                      size_t n,
+                      int64_t abs_expire_ms, /* -1 for HPERSIST */
+                      unsigned cond_flags,
+                      int64_t now_ms,
+                      uint64_t hlc,
+                      uint16_t deployment_id,
+                      int *out_results,
+                      crdtBuf *out_delta);
+
+/* Replication merges & causal reset / GC */
+int aaHashOnReset(aaHash *h, uint64_t reset_hlc, uint16_t reset_deployment);
 
 #endif /* CRDT_HASH_H */

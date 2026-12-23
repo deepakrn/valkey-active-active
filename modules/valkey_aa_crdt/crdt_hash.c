@@ -777,3 +777,412 @@ int aaHashLocalDel(aaHash *h,
     crdt_free(del_flens);
     return deleted;
 }
+
+static void hashEncodeFieldPN(const aaHash *h, const char *field, size_t flen, uint8_t op, const crdtBuf *pn_payload, crdtBuf *out) {
+    crdtBufInit(out);
+    crdtBufPutU8(out, (uint8_t)(op | HASH_DELTA_V2_FLAG));
+    crdtBufPutU64(out, h->reset_hlc);
+    crdtBufPutU16(out, h->reset_deployment);
+    crdtBufPutLenBytes(out, field, flen);
+    crdtBufPutLenBytes(out, pn_payload->data, pn_payload->len);
+}
+
+static void hashDictDeleteField(aaHashDict *d, aaHashField *target) {
+    size_t idx = (size_t)(target->hash & (d->num_buckets - 1));
+    aaHashField **prev = &d->buckets[idx];
+    while (*prev) {
+        if (*prev == target) {
+            *prev = target->next;
+            hashFieldFree(target);
+            d->total_entries--;
+            return;
+        }
+        prev = &(*prev)->next;
+    }
+}
+
+int aaHashLocalIncrBy(aaHash *h,
+                      const char *field,
+                      size_t flen,
+                      int64_t delta,
+                      int64_t now_ms,
+                      uint64_t hlc,
+                      uint16_t deployment_id,
+                      uint64_t writer_epoch,
+                      uint64_t replid_tag,
+                      crdtBuf *out_delta,
+                      char *out_buf,
+                      size_t out_buf_sz,
+                      size_t *out_len,
+                      const char **err_msg) {
+    if (!h) return 0;
+    if (!h->is_dict) {
+        lpSweepExpired(h, now_ms);
+        aaHashUpgradeToDict(h);
+    }
+    int field_existed = (hashDictFindOrCreate(h->u.dict, field, flen, 0) != NULL);
+    aaHashField *f = hashDictFindOrCreate(h->u.dict, field, flen, 1);
+    hashFieldLazyExpire(h, f, now_ms);
+
+    int promoted = 0;
+    int created_pn_from_tomb = 0;
+    int64_t prev_expire_at_ms = f->expire_at_ms;
+    uint64_t prev_ttl_hlc = f->ttl_hlc;
+    uint16_t prev_ttl_deployment = f->ttl_deployment;
+    char *saved_val = NULL;
+    size_t saved_val_len = 0;
+    if (f->kind == HF_TOMB) {
+        f->pn = pnCounterCreate();
+        f->pn->reset_hlc = h->reset_hlc;
+        f->pn->reset_deployment = h->reset_deployment;
+        if (f->tomb_hlc > 0) pnCounterOnReset(f->pn, f->tomb_hlc, f->tomb_deployment);
+        f->kind = HF_PN;
+        f->expire_at_ms = -1;
+        f->ttl_hlc = 0;
+        f->ttl_deployment = 0;
+        h->u.dict->active_count++;
+        created_pn_from_tomb = 1;
+    } else if (f->kind == HF_STR) {
+        aaPNCounter *pn = pnCounterCreate();
+        if (!pnCounterInitFromString(pn, f->val, f->val_len, f->val_hlc, f->val_deployment, 0)) {
+            pnCounterFree(pn);
+            if (err_msg) *err_msg = "hash value is not an integer";
+            return 0;
+        }
+        pn->reset_hlc = h->reset_hlc;
+        pn->reset_deployment = h->reset_deployment;
+        if (f->tomb_hlc > 0) pnCounterOnReset(pn, f->tomb_hlc, f->tomb_deployment);
+        saved_val = f->val;
+        saved_val_len = f->val_len;
+        f->val = NULL;
+        f->val_len = 0;
+        f->pn = pn;
+        f->kind = HF_PN;
+        promoted = 1;
+    }
+
+    crdtBuf pn_delta;
+    crdtBufInit(&pn_delta);
+    if (!pnCounterApplyInt(f->pn, delta, hlc, deployment_id, writer_epoch, replid_tag, &pn_delta, err_msg)) {
+        crdtBufFree(&pn_delta);
+        if (created_pn_from_tomb) {
+            pnCounterFree(f->pn);
+            f->pn = NULL;
+            f->kind = HF_TOMB;
+            f->expire_at_ms = prev_expire_at_ms;
+            f->ttl_hlc = prev_ttl_hlc;
+            f->ttl_deployment = prev_ttl_deployment;
+            h->u.dict->active_count--;
+            if (!field_existed && f->tomb_hlc == 0) hashDictDeleteField(h->u.dict, f);
+        } else if (promoted) {
+            pnCounterFree(f->pn);
+            f->pn = NULL;
+            f->kind = HF_STR;
+            f->val = saved_val;
+            f->val_len = saved_val_len;
+        }
+        return 0;
+    }
+    if (saved_val) crdt_free(saved_val);
+    crdtMaxHlcUpdate(&f->val_hlc, &f->val_deployment, hlc, deployment_id);
+    if (out_len) *out_len = pnCounterFormatValue(f->pn, out_buf, out_buf_sz);
+
+    if (out_delta) {
+        if (promoted) {
+            crdtBuf pn_state;
+            pnCounterEncodeState(f->pn, &pn_state);
+            hashEncodeFieldPN(h, field, flen, HASH_DELTA_PN_STATE, &pn_state, out_delta);
+            crdtBufFree(&pn_state);
+        } else {
+            hashEncodeFieldPN(h, field, flen, HASH_DELTA_PN_DELTA, &pn_delta, out_delta);
+        }
+    }
+    crdtBufFree(&pn_delta);
+    return 1;
+}
+
+int aaHashLocalIncrByFloat(aaHash *h,
+                           const char *field,
+                           size_t flen,
+                           const char *incr_str,
+                           size_t incr_len,
+                           int64_t now_ms,
+                           uint64_t hlc,
+                           uint16_t deployment_id,
+                           uint64_t writer_epoch,
+                           uint64_t replid_tag,
+                           crdtBuf *out_delta,
+                           char *out_buf,
+                           size_t out_buf_sz,
+                           size_t *out_len,
+                           const char **err_msg) {
+    if (!h) return 0;
+    if (!h->is_dict) {
+        lpSweepExpired(h, now_ms);
+        aaHashUpgradeToDict(h);
+    }
+    int field_existed = (hashDictFindOrCreate(h->u.dict, field, flen, 0) != NULL);
+    aaHashField *f = hashDictFindOrCreate(h->u.dict, field, flen, 1);
+    hashFieldLazyExpire(h, f, now_ms);
+
+    int promoted = 0;
+    int created_pn_from_tomb = 0;
+    int64_t prev_expire_at_ms = f->expire_at_ms;
+    uint64_t prev_ttl_hlc = f->ttl_hlc;
+    uint16_t prev_ttl_deployment = f->ttl_deployment;
+    char *saved_val = NULL;
+    size_t saved_val_len = 0;
+    if (f->kind == HF_TOMB) {
+        f->pn = pnCounterCreate();
+        f->pn->reset_hlc = h->reset_hlc;
+        f->pn->reset_deployment = h->reset_deployment;
+        if (f->tomb_hlc > 0) pnCounterOnReset(f->pn, f->tomb_hlc, f->tomb_deployment);
+        f->kind = HF_PN;
+        f->expire_at_ms = -1;
+        f->ttl_hlc = 0;
+        f->ttl_deployment = 0;
+        h->u.dict->active_count++;
+        created_pn_from_tomb = 1;
+    } else if (f->kind == HF_STR) {
+        aaPNCounter *pn = pnCounterCreate();
+        if (!pnCounterInitFromString(pn, f->val, f->val_len, f->val_hlc, f->val_deployment, 1)) {
+            pnCounterFree(pn);
+            if (err_msg) *err_msg = "hash value is not a float";
+            return 0;
+        }
+        pn->reset_hlc = h->reset_hlc;
+        pn->reset_deployment = h->reset_deployment;
+        if (f->tomb_hlc > 0) pnCounterOnReset(pn, f->tomb_hlc, f->tomb_deployment);
+        saved_val = f->val;
+        saved_val_len = f->val_len;
+        f->val = NULL;
+        f->val_len = 0;
+        f->pn = pn;
+        f->kind = HF_PN;
+        promoted = 1;
+    }
+
+    crdtBuf pn_delta;
+    crdtBufInit(&pn_delta);
+    if (!pnCounterApplyFloatStr(f->pn, incr_str, incr_len, hlc, deployment_id, writer_epoch, replid_tag, &pn_delta, err_msg)) {
+        crdtBufFree(&pn_delta);
+        if (created_pn_from_tomb) {
+            pnCounterFree(f->pn);
+            f->pn = NULL;
+            f->kind = HF_TOMB;
+            f->expire_at_ms = prev_expire_at_ms;
+            f->ttl_hlc = prev_ttl_hlc;
+            f->ttl_deployment = prev_ttl_deployment;
+            h->u.dict->active_count--;
+            if (!field_existed && f->tomb_hlc == 0) hashDictDeleteField(h->u.dict, f);
+        } else if (promoted) {
+            pnCounterFree(f->pn);
+            f->pn = NULL;
+            f->kind = HF_STR;
+            f->val = saved_val;
+            f->val_len = saved_val_len;
+        }
+        return 0;
+    }
+    if (saved_val) crdt_free(saved_val);
+    crdtMaxHlcUpdate(&f->val_hlc, &f->val_deployment, hlc, deployment_id);
+    if (out_len) *out_len = pnCounterFormatValue(f->pn, out_buf, out_buf_sz);
+
+    if (out_delta) {
+        if (promoted) {
+            crdtBuf pn_state;
+            pnCounterEncodeState(f->pn, &pn_state);
+            hashEncodeFieldPN(h, field, flen, HASH_DELTA_PN_STATE, &pn_state, out_delta);
+            crdtBufFree(&pn_state);
+        } else {
+            hashEncodeFieldPN(h, field, flen, HASH_DELTA_PN_DELTA, &pn_delta, out_delta);
+        }
+    }
+    crdtBufFree(&pn_delta);
+    return 1;
+}
+
+int aaHashLocalExpire(aaHash *h,
+                      const char *const *fields,
+                      const size_t *flens,
+                      size_t n,
+                      int64_t abs_expire_ms,
+                      unsigned cond_flags,
+                      int64_t now_ms,
+                      uint64_t hlc,
+                      uint16_t deployment_id,
+                      int *out_results,
+                      crdtBuf *out_delta) {
+    if (!h || n == 0) return 0;
+    if (!h->is_dict) {
+        lpSweepExpired(h, now_ms);
+        aaHashUpgradeToDict(h);
+    }
+
+    int changed = 0;
+    size_t *mut_idxs = (size_t *)crdt_malloc(n * sizeof(size_t));
+    int *mut_codes = (int *)crdt_malloc(n * sizeof(int));
+    size_t nmut = 0;
+
+    for (size_t i = 0; i < n; i++) {
+        aaHashField *f = hashDictFindOrCreate(h->u.dict, fields[i], flens[i], 0);
+        if (f) hashFieldLazyExpire(h, f, now_ms);
+        if (!f || !hashFieldIsActive(h, f)) {
+            out_results[i] = -2;
+            continue;
+        }
+        if (abs_expire_ms == -1) {
+            /* HPERSIST */
+            if (f->expire_at_ms == -1) {
+                out_results[i] = -1;
+                continue;
+            }
+            f->expire_at_ms = -1;
+            f->ttl_hlc = hlc;
+            f->ttl_deployment = deployment_id;
+            out_results[i] = 1;
+            mut_idxs[nmut] = i;
+            mut_codes[nmut] = 1;
+            nmut++;
+            changed++;
+            continue;
+        }
+
+        /* Condition checks (NX/XX/GT/LT) */
+        int ok = 1;
+        if ((cond_flags & AA_HEXPIRE_NX) && f->expire_at_ms != -1) ok = 0;
+        if ((cond_flags & AA_HEXPIRE_XX) && f->expire_at_ms == -1) ok = 0;
+        if ((cond_flags & AA_HEXPIRE_GT) && (f->expire_at_ms == -1 || abs_expire_ms <= f->expire_at_ms)) ok = 0;
+        if ((cond_flags & AA_HEXPIRE_LT) && (f->expire_at_ms != -1 && abs_expire_ms >= f->expire_at_ms)) ok = 0;
+        if (!ok) {
+            out_results[i] = 0;
+            continue;
+        }
+
+        if (now_ms >= 0 && abs_expire_ms <= now_ms) {
+            /* Immediate client-triggered expiry -> tombstone at (hlc, deployment_id) */
+            f->kind = HF_TOMB;
+            crdtMaxHlcUpdate(&f->tomb_hlc, &f->tomb_deployment, hlc, deployment_id);
+            f->expire_at_ms = -1;
+            f->ttl_hlc = 0;
+            f->ttl_deployment = 0;
+            crdt_free(f->val);
+            f->val = NULL;
+            f->val_len = 0;
+            if (f->pn) { pnCounterFree(f->pn); f->pn = NULL; }
+            h->u.dict->active_count--;
+            out_results[i] = 2;
+            mut_idxs[nmut] = i;
+            mut_codes[nmut] = 2;
+            nmut++;
+            changed++;
+        } else {
+            f->expire_at_ms = abs_expire_ms;
+            f->ttl_hlc = hlc;
+            f->ttl_deployment = deployment_id;
+            out_results[i] = 1;
+            mut_idxs[nmut] = i;
+            mut_codes[nmut] = 1;
+            nmut++;
+            changed++;
+        }
+    }
+
+    if (nmut > 0 && out_delta) {
+        /* Emit HASH_DELTA_TTL_PROMOTE carrying (val_hlc, val_deployment, val) for <= 10 KiB string fields
+         * so concurrent HPERSIST / TTL-extension never suffers missing-key divergence against remote lazy expiry. */
+        crdtBufInit(out_delta);
+        crdtBufPutU8(out_delta, (uint8_t)(HASH_DELTA_TTL_PROMOTE | HASH_DELTA_V2_FLAG));
+        crdtBufPutU64(out_delta, h->reset_hlc);
+        crdtBufPutU16(out_delta, h->reset_deployment);
+        crdtBufPutULEB128(out_delta, (uint64_t)nmut);
+        for (size_t k = 0; k < nmut; k++) {
+            size_t idx = mut_idxs[k];
+            aaHashField *f = hashDictFindOrCreate(h->u.dict, fields[idx], flens[idx], 0);
+            crdtBufPutLenBytes(out_delta, fields[idx], flens[idx]);
+            crdtBufPutU8(out_delta, (uint8_t)mut_codes[k]); /* 2=immediate delete, 1=set/persist ttl */
+            crdtBufPutI64(out_delta, (mut_codes[k] == 2) ? 0 : abs_expire_ms);
+            if (mut_codes[k] == 1 && f && f->kind == HF_STR && f->val_len <= CRDT_HASH_TTL_PROMOTE_MAX_BYTES) {
+                crdtBufPutU8(out_delta, 1); /* has_inline_val */
+                crdtBufPutU64(out_delta, f->val_hlc);
+                crdtBufPutU16(out_delta, f->val_deployment);
+                crdtBufPutLenBytes(out_delta, f->val, f->val_len);
+            } else {
+                crdtBufPutU8(out_delta, 0);
+            }
+        }
+    }
+    crdt_free(mut_idxs);
+    crdt_free(mut_codes);
+    return changed;
+}
+
+int aaHashOnReset(aaHash *h, uint64_t reset_hlc, uint16_t reset_deployment) {
+    if (!h || reset_hlc == 0) return 0;
+    int changed = crdtMaxHlcUpdate(&h->reset_hlc, &h->reset_deployment, reset_hlc, reset_deployment);
+    if (!h->is_dict) {
+        /* If any element has val_hlc <= reset_hlc, upgrade to dict and prune cleanly */
+        if (h->u.lp && h->u.lp->num_entries > 0) {
+            crdtReader r;
+            crdtReaderInit(&r, h->u.lp->buf, h->u.lp->used);
+            lpParsedEntry e;
+            int need = 0;
+            while (lpReadNext(h, &r, h->u.lp->buf, &e)) {
+                if (e.flags & LPF_TOMB) {
+                    if (aaHlcCompare(e.tomb_hlc, e.tomb_deployment, h->reset_hlc, h->reset_deployment) <= 0) {
+                        need = 1;
+                        break;
+                    }
+                } else {
+                    uint64_t eff_hlc = e.val_hlc;
+                    uint16_t eff_orig = e.val_deployment;
+                    if (aaHlcCompare(e.ttl_hlc, e.ttl_deployment, eff_hlc, eff_orig) > 0) {
+                        eff_hlc = e.ttl_hlc;
+                        eff_orig = e.ttl_deployment;
+                    }
+                    if (aaHlcCompare(eff_hlc, eff_orig, h->reset_hlc, h->reset_deployment) <= 0 ||
+                        (e.ttl_hlc != 0 && aaHlcCompare(e.ttl_hlc, e.ttl_deployment, h->reset_hlc, h->reset_deployment) <= 0)) {
+                        need = 1;
+                        break;
+                    }
+                }
+            }
+            if (!need) return changed;
+            aaHashUpgradeToDict(h);
+        } else {
+            return changed;
+        }
+    }
+
+    aaHashDict *d = h->u.dict;
+    for (size_t i = 0; i < d->num_buckets; i++) {
+        for (aaHashField *f = d->buckets[i]; f; f = f->next) {
+            if (f->kind == HF_STR) {
+                uint64_t eff_hlc = 0; uint16_t eff_orig = 0;
+                hashFieldEffectiveHlc(f, &eff_hlc, &eff_orig);
+                if (aaHlcCompare(eff_hlc, eff_orig, h->reset_hlc, h->reset_deployment) <= 0) {
+                    f->kind = HF_TOMB;
+                    crdt_free(f->val);
+                    f->val = NULL;
+                    f->val_len = 0;
+                    f->expire_at_ms = -1;
+                    f->ttl_hlc = 0;
+                    f->ttl_deployment = 0;
+                    d->active_count--;
+                    changed = 1;
+                }
+            } else if (f->kind == HF_PN) {
+                changed |= pnCounterOnReset(f->pn, h->reset_hlc, h->reset_deployment);
+                if (pnCounterIsEmptyAfterReset(f->pn)) {
+                    pnCounterFree(f->pn);
+                    f->pn = NULL;
+                    f->kind = HF_TOMB;
+                    f->expire_at_ms = -1;
+                    d->active_count--;
+                    changed = 1;
+                }
+            }
+        }
+    }
+    return changed;
+}
