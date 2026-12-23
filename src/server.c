@@ -5239,7 +5239,7 @@ int processCommand(client *c) {
         return C_OK;
     }
     if (server.aa_enabled && !c->flag.icr_peer && !c->flag.primary && !c->slot_migration_job &&
-        c->id != CLIENT_ID_AOF && c->cmd->proc != aaframeCommand && c->cmd->proc != psyncAACommand &&
+        c->id != CLIENT_ID_AOF && c->cmd->proc != aaframeCommand && c->cmd->proc != psyncAACommand && c->cmd->proc != fullsyncAACommand &&
         c->cmd->proc != aaCommand && c->cmd->proc != replconfCommand &&
         (is_exec || is_write_command)) {
         if (server.aa_max_outbound_hold_bytes > 0 &&
