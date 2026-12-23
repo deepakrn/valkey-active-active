@@ -47,9 +47,9 @@ static int (*AA_EmitAAFrame)(ValkeyModuleCtx *ctx,
                              const char *payload,
                              size_t payload_len);
 
-
 static ValkeyModuleType *PNType = NULL;
 static ValkeyModuleType *ORSetType = NULL;
+static ValkeyModuleType *HashType = NULL;
 /* Allocator wiring to Valkey's jemalloc via ValkeyModule_* */
 static void *vm_alloc_wrap(size_t sz) { return ValkeyModule_Alloc(sz); }
 static void *vm_calloc_wrap(size_t n, size_t sz) { return ValkeyModule_Calloc(n, sz); }
@@ -249,6 +249,10 @@ static void pnAofRewrite(ValkeyModuleIO *aof, ValkeyModuleString *key, void *val
 static void orSetAofRewrite(ValkeyModuleIO *aof, ValkeyModuleString *key, void *value) {
     crdtCommonAofRewrite(aof, key, value, CRDT_TYPE_ORSET);
 }
+static void hashAofRewrite(ValkeyModuleIO *aof, ValkeyModuleString *key, void *value) {
+    crdtCommonAofRewrite(aof, key, value, CRDT_TYPE_HASH);
+}
+
 static void crdtCommonSlotExportMeta(ValkeyModuleIO *io, void *crdt_val, uint8_t crdt_id) {
     ValkeyModuleString *key = io ? (ValkeyModuleString *)ValkeyModule_GetKeyNameFromIO(io) : NULL;
     if (key && crdt_val) crdtCommonAofRewrite(io, key, crdt_val, crdt_id);
@@ -297,6 +301,34 @@ static void *orSetCopy(ValkeyModuleString *fk, ValkeyModuleString *tk, const voi
 static void *orSetCopy2(ValkeyModuleKeyOptCtx *ctx, const void *val) {
     VALKEYMODULE_NOT_USED(ctx);
     return orSetClone((const aaORSet *)val);
+}
+
+static void *hashRdbLoad(ValkeyModuleIO *rdb, int encver) {
+    if (encver != 0) return NULL;
+    size_t len = 0;
+    char *buf = ValkeyModule_LoadStringBuffer(rdb, &len);
+    if (!buf) return NULL;
+    aaHash *h = aaHashDecodeState(buf, len);
+    ValkeyModule_Free(buf);
+    return h;
+}
+static void hashRdbSave(ValkeyModuleIO *rdb, void *value) {
+    crdtBuf b;
+    if (aaHashEncodeState((const aaHash *)value, &b)) {
+        ValkeyModule_SaveStringBuffer(rdb, (const char *)b.data, b.len);
+        crdtBufFree(&b);
+    }
+}
+static size_t hashMem(const void *value) { return aaHashMemUsage((const aaHash *)value); }
+static void hashFreeWrap(void *value) { aaHashFree((aaHash *)value); }
+static void *hashCopy(ValkeyModuleString *fk, ValkeyModuleString *tk, const void *val) {
+    VALKEYMODULE_NOT_USED(fk);
+    VALKEYMODULE_NOT_USED(tk);
+    return aaHashClone((const aaHash *)val);
+}
+static void *hashCopy2(ValkeyModuleKeyOptCtx *ctx, const void *val) {
+    VALKEYMODULE_NOT_USED(ctx);
+    return aaHashClone((const aaHash *)val);
 }
 
 /* ======================== PN-Counter CRDT Handlers ======================== */
@@ -976,6 +1008,124 @@ static int orSetEncodeStateCB(ValkeyModuleCtx *ctx, ValkeyModuleKey *key, Valkey
     return VALKEYMODULE_OK;
 }
 
+static int hashPayloadIsPnArchive(const char *pptr, size_t plen) {
+    if (!pptr || plen == 0) return 0;
+    uint8_t raw_op = (uint8_t)pptr[0];
+    if (raw_op != 0x13U && raw_op != 0x03U) return 0;
+    size_t pos = (raw_op & 0x10U) ? 11 : 9;
+    if (pos >= plen) return 0;
+    uint64_t flen = 0;
+    unsigned shift = 0;
+    while (pos < plen && shift < 64) {
+        uint8_t b = (uint8_t)pptr[pos++];
+        if (shift == 63 && b > 1) return 0;
+        flen |= (uint64_t)(b & 0x7FU) << shift;
+        if ((b & 0x80U) == 0) break;
+        shift += 7;
+        if (pos >= plen || shift >= 64) return 0;
+    }
+    if (flen > (uint64_t)(plen - pos)) return 0;
+    pos += (size_t)flen;
+    if (pos >= plen) return 0;
+    uint64_t in_len = 0;
+    shift = 0;
+    while (pos < plen && shift < 64) {
+        uint8_t b = (uint8_t)pptr[pos++];
+        if (shift == 63 && b > 1) return 0;
+        in_len |= (uint64_t)(b & 0x7FU) << shift;
+        if ((b & 0x80U) == 0) break;
+        shift += 7;
+        if (pos >= plen || shift >= 64) return 0;
+    }
+    if (in_len < 1 || in_len > (uint64_t)(plen - pos)) return 0;
+    return (uint8_t)pptr[pos] == PN_DELTA_OP_ARCHIVE;
+}
+
+static int hashMergeImpl(ValkeyModuleCtx *ctx,
+                         ValkeyModuleKey *key,
+                         const char *payload,
+                         size_t payload_len,
+                         uint64_t remote_hlc,
+                         uint16_t remote_deployment,
+                         uint64_t failover_epoch,
+                         const char *origin_replid,
+                         int is_state) {
+    int ktype = ValkeyModule_KeyType(key);
+    ValkeyModuleString *key_name = (ValkeyModuleString *)ValkeyModule_GetKeyNameFromModuleKey(key);
+    aaKeyMeta cur_meta = {0};
+    uint64_t tomb_hlc = 0;
+    uint16_t tomb_orig = 0;
+    if (AA_GetKeyAAMeta && key_name) {
+        AA_GetKeyAAMeta(ctx, key_name, &cur_meta, &tomb_hlc, &tomb_orig);
+    }
+
+    if (!is_state && hashPayloadIsPnArchive(payload, payload_len)) {
+        /* OP_ARCHIVE only compacts an existing live Hash HF_PN field; never resurrect
+         * missing/tombstoned keys, never promote listpack, and never bump key meta HLC. */
+        if (ktype != VALKEYMODULE_KEYTYPE_MODULE || ValkeyModule_ModuleTypeGetType(key) != HashType) {
+            return VALKEYMODULE_OK;
+        }
+        aaHash *hh = (aaHash *)ValkeyModule_ModuleTypeGetValue(key);
+        if (!hh || !hh->is_dict) return VALKEYMODULE_OK;
+        uint64_t rtag = crdtReplidTag64(origin_replid);
+        int changed = aaHashMergeDelta(hh, payload, payload_len, remote_hlc, remote_deployment,
+                                       failover_epoch, rtag);
+        if (changed < 0) return VALKEYMODULE_ERR;
+        if (changed && key_name) ValkeyModule_SignalModifiedKey(ctx, key_name);
+        return VALKEYMODULE_OK;
+    }
+
+    aaHash *h = NULL;
+    int created_new = 0;
+    if (ktype == VALKEYMODULE_KEYTYPE_EMPTY) {
+        if (tomb_hlc != 0 && aaHlcCompare(remote_hlc, remote_deployment, tomb_hlc, tomb_orig) <= 0) {
+            return VALKEYMODULE_OK;
+        }
+        h = aaHashCreate();
+        if (tomb_hlc != 0) aaHashOnReset(h, tomb_hlc, tomb_orig);
+        created_new = 1;
+    } else if (ktype == VALKEYMODULE_KEYTYPE_MODULE && ValkeyModule_ModuleTypeGetType(key) == HashType) {
+        h = (aaHash *)ValkeyModule_ModuleTypeGetValue(key);
+    } else {
+        int cmp = aaHlcCompare(remote_hlc, remote_deployment, cur_meta.hlc, cur_meta.deployment_id);
+        uint8_t cur_crdt_id = (uint8_t)(cur_meta.flags & AA_KEY_CRDT_TYPE_MASK);
+        if (cmp < 0) {
+            return VALKEYMODULE_OK;
+        }
+        if (cmp == 0 && cur_crdt_id != 0 && CRDT_TYPE_HASH <= cur_crdt_id) {
+            return VALKEYMODULE_OK;
+        }
+        h = aaHashCreate();
+        if (cmp > 0) aaHashOnReset(h, cur_meta.hlc, cur_meta.deployment_id);
+        created_new = 1;
+    }
+
+    uint64_t replid_tag = crdtReplidTag64(origin_replid);
+    int changed = is_state ? aaHashMergeState(h, payload, payload_len, remote_hlc, remote_deployment)
+                           : aaHashMergeDelta(h, payload, payload_len, remote_hlc, remote_deployment,
+                                              failover_epoch, replid_tag);
+    if (changed < 0) {
+        if (created_new) aaHashFree(h);
+        return VALKEYMODULE_ERR;
+    }
+    int64_t now_ms = (int64_t)ValkeyModule_Milliseconds();
+    if (created_new) {
+        if (aaHashIsLogicallyEmpty(h, now_ms) && (!h->is_dict || h->u.dict->total_entries == 0)) {
+            aaHashFree(h);
+            return VALKEYMODULE_OK;
+        }
+        ValkeyModule_ModuleTypeSetValue(key, HashType, h);
+    }
+    if (changed || created_new) {
+        int cmp = aaHlcCompare(remote_hlc, remote_deployment, cur_meta.hlc, cur_meta.deployment_id);
+        uint64_t nh = (cmp > 0) ? remote_hlc : cur_meta.hlc;
+        uint16_t no = (cmp > 0) ? remote_deployment : cur_meta.deployment_id;
+        stampCrdtMeta(key, nh, no, CRDT_TYPE_HASH);
+        if (key_name) ValkeyModule_SignalModifiedKey(ctx, key_name);
+    }
+    return VALKEYMODULE_OK;
+}
+
 /* ================= Local HA / AOF Deterministic Replay Command =========== */
 
 static int aacrdtReplayCommand(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
@@ -1028,6 +1178,8 @@ static int aacrdtReplayCommand(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, 
         rc = pnMergeImpl(ctx, key, pptr, plen, (uint64_t)hlc, (uint16_t)orig, (uint64_t)epoch, replid, is_state);
     } else if (crdt_id == CRDT_TYPE_ORSET) {
         rc = orSetMergeImpl(ctx, key, pptr, plen, (uint64_t)hlc, (uint16_t)orig, (uint64_t)epoch, replid, is_state);
+    } else if (crdt_id == CRDT_TYPE_HASH) {
+        rc = hashMergeImpl(ctx, key, pptr, plen, (uint64_t)hlc, (uint16_t)orig, (uint64_t)epoch, replid, is_state);
     }
     ValkeyModule_CloseKey(key);
     if (rc != VALKEYMODULE_OK) return ValkeyModule_ReplyWithError(ctx, "ERR AACRDT.REPLAY failed");
@@ -1073,7 +1225,19 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
     };
     ORSetType = ValkeyModule_CreateDataType(ctx, "aa_orset1", 0, &set_tm);
 
-    if (!PNType || !ORSetType) return VALKEYMODULE_ERR;
+    ValkeyModuleTypeMethods hash_tm = {
+        .version = VALKEYMODULE_TYPE_METHOD_VERSION,
+        .rdb_load = hashRdbLoad,
+        .rdb_save = hashRdbSave,
+        .aof_rewrite = hashAofRewrite,
+        .mem_usage = hashMem,
+        .free = hashFreeWrap,
+        .copy = hashCopy,
+        .copy2 = hashCopy2,
+    };
+    HashType = ValkeyModule_CreateDataType(ctx, "aa_fhash1", 0, &hash_tm);
+
+    if (!PNType || !ORSetType || !HashType) return VALKEYMODULE_ERR;
 
     if (ValkeyModule_CreateCommand(ctx, "AACRDT.REPLAY", aacrdtReplayCommand, "write deny-oom admin deny-script", 5, 5, 1) == VALKEYMODULE_ERR) {
         return VALKEYMODULE_ERR;
@@ -1131,7 +1295,7 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
     }
 
     ValkeyModule_Log(ctx, VALKEYMODULE_LOGLEVEL_NOTICE,
-                     "Loaded valkey_aa_crdt.so (PN-Counter, Add-Wins OR-Set crdt_intset)");
+                     "Loaded valkey_aa_crdt.so (PN-Counter, OR-Set, Hash replay)");
     return VALKEYMODULE_OK;
 }
 
