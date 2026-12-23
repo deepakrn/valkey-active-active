@@ -1445,7 +1445,7 @@ aaCmdGateAction aaCommandGateCore(client *c, bool is_multi_queue, uint8_t *out_c
     if (c->cmd->proc == multiCommand || c->cmd->proc == execCommand || c->cmd->proc == discardCommand ||
         c->cmd->proc == watchCommand || c->cmd->proc == unwatchCommand ||
         c->cmd->proc == aaframeCommand || c->cmd->proc == psyncAACommand || c->cmd->proc == fullsyncAACommand ||
-        c->cmd->proc == aaCommand ||
+        c->cmd->proc == aaCommand || c->cmd->proc == aaFetchMissingCommand ||
         c->cmd->proc == publishCommand || c->cmd->proc == spublishCommand ||
         c->cmd->proc == saveCommand || c->cmd->proc == bgsaveCommand || c->cmd->proc == bgrewriteaofCommand ||
         c->cmd->proc == replconfCommand || c->cmd->proc == syncCommand || c->cmd->proc == replicaofCommand ||
@@ -1562,7 +1562,7 @@ void aaAfterCommandCall(client *c, long long dirty_delta, int propagate_flags) {
     if (dirty_delta <= 0 && c->cmd->proc != flushdbCommand && c->cmd->proc != flushallCommand) return;
     if (c->cmd->proc == pfcountCommand || c->cmd->proc == clusterCommand) return;
     if (c->cmd->proc == aaframeCommand || c->cmd->proc == psyncAACommand || c->cmd->proc == fullsyncAACommand ||
-        c->cmd->proc == aaCommand) return;
+        c->cmd->proc == aaCommand || c->cmd->proc == aaFetchMissingCommand) return;
     if (!(c->cmd->flags & (CMD_WRITE | CMD_MAY_REPLICATE))) return;
 
     int stalled = 0;
@@ -4822,6 +4822,9 @@ void aaCommand(client *c) {
                                 "aa_slot_filtered_total:%llu\r\n"
                                 "fenced_drops_total:%llu\r\n"
                                 "fork_detected_total:%llu\r\n"
+                                "fork_sibling_merged_total:%llu\r\n"
+                                "fork_orphan_ring_evicted_total:%llu\r\n"
+                                "aa_v1_downgrade_frames_total:%llu\r\n"
                                 "aa_peer_auth_failures_total:%llu\r\n"
                                 "aa_peer_tls_failures_total:%llu\r\n"
                                 "aa_backlog_oversize_reset_total:%llu\r\n"
@@ -4874,6 +4877,9 @@ void aaCommand(client *c) {
                                 (unsigned long long)server.aa_slot_filtered_total,
                                 (unsigned long long)server.aa_fenced_drops_total,
                                 (unsigned long long)server.aa_fork_detected_total,
+                                (unsigned long long)server.aa_fork_sibling_merged_total,
+                                (unsigned long long)server.aa_fork_orphan_ring_evicted_total,
+                                (unsigned long long)server.aa_v1_downgrade_frames_total,
                                 (unsigned long long)server.aa_peer_auth_failures_total,
                                 (unsigned long long)server.aa_peer_tls_failures_total,
                                 (unsigned long long)server.aa_backlog_oversize_reset_total,
@@ -5108,6 +5114,35 @@ void aaCommand(client *c) {
     addReplyErrorObject(c, shared.syntaxerr);
 }
 
+void aaFetchMissingCommand(client *c) {
+    if (!server.aa_enabled || c->argc < 2) {
+        addReplyErrorObject(c, shared.syntaxerr);
+        return;
+    }
+    robj *key = c->argv[1];
+    sds ksds = objectGetVal(key);
+    robj *val = dbFind(c->db, ksds);
+    if (!val) {
+        uint64_t thlc = 0;
+        uint16_t treg = 0;
+        if (aaTombstoneFind(c->db, ksds, sdslen(ksds), &thlc, &treg, NULL)) {
+            addReplyErrorFormat(c, "-AATOMBSTONE %llu %u", (unsigned long long)thlc, treg);
+        } else {
+            addReplyNull(c);
+        }
+        return;
+    }
+    if (val->type != OBJ_STRING) {
+        addReplyError(c, "AA_FETCH_MISSING only supports string keys");
+        return;
+    }
+    aaKeyMeta *km = aaGetKeyMeta(val);
+    addReplyArrayLen(c, 3);
+    addReplyBulkLongLong(c, km ? (long long)km->hlc : 0);
+    addReplyBulkLongLong(c, km ? km->deployment_id : 0);
+    addReplyBulk(c, val);
+}
+
 void psyncAACommand(client *c) {
     if (!server.aa_enabled) {
         addReplyError(c, "Active-Active is not enabled");
@@ -5254,6 +5289,7 @@ void psyncAACommand(client *c) {
     aaOriginBacklog *self_b = aaFindOriginBacklog(&server.aa_shard_id);
     uint64_t req_self_off = 0;
     uint64_t req_self_epoch = 0;
+    uint64_t req_peer_off = 0;
     char req_self_replid[AA_REPLID_SIZE + 1] = {0};
     int found_self = 0;
     int need_fullsync = 0;
@@ -5286,6 +5322,7 @@ void psyncAACommand(client *c) {
                 seen_foreign_cap = ncap;
             }
             seen_foreign[seen_foreign_cnt++] = u;
+            if (aaShardIdEq(&u, &peer_uuid)) req_peer_off = off;
             aaOriginBacklog *ob = aaFindOriginBacklog(&u);
             if (ob != NULL) {
                 if (off > ob->end_offset || off < ob->start_offset || !aaBacklogHasBoundary(ob, off)) {
@@ -5432,9 +5469,18 @@ void psyncAACommand(client *c) {
         while ((ln = listNext(&li)) != NULL) {
             aaOriginBacklog *b = ln->value;
             if (aaShardIdEq(&b->shard_id, &server.aa_shard_id)) continue;
-            if (aaShardIdEq(&b->shard_id, &peer_uuid) &&
-                (!aas->peer_replid[0] || !strcmp(b->active_replid, aas->peer_replid))) {
-                continue;
+            if (aaShardIdEq(&b->shard_id, &peer_uuid)) {
+                /* Do not skip forked sibling streams whose active_replid differs from peer_replid. */
+                if (!aas->peer_replid[0] || !strcmp(b->active_replid, aas->peer_replid)) continue;
+                server.aa_fork_sibling_merged_total++;
+                if (b->start_offset > req_peer_off) {
+                    server.aa_fork_orphan_ring_evicted_total++;
+                    char bu[AA_SHARD_ID_STR_MAX + 1];
+                    aaShardIdToStr(&b->shard_id, bu);
+                    serverLog(LL_WARNING, "AA: Forked orphan ring evicted for uuid=%s replid=%s",
+                              bu, b->active_replid);
+                    continue;
+                }
             }
             uint64_t replay_cap = UINT64_MAX;
             if (aaIsFsyncGated()) {
@@ -5448,6 +5494,21 @@ void psyncAACommand(client *c) {
     if (listSearchKey(server.aa_outbound_peers, c) == NULL) {
         listAddNodeTail(server.aa_outbound_peers, c);
     }
+}
+
+static void aaReemitOrphanFrame(serverDb *db,
+                                const aaFrameHdrV4 *h,
+                                uint64_t prev_hlc,
+                                uint64_t val_hlc,
+                                robj **sub_argv,
+                                int sub_argc) {
+    uint16_t rec_flags = (uint16_t)((h->flags & ~(AA_FLAG_LOCAL_HA_REPL | AA_FLAG_HAS_DEPLOYMENT_OVERFLOW)) |
+                                    AA_FLAG_SPLIT_RECONCILED);
+    UNUSED(db);
+    /* Non-CRDT ops preserve original author deployment_id for LWW/tombstone tie-break. */
+    aaEmitFrame(h->op_type, h->dbid, rec_flags, h->hlc,
+                h->deployment_id, &server.aa_shard_id,
+                0, prev_hlc, val_hlc, sub_argv, sub_argc);
 }
 
 void aaframeCommand(client *c) {
@@ -5663,6 +5724,8 @@ void aaframeCommand(client *c) {
 
     char replid_str[AA_REPLID_SIZE + 1];
     aaCopyReplidRaw(replid_str, hdr.origin_replid);
+    int is_self_orphan = 0;
+    int is_foreign_orphan = 0;
     int lost_frame = 0;
     int slot_filtered = 0;
     int ha_cursor_advanced = 0;
@@ -5696,8 +5759,16 @@ void aaframeCommand(client *c) {
                 sdsfree(canon_frame);
                 return;
             }
-            sdsfree(canon_frame);
-            goto done;
+            aaOriginBacklog *self_b = aaFindOriginBacklog(&server.aa_shard_id);
+            int is_known = (self_b != NULL) &&
+                           aaBacklogMatchesLineage(self_b, replid_str, hdr.failover_epoch, hdr.origin_offset);
+            if (!is_known && replid_str[0] && strcmp(replid_str, server.replid) != 0) {
+                is_self_orphan = 1;
+                server.aa_fork_detected_total++;
+            } else {
+                sdsfree(canon_frame);
+                goto done;
+            }
         }
         /* Layer 2: 64-bit visited-deployment mask (1..64) and overflow list (>=65). */
         if (AA_DEPLOYMENT_HAS_MASK_BIT(self_reg) && (hdr.seen_mask & AA_DEPLOYMENT_MASK_BIT(self_reg)) != 0) {
@@ -5734,8 +5805,17 @@ void aaframeCommand(client *c) {
         /* Layer 1.5: Dedup check only (insert + cursor advance happen strictly after processing). */
         aaOriginOffset *v = aaGetOrCreateVRepl(&hdr_sid, hdr.deployment_id);
         uint8_t is_split = (hdr.flags & AA_FLAG_SPLIT_RECONCILED) ? 1 : 0;
+        if (!is_self_orphan && v->origin_replid[0] && !aaIsAllZeroHex40(v->origin_replid) &&
+            strcmp(v->origin_replid, replid_str) != 0) {
+            aaOriginBacklog *ob = aaFindOriginBacklog(&hdr_sid);
+            if (!ob || !aaBacklogMatchesLineage(ob, replid_str, hdr.failover_epoch, hdr.origin_offset)) {
+                is_foreign_orphan = 1;
+                server.aa_fork_detected_total++;
+            }
+        }
         if (hdr.origin_offset != 0 &&
-            (aaIsCoveredByContigOffset(v, replid_str, hdr.failover_epoch, hdr.origin_offset, is_split, 0) ||
+            (aaIsCoveredByContigOffset(v, replid_str, hdr.failover_epoch, hdr.origin_offset,
+                                       is_split, is_self_orphan || is_foreign_orphan) ||
              aaDedupContains(v, replid_str, hdr.origin_offset, is_split))) {
             sdsfree(canon_frame);
             goto done;
@@ -6133,9 +6213,28 @@ relay_and_aof:
      * emissions remain suppressed (and slot-export forwarding skips losers). */
     if (!is_aof_replay && !is_slot_migration && !is_local_ha_repl) {
         uint8_t is_split = (hdr.flags & AA_FLAG_SPLIT_RECONCILED) ? 1 : 0;
+        if (is_self_orphan) {
+            /* Never poison v_repl[self] or self backlog with a foreign origin_replid;
+             * orphan frames stay isolated in the bounded FIFO dedup ring. */
+            aaOriginOffset *self_v = aaGetOrCreateVRepl(&server.aa_shard_id, (uint16_t)server.aa_deployment_id);
+            if (hdr.origin_offset != 0) {
+                (void)aaDedupInsert(self_v, replid_str, hdr.origin_offset, is_split);
+            }
+            /* Suppress orphan re-emission for unowned slots so a shard that skipped
+             * local state never invents phantom tombstones or writes. */
+            if (!lost_frame && !slot_filtered) {
+                server.aa_fork_sibling_merged_total++;
+                if (!is_split) {
+                    aaReemitOrphanFrame(db, &hdr, prev_hlc, val_hlc, sub_argv, sub_argc);
+                }
+            }
+            sdsfree(canon_frame);
+            goto done;
+        }
         if (is_split) {
             /* Only clear persisted force_fullsync when the peer already carries it,
-             * avoiding per-frame fsync churn and unknown-UUID entries in aa-lineage.conf. */
+             * avoiding per-frame fsync churn and unknown-UUID entries in aa-lineage.conf.
+             * Hoisted above is_foreign_orphan so orphan and normal reconciles share one path. */
             aaKnownPeer *kp = aaFindKnownPeer(&hdr_sid);
             if (kp != NULL && kp->force_fullsync_persisted && !kp->reintegration_fenced && !kp->retired) {
                 if (aaLineageSetPeerForceFullsync(&hdr_sid, hdr.deployment_id, 0) == C_OK) {
@@ -6147,6 +6246,19 @@ relay_and_aof:
                               us);
                 }
             }
+        }
+        if (is_foreign_orphan) {
+            /* Foreign orphans must never advance contiguous v_repl cursors; keep them
+             * isolated in the bounded FIFO dedup ring so duplicate deliveries drop. */
+            aaOriginOffset *dv = aaGetOrCreateVRepl(&hdr_sid, hdr.deployment_id);
+            if (hdr.origin_offset != 0) {
+                (void)aaDedupInsert(dv, replid_str, hdr.origin_offset, is_split);
+            }
+            if (!lost_frame && !slot_filtered && !is_split) {
+                aaReemitOrphanFrame(db, &canon_hdr, prev_hlc, val_hlc, sub_argv, sub_argc);
+            }
+            sdsfree(canon_frame);
+            goto done;
         }
         aaOriginOffset *prev_v = NULL;
         uint64_t prev_v_off = 0, prev_v_ep = 0;
