@@ -4008,6 +4008,49 @@ def test_deployment_mask_1_64_and_overflow_65_plus_offset_invariance() -> None:
         assert rc_nw == 1, "non-wire AA_FLAG_HAS_DEPLOYMENT_OVERFLOW in AOF did not fail closed"
 
 
+
+# --- test_aacrdt_replay_non_admin_rejected (edddfdcf7:tests/aa/run_aa_tests.py:L2939-L2978) ---
+def test_aacrdt_replay_non_admin_rejected() -> None:
+    """AACRDT.REPLAY must reject non-admin ACL users with NOPERM."""
+    with ValkeyNode(
+        deployment_id=1,
+        load_crdt=True,
+        extra_args=["--user", "nonadmin", "on", ">nopw", "+@read", "+@write", "-@admin", "~*"],
+    ) as n1:
+        with n1.client() as c_user:
+            assert c_user.cmd("AUTH", "nonadmin", "nopw") == "OK"
+            expect_resp_error(
+                lambda: c_user.cmd("AACRDT.REPLAY", "1", "5", "100", "2", "k:bad", b"dummy"),
+                "NOPERM",
+                "non-admin AACRDT.REPLAY",
+            )
+        with n1.client() as c_admin:
+            # Admin passes ACL check (no NOPERM); in AA mode, direct client AACRDT.REPLAY is gated as non-convergent.
+            expect_resp_error(
+                lambda: c_admin.cmd("AACRDT.REPLAY", "1", "5", "not_a_num", "2", "k:bad", b"dummy"),
+                "not convergent",
+                "admin AACRDT.REPLAY passes ACL (reaches AA command gate)",
+            )
+    # With aa-enabled no, confirm admin reaches AACRDT.REPLAY arg validation while non-admin still gets NOPERM.
+    with ValkeyNode(
+        aa_enabled=False,
+        load_crdt=True,
+        extra_args=["--user", "nonadmin", "on", ">nopw", "+@read", "+@write", "-@admin", "~*"],
+    ) as plain:
+        with plain.client() as c_user:
+            assert c_user.cmd("AUTH", "nonadmin", "nopw") == "OK"
+            expect_resp_error(
+                lambda: c_user.cmd("AACRDT.REPLAY", "1", "5", "100", "2", "k:bad", b"dummy"),
+                "NOPERM",
+                "non-admin AACRDT.REPLAY (aa off)",
+            )
+        with plain.client() as c_admin:
+            expect_resp_error(
+                lambda: c_admin.cmd("AACRDT.REPLAY", "1", "5", "not_a_num", "2", "k:bad", b"dummy"),
+                "invalid AACRDT.REPLAY args",
+                "admin AACRDT.REPLAY passes ACL (aa off)",
+            )
+
 TESTS: List[Tuple[str, Callable[[], None]]] = [
     ("mesh-hop-v1", test_mesh_v2_hop_overflow_and_v1_gate),
     ("force-fullsync", test_persisted_force_fullsync_across_restart),
@@ -4053,6 +4096,7 @@ TESTS: List[Tuple[str, Callable[[], None]]] = [
     ("intra-deployment-multi-primary", test_intra_deployment_multi_primary_shard_id_refusal),
     ("non-empty-boot-mismatch", test_non_empty_boot_mismatch_deployment_shard_id_and_epoch_mode),
     ("deployment-mask-overflow-65plus", test_deployment_mask_1_64_and_overflow_65_plus_offset_invariance),
+    ("aacrdt-replay-acl", test_aacrdt_replay_non_admin_rejected),
 ]
 
 
@@ -4063,7 +4107,7 @@ def main() -> int:
     parser.add_argument("--filter", default="", help="Only run tests whose ID or name contains this substring")
     args = parser.parse_args()
 
-    verify_binaries_exist(require_check_rdb=True, require_check_aof=True, require_crdt_module=False)
+    verify_binaries_exist(require_check_rdb=True, require_check_aof=True, require_crdt_module=True)
     selected = [
         (cid, fn)
         for cid, fn in TESTS
