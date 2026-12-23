@@ -208,6 +208,7 @@ enum RdbType {
 #define RDBFLAGS_EMPTY_DATA (1 << 5)    /* Flush the database after validating magic and rdb version*/
 #define RDBFLAGS_FORKLESS_SAVE (1 << 6) /* Save is performed by forkless save (background thread). */
 #define RDBFLAGS_AOF_INTEGRITY (1 << 7) /* Load an AOF base written with integrity: a zero checksum is an error. */
+#define RDBFLAGS_AA_SENDER (1 << 9)     /* Forked FULLSYNC_AA sender (skip sendChildInfo). */
 
 /* When rdbLoadObject() returns NULL, the err flag is
  * set to hold the type of error that occurred */
@@ -217,6 +218,7 @@ enum RdbType {
 #define RDB_LOAD_ERR_ALL_ITEMS_EXPIRED 4 /* All fields expired */
 
 bool rdbIsVersionAccepted(int rdbver, bool is_valkey_magic, bool is_redis_magic);
+int rdbEmitVersion(void);
 /* Recognize plain Redis/Valkey RDB headers and the streaming-compression
  * envelope prefix. The loader validates the complete header or envelope. */
 bool rdbHasFileSignature(const char *buf, size_t len);
