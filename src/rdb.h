@@ -259,6 +259,14 @@ int rdbLoadBinaryDoubleValue(rio *rdb, double *val);
 int rdbSaveBinaryFloatValue(rio *rdb, float val);
 int rdbLoadBinaryFloatValue(rio *rdb, float *val);
 int rdbLoadRio(rio *rdb, int rdbflags, rdbSaveInfo *rsi, const char *filename);
+int rdbPeekPreambleAA(rio *rdb,
+                      int *out_has_236,
+                      int *out_dup_shard_id,
+                      uint16_t *out_src_deployment,
+                      aaShardId *out_src_id,
+                      uint64_t *out_failover_epoch,
+                      int *out_has_slot_filter,
+                      uint8_t out_filter_bmp[AA_SLOT_BITMAP_BYTES]);
 int rdbLoadRioWithLoadingCtx(rio *rdb,
                              int rdbflags,
                              rdbSaveInfo *rsi,
