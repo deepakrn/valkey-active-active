@@ -157,6 +157,19 @@ int aaHashLocalExpire(aaHash *h,
                       crdtBuf *out_delta);
 
 /* Replication merges & causal reset / GC */
+int aaHashMergeDelta(aaHash *h,
+                     const char *delta,
+                     size_t delta_len,
+                     uint64_t remote_hlc,
+                     uint16_t remote_deployment,
+                     uint64_t writer_epoch,
+                     uint64_t replid_tag);
 int aaHashOnReset(aaHash *h, uint64_t reset_hlc, uint16_t reset_deployment);
+size_t aaHashGcTombstones(aaHash *h,
+                          uint64_t (*query_deployment)(const void *ctx, uint16_t deployment_id),
+                          const void *ctx);
+size_t aaHashGcWithArchive(aaHash *h,
+                           uint64_t (*query_deployment)(const void *ctx, uint16_t deployment_id),
+                           const aaPNCounterGcOps *pn_ops);
 
 #endif /* CRDT_HASH_H */
