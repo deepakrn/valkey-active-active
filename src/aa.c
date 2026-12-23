@@ -1209,6 +1209,136 @@ static int aaRdbTypeToObjType(int rdbtype) {
     }
 }
 
+/* ---------- Wire-Only Region Overflow Helpers (Regions >= 65) ---------- */
+
+int aaDeploymentOverflowContains(const uint16_t *ov, size_t count, uint16_t target) {
+    if (!ov || target <= AA_SEEN_MASK_MAX_DEPLOYMENT) return 0;
+    for (size_t i = 0; i < count; i++) {
+        if (ov[i] == target) return 1;
+    }
+    return 0;
+}
+
+int aaDeploymentOverflowMerge(const uint16_t *a,
+                          size_t a_len,
+                          const uint16_t *b,
+                          size_t b_len,
+                          uint16_t extra_reg,
+                          uint16_t out[AA_MAX_DEPLOYMENT_OVERFLOW],
+                          size_t *out_len) {
+    size_t cnt = 0;
+    for (size_t i = 0; i < a_len; i++) {
+        uint16_t r = a[i];
+        if (r <= AA_SEEN_MASK_MAX_DEPLOYMENT || r > 65534) return C_ERR;
+        if (aaDeploymentOverflowContains(out, cnt, r)) continue;
+        if (cnt >= AA_MAX_DEPLOYMENT_OVERFLOW) return C_ERR;
+        out[cnt++] = r;
+    }
+    for (size_t i = 0; i < b_len; i++) {
+        uint16_t r = b[i];
+        if (r <= AA_SEEN_MASK_MAX_DEPLOYMENT || r > 65534) return C_ERR;
+        if (aaDeploymentOverflowContains(out, cnt, r)) continue;
+        if (cnt >= AA_MAX_DEPLOYMENT_OVERFLOW) return C_ERR;
+        out[cnt++] = r;
+    }
+    if (extra_reg > AA_SEEN_MASK_MAX_DEPLOYMENT && extra_reg <= 65534 &&
+        !aaDeploymentOverflowContains(out, cnt, extra_reg)) {
+        if (cnt >= AA_MAX_DEPLOYMENT_OVERFLOW) return C_ERR;
+        out[cnt++] = extra_reg;
+    }
+    *out_len = cnt;
+    return C_OK;
+}
+
+int aaExtractHdrFromRawFrame(const char *buf, size_t len, size_t *out_hdr_off, aaFrameHdrV4 *out_hdr) {
+    if (!buf || len < 24 || buf[0] != '*') return 0;
+    const char *p = buf + 1;
+    const char *end = buf + len;
+    while (p < end && *p >= '0' && *p <= '9') p++;
+    if (p + 2 > end || p[0] != '\r' || p[1] != '\n') return 0;
+    p += 2;
+    const char tag4[] = "$7\r\nAAFRAME\r\n$104\r\n";
+    size_t tlen = sizeof(tag4) - 1;
+    if ((size_t)(end - p) >= tlen + sizeof(aaFrameHdrV4) + 2 &&
+        strncasecmp(p, tag4, tlen) == 0 &&
+        p[tlen + sizeof(aaFrameHdrV4)] == '\r' &&
+        p[tlen + sizeof(aaFrameHdrV4) + 1] == '\n') {
+        p += tlen;
+        if (out_hdr_off) *out_hdr_off = (size_t)(p - buf);
+        if (out_hdr) aaDecodeFrameHdrV4((const uint8_t *)p, out_hdr);
+        return 1;
+    }
+    return 0;
+}
+
+int aaAppendDeploymentOverflowToFrame(const char *canon,
+                                  size_t len,
+                                  const uint16_t *in_overflow,
+                                  size_t in_count,
+                                  uint16_t extra_reg,
+                                  sds *out_wire) {
+    uint16_t ov[AA_MAX_DEPLOYMENT_OVERFLOW];
+    size_t ov_cnt = 0;
+    if (aaDeploymentOverflowMerge(in_overflow, in_count, NULL, 0, extra_reg, ov, &ov_cnt) != C_OK) {
+        return C_ERR;
+    }
+    if (ov_cnt == 0) {
+        *out_wire = sdsnewlen(canon, len);
+        return C_OK;
+    }
+    aaFrameHdrV4 hdr;
+    size_t hdr_off = 0;
+    if (!aaExtractHdrFromRawFrame(canon, len, &hdr_off, &hdr)) {
+        *out_wire = sdsnewlen(canon, len);
+        return C_OK;
+    }
+    const char *p = canon + 1;
+    const char *end = canon + len;
+    long long argc = 0;
+    const char *nl = memchr(p, '\r', (size_t)(end - p));
+    if (!nl || !string2ll(p, (size_t)(nl - p), &argc) || argc < 2) {
+        *out_wire = sdsnewlen(canon, len);
+        return C_OK;
+    }
+    /* Wire-only overflow bulk string sits immediately after optional prev_hlc and val_hlc. */
+    const char *ins = canon + hdr_off + sizeof(aaFrameHdrV4) + 2;
+    int skip_args = ((hdr.flags & AA_FLAG_HAS_PREV_HLC) ? 1 : 0) +
+                    ((hdr.flags & AA_FLAG_HAS_VAL_HLC) ? 1 : 0);
+    for (int i = 0; i < skip_args; i++) {
+        if (ins >= end || *ins != '$') return C_ERR;
+        const char *bnl = memchr(ins + 1, '\r', (size_t)(end - (ins + 1)));
+        long long blen = 0;
+        if (!bnl || bnl + 2 > end || !string2ll(ins + 1, (size_t)(bnl - (ins + 1)), &blen) || blen < 0) return C_ERR;
+        ins = bnl + 2 + blen + 2;
+        if (ins > end) return C_ERR;
+    }
+
+    hdr.flags |= AA_FLAG_HAS_DEPLOYMENT_OVERFLOW;
+    uint8_t enc_hdr[sizeof(aaFrameHdrV4)];
+    aaEncodeFrameHdrV4(&hdr, enc_hdr);
+
+    uint8_t ov_bytes[AA_MAX_DEPLOYMENT_OVERFLOW * 2];
+    for (size_t i = 0; i < ov_cnt; i++) {
+        aaPutLE16(ov_bytes + i * 2, ov[i]);
+    }
+    size_t obytes = ov_cnt * 2;
+
+    sds wire = sdsempty();
+    wire = sdscatprintf(wire, "*%lld\r\n", argc + 1);
+    size_t after_argc_off = (size_t)((nl + 2) - canon);
+    wire = sdscatlen(wire, canon + after_argc_off, hdr_off - after_argc_off);
+    wire = sdscatlen(wire, enc_hdr, sizeof(enc_hdr));
+    size_t mid_start = hdr_off + sizeof(enc_hdr);
+    size_t mid_len = (size_t)(ins - (canon + mid_start));
+    wire = sdscatlen(wire, canon + mid_start, mid_len);
+    wire = sdscatprintf(wire, "$%zu\r\n", obytes);
+    wire = sdscatlen(wire, ov_bytes, obytes);
+    wire = sdscatlen(wire, "\r\n", 2);
+    wire = sdscatlen(wire, ins, (size_t)(end - ins));
+    *out_wire = wire;
+    return C_OK;
+}
+
 void aaframeCommand(client *c) {
     if (!server.aa_enabled) {
         addReplyError(c, "Active-Active is not enabled");
@@ -1276,9 +1406,39 @@ void aaframeCommand(client *c) {
         val_hlc = aaGetLE64((const uint8_t *)objectGetVal(c->argv[idx]));
         idx++;
     }
+    uint16_t deployment_overflow[AA_MAX_DEPLOYMENT_OVERFLOW];
+    size_t deployment_overflow_len = 0;
     if (hdr.flags & AA_FLAG_HAS_DEPLOYMENT_OVERFLOW) {
-        addReplyError(c, "AAFRAME deployment_overflow unsupported in this build");
-        return;
+        if (is_aof_replay || is_slot_migration || is_local_ha_repl) {
+            serverLog(LL_WARNING, "AA: Rejecting wire-only AA_FLAG_HAS_DEPLOYMENT_OVERFLOW on non-wire path");
+            if (is_aof_replay) exit(1);
+            freeClientAsync(c);
+            return;
+        }
+        if (idx >= c->argc) {
+            if (!c->flag.reply_off) addReplyError(c, "missing AAFRAME deployment_overflow");
+            return;
+        }
+        sds ob = objectGetVal(c->argv[idx]);
+        size_t oblen = sdslen(ob);
+        if (oblen < 2 || oblen > AA_MAX_DEPLOYMENT_OVERFLOW * 2 || (oblen % 2) != 0) {
+            serverLog(LL_WARNING, "AA: Invalid v4 deployment_overflow length=%zu; closing link", oblen);
+            freeClientAsync(c);
+            return;
+        }
+        size_t ocnt = oblen / 2;
+        for (size_t i = 0; i < ocnt; i++) {
+            uint16_t reg = aaGetLE16((const uint8_t *)ob + i * 2);
+            if (reg <= AA_SEEN_MASK_MAX_DEPLOYMENT || reg > 65534 ||
+                aaDeploymentOverflowContains(deployment_overflow, deployment_overflow_len, reg)) {
+                serverLog(LL_WARNING, "AA: Invalid or duplicate deployment_id=%u in v4 deployment_overflow; closing link",
+                          (unsigned)reg);
+                freeClientAsync(c);
+                return;
+            }
+            deployment_overflow[deployment_overflow_len++] = reg;
+        }
+        idx++;
     }
     if (idx >= c->argc) {
         if (!c->flag.reply_off && c->id != CLIENT_ID_AOF) addReplyError(c, "missing AAFRAME payload");
@@ -1295,6 +1455,10 @@ void aaframeCommand(client *c) {
     if (!is_aof_replay && !is_slot_migration && !is_local_ha_repl) {
         server.aa_frames_recv_total++;
         if (AA_DEPLOYMENT_HAS_MASK_BIT(self_reg) && (hdr.seen_mask & AA_DEPLOYMENT_MASK_BIT(self_reg)) != 0) {
+            goto done;
+        }
+        if (self_reg > AA_SEEN_MASK_MAX_DEPLOYMENT &&
+            aaDeploymentOverflowContains(deployment_overflow, deployment_overflow_len, self_reg)) {
             goto done;
         }
         if (hlcReceive(&server.aa_clock, hdr.hlc, mstime(), server.aa_max_clock_skew_ms, NULL) != C_OK) {
