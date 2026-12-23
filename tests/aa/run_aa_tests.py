@@ -4220,6 +4220,81 @@ def test_sticky_zombie_fence_and_crdt_borrow_gate() -> None:
 # Zero-Freeze, Vector GC, Durability, Migration & Security Tests
 # ============================================================================
 
+
+# --- test_orset_concurrent_srem_vs_del_and_del_deployment (edddfdcf7:tests/aa/run_aa_tests.py:L1796-L1867) ---
+def test_orset_concurrent_srem_vs_del_and_del_deployment() -> None:
+    with (
+        ValkeyNode(deployment_id=1, load_crdt=True) as n1,
+        ValkeyNode(deployment_id=2, load_crdt=True) as n2,
+    ):
+        connect_mesh([n1, n2])
+        with n1.client() as c1, n2.client() as c2:
+            c1.cmd("SADD", "os:k", "alpha", "beta")
+            wait_until(lambda: sorted(c2.cmd_str("SMEMBERS", "os:k")) == ["alpha", "beta"])
+            c1.cmd("SREM", "os:k", "alpha")
+            c2.cmd("SADD", "os:k", "alpha", "gamma")
+            wait_until(
+                lambda: sorted(c1.cmd_str("SMEMBERS", "os:k")) == sorted(c2.cmd_str("SMEMBERS", "os:k"))
+                and "gamma" in c1.cmd_str("SMEMBERS", "os:k"),
+                timeout=6.0,
+                desc="OR-Set add-wins convergence",
+            )
+            # Equal-HLC tombstone reset (from remote region 3) vs concurrent SADD convergence.
+            tie_hlc = hlc_pack(int(time.time() * 1000) + 20, 5)
+            tomb_hdr = pack_aaframe_hdr_v4(
+                AA_OP_TOMBSTONE, deployment_id=3, dbid=0, flags=0, hlc=tie_hlc, shard_id=make_test_uuid(3),
+                origin_replid="3" * 40, origin_offset=10,
+            )
+            c1.cmd("AAFRAME", tomb_hdr, "DEL", "os:k")
+            c2.cmd("AAFRAME", tomb_hdr, "DEL", "os:k")
+            assert c1.cmd("SMEMBERS", "os:k") == []
+            assert c2.cmd("SMEMBERS", "os:k") == []
+            # Re-add after reset and verify clean convergence.
+            c1.cmd("SADD", "os:k", "reborn")
+            wait_until(lambda: c2.cmd_str("SMEMBERS", "os:k") == ["reborn"], timeout=6.0, desc="post-DEL re-add")
+
+            # Out-of-order ORSET_DELTA_REM_V2 (opcode 4) arriving before matching ADD_V2 (opcode 3)
+            # must preserve (dot_hlc, dot_deployment, dot_epoch, dot_replid_tag) and prevent resurrection.
+            dot_hlc = hlc_pack(int(time.time() * 1000) + 40, 2)
+            dot_orig = 5
+            dot_epoch = 7
+            dot_replid = "5" * AA_REPLID_SIZE
+            dot_tag = fnv1a64(dot_replid.encode("ascii"))
+            mem = b"late_m"
+            rem_delta = (
+                struct.pack("<BQH", 4, 0, 0)
+                + uleb128(1)
+                + len_bytes(mem)
+                + uleb128(1)
+                + struct.pack("<QHQQ", dot_hlc, dot_orig, dot_epoch, dot_tag)
+            )
+            add_delta = struct.pack("<BQH", 3, 0, 0) + uleb128(1) + len_bytes(mem)
+            rem_hdr = pack_aaframe_hdr_v4(
+                AA_OP_CRDT_DELTA,
+                deployment_id=dot_orig,
+                dbid=0,
+                flags=2 << 8,  # CRDT_TYPE_ORSET
+                hlc=dot_hlc + 1,
+                shard_id=make_test_uuid(dot_orig),
+                failover_epoch=dot_epoch,
+                origin_offset=100,
+                origin_replid=dot_replid,
+            )
+            add_hdr = pack_aaframe_hdr_v4(
+                AA_OP_CRDT_DELTA,
+                deployment_id=dot_orig,
+                dbid=0,
+                flags=2 << 8,  # CRDT_TYPE_ORSET
+                hlc=dot_hlc,
+                shard_id=make_test_uuid(dot_orig),
+                failover_epoch=dot_epoch,
+                origin_offset=99,
+                origin_replid=dot_replid,
+            )
+            assert c1.cmd("AAFRAME", rem_hdr, "os:ooo", rem_delta) == "OK"
+            assert c1.cmd("AAFRAME", add_hdr, "os:ooo", add_delta) == "OK"
+            assert "late_m" not in c1.cmd_str("SMEMBERS", "os:ooo"), "out-of-order REM_V2 resurrected member"
+
 TESTS: List[Tuple[str, Callable[[], None]]] = [
     ("mesh-hop-v1", test_mesh_v2_hop_overflow_and_v1_gate),
     ("force-fullsync", test_persisted_force_fullsync_across_restart),
@@ -4268,6 +4343,7 @@ TESTS: List[Tuple[str, Callable[[], None]]] = [
     ("aacrdt-replay-acl", test_aacrdt_replay_non_admin_rejected),
     ("pncounter-128", test_pncounter_128bit_and_overflow_e2e),
     ("sticky-zombie-crdt-borrow", test_sticky_zombie_fence_and_crdt_borrow_gate),
+    ("orset-del-deployment", test_orset_concurrent_srem_vs_del_and_del_deployment),
 ]
 
 
