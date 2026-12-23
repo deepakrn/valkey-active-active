@@ -340,6 +340,8 @@ static sds aaTempSds(const char *key, size_t key_len, char *stack_buf, size_t st
 
 /* ---------- Lifecycle & Startup Validation ---------- */
 
+static void aaFreeAllBacklogOverflow(aaOriginBacklog *b);
+
 void aaInitServer(void) {
     hlcInit(&server.aa_clock, mstime());
     if (server.aa_proto_version == 0) server.aa_proto_version = 4;
@@ -349,6 +351,9 @@ void aaInitServer(void) {
     memset(server.aa_failover_former_primary, 0, sizeof(server.aa_failover_former_primary));
     server.aa_last_emitted_epoch = 0;
     server.aa_emitted_at_epoch = 0;
+    server.aa_origin_backlogs = listCreate();
+    server.aa_backlog_total_bytes = 0;
+    server.aa_backlog_oversize_reset_total = 0;
     server.aa_failover_epoch = 0;
     server.aa_duplicate_shard_id_total = 0;
     server.aa_same_deployment_tie_total = 0;
@@ -401,6 +406,22 @@ void aaCheckStartupConfig(void) {
 }
 
 void aaFreeServerState(void) {
+    if (server.aa_origin_backlogs) {
+        while (listLength(server.aa_origin_backlogs) > 0) {
+            listNode *ln = listFirst(server.aa_origin_backlogs);
+            aaOriginBacklog *b = ln->value;
+            if (b) {
+                aaFreeAllBacklogOverflow(b);
+                zfree(b->buf);
+                zfree(b->bounds);
+                zfree(b);
+            }
+            listDelNode(server.aa_origin_backlogs, ln);
+        }
+        listRelease(server.aa_origin_backlogs);
+        server.aa_origin_backlogs = NULL;
+        server.aa_backlog_total_bytes = 0;
+    }
     if (server.db) {
         for (int i = 0; i < server.dbnum; i++) {
             if (server.db[i]) aaFreeDb(server.db[i]);
@@ -720,6 +741,15 @@ static int aaIsHex40(const char *s, size_t len) {
     return 1;
 }
 
+static void aaCopyReplid(char dst[AA_REPLID_SIZE + 1], const char *src) {
+    if (src && aaIsHex40(src, strlen(src))) {
+        memcpy(dst, src, AA_REPLID_SIZE);
+    } else {
+        memset(dst, '0', AA_REPLID_SIZE);
+    }
+    dst[AA_REPLID_SIZE] = '\0';
+}
+
 static void aaCopyReplidWire(char dst[AA_REPLID_SIZE], const char *src) {
     if (src && aaIsHex40(src, strnlen(src, AA_REPLID_SIZE))) {
         memcpy(dst, src, AA_REPLID_SIZE);
@@ -876,9 +906,9 @@ sds aaBuildFrameResp(uint8_t op_type,
         hdr.failover_epoch = aaCurrentEpoch();
         aaCopyReplidWire(hdr.origin_replid, server.replid);
     } else {
-        /* Foreign origin backlog lookup is wired once origin backlogs land. */
-        hdr.failover_epoch = 0;
-        aaCopyReplidWire(hdr.origin_replid, NULL);
+        aaOriginBacklog *b = aaFindOriginBacklog(eff_id);
+        hdr.failover_epoch = b ? b->failover_epoch : 0;
+        aaCopyReplidWire(hdr.origin_replid, b ? b->active_replid : NULL);
     }
     return aaBuildFrameRespV4(&hdr, prev_hlc, val_hlc, NULL, 0, sub_argv, sub_argc);
 }
@@ -1209,6 +1239,271 @@ static int aaRdbTypeToObjType(int rdbtype) {
     case RDB_TYPE_PATH_HASH: return OBJ_PATH_HASH;
     default: return -1;
     }
+}
+
+/* ---------- Per-Shard-Stream Backlogs & Lineage Boundaries ---------- */
+
+int aaWriteAllFd(int fd, const char *buf, size_t len) {
+    size_t written = 0;
+    while (written < len) {
+        ssize_t n = write(fd, buf + written, len - written);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return C_ERR;
+        }
+        if (n == 0) return C_ERR;
+        written += (size_t)n;
+    }
+    return C_OK;
+}
+
+aaOriginBacklog *aaFindOriginBacklog(const aaShardId *shard_uuid) {
+    if (!server.aa_origin_backlogs || !shard_uuid || !aaShardIdIsValid(shard_uuid)) return NULL;
+    listIter li;
+    listNode *ln;
+    listRewind(server.aa_origin_backlogs, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        aaOriginBacklog *b = ln->value;
+        if (aaShardIdEq(&b->shard_id, shard_uuid)) return b;
+    }
+    return NULL;
+}
+
+static void aaSyncSelfBacklogLineage(aaOriginBacklog *b) {
+    if (!b || !aaShardIdEq(&b->shard_id, &server.aa_shard_id)) return;
+    b->deployment_id = (uint16_t)server.aa_deployment_id;
+    aaCopyReplid(b->active_replid, server.replid);
+    b->failover_epoch = aaCurrentEpoch();
+    memcpy(b->history, server.aa_lineage_history, sizeof(b->history));
+    b->hist_head = server.aa_lineage_hist_head;
+    b->hist_count = server.aa_lineage_hist_count;
+}
+
+aaOriginBacklog *aaGetOrCreateOriginBacklog(const aaShardId *shard_uuid, uint16_t deployment_id) {
+    const aaShardId *eff_uuid = (shard_uuid && aaShardIdIsValid(shard_uuid)) ? shard_uuid : &server.aa_shard_id;
+    aaOriginBacklog *b = aaFindOriginBacklog(eff_uuid);
+    if (b) {
+        if (deployment_id > 0 && b->deployment_id == 0) b->deployment_id = deployment_id;
+        aaSyncSelfBacklogLineage(b);
+        return b;
+    }
+    size_t cap = (size_t)server.aa_origin_backlog_size;
+    if (cap < 1024) cap = AA_ORIGIN_BACKLOG_SIZE_DEFAULT;
+    if (server.aa_max_total_backlog_bytes > 0 && server.aa_backlog_total_bytes + cap > server.aa_max_total_backlog_bytes) {
+        size_t rem = (server.aa_max_total_backlog_bytes > server.aa_backlog_total_bytes)
+                         ? (server.aa_max_total_backlog_bytes - server.aa_backlog_total_bytes)
+                         : 0;
+        if (rem >= 1024) {
+            cap = rem;
+        } else {
+            char us[AA_SHARD_ID_STR_MAX + 1];
+            aaShardIdToStr(eff_uuid, us);
+            serverLog(LL_WARNING, "AA: aa_max_total_backlog_bytes (%llu) exhausted; clamping stream=%s backlog to minimum",
+                      server.aa_max_total_backlog_bytes, us);
+            cap = rem > 0 ? rem : 1024;
+        }
+    }
+    b = zcalloc(sizeof(*b));
+    b->shard_id = *eff_uuid;
+    b->deployment_id = deployment_id;
+    b->cap = cap;
+    b->buf = zmalloc(b->cap);
+    b->bound_cap = 16384;
+    b->bounds = zcalloc(b->bound_cap * sizeof(uint64_t));
+    aaCopyReplid(b->active_replid, aaShardIdEq(eff_uuid, &server.aa_shard_id) ? server.replid : NULL);
+    aaSyncSelfBacklogLineage(b);
+    server.aa_backlog_total_bytes += b->cap;
+    listAddNodeTail(server.aa_origin_backlogs, b);
+    return b;
+}
+
+static void aaFreeBacklogOverflowAt(aaOriginBacklog *b, size_t idx) {
+    if (!b || !b->bound_overflow) return;
+    if (b->bound_overflow[idx]) {
+        zfree(b->bound_overflow[idx]);
+        b->bound_overflow[idx] = NULL;
+    }
+    b->bound_overflow_len[idx] = 0;
+}
+
+static void aaFreeAllBacklogOverflow(aaOriginBacklog *b) {
+    if (!b || !b->bound_overflow) return;
+    for (size_t i = 0; i < b->bound_cap; i++) {
+        if (b->bound_overflow[i]) {
+            zfree(b->bound_overflow[i]);
+            b->bound_overflow[i] = NULL;
+        }
+    }
+    zfree(b->bound_overflow);
+    zfree(b->bound_overflow_len);
+    b->bound_overflow = NULL;
+    b->bound_overflow_len = NULL;
+}
+
+int aaBacklogMatchesLineage(const aaOriginBacklog *b, const char *replid, uint64_t epoch, uint64_t off) {
+    if (!b || !replid || !aaIsHex40(replid, strlen(replid))) return 0;
+    /* Relaxed match allows non-failover configEpoch bumps on the same replid without FORK. */
+    if (b->active_replid[0] && !strcmp(b->active_replid, replid) && epoch <= b->failover_epoch) {
+        return 1;
+    }
+    for (int i = 0; i < b->hist_count && i < AA_LINEAGE_HISTORY_CAP; i++) {
+        int idx = (b->hist_head + i) % AA_LINEAGE_HISTORY_CAP;
+        const aaLineageHistEntry *h = &b->history[idx];
+        if (!strcmp(h->replid, replid) && epoch <= h->failover_epoch &&
+            off >= h->start_offset && off <= h->end_offset) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void aaBacklogPushBoundary(aaOriginBacklog *b,
+                                  uint64_t end_off,
+                                  const uint16_t *overflow,
+                                  size_t overflow_len) {
+    if (b->bound_count == b->bound_cap) {
+        size_t ncap = b->bound_cap * 2;
+        uint64_t *nb = zcalloc(ncap * sizeof(uint64_t));
+        uint16_t **nov = b->bound_overflow ? zcalloc(ncap * sizeof(uint16_t *)) : NULL;
+        uint8_t *novl = b->bound_overflow ? zcalloc(ncap * sizeof(uint8_t)) : NULL;
+        for (size_t i = 0; i < b->bound_count; i++) {
+            size_t old_idx = (b->bound_head + i) % b->bound_cap;
+            nb[i] = b->bounds[old_idx];
+            if (b->bound_overflow) {
+                nov[i] = b->bound_overflow[old_idx];
+                novl[i] = b->bound_overflow_len[old_idx];
+            }
+        }
+        zfree(b->bounds);
+        b->bounds = nb;
+        if (b->bound_overflow) {
+            zfree(b->bound_overflow);
+            zfree(b->bound_overflow_len);
+            b->bound_overflow = nov;
+            b->bound_overflow_len = novl;
+        }
+        b->bound_head = 0;
+        b->bound_cap = ncap;
+    }
+    size_t tail = (b->bound_head + b->bound_count) % b->bound_cap;
+    b->bounds[tail] = end_off;
+    if (overflow && overflow_len > 0) {
+        uint16_t merged[AA_MAX_DEPLOYMENT_OVERFLOW];
+        size_t mlen = 0;
+        uint16_t self_reg = (uint16_t)server.aa_deployment_id;
+        if (aaDeploymentOverflowMerge(overflow, overflow_len, NULL, 0, self_reg, merged, &mlen) != C_OK) {
+            /* Preserve the existing <=64 visited >=65 hops when adding self_reg overflows
+             * so backlog replay still fails closed on >=65 peers instead of losing the sidecar. */
+            mlen = 0;
+            for (size_t i = 0; i < overflow_len && mlen < AA_MAX_DEPLOYMENT_OVERFLOW; i++) {
+                uint16_t r = overflow[i];
+                if (r <= AA_SEEN_MASK_MAX_DEPLOYMENT || r > 65534) continue;
+                if (!aaDeploymentOverflowContains(merged, mlen, r)) merged[mlen++] = r;
+            }
+        }
+        if (mlen > 0) {
+            if (!b->bound_overflow) {
+                b->bound_overflow = zcalloc(b->bound_cap * sizeof(uint16_t *));
+                b->bound_overflow_len = zcalloc(b->bound_cap * sizeof(uint8_t));
+            }
+            b->bound_overflow[tail] = zmalloc(mlen * sizeof(uint16_t));
+            memcpy(b->bound_overflow[tail], merged, mlen * sizeof(uint16_t));
+            b->bound_overflow_len[tail] = (uint8_t)mlen;
+        } else if (b->bound_overflow) {
+            b->bound_overflow[tail] = NULL;
+            b->bound_overflow_len[tail] = 0;
+        }
+    } else if (b->bound_overflow) {
+        b->bound_overflow[tail] = NULL;
+        b->bound_overflow_len[tail] = 0;
+    }
+    b->bound_count++;
+}
+
+int aaBacklogHasBoundary(const aaOriginBacklog *b, uint64_t off) {
+    if (!b) return off == 0;
+    if (off < b->start_offset || off > b->end_offset) return 0;
+    if (off == b->start_offset || off == b->end_offset) return 1;
+    if (b->bound_count == 0) return 0;
+    size_t lo = 0, hi = b->bound_count - 1;
+    while (lo <= hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        uint64_t val = b->bounds[(b->bound_head + mid) % b->bound_cap];
+        if (val == off) return 1;
+        if (val < off) lo = mid + 1;
+        else {
+            if (mid == 0) break;
+            hi = mid - 1;
+        }
+    }
+    return 0;
+}
+
+void aaBacklogAppendEx(const aaShardId *shard_id,
+                       uint16_t deployment_id,
+                       const char *data,
+                       size_t len,
+                       uint64_t hlc,
+                       const uint16_t *overflow,
+                       size_t overflow_len) {
+    if (!data || len == 0) return;
+    aaOriginBacklog *b = aaGetOrCreateOriginBacklog(shard_id, deployment_id);
+
+    /* Oversized frame rule: advance canonical cursor and reset ring window. */
+    if (len > b->cap / 2) {
+        if (b->bound_overflow) {
+            for (size_t i = 0; i < b->bound_cap; i++) {
+                aaFreeBacklogOverflowAt(b, i);
+            }
+        }
+        b->end_offset += len;
+        b->start_offset = b->end_offset;
+        b->bound_count = 0;
+        b->bound_head = 0;
+        server.aa_backlog_oversize_reset_total++;
+        if (hlc > b->latest_hlc) b->latest_hlc = hlc;
+        return;
+    }
+
+    uint64_t prev_end = b->end_offset;
+    size_t pos = (size_t)(b->end_offset % b->cap);
+    size_t first = b->cap - pos;
+    if (first > len) first = len;
+    memcpy(b->buf + pos, data, first);
+    if (len > first) memcpy(b->buf, data + first, len - first);
+    b->end_offset += len;
+
+    /* Advance start_offset ONLY to an exact recorded frame boundary >= (end_offset - cap). */
+    if (b->end_offset - b->start_offset > b->cap) {
+        uint64_t min_start = b->end_offset - b->cap;
+        uint64_t new_start = prev_end;
+        while (b->bound_count > 0) {
+            size_t evict_idx = b->bound_head;
+            uint64_t cand = b->bounds[evict_idx];
+            aaFreeBacklogOverflowAt(b, evict_idx);
+            b->bound_head = (b->bound_head + 1) % b->bound_cap;
+            b->bound_count--;
+            if (cand >= min_start) {
+                new_start = cand;
+                break;
+            }
+        }
+        b->start_offset = new_start;
+    }
+    aaBacklogPushBoundary(b, b->end_offset, overflow, overflow_len);
+    if (hlc > b->latest_hlc) b->latest_hlc = hlc;
+}
+
+void aaBacklogAppend(const aaShardId *shard_id, uint16_t deployment_id, const char *data, size_t len, uint64_t hlc) {
+    aaBacklogAppendEx(shard_id, deployment_id, data, len, hlc, NULL, 0);
+}
+
+void aaBacklogCopyBytes(const aaOriginBacklog *b, uint64_t off, char *dst, size_t len) {
+    size_t pos = (size_t)(off % b->cap);
+    size_t first = b->cap - pos;
+    if (first > len) first = len;
+    memcpy(dst, b->buf + pos, first);
+    if (len > first) memcpy(dst + first, b->buf, len - first);
 }
 
 /* ---------- Wire-Only Region Overflow Helpers (Regions >= 65) ---------- */
