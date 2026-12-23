@@ -15,6 +15,9 @@
 #include <unistd.h>
 
 #define AA_LINEAGE_MAGIC_V3 "# AA-LINEAGE-V3"
+#define AA_LINEAGE_MAGIC_V2 "# AA-LINEAGE-V2"
+#define AA_LINEAGE_MAGIC_V1 "# AA-LINEAGE-V1"
+#define AA_LINEAGE_MAX_FILE_BYTES (4 * 1024 * 1024)
 
 static int aaParseStrictU64(const char *s, size_t len, uint64_t *out) {
     return aaParseStrictU64NoLeadZero(s, len, out);
@@ -296,6 +299,73 @@ int aaCheckNonEmptyDataDir(void) {
         }
     }
     return 0;
+}
+
+/* ---------- Startup RDB 236 identity stash ---------- */
+
+static struct {
+    int has;
+    uint16_t deployment_id;
+    aaShardId shard_id;
+    uint8_t epoch_mode;
+} aa_loaded_rdb_identity;
+
+void aaClearLoadedRdbIdentity(void) {
+    memset(&aa_loaded_rdb_identity, 0, sizeof(aa_loaded_rdb_identity));
+}
+
+int aaStashLoadedIdentity(uint16_t deployment_id, const aaShardId *shard_id, uint8_t epoch_mode) {
+    if (!shard_id || !aaShardIdIsValid(shard_id) || deployment_id == 0 || deployment_id > 65534 ||
+        (epoch_mode != AA_EPOCH_MODE_STANDALONE && epoch_mode != AA_EPOCH_MODE_CLUSTER)) {
+        return C_ERR;
+    }
+    if (aa_loaded_rdb_identity.has) {
+        if (aa_loaded_rdb_identity.deployment_id != deployment_id ||
+            aa_loaded_rdb_identity.epoch_mode != epoch_mode ||
+            !aaShardIdEq(&aa_loaded_rdb_identity.shard_id, shard_id)) {
+            serverLog(LL_WARNING, "AA: Conflicting loaded identity records during replay.");
+            return C_ERR;
+        }
+        return C_OK;
+    }
+    aa_loaded_rdb_identity.has = 1;
+    aa_loaded_rdb_identity.deployment_id = deployment_id;
+    aa_loaded_rdb_identity.shard_id = *shard_id;
+    aa_loaded_rdb_identity.epoch_mode = epoch_mode;
+    return C_OK;
+}
+
+int aaVerifyLoadedRdbIdentity(const char *context) {
+    if (!aa_loaded_rdb_identity.has) return C_OK;
+    uint8_t expected_mode = server.cluster_enabled ? AA_EPOCH_MODE_CLUSTER : AA_EPOCH_MODE_STANDALONE;
+    if (aa_loaded_rdb_identity.epoch_mode != expected_mode) {
+        serverLog(LL_WARNING,
+                  "AA: Loaded RDB (%s) epoch_mode=%u does not match server mode=%u.",
+                  context ? context : "unknown",
+                  (unsigned)aa_loaded_rdb_identity.epoch_mode,
+                  (unsigned)expected_mode);
+        return C_ERR;
+    }
+    if (server.aa_deployment_id != 0 &&
+        aa_loaded_rdb_identity.deployment_id != (uint16_t)server.aa_deployment_id) {
+        serverLog(LL_WARNING,
+                  "AA: Loaded RDB (%s) deployment_id=%u does not match aa-deployment-id=%d.",
+                  context ? context : "unknown",
+                  (unsigned)aa_loaded_rdb_identity.deployment_id,
+                  server.aa_deployment_id);
+        return C_ERR;
+    }
+    if (aaShardIdIsValid(&server.aa_shard_id) &&
+        !aaShardIdEq(&aa_loaded_rdb_identity.shard_id, &server.aa_shard_id)) {
+        char rs[AA_SHARD_ID_STR_MAX + 1], ls[AA_SHARD_ID_STR_MAX + 1];
+        aaShardIdToStr(&aa_loaded_rdb_identity.shard_id, rs);
+        aaShardIdToStr(&server.aa_shard_id, ls);
+        serverLog(LL_WARNING,
+                  "AA: Loaded RDB (%s) shard_id=%s does not match local shard_id=%s.",
+                  context ? context : "unknown", rs, ls);
+        return C_ERR;
+    }
+    return C_OK;
 }
 
 /* ---------- Atomic aa-lineage.conf v3 persistence ---------- */
