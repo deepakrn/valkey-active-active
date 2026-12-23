@@ -1553,6 +1553,7 @@ typedef struct client {
 #ifdef LOG_REQ_RES
     clientReqResInfo reqres;
 #endif
+    struct aaClientState *aa;
     struct clientReplyBlockingState reply_blocking_state;
 } client;
 
@@ -2650,6 +2651,10 @@ struct valkeyServer {
     int aa_emitted_at_epoch;
     uint64_t aa_duplicate_shard_id_total;
     uint64_t aa_same_deployment_tie_total;
+    uint64_t aa_pfcount_suppressed_total;
+    uint64_t aa_unsafe_fallback_total;
+    int aa_lww_fallback_on_collections;
+    int aa_unsafe_nx_predicates;
     long long aa_max_hlc_borrow_ms;
     long long aa_max_clock_skew_ms;
     int aa_embed_threshold_bytes;
