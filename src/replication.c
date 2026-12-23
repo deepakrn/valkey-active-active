@@ -471,7 +471,14 @@ int replicaRdbVersion(client *replica) {
          * replication, but we don't want to write an old RDB version to disk,
          * because it can be reused for disk-based full sync to other replicas,
          * so we force the latest RDB version. */
-        return RDB_VERSION;
+        return rdbEmitVersion();
+    }
+    /* Local HA replicas on AA-enabled primaries need RDB_VERSION_AA (82)
+     * to preserve key metadata, tombstones, and TTL-meta. Gate on explicit
+     * capa aa rather than version >= 9.2.0 so vanilla Valkey 9.2.0 replicas
+     * (which do not understand AA RDB opcodes 235-241) fall through to RDB 81. */
+    if (server.aa_enabled && (replica->repl_data->replica_capa & REPLICA_CAPA_AA)) {
+        return RDB_VERSION_AA;
     }
     /* Search the version map backwards to select the highest RDB version the
      * replica understands. */
@@ -1446,7 +1453,7 @@ int startBgsaveForReplication(int mincapa, int req, int rdbver) {
     /* A disk-based sync sends dump.rdb verbatim, so a cohort that needs anything else
      * falls back to diskless, which keeps the file on disk reusable for the cohorts
      * that can be served from it. */
-    if ((req & REPLICA_REQ_RDB_MASK) || rdbver != RDB_VERSION ||
+    if ((req & REPLICA_REQ_RDB_MASK) || rdbver != rdbEmitVersion() ||
         sync_compression_algo != rdbStreamCompressionAlgorithm()) {
         if (!(mincapa & REPLICA_CAPA_EOF)) {
             fail_msg = "Replica without EOF capability can't be served a diskless full sync";
@@ -2148,6 +2155,8 @@ void replconfCommand(client *c) {
                 c->repl_data->replica_capa |= REPLICA_CAPA_ZSTD;
             else if (!strcasecmp(objectGetVal(c->argv[j + 1]), REPLICA_CAPA_INBAND_REPL_STR))
                 c->repl_data->replica_capa |= REPLICA_CAPA_INBAND_REPL;
+            else if (!strcasecmp(objectGetVal(c->argv[j + 1]), REPLICA_CAPA_AA_STR))
+                c->repl_data->replica_capa |= REPLICA_CAPA_AA;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "ack")) {
             /* REPLCONF ACK is used by replica to inform the primary the amount
              * of replication stream that it processed so far. It is an
@@ -4956,6 +4965,14 @@ int syncWithPrimaryHandleSendHandshakeState(connection *conn) {
         argc++;
         argv[argc] = "dual-channel";
         lens[argc] = strlen("dual-channel");
+        argc++;
+    }
+    if (server.aa_enabled) {
+        argv[argc] = "capa";
+        lens[argc] = strlen("capa");
+        argc++;
+        argv[argc] = REPLICA_CAPA_AA_STR;
+        lens[argc] = strlen(REPLICA_CAPA_AA_STR);
         argc++;
     }
     compressionAlgo advertised_algo = replCompressionAlgorithm();
