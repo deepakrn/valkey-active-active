@@ -2,6 +2,8 @@
 #include "cluster.h"
 #include <stdlib.h>
 
+static int aa_takeover_pending = 0;
+static uint64_t aa_takeover_prev_epoch = 0;
 static int aa_reset_in_progress = 0;
 
 /* ---------- UUIDv4 & Unified Shard ID Helpers ---------- */
@@ -129,6 +131,19 @@ int aaIsTopologyFenced(void) {
     return server.aa_topology_fenced;
 }
 
+void aaSetTakeoverPending(int pending, uint64_t prev_epoch) {
+    aa_takeover_pending = pending ? 1 : 0;
+    aa_takeover_prev_epoch = pending ? prev_epoch : 0;
+}
+
+int aaIsTakeoverPending(void) {
+    return aa_takeover_pending;
+}
+
+uint64_t aaGetTakeoverPrevEpoch(void) {
+    return aa_takeover_prev_epoch;
+}
+
 void aaSetResetInProgress(int in_progress) {
     aa_reset_in_progress = in_progress ? 1 : 0;
 }
@@ -157,6 +172,36 @@ void aaCheckClusterTopology(void) {
                   "AA: Intra-deployment multi-primary resolved for shard_id=%.40s; clearing topology fence",
                   my_sid);
     }
+}
+
+int aaOnConfigEpochBump(uint64_t old_epoch, uint64_t new_epoch) {
+    if (!server.aa_enabled || old_epoch >= new_epoch) return C_OK;
+    server.aa_emitted_at_epoch = 0;
+    return C_OK;
+}
+
+int aaOnClusterReset(int hard) {
+    if (!server.aa_enabled) return C_OK;
+    if (server.cluster_enabled && server.cluster) {
+        clusterNode *me = getMyClusterNode();
+        if (me) {
+            char *sid = clusterNodeGetShardId(me);
+            aaShardId new_id;
+            if (!sid || aaShardIdFromStr(sid, CLUSTER_NAMELEN, &new_id) != C_OK) {
+                serverLog(LL_WARNING, "AA: Invalid cluster shard_id during CLUSTER RESET");
+                return C_ERR;
+            }
+            server.aa_shard_id = new_id;
+        }
+    }
+    server.aa_emitted_at_epoch = 0;
+    server.aa_last_emitted_epoch = 0;
+    server.aa_failover_grace_until = 0;
+    server.aa_failover_former_primary[0] = '\0';
+    server.aa_topology_fenced = 0;
+    if (hard && !server.cluster_enabled) server.aa_failover_epoch = 0;
+    changeReplicationId();
+    return C_OK;
 }
 
 int aaOnSelfClusterShardIdChanged(const char *old_hex40, const char *new_hex40) {
