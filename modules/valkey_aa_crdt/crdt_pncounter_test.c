@@ -1,4 +1,4 @@
-/* Standalone ASan/UBSan tests for PN-Counter lifecycle and checked integer/fixed-point parsing.
+/* Standalone ASan/UBSan tests for PN-Counter lifecycle, parsing, local updates, float upgrade, and formatting.
  * Build/run from modules/valkey_aa_crdt/:
  *   make test-pncounter
  */
@@ -53,16 +53,81 @@ static void test_pn_lifecycle_and_parse(void) {
     assert(!pnParseFixed128("nan", 3, &fv));
     assert(!pnParseFixed128("inf", 3, &fv));
     assert(!pnParseFixed128("-inf", 4, &fv));
-    assert(!pnParseFixed128("0.0000000000000000001", 21, &fv)); /* past 18 fractional digits */
-    assert(!pnParseFixed128("1e30", 4, &fv)); /* exceeds pnFpMaxMag() */
+    assert(!pnParseFixed128("0.0000000000000000001", 21, &fv));
+    assert(!pnParseFixed128("1e30", 4, &fv));
     assert(!pnParseFixed128("1e", 2, &fv));
     assert(!pnParseFixed128("abc", 3, &fv));
 
     printf("[PASS] test_pn_lifecycle_and_parse\n");
 }
 
+static void test_pn_local_apply_upgrade_and_format(void) {
+    char buf[128];
+    const char *err = NULL;
+    crdtBuf d;
+
+    aaPNCounter *c = pnCounterCreate();
+    assert(!pnCounterInitFromString(c, "nope", 4, 10, 1, 0));
+    assert(pnCounterInitFromString(c, "10", 2, 10, 1, 0));
+    assert(pnCounterIsEmptyAfterReset(c) == 0);
+    pnCounterFormatValue(c, buf, sizeof(buf));
+    assert(strcmp(buf, "10") == 0);
+
+    assert(pnCounterApplyInt(c, 5, 20, 1, 7, 0x1111ULL, &d, &err));
+    assert(d.len == 44);
+    crdtBufFree(&d);
+    assert(pnCounterApplyInt(c, -20, 30, 1, 7, 0x1111ULL, &d, &err));
+    assert(d.len == 44);
+    crdtBufFree(&d);
+    assert(pnCounterSlotCount(c) == 1);
+    pnCounterFormatValue(c, buf, sizeof(buf));
+    assert(strcmp(buf, "-5") == 0);
+
+    /* Float upgrade + exact decimal formatting + NaN/overflow rollback */
+    assert(pnCounterApplyFloatStr(c, "0.25", 4, 40, 1, 7, 0x1111ULL, &d, &err));
+    assert(d.len == 44);
+    crdtBufFree(&d);
+    pnCounterFormatValue(c, buf, sizeof(buf));
+    assert(strcmp(buf, "-4.75") == 0);
+
+    assert(!pnCounterApplyFloatStr(c, "nan", 3, 50, 1, 7, 0x1111ULL, &d, &err));
+    assert(!pnCounterApplyFloatStr(c, "1e30", 4, 51, 1, 7, 0x1111ULL, &d, &err));
+    pnCounterFormatValue(c, buf, sizeof(buf));
+    assert(strcmp(buf, "-4.75") == 0);
+
+    /* Integer INCRBY rejects non-integral float state, succeeds once integral again */
+    assert(!pnCounterApplyInt(c, 5, 55, 1, 7, 0x1111ULL, &d, &err));
+    assert(pnCounterApplyFloatStr(c, "0.75", 4, 56, 1, 7, 0x1111ULL, &d, &err));
+    crdtBufFree(&d);
+    pnCounterFormatValue(c, buf, sizeof(buf));
+    assert(strcmp(buf, "-4") == 0);
+    assert(pnCounterApplyInt(c, 5, 60, 1, 7, 0x1111ULL, &d, &err));
+    crdtBufFree(&d);
+    pnCounterFormatValue(c, buf, sizeof(buf));
+    assert(strcmp(buf, "1") == 0);
+
+    /* Local INCR stays int64-bounded and fails closed on overflow without partial mutation */
+    aaPNCounter *w = pnCounterCreate();
+    assert(pnCounterApplyInt(w, INT64_MAX, 10, 1, 1, 0xAAAULL, &d, &err));
+    crdtBufFree(&d);
+    assert(!pnCounterApplyInt(w, 1, 20, 1, 1, 0xAAAULL, &d, &err));
+    pnCounterFormatValue(w, buf, sizeof(buf));
+    assert(strcmp(buf, "9223372036854775807") == 0);
+
+    /* Reject float upgrade when delta exceeds float range (~10^18) without upgrading */
+    assert(!pnCounterApplyFloatStr(w, "1e19", 4, 30, 1, 1, 0xAAAULL, &d, &err));
+    assert(w->is_float == 0);
+    pnCounterFormatValue(w, buf, sizeof(buf));
+    assert(strcmp(buf, "9223372036854775807") == 0);
+
+    pnCounterFree(c);
+    pnCounterFree(w);
+    printf("[PASS] test_pn_local_apply_upgrade_and_format\n");
+}
+
 int main(void) {
     test_pn_lifecycle_and_parse();
-    printf("All PN-Counter parse/lifecycle tests passed!\n");
+    test_pn_local_apply_upgrade_and_format();
+    printf("All PN-Counter local/parse tests passed!\n");
     return 0;
 }
