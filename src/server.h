@@ -2744,6 +2744,10 @@ struct valkeyServer {
     unsigned long long aa_origin_backlog_size;
     unsigned long long aa_max_total_backlog_bytes;
     unsigned long long aa_max_outbound_hold_bytes;
+    int aa_max_concurrent_fullsyncs;
+    unsigned long long aa_max_fullsync_rdb_bytes;
+    int aa_active_fullsyncs;
+    list *aa_fullsync_senders;
     int aa_sim_fsync_hold;
     unsigned long long aa_dedup_max_entries;
     unsigned long long aa_max_retired_writers;
@@ -3801,6 +3805,7 @@ void sendChildInfo(childInfoType info_type, size_t keys, char *pname);
 void receiveChildInfo(void);
 
 /* Fork helpers */
+void setupChildSignalHandlers(void);
 int serverFork(int purpose);
 int hasActiveChildProcess(void);
 int isSaveInProgress(void);
