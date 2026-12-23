@@ -203,9 +203,10 @@ configEnum repl_compression_enum[] = {{"no", REPL_COMPRESSION_NO},
 
 /* Output buffer limits presets. */
 clientBufferLimitsConfig clientBufferLimitsDefaults[CLIENT_TYPE_OBUF_COUNT] = {
-    {0, 0, 0},                                 /* normal */
-    {1024 * 1024 * 256, 1024 * 1024 * 64, 60}, /* replica */
-    {1024 * 1024 * 32, 1024 * 1024 * 8, 60}    /* pubsub */
+    {0, 0, 0},                                  /* normal */
+    {1024 * 1024 * 256, 1024 * 1024 * 64, 60},  /* replica */
+    {1024 * 1024 * 32, 1024 * 1024 * 8, 60},    /* pubsub */
+    {1024 * 1024 * 512, 1024 * 1024 * 128, 60}  /* aa-peer */
 };
 
 /* OOM Score defaults */
@@ -457,7 +458,9 @@ static int updateClientOutputBufferLimit(sds *args, int arg_len, const char **er
      * error in a single client class is present. */
     for (j = 0; j < arg_len; j += 4) {
         class = getClientTypeByName(args[j]);
-        if (class == -1 || class == CLIENT_TYPE_PRIMARY) {
+        int obuf_class = getClientObufClass(class);
+        if (class == -1 || class == CLIENT_TYPE_PRIMARY || class == CLIENT_TYPE_SLOT_IMPORT ||
+            class == CLIENT_TYPE_SLOT_EXPORT || obuf_class < 0) {
             if (err)
                 *err = "Invalid client class specified in "
                        "buffer limit configuration.";
@@ -474,10 +477,10 @@ static int updateClientOutputBufferLimit(sds *args, int arg_len, const char **er
             return 0;
         }
 
-        values[class].hard_limit_bytes = hard;
-        values[class].soft_limit_bytes = soft;
-        values[class].soft_limit_seconds = soft_seconds;
-        classes[class] = 1;
+        values[obuf_class].hard_limit_bytes = hard;
+        values[obuf_class].soft_limit_bytes = soft;
+        values[obuf_class].soft_limit_seconds = soft_seconds;
+        classes[obuf_class] = 1;
     }
 
     /* Finally set the new config. */
@@ -1632,7 +1635,7 @@ void rewriteConfigClientOutputBufferLimitOption(standardConfig *config,
         rewriteConfigFormatMemory(hard, sizeof(hard), server.client_obuf_limits[j].hard_limit_bytes);
         rewriteConfigFormatMemory(soft, sizeof(soft), server.client_obuf_limits[j].soft_limit_bytes);
 
-        char *typename = getClientTypeName(j);
+        char *typename = getClientTypeName(obufClassToClientType(j));
         if (!strcmp(typename, "slave")) typename = "replica";
         line = sdscatprintf(sdsempty(), "%s %s %s %s %ld", name, typename, hard, soft,
                             (long)server.client_obuf_limits[j].soft_limit_seconds);
@@ -2912,6 +2915,14 @@ int updateAppendFsync(const char **err) {
     return 1;
 }
 
+static int isValidAaAllowV1Compat(int val, const char **err) {
+    if (val && server.aa_enabled) {
+        if (err) *err = "aa-allow-v1-compat yes is rejected when aa-enabled yes";
+        return 0;
+    }
+    return 1;
+}
+
 static int updateBioAofOffloadEnabled(const char **err) {
     UNUSED(err);
     replyBlockingReset();
@@ -3142,7 +3153,8 @@ static sds getConfigClientOutputBufferLimitOption(standardConfig *config) {
     sds buf = sdsempty();
     int j;
     for (j = 0; j < CLIENT_TYPE_OBUF_COUNT; j++) {
-        buf = sdscatprintf(buf, "%s %llu %llu %ld", getClientTypeName(j), server.client_obuf_limits[j].hard_limit_bytes,
+        buf = sdscatprintf(buf, "%s %llu %llu %ld", getClientTypeName(obufClassToClientType(j)),
+                           server.client_obuf_limits[j].hard_limit_bytes,
                            server.client_obuf_limits[j].soft_limit_bytes,
                            (long)server.client_obuf_limits[j].soft_limit_seconds);
         if (j != CLIENT_TYPE_OBUF_COUNT - 1) buf = sdscatlen(buf, " ", 1);
@@ -3583,6 +3595,7 @@ standardConfig static_configs[] = {
     createBoolConfig("io-threads-always-active", NULL, MODIFIABLE_CONFIG | HIDDEN_CONFIG, server.io_threads_always_active, 0, NULL, NULL),
     createBoolConfig("bio-aof-offload-enabled", NULL, MODIFIABLE_CONFIG, server.bio_aof_offload_enabled, 0, NULL, updateBioAofOffloadEnabled),
     createBoolConfig("aa-enabled", NULL, IMMUTABLE_CONFIG, server.aa_enabled, 0, NULL, NULL),
+    createBoolConfig("aa-allow-v1-compat", NULL, MODIFIABLE_CONFIG, server.aa_allow_v1_compat, 0, isValidAaAllowV1Compat, NULL),
     createBoolConfig("aa-lww-fallback-on-collections", NULL, MODIFIABLE_CONFIG, server.aa_lww_fallback_on_collections, 0, NULL, NULL),
     createBoolConfig("aa-unsafe-nx-predicates", NULL, MODIFIABLE_CONFIG, server.aa_unsafe_nx_predicates, 0, NULL, NULL),
     createBoolConfig("aa-allow-insecure-plaintext", NULL, IMMUTABLE_CONFIG | PROTECTED_CONFIG, server.aa_allow_insecure_plaintext, 0, NULL, NULL),
