@@ -201,6 +201,10 @@ configEnum repl_compression_enum[] = {{"no", REPL_COMPRESSION_NO},
                                       {"zstd", REPL_COMPRESSION_ZSTD},
                                       {NULL, 0}};
 
+configEnum aa_fenced_rejoin_policy_enum[] = {{"destructive", AA_REJOIN_DESTRUCTIVE},
+                                              {"merge-post-gc", AA_REJOIN_MERGE_POST_GC},
+                                              {NULL, 0}};
+
 /* Output buffer limits presets. */
 clientBufferLimitsConfig clientBufferLimitsDefaults[CLIENT_TYPE_OBUF_COUNT] = {
     {0, 0, 0},                                  /* normal */
@@ -3662,6 +3666,7 @@ standardConfig static_configs[] = {
     createStringConfig("debug-context", NULL, MODIFIABLE_CONFIG | DEBUG_CONFIG | HIDDEN_CONFIG, ALLOW_EMPTY_STRING, server.debug_context, "", NULL, NULL),
     createStringConfig("aa-shard-uuid", NULL, IMMUTABLE_CONFIG, ALLOW_EMPTY_STRING, server.aa_shard_uuid_cfg, "", NULL, NULL),
     createStringConfig("aa-lineage-filename", NULL, IMMUTABLE_CONFIG, ALLOW_EMPTY_STRING, server.aa_lineage_filename, "aa-lineage.conf", NULL, NULL),
+    createStringConfig("aa-fenced-rejoin-dump-path", NULL, MODIFIABLE_CONFIG, ALLOW_EMPTY_STRING, server.aa_fenced_rejoin_dump_path, "", NULL, NULL),
     createStringConfig("aa-cluster-peers", NULL, IMMUTABLE_CONFIG, ALLOW_EMPTY_STRING, server.aa_cluster_peers, "", NULL, NULL),
 
     /* SDS Configs */
@@ -3750,7 +3755,9 @@ standardConfig static_configs[] = {
     createIntConfig("hotkeys-sampling-percentage", NULL, MODIFIABLE_CONFIG, 1, 100, server.hotkeys_sampling_percentage, 1, INTEGER_CONFIG, NULL, hotkeysSamplingCallback),
     createIntConfig("hotkeys-top-k", NULL, MODIFIABLE_CONFIG, 0, 1000, server.hotkeys_top_k, 0, INTEGER_CONFIG, NULL, hotkeysTopKCallback),
     createIntConfig("hotkeys-window-seconds", NULL, MODIFIABLE_CONFIG, 1, 300, server.hotkeys_window_seconds, 1, INTEGER_CONFIG, NULL, hotkeysWindowCallback),
+    createIntConfig("aa-fullsync-load-max-keys", NULL, MODIFIABLE_CONFIG, 1, 1000000, server.aa_fullsync_load_max_keys, AA_FULLSYNC_LOAD_MAX_KEYS_DEFAULT, INTEGER_CONFIG, NULL, NULL),
     createIntConfig("aa-max-concurrent-fullsyncs", NULL, MODIFIABLE_CONFIG, 1, 1024, server.aa_max_concurrent_fullsyncs, AA_MAX_CONCURRENT_FULLSYNCS_DEFAULT, INTEGER_CONFIG, NULL, NULL),
+    createEnumConfig("aa-fenced-rejoin-policy", NULL, MODIFIABLE_CONFIG, aa_fenced_rejoin_policy_enum, server.aa_fenced_rejoin_policy, AA_REJOIN_DESTRUCTIVE, NULL, NULL),
     createIntConfig("aa-proto-version", NULL, IMMUTABLE_CONFIG, 4, 4, server.aa_proto_version, 4, INTEGER_CONFIG, NULL, NULL),
     createIntConfig("aa-deployment-id", NULL, IMMUTABLE_CONFIG, 0, 65534, server.aa_deployment_id, 0, INTEGER_CONFIG, aaDeploymentIdIsValid, NULL),
     createIntConfig("aa-embed-threshold-bytes", NULL, IMMUTABLE_CONFIG, 128, 144, server.aa_embed_threshold_bytes, 128, INTEGER_CONFIG, NULL, NULL),
@@ -3789,6 +3796,7 @@ standardConfig static_configs[] = {
     createLongLongConfig("stream-node-max-entries", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.stream_node_max_entries, 100, INTEGER_CONFIG, NULL, NULL),
     createLongLongConfig("repl-backlog-size", NULL, MODIFIABLE_CONFIG, 1, LLONG_MAX, server.repl_backlog_size, 10 * 1024 * 1024, MEMORY_CONFIG, NULL, updateReplBacklogSize), /* Default: 10mb */
     createLongLongConfig("cluster-manual-failover-timeout", NULL, MODIFIABLE_CONFIG, 1, INT_MAX, server.cluster_mf_timeout, 5000, INTEGER_CONFIG, NULL, NULL),
+    createLongLongConfig("aa-fullsync-load-budget-us", NULL, MODIFIABLE_CONFIG, 100, LLONG_MAX, server.aa_fullsync_load_budget_us, AA_FULLSYNC_LOAD_BUDGET_US_DEFAULT, INTEGER_CONFIG, NULL, NULL),
     createLongLongConfig("aa-max-hlc-borrow-ms", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.aa_max_hlc_borrow_ms, AA_MAX_BORROW_MS_DEFAULT, INTEGER_CONFIG, NULL, NULL),
     createLongLongConfig("aa-max-clock-skew-ms", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.aa_max_clock_skew_ms, AA_MAX_SKEW_MS_DEFAULT, INTEGER_CONFIG, NULL, NULL),
     createLongLongConfig("aa-expire-grace-ms", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.aa_expire_grace_ms, 10000, INTEGER_CONFIG, NULL, NULL),
