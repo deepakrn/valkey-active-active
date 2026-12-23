@@ -251,6 +251,17 @@ void aaAdvanceVReplEx(const aaShardId *shard_uuid,
                       uint64_t hlc,
                       int advance_offset);
 void aaSetVReplDurable(const aaShardId *shard_uuid, uint16_t deployment_id, uint64_t durable_offset);
+uint64_t aaComputeStableHorizon(void);
+uint64_t aaComputeOriginStableHorizon(const aaShardId *shard_id);
+uint64_t aaComputeDeploymentStableHorizon(uint16_t deployment_id);
+uint64_t aaComputeGlobalCausalFloor(void);
+void aaRecordPeerAck(const aaShardId *shard_id,
+                     uint16_t deployment_id,
+                     uint64_t acked_hlc,
+                     const char *v_repl_str,
+                     const char *ack_replid,
+                     uint64_t ack_epoch,
+                     uint64_t sync_gen);
 void aaWritePeerProto(client *c, const char *buf, size_t len);
 void aaPeerOnDisconnect(client *c);
 

@@ -2027,6 +2027,59 @@ void replconfCommand(client *c) {
     uint16_t pending_dep = 0;
     int has_pending_dep = 0;
 
+    if (c->argc >= 2 && !strcasecmp(objectGetVal(c->argv[1]), "aa-ack")) {
+        /* REPLCONF aa-ack <shard_id> <acked_hlc> <v_repl_fsync> [replid <40hex> epoch <u64>] [sync-gen <u64>] */
+        if (!server.aa_enabled) {
+            addReplyError(c, "Active-Active is not enabled");
+            return;
+        }
+        if (!aaIsInboundTlsAllowed(c)) {
+            addReplyError(c, "TLS required for Active-Active peer commands");
+            return;
+        }
+        if (!c->flag.icr_peer || !c->aa || !c->aa->has_peer_uuid || !aaShardIdIsValid(&c->aa->peer_shard_id)) {
+            addReplyError(c, "REPLCONF aa-ack is only allowed on authenticated AA peer links");
+            return;
+        }
+        if (c->argc < 5 || (c->argc % 2) != 1) {
+            addReplyErrorObject(c, shared.syntaxerr);
+            return;
+        }
+        aaShardId ack_id;
+        unsigned long long acked = 0;
+        uint64_t ack_epoch = 0, sync_gen = 0;
+        const char *ack_replid = NULL;
+        int ok = 0;
+        sds orig_sds = objectGetVal(c->argv[2]);
+        if (aaShardIdFromStr(orig_sds, sdslen(orig_sds), &ack_id) == C_OK &&
+            string2ull(objectGetVal(c->argv[3]), sdslen(objectGetVal(c->argv[3])), &acked)) {
+            ok = 1;
+            for (int k = 5; k < c->argc; k += 2) {
+                sds opt = objectGetVal(c->argv[k]);
+                sds val = objectGetVal(c->argv[k + 1]);
+                if (!strcasecmp(opt, "replid")) {
+                    if (!aaIsLowerHex40(val, sdslen(val))) { ok = 0; break; }
+                    ack_replid = val;
+                } else if (!strcasecmp(opt, "epoch")) {
+                    if (aaParseU64Strict(val, sdslen(val), &ack_epoch) != C_OK) { ok = 0; break; }
+                } else if (!strcasecmp(opt, "sync-gen")) {
+                    if (aaParseU64Strict(val, sdslen(val), &sync_gen) != C_OK) { ok = 0; break; }
+                } else {
+                    ok = 0;
+                    break;
+                }
+            }
+        }
+        if (!ok || !aaShardIdEq(&ack_id, &c->aa->peer_shard_id)) {
+            addReplyError(c, "invalid aa-ack arguments");
+            return;
+        }
+        aaRecordPeerAck(&ack_id, c->aa->peer_deployment_id, (uint64_t)acked,
+                        objectGetVal(c->argv[4]), ack_replid, ack_epoch, sync_gen);
+        if (!c->flag.reply_off) addReply(c, shared.ok);
+        return;
+    }
+
     if (c->argc >= 2 && !strcasecmp(objectGetVal(c->argv[1]), "aa-skew")) {
         /* REPLCONF aa-skew <shard_id> <hlc> */
         if (!server.aa_enabled) {
