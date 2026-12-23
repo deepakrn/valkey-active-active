@@ -30,9 +30,9 @@ crdt_orset_test: crdt_orset_test.c crdt_orset.c crdt_orset.h crdt_pncounter.c cr
 test-orset: crdt_orset_test
 	ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./crdt_orset_test
 
-crdt_unit_test: crdt_unit_test.c crdt_pncounter.c crdt_common.h ../../src/aa_contract.h
+crdt_unit_test: crdt_unit_test.c crdt_pncounter.c crdt_orset.c crdt_common.h ../../src/aa_contract.h
 	$(CC) -std=gnu11 -Wall -Wextra -Wstrict-prototypes -Werror $(SAN_FLAGS) \
-		crdt_unit_test.c crdt_pncounter.c -o $@ -lm
+		crdt_unit_test.c crdt_pncounter.c crdt_orset.c -o $@ -lm
 
 test-unit: crdt_unit_test
 	ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./crdt_unit_test

@@ -87,4 +87,16 @@ typedef struct aaORMemberSlice {
 size_t orSetMembers(const aaORSet *s, aaORMemberSlice **out_list);
 void orSetFreeMembersList(aaORMemberSlice *list, size_t count);
 
+/* Local mutations: return number of newly added/removed elements (or popped count).
+ * out_delta is initialized & populated only if >= 1 mutation occurred (call crdtBufFree). */
+int orSetLocalAdd(aaORSet *s,
+                  const char *const *members,
+                  const size_t *lens,
+                  size_t n,
+                  uint64_t hlc,
+                  uint16_t deployment_id,
+                  uint64_t writer_epoch,
+                  uint64_t replid_tag,
+                  crdtBuf *out_delta);
+
 #endif /* CRDT_ORSET_H */
