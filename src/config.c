@@ -3585,6 +3585,7 @@ standardConfig static_configs[] = {
     createBoolConfig("aa-enabled", NULL, IMMUTABLE_CONFIG, server.aa_enabled, 0, NULL, NULL),
     createBoolConfig("aa-lww-fallback-on-collections", NULL, MODIFIABLE_CONFIG, server.aa_lww_fallback_on_collections, 0, NULL, NULL),
     createBoolConfig("aa-unsafe-nx-predicates", NULL, MODIFIABLE_CONFIG, server.aa_unsafe_nx_predicates, 0, NULL, NULL),
+    createBoolConfig("aa-allow-insecure-plaintext", NULL, IMMUTABLE_CONFIG | PROTECTED_CONFIG, server.aa_allow_insecure_plaintext, 0, NULL, NULL),
 
     /* String Configs */
     createStringConfig("aclfile", NULL, IMMUTABLE_CONFIG, ALLOW_EMPTY_STRING, server.acl_filename, "", NULL, NULL),
