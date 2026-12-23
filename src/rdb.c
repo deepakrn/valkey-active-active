@@ -3766,6 +3766,489 @@ char *rdbRioReadLine(void *ctx, char *buf, int size) {
     return buf;
 }
 
+enum {
+    RDB_ITEM_MORE = 0,
+    RDB_ITEM_EOF = 1,
+    RDB_ITEM_ERR = -1
+};
+
+enum {
+    RDB_ITEM_ERR_NONE = 0,
+    RDB_ITEM_ERR_EOF,
+    RDB_ITEM_ERR_LOAD,
+    RDB_ITEM_ERR_INLINE_FMT,
+    RDB_ITEM_ERR_INLINE_OOM
+};
+
+typedef struct rdbLoadItemState {
+    int rdbver;
+    bool is_redis_magic;
+    int rdbflags;
+    uint64_t dbid;
+    uint64_t db_size;
+    uint64_t expires_size;
+    int should_expand_db;
+    serverDb *db;
+    rdbLoadingCtx loading_ctx;
+    long long lru_idle;
+    long long lfu_freq;
+    long long expiretime;
+    long long empty_keys_skipped;
+    long long all_fields_expired;
+} rdbLoadItemState;
+
+/* Shared per-entry/opcode loader extracted from rdbLoadRioInternal().
+ * Returns RDB_ITEM_MORE, RDB_ITEM_EOF, or RDB_ITEM_ERR. */
+static int rdbLoadOneItem(rio *rdb,
+                          rdbLoadItemState *s,
+                          rdbSaveInfo *rsi,
+                          mstime_t now,
+                          int *out_err_kind) {
+    int type, error = 0;
+    sds key;
+    robj *val;
+    int rdbver = s->rdbver;
+    int rdbflags = s->rdbflags;
+    bool is_redis_magic = s->is_redis_magic;
+    rdbLoadingCtx *rdb_loading_ctx = &s->loading_ctx;
+
+    if (out_err_kind) *out_err_kind = RDB_ITEM_ERR_NONE;
+
+
+    /* Read type. */
+    if ((type = rdbLoadType(rdb)) == -1) goto eoferr;
+
+    /* Safeguard for unknown foreign opcode interpretations. */
+    if (is_redis_magic && type >= RDB_FOREIGN_TYPE_MIN && type <= RDB_FOREIGN_TYPE_MAX) {
+        serverLog(LL_WARNING, "Can't handle foreign type or opcode %d in RDB with version %d",
+                  type, rdbver);
+        goto loaderr;
+    }
+
+    /* Inline replication commands run on load. The opcode is honored on any
+     * RDB 81 or newer load, but loadCommandFromArgv only runs the embedded command if it is
+     * a write command or one that may replicate (e.g. PUBLISH, EVAL). This
+     * prevents a crafted RDB from invoking arbitrary commands through the
+     * fake client, which bypasses ACL checks. */
+    if (type == RDB_OPCODE_UPDATE) {
+        if (rdbver < 81) {
+            serverLog(LL_WARNING, "Opcode %d requires RDB version 81 or newer", type);
+            goto loaderr;
+        }
+        if (rdb_loading_ctx->dbarray != server.db) {
+            serverLog(LL_WARNING, "Inline RDB commands are not supported with swapdb loading");
+            goto loaderr;
+        }
+        robj **argv = NULL;
+        int argc = 0;
+        respParseResult pr = parseRespCommandFromReader(rdbRioReader, rdbRioReadLine, rdb, &argc, &argv);
+        if (pr == RESP_PARSE_EOF) goto eoferr;
+        if (pr == RESP_PARSE_FMTERR) {
+            if (out_err_kind) *out_err_kind = RDB_ITEM_ERR_INLINE_FMT;
+            return RDB_ITEM_ERR;
+        }
+        if (pr == RESP_PARSE_OOM) {
+            if (out_err_kind) *out_err_kind = RDB_ITEM_ERR_INLINE_OOM;
+            return RDB_ITEM_ERR;
+        }
+
+        /* Create the fake client the first time we see an inline command,
+         * then reuse it. Most loads have no inline commands, so we avoid
+         * making one until it is actually needed. */
+        if (rdb_loading_ctx->update_client == NULL) {
+            rdb_loading_ctx->update_client = createAOFClient();
+        }
+        client *fakeClient = rdb_loading_ctx->update_client;
+
+        fakeClient->db = s->db;
+        sds err = NULL;
+        int load_cmd_ret = loadCommandFromArgv(fakeClient, argv, argc, LOAD_CMD_SOURCE_INLINE_REPL, &err);
+        /* FUNCTION FLUSH and FUNCTION RESTORE FLUSH replace the current ctx. */
+        rdb_loading_ctx->functions_lib_ctx = functionsLibCtxGetCurrent();
+        /* On an unknown or invalid command, stop the load. Skipping it
+         * would leave this replica with different data than the primary. */
+        if (load_cmd_ret != LOAD_CMD_OK) {
+            serverLog(LL_WARNING, "Error applying inline command from RDB stream: %s", err);
+            sdsfree(err);
+            /* loadCommandFromArgv already freed argv via the fake client. */
+            goto loaderr;
+        }
+        fakeClient->cmd = NULL;
+        /* argv was freed by loadCommandFromArgv (through the fake client). */
+        return RDB_ITEM_MORE;
+    }
+
+    /* Handle special types. */
+    if (type == RDB_OPCODE_EXPIRETIME) {
+        /* EXPIRETIME: load an expire associated with the next key
+         * to load. Note that after loading an expire we need to
+         * load the actual type, and continue. */
+        s->expiretime = rdbLoadTime(rdb);
+        s->expiretime *= 1000;
+        if (rioGetReadError(rdb)) goto eoferr;
+        return RDB_ITEM_MORE; /* Read next opcode. */
+    } else if (type == RDB_OPCODE_EXPIRETIME_MS) {
+        /* EXPIRETIME_MS: milliseconds precision expire times introduced
+         * with RDB v3. Like EXPIRETIME but no with more precision. */
+        s->expiretime = rdbLoadMillisecondTime(rdb, rdbver);
+        if (rioGetReadError(rdb)) goto eoferr;
+        return RDB_ITEM_MORE; /* Read next opcode. */
+    } else if (type == RDB_OPCODE_FREQ) {
+        /* FREQ: LFU frequency. */
+        uint8_t byte;
+        if (rioRead(rdb, &byte, 1) == 0) goto eoferr;
+        s->lfu_freq = byte;
+        return RDB_ITEM_MORE; /* Read next opcode. */
+    } else if (type == RDB_OPCODE_IDLE) {
+        /* IDLE: LRU idle time. */
+        uint64_t qword;
+        if ((qword = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto eoferr;
+        s->lru_idle = qword;
+        return RDB_ITEM_MORE; /* Read next opcode. */
+    } else if (type == RDB_OPCODE_EOF) {
+        /* EOF: End of file, exit the main loop. */
+        return RDB_ITEM_EOF;
+    } else if (type == RDB_OPCODE_SELECTDB) {
+        /* SELECTDB: Select the specified database. */
+        if ((s->dbid = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto eoferr;
+        if (s->dbid >= (unsigned)server.dbnum) {
+            serverLog(LL_WARNING,
+                      "FATAL: Data file was created with a %s server configured to handle "
+                      "more than %d databases. Exiting\n",
+                      SERVER_TITLE, server.dbnum);
+            exit(1);
+        }
+        s->db = createDatabaseInArrayIfNeeded(rdb_loading_ctx->dbarray, s->dbid);
+        return RDB_ITEM_MORE; /* Read next opcode. */
+    } else if (type == RDB_OPCODE_RESIZEDB) {
+        /* RESIZEDB: Hint about the size of the keys in the currently
+         * selected data base, in order to avoid useless rehashing. */
+        if ((s->db_size = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto eoferr;
+        if ((s->expires_size = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto eoferr;
+        s->should_expand_db = 1;
+        return RDB_ITEM_MORE; /* Read next opcode. */
+    } else if (type == RDB_OPCODE_SLOT_INFO) {
+        /* RDB slot info size annotations used in pre-8.0 and foreign RDB.
+         * See the aux field "slot-info". */
+        uint64_t slot_id, slot_size, expires_slot_size;
+        if ((slot_id = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto eoferr;
+        if ((slot_size = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto eoferr;
+        if ((expires_slot_size = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto eoferr;
+        if (server.cluster_enabled && slot_id < CLUSTER_SLOTS) {
+            if (slot_size) kvstoreHashtableExpand(s->db->keys, slot_id, slot_size);
+            if (expires_slot_size) kvstoreHashtableExpand(s->db->expires, slot_id, expires_slot_size);
+            s->should_expand_db = 0;
+        }
+        return RDB_ITEM_MORE; /* Read next opcode. */
+    } else if (type == RDB_OPCODE_SLOT_IMPORT) {
+        if (clusterRDBLoadSlotImport(rdb, rdb_loading_ctx->dbarray) == C_ERR) goto eoferr;
+        return RDB_ITEM_MORE; /* Read next opcode. */
+    } else if (type == RDB_OPCODE_AUX) {
+        /* AUX: generic string-string fields. Use to add state to RDB
+         * which is backward compatible. Implementations of RDB loading
+         * are required to skip AUX fields they don't understand.
+         *
+         * An AUX field is composed of two strings: key and value. */
+        robj *auxkey, *auxval;
+        if ((auxkey = rdbLoadStringObject(rdb)) == NULL) goto eoferr;
+        if ((auxval = rdbLoadStringObject(rdb)) == NULL) {
+            decrRefCount(auxkey);
+            goto eoferr;
+        }
+
+        if (((char *)objectGetVal(auxkey))[0] == '%') {
+            /* All the fields with a name staring with '%' are considered
+             * information fields and are logged at startup with a log
+             * level of NOTICE. */
+            serverLog(LL_NOTICE, "RDB '%s': %s", (char *)objectGetVal(auxkey), (char *)objectGetVal(auxval));
+        } else if (!strcasecmp(objectGetVal(auxkey), "repl-stream-db")) {
+            if (rsi) rsi->repl_stream_db = atoi(objectGetVal(auxval));
+        } else if (!strcasecmp(objectGetVal(auxkey), "repl-id")) {
+            if (rsi && sdslen(objectGetVal(auxval)) == CONFIG_RUN_ID_SIZE) {
+                memcpy(rsi->repl_id, objectGetVal(auxval), CONFIG_RUN_ID_SIZE + 1);
+                rsi->repl_id_is_set = 1;
+            }
+        } else if (!strcasecmp(objectGetVal(auxkey), "repl-offset")) {
+            if (rsi) rsi->repl_offset = strtoll(objectGetVal(auxval), NULL, 10);
+        } else if (!strcasecmp(objectGetVal(auxkey), "lua")) {
+            /* Won't load the script back in memory anymore. */
+        } else if (!strcasecmp(objectGetVal(auxkey), "redis-ver")) {
+            serverLog(LL_NOTICE, "Loading RDB produced by Redis version %s", (char *)objectGetVal(auxval));
+        } else if (!strcasecmp(objectGetVal(auxkey), "valkey-ver")) {
+            serverLog(LL_NOTICE, "Loading RDB produced by Valkey version %s", (char *)objectGetVal(auxval));
+        } else if (!strcasecmp(objectGetVal(auxkey), "ctime")) {
+            time_t age = time(NULL) - strtol(objectGetVal(auxval), NULL, 10);
+            if (age < 0) age = 0;
+            serverLog(LL_NOTICE, "RDB age %ld seconds", (unsigned long)age);
+        } else if (!strcasecmp(objectGetVal(auxkey), "used-mem")) {
+            long long usedmem = strtoll(objectGetVal(auxval), NULL, 10);
+            serverLog(LL_NOTICE, "RDB memory usage when created %.2f Mb", (double)usedmem / (1024 * 1024));
+            server.loading_rdb_used_mem = usedmem;
+        } else if (!strcasecmp(objectGetVal(auxkey), "aof-preamble")) {
+            long long haspreamble = strtoll(objectGetVal(auxval), NULL, 10);
+            if (haspreamble) serverLog(LL_NOTICE, "RDB has an AOF tail");
+        } else if (!strcasecmp(objectGetVal(auxkey), "aof-base")) {
+            long long isbase = strtoll(objectGetVal(auxval), NULL, 10);
+            if (isbase) serverLog(LL_NOTICE, "RDB is base AOF");
+        } else if (!strcasecmp(objectGetVal(auxkey), "redis-bits")) {
+            /* Just ignored. */
+        } else if (!strcasecmp(objectGetVal(auxkey), "slot-info")) {
+            int slot_id;
+            unsigned long slot_size = 0, expires_slot_size = 0, keys_with_volatile_items_slot_size = 0;
+            /* Try to parse the slot information. In case the number of parsed arguments is smaller than expected
+             * we'll fail the RDB load. The use of sscanf was originally introduced in 8.0 to allow extending
+             * the optional saved slot information in future versions without having to bump the rdb version.
+             * This implementation should work in both upgrade and downgrade scenarios.
+             * In case of upgrade, missing data will just be ignored an untouched by sscanf.
+             * In case of relaxed rdb downgrade, trailing unknown data will simply be ignored.
+             * The verification only verifies we read the fields known to exist when we first introduced the slot-info AUX field,
+             * which are the slot number, number of keys in slot and the number of volatile keys. */
+            if (sscanf(objectGetVal(auxval), "%i,%lu,%lu,%lu",
+                       &slot_id, &slot_size, &expires_slot_size,
+                       &keys_with_volatile_items_slot_size) < 3) {
+                decrRefCount(auxkey);
+                decrRefCount(auxval);
+                goto eoferr;
+            }
+
+            if (server.cluster_enabled && slot_id >= 0 && slot_id < CLUSTER_SLOTS) {
+                /* In cluster mode we resize individual slot specific dictionaries based on the number of keys that
+                 * slot holds. */
+                if (slot_size) kvstoreHashtableExpand(s->db->keys, slot_id, slot_size);
+                if (expires_slot_size) kvstoreHashtableExpand(s->db->expires, slot_id, expires_slot_size);
+                if (keys_with_volatile_items_slot_size) {
+                    kvstoreHashtableExpand(s->db->keys_with_volatile_items,
+                                           slot_id,
+                                           keys_with_volatile_items_slot_size);
+                }
+                s->should_expand_db = 0;
+            }
+        } else {
+            /* Check if this is a dynamic aux field */
+            int handled = 0;
+            if (rdbAuxFields != NULL) {
+                dictEntry *de = dictFind(rdbAuxFields, objectGetVal(auxkey));
+                if (de != NULL) {
+                    handled = 1;
+                    rdbAuxFieldCodec *codec = (rdbAuxFieldCodec *)dictGetVal(de);
+                    if (codec->decoder(rdbflags, objectGetVal(auxval)) == C_ERR) {
+                        decrRefCount(auxkey);
+                        decrRefCount(auxval);
+                        goto eoferr;
+                    }
+                }
+            }
+
+            if (!handled) {
+                /* We ignore fields we don't understand, as by AUX field
+                 * contract. */
+                serverLog(LL_DEBUG, "Unrecognized RDB AUX field: '%s'", (char *)objectGetVal(auxkey));
+            }
+        }
+
+        decrRefCount(auxkey);
+        decrRefCount(auxval);
+        return RDB_ITEM_MORE; /* Read type again. */
+    } else if (type == RDB_OPCODE_MODULE_AUX) {
+        /* Load module data that is not related to the server key space.
+         * Such data can be potentially be stored both before and after the
+         * RDB keys-values section. */
+        uint64_t moduleid = rdbLoadLen(rdb, NULL);
+        int when_opcode = rdbLoadLen(rdb, NULL);
+        int when = rdbLoadLen(rdb, NULL);
+        if (rioGetReadError(rdb)) goto eoferr;
+        if (when_opcode != RDB_MODULE_OPCODE_UINT) {
+            rdbReportReadError("bad when_opcode");
+            goto eoferr;
+        }
+        moduleType *mt = moduleTypeLookupModuleByID(moduleid);
+        char name[10];
+        moduleTypeNameByID(name, moduleid);
+
+        if (!rdbCheckMode && mt == NULL) {
+            /* Unknown module. */
+            serverLog(LL_WARNING, "The RDB file contains AUX module data I can't load: no matching module '%s'",
+                      name);
+            exit(1);
+        } else if (!rdbCheckMode && mt != NULL) {
+            if (!mt->aux_load) {
+                /* Module doesn't support AUX. */
+                serverLog(LL_WARNING,
+                          "The RDB file contains module AUX data, but the module '%s' doesn't seem to support it.",
+                          name);
+                exit(1);
+            }
+
+            ValkeyModuleIO io;
+            moduleInitIOContext(&io, mt, rdb, NULL, -1);
+            /* Call the rdb_load method of the module providing the 10 bit
+             * encoding version in the lower 10 bits of the module ID. */
+            int rc = mt->aux_load(&io, moduleid & 1023, when);
+            if (io.ctx) {
+                moduleFreeContext(io.ctx);
+                zfree(io.ctx);
+            }
+            if (rc != VALKEYMODULE_OK || io.error) {
+                moduleTypeNameByID(name, moduleid);
+                serverLog(LL_WARNING,
+                          "The RDB file contains module AUX data for the module type '%s', that the responsible "
+                          "module is not able to load. Check for modules log above for additional clues.",
+                          name);
+                goto eoferr;
+            }
+            uint64_t eof = rdbLoadLen(rdb, NULL);
+            if (eof != RDB_MODULE_OPCODE_EOF) {
+                serverLog(LL_WARNING,
+                          "The RDB file contains module AUX data for the module '%s' that is not terminated by the "
+                          "proper module value EOF marker",
+                          name);
+                goto eoferr;
+            }
+            return RDB_ITEM_MORE;
+        } else {
+            /* RDB check mode. */
+            robj *aux = rdbLoadCheckModuleValue(rdb, name);
+            decrRefCount(aux);
+            return RDB_ITEM_MORE; /* Read next opcode. */
+        }
+    } else if (type == RDB_OPCODE_FUNCTION_PRE_GA) {
+        rdbReportCorruptRDB("Pre-release function format not supported.");
+        exit(1);
+    } else if (type == RDB_OPCODE_FUNCTION2) {
+        sds err = NULL;
+        if (rdbFunctionLoad(rdb, rdbver, rdb_loading_ctx->functions_lib_ctx, rdbflags, 0, &err) != C_OK) {
+            serverLog(LL_WARNING, "Failed loading library, %s", err);
+            sdsfree(err);
+            goto eoferr;
+        }
+        return RDB_ITEM_MORE;
+    }
+
+    /* If there is no slot info, it means that it's either not cluster mode or we are trying to load legacy RDB
+     * file. In this case we want to estimate number of keys per slot and resize accordingly. */
+    if (s->should_expand_db) {
+        dbExpand(s->db, s->db_size, 0);
+        dbExpandExpires(s->db, s->expires_size, 0);
+        s->should_expand_db = 0;
+    }
+
+    /* Read key */
+    if ((key = rdbGenericLoadStringObject(rdb, RDB_LOAD_SDS, NULL)) == NULL) goto eoferr;
+    /* Read value */
+    val = rdbLoadObject(type, rdb, key, s->db->id, &error, rdbflags, now);
+
+    /* Check if the key already expired. This function is used when loading
+     * an RDB file from disk, either at startup, or when an RDB was
+     * received from the primary. In the latter case, the primary is
+     * responsible for key expiry. If we would expire keys here, the
+     * snapshot taken by the primary may not be reflected on the replica.
+     * Similarly, if the base AOF is RDB format, we want to load all
+     * the keys they are, since the log of operations in the incr AOF
+     * is assumed to work in the exact keyspace state. */
+    if (val == NULL) {
+        /* Since we used to have bug that could lead to empty keys
+         * (See #8453), we rather not fail when empty key is encountered
+         * in an RDB file, instead we will silently discard it and
+         * continue loading. */
+        if (error == RDB_LOAD_ERR_EMPTY_KEY) {
+            if (s->empty_keys_skipped++ < 10) {
+                if (server.hide_user_data_from_log) {
+                    serverLog(LL_NOTICE, "rdbLoadObject skipping empty key");
+                } else {
+                    serverLog(LL_NOTICE, "rdbLoadObject skipping empty key: %s", key);
+                }
+            }
+            sdsfree(key);
+        } else if (error == RDB_LOAD_ERR_UNKNOWN_TYPE) {
+            sdsfree(key);
+            serverLog(LL_WARNING, "Unknown type or opcode when loading DB. Unrecoverable error, aborting now.");
+            goto loaderr;
+        } else if (error == RDB_LOAD_ERR_ALL_ITEMS_EXPIRED) {
+            s->all_fields_expired++;
+            sdsfree(key);
+        } else {
+            sdsfree(key);
+            goto eoferr;
+        }
+    } else if (s->expiretime < -1 ||
+               (iAmPrimary() && !(rdbflags & RDBFLAGS_AOF_PREAMBLE) && s->expiretime != -1 && s->expiretime < now)) {
+        /* A negative expire is dropped on every node, not just a primary,
+         * since active expire asserts that expire times are non-negative. */
+        if (rdbflags & RDBFLAGS_FEED_REPL) {
+            /* Caller should have created replication backlog,
+             * and now this path only works when rebooting,
+             * so we don't have replicas yet. */
+            serverAssert(server.repl_backlog != NULL && listLength(server.replicas) == 0);
+            robj keyobj;
+            initStaticStringObject(keyobj, key);
+            robj *argv[2];
+            argv[0] = server.lazyfree_lazy_expire ? shared.unlink : shared.del;
+            argv[1] = &keyobj;
+            replicationFeedReplicas(s->dbid, argv, 2);
+        }
+        sdsfree(key);
+        decrRefCount(val);
+        server.rdb_last_load_keys_expired++;
+    } else {
+        robj keyobj;
+        initStaticStringObject(keyobj, key);
+
+        /* Add the new object in the hash table */
+        int added = dbAddRDBLoad(s->db, key, &val);
+        server.rdb_last_load_keys_loaded++;
+        if (!added) {
+            if (rdbflags & RDBFLAGS_ALLOW_DUP) {
+                /* This flag is useful for DEBUG RELOAD special modes.
+                 * When it's set we allow new keys to replace the current
+                 * keys with the same name. */
+                dbSyncDelete(s->db, &keyobj);
+                added = dbAddRDBLoad(s->db, key, &val);
+                serverAssert(added);
+            } else {
+                if (server.hide_user_data_from_log) {
+                    serverLog(LL_WARNING, "RDB has duplicated key in DB %d", s->db->id);
+                } else {
+                    serverLog(LL_WARNING, "RDB has duplicated key '%s' in DB %d", key, s->db->id);
+                }
+                serverPanic("Duplicated key found in RDB file");
+            }
+        }
+
+        /* Set the expire time if needed */
+        if (s->expiretime != -1) {
+            val = setExpire(NULL, s->db, &keyobj, s->expiretime);
+        }
+
+        /* Set usage information (for eviction). */
+        objectSetLRUOrLFU(val, s->lfu_freq, s->lru_idle);
+
+        /* call key space notification on key loaded for modules only */
+        moduleNotifyKeyspaceEvent(NOTIFY_LOADED, "loaded", &keyobj, s->db->id);
+
+        /* Release key (sds), dictEntry stores a copy of it in embedded data */
+        sdsfree(key);
+    }
+
+    /* Loading the database more slowly is useful in order to test
+     * certain edge cases. */
+    if (server.key_load_delay) debugDelay(server.key_load_delay);
+
+    /* Reset the state that is key-specified and is populated by
+     * opcodes before the key, so that we start from scratch again. */
+    s->expiretime = -1;
+    s->lfu_freq = -1;
+    s->lru_idle = -1;
+    return RDB_ITEM_MORE;
+
+loaderr:
+    if (out_err_kind) *out_err_kind = RDB_ITEM_ERR_LOAD;
+    return RDB_ITEM_ERR;
+
+eoferr:
+    if (out_err_kind) *out_err_kind = RDB_ITEM_ERR_EOF;
+    return RDB_ITEM_ERR;
+}
+
 /* Load an RDB file from the rio stream 'rdb'. We return one of the following:
  * - RDB_OK On success
  * - RDB_INCOMPATIBLE If the RDB has an invalid signature or version
@@ -3774,12 +4257,8 @@ char *rdbRioReadLine(void *ctx, char *buf, int size) {
  * currently it only allow to set db object and functionLibCtx to which the data
  * will be loaded (in the future it might contains more such objects). */
 static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadingCtx *rdb_loading_ctx) {
-    uint64_t dbid = 0;
-    int type, rdbver;
-    uint64_t db_size = 0, expires_size = 0;
-    int should_expand_db = 0;
+    int rdbver;
     char buf[1024];
-    int error;
     long long empty_keys_skipped = 0;
     long long rdb_last_load_all_fields_expired = 0;
     bool is_valkey_magic = false, is_redis_magic = false;
@@ -3816,431 +4295,33 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
 
     serverDb *db = createDatabaseInArrayIfNeeded(rdb_loading_ctx->dbarray, 0);
 
-    /* Key-specific attributes, set by opcodes before the key type. */
-    long long lru_idle = -1, lfu_freq = -1, expiretime = -1, now = mstime();
+    rdbLoadItemState local;
+    memset(&local, 0, sizeof(local));
+    local.rdbver = rdbver;
+    local.is_redis_magic = is_redis_magic;
+    local.rdbflags = rdbflags;
+    local.db = db;
+    local.loading_ctx = *rdb_loading_ctx;
+    local.lru_idle = -1;
+    local.lfu_freq = -1;
+    local.expiretime = -1;
+    mstime_t now = mstime();
 
     while (1) {
-        sds key;
-        robj *val;
-
-        /* Read type. */
-        if ((type = rdbLoadType(rdb)) == -1) goto eoferr;
-
-        /* Safeguard for unknown foreign opcode interpretations. */
-        if (is_redis_magic && type >= RDB_FOREIGN_TYPE_MIN && type <= RDB_FOREIGN_TYPE_MAX) {
-            serverLog(LL_WARNING, "Can't handle foreign type or opcode %d in RDB with version %d",
-                      type, rdbver);
-            goto loaderr;
+        int err_kind = RDB_ITEM_ERR_NONE;
+        int rc = rdbLoadOneItem(rdb, &local, rsi, now, &err_kind);
+        if (rc == RDB_ITEM_EOF) break;
+        if (rc == RDB_ITEM_ERR) {
+            *rdb_loading_ctx = local.loading_ctx;
+            if (err_kind == RDB_ITEM_ERR_INLINE_FMT) goto inlinefmterr;
+            if (err_kind == RDB_ITEM_ERR_INLINE_OOM) goto inlineoomerr;
+            if (err_kind == RDB_ITEM_ERR_LOAD) goto loaderr;
+            goto eoferr;
         }
-
-        /* Inline replication commands run on load. The opcode is honored on any
-         * RDB 81 or newer load, but loadCommandFromArgv only runs the embedded command if it is
-         * a write command or one that may replicate (e.g. PUBLISH, EVAL). This
-         * prevents a crafted RDB from invoking arbitrary commands through the
-         * fake client, which bypasses ACL checks. */
-        if (type == RDB_OPCODE_UPDATE) {
-            if (rdbver < 81) {
-                serverLog(LL_WARNING, "Opcode %d requires RDB version 81 or newer", type);
-                goto loaderr;
-            }
-            if (rdb_loading_ctx->dbarray != server.db) {
-                serverLog(LL_WARNING, "Inline RDB commands are not supported with swapdb loading");
-                goto loaderr;
-            }
-            robj **argv = NULL;
-            int argc = 0;
-            respParseResult pr = parseRespCommandFromReader(rdbRioReader, rdbRioReadLine, rdb, &argc, &argv);
-            if (pr == RESP_PARSE_EOF) goto eoferr;
-            if (pr == RESP_PARSE_FMTERR) goto inlinefmterr;
-            if (pr == RESP_PARSE_OOM) goto inlineoomerr;
-
-            /* Create the fake client the first time we see an inline command,
-             * then reuse it. Most loads have no inline commands, so we avoid
-             * making one until it is actually needed. */
-            if (rdb_loading_ctx->update_client == NULL) {
-                rdb_loading_ctx->update_client = createAOFClient();
-            }
-            client *fakeClient = rdb_loading_ctx->update_client;
-
-            fakeClient->db = db;
-            sds err = NULL;
-            int load_cmd_ret = loadCommandFromArgv(fakeClient, argv, argc, LOAD_CMD_SOURCE_INLINE_REPL, &err);
-            /* FUNCTION FLUSH and FUNCTION RESTORE FLUSH replace the current ctx. */
-            rdb_loading_ctx->functions_lib_ctx = functionsLibCtxGetCurrent();
-            /* On an unknown or invalid command, stop the load. Skipping it
-             * would leave this replica with different data than the primary. */
-            if (load_cmd_ret != LOAD_CMD_OK) {
-                serverLog(LL_WARNING, "Error applying inline command from RDB stream: %s", err);
-                sdsfree(err);
-                /* loadCommandFromArgv already freed argv via the fake client. */
-                goto loaderr;
-            }
-            fakeClient->cmd = NULL;
-            /* argv was freed by loadCommandFromArgv (through the fake client). */
-            continue;
-        }
-
-        /* Handle special types. */
-        if (type == RDB_OPCODE_EXPIRETIME) {
-            /* EXPIRETIME: load an expire associated with the next key
-             * to load. Note that after loading an expire we need to
-             * load the actual type, and continue. */
-            expiretime = rdbLoadTime(rdb);
-            expiretime *= 1000;
-            if (rioGetReadError(rdb)) goto eoferr;
-            continue; /* Read next opcode. */
-        } else if (type == RDB_OPCODE_EXPIRETIME_MS) {
-            /* EXPIRETIME_MS: milliseconds precision expire times introduced
-             * with RDB v3. Like EXPIRETIME but no with more precision. */
-            expiretime = rdbLoadMillisecondTime(rdb, rdbver);
-            if (rioGetReadError(rdb)) goto eoferr;
-            continue; /* Read next opcode. */
-        } else if (type == RDB_OPCODE_FREQ) {
-            /* FREQ: LFU frequency. */
-            uint8_t byte;
-            if (rioRead(rdb, &byte, 1) == 0) goto eoferr;
-            lfu_freq = byte;
-            continue; /* Read next opcode. */
-        } else if (type == RDB_OPCODE_IDLE) {
-            /* IDLE: LRU idle time. */
-            uint64_t qword;
-            if ((qword = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto eoferr;
-            lru_idle = qword;
-            continue; /* Read next opcode. */
-        } else if (type == RDB_OPCODE_EOF) {
-            /* EOF: End of file, exit the main loop. */
-            break;
-        } else if (type == RDB_OPCODE_SELECTDB) {
-            /* SELECTDB: Select the specified database. */
-            if ((dbid = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto eoferr;
-            if (dbid >= (unsigned)server.dbnum) {
-                serverLog(LL_WARNING,
-                          "FATAL: Data file was created with a %s server configured to handle "
-                          "more than %d databases. Exiting\n",
-                          SERVER_TITLE, server.dbnum);
-                exit(1);
-            }
-            db = createDatabaseInArrayIfNeeded(rdb_loading_ctx->dbarray, dbid);
-            continue; /* Read next opcode. */
-        } else if (type == RDB_OPCODE_RESIZEDB) {
-            /* RESIZEDB: Hint about the size of the keys in the currently
-             * selected data base, in order to avoid useless rehashing. */
-            if ((db_size = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto eoferr;
-            if ((expires_size = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto eoferr;
-            should_expand_db = 1;
-            continue; /* Read next opcode. */
-        } else if (type == RDB_OPCODE_SLOT_INFO) {
-            /* RDB slot info size annotations used in pre-8.0 and foreign RDB.
-             * See the aux field "slot-info". */
-            uint64_t slot_id, slot_size, expires_slot_size;
-            if ((slot_id = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto eoferr;
-            if ((slot_size = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto eoferr;
-            if ((expires_slot_size = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto eoferr;
-            if (server.cluster_enabled && slot_id < CLUSTER_SLOTS) {
-                if (slot_size) kvstoreHashtableExpand(db->keys, slot_id, slot_size);
-                if (expires_slot_size) kvstoreHashtableExpand(db->expires, slot_id, expires_slot_size);
-                should_expand_db = 0;
-            }
-            continue; /* Read next opcode. */
-        } else if (type == RDB_OPCODE_SLOT_IMPORT) {
-            if (clusterRDBLoadSlotImport(rdb, rdb_loading_ctx->dbarray) == C_ERR) goto eoferr;
-            continue; /* Read next opcode. */
-        } else if (type == RDB_OPCODE_AUX) {
-            /* AUX: generic string-string fields. Use to add state to RDB
-             * which is backward compatible. Implementations of RDB loading
-             * are required to skip AUX fields they don't understand.
-             *
-             * An AUX field is composed of two strings: key and value. */
-            robj *auxkey, *auxval;
-            if ((auxkey = rdbLoadStringObject(rdb)) == NULL) goto eoferr;
-            if ((auxval = rdbLoadStringObject(rdb)) == NULL) {
-                decrRefCount(auxkey);
-                goto eoferr;
-            }
-
-            if (((char *)objectGetVal(auxkey))[0] == '%') {
-                /* All the fields with a name staring with '%' are considered
-                 * information fields and are logged at startup with a log
-                 * level of NOTICE. */
-                serverLog(LL_NOTICE, "RDB '%s': %s", (char *)objectGetVal(auxkey), (char *)objectGetVal(auxval));
-            } else if (!strcasecmp(objectGetVal(auxkey), "repl-stream-db")) {
-                if (rsi) rsi->repl_stream_db = atoi(objectGetVal(auxval));
-            } else if (!strcasecmp(objectGetVal(auxkey), "repl-id")) {
-                if (rsi && sdslen(objectGetVal(auxval)) == CONFIG_RUN_ID_SIZE) {
-                    memcpy(rsi->repl_id, objectGetVal(auxval), CONFIG_RUN_ID_SIZE + 1);
-                    rsi->repl_id_is_set = 1;
-                }
-            } else if (!strcasecmp(objectGetVal(auxkey), "repl-offset")) {
-                if (rsi) rsi->repl_offset = strtoll(objectGetVal(auxval), NULL, 10);
-            } else if (!strcasecmp(objectGetVal(auxkey), "lua")) {
-                /* Won't load the script back in memory anymore. */
-            } else if (!strcasecmp(objectGetVal(auxkey), "redis-ver")) {
-                serverLog(LL_NOTICE, "Loading RDB produced by Redis version %s", (char *)objectGetVal(auxval));
-            } else if (!strcasecmp(objectGetVal(auxkey), "valkey-ver")) {
-                serverLog(LL_NOTICE, "Loading RDB produced by Valkey version %s", (char *)objectGetVal(auxval));
-            } else if (!strcasecmp(objectGetVal(auxkey), "ctime")) {
-                time_t age = time(NULL) - strtol(objectGetVal(auxval), NULL, 10);
-                if (age < 0) age = 0;
-                serverLog(LL_NOTICE, "RDB age %ld seconds", (unsigned long)age);
-            } else if (!strcasecmp(objectGetVal(auxkey), "used-mem")) {
-                long long usedmem = strtoll(objectGetVal(auxval), NULL, 10);
-                serverLog(LL_NOTICE, "RDB memory usage when created %.2f Mb", (double)usedmem / (1024 * 1024));
-                server.loading_rdb_used_mem = usedmem;
-            } else if (!strcasecmp(objectGetVal(auxkey), "aof-preamble")) {
-                long long haspreamble = strtoll(objectGetVal(auxval), NULL, 10);
-                if (haspreamble) serverLog(LL_NOTICE, "RDB has an AOF tail");
-            } else if (!strcasecmp(objectGetVal(auxkey), "aof-base")) {
-                long long isbase = strtoll(objectGetVal(auxval), NULL, 10);
-                if (isbase) serverLog(LL_NOTICE, "RDB is base AOF");
-            } else if (!strcasecmp(objectGetVal(auxkey), "redis-bits")) {
-                /* Just ignored. */
-            } else if (!strcasecmp(objectGetVal(auxkey), "slot-info")) {
-                int slot_id;
-                unsigned long slot_size = 0, expires_slot_size = 0, keys_with_volatile_items_slot_size = 0;
-                /* Try to parse the slot information. In case the number of parsed arguments is smaller than expected
-                 * we'll fail the RDB load. The use of sscanf was originally introduced in 8.0 to allow extending
-                 * the optional saved slot information in future versions without having to bump the rdb version.
-                 * This implementation should work in both upgrade and downgrade scenarios.
-                 * In case of upgrade, missing data will just be ignored an untouched by sscanf.
-                 * In case of relaxed rdb downgrade, trailing unknown data will simply be ignored.
-                 * The verification only verifies we read the fields known to exist when we first introduced the slot-info AUX field,
-                 * which are the slot number, number of keys in slot and the number of volatile keys. */
-                if (sscanf(objectGetVal(auxval), "%i,%lu,%lu,%lu",
-                           &slot_id, &slot_size, &expires_slot_size,
-                           &keys_with_volatile_items_slot_size) < 3) {
-                    decrRefCount(auxkey);
-                    decrRefCount(auxval);
-                    goto eoferr;
-                }
-
-                if (server.cluster_enabled && slot_id >= 0 && slot_id < CLUSTER_SLOTS) {
-                    /* In cluster mode we resize individual slot specific dictionaries based on the number of keys that
-                     * slot holds. */
-                    if (slot_size) kvstoreHashtableExpand(db->keys, slot_id, slot_size);
-                    if (expires_slot_size) kvstoreHashtableExpand(db->expires, slot_id, expires_slot_size);
-                    if (keys_with_volatile_items_slot_size) {
-                        kvstoreHashtableExpand(db->keys_with_volatile_items,
-                                               slot_id,
-                                               keys_with_volatile_items_slot_size);
-                    }
-                    should_expand_db = 0;
-                }
-            } else {
-                /* Check if this is a dynamic aux field */
-                int handled = 0;
-                if (rdbAuxFields != NULL) {
-                    dictEntry *de = dictFind(rdbAuxFields, objectGetVal(auxkey));
-                    if (de != NULL) {
-                        handled = 1;
-                        rdbAuxFieldCodec *codec = (rdbAuxFieldCodec *)dictGetVal(de);
-                        if (codec->decoder(rdbflags, objectGetVal(auxval)) == C_ERR) {
-                            decrRefCount(auxkey);
-                            decrRefCount(auxval);
-                            goto eoferr;
-                        }
-                    }
-                }
-
-                if (!handled) {
-                    /* We ignore fields we don't understand, as by AUX field
-                     * contract. */
-                    serverLog(LL_DEBUG, "Unrecognized RDB AUX field: '%s'", (char *)objectGetVal(auxkey));
-                }
-            }
-
-            decrRefCount(auxkey);
-            decrRefCount(auxval);
-            continue; /* Read type again. */
-        } else if (type == RDB_OPCODE_MODULE_AUX) {
-            /* Load module data that is not related to the server key space.
-             * Such data can be potentially be stored both before and after the
-             * RDB keys-values section. */
-            uint64_t moduleid = rdbLoadLen(rdb, NULL);
-            int when_opcode = rdbLoadLen(rdb, NULL);
-            int when = rdbLoadLen(rdb, NULL);
-            if (rioGetReadError(rdb)) goto eoferr;
-            if (when_opcode != RDB_MODULE_OPCODE_UINT) {
-                rdbReportReadError("bad when_opcode");
-                goto eoferr;
-            }
-            moduleType *mt = moduleTypeLookupModuleByID(moduleid);
-            char name[10];
-            moduleTypeNameByID(name, moduleid);
-
-            if (!rdbCheckMode && mt == NULL) {
-                /* Unknown module. */
-                serverLog(LL_WARNING, "The RDB file contains AUX module data I can't load: no matching module '%s'",
-                          name);
-                exit(1);
-            } else if (!rdbCheckMode && mt != NULL) {
-                if (!mt->aux_load) {
-                    /* Module doesn't support AUX. */
-                    serverLog(LL_WARNING,
-                              "The RDB file contains module AUX data, but the module '%s' doesn't seem to support it.",
-                              name);
-                    exit(1);
-                }
-
-                ValkeyModuleIO io;
-                moduleInitIOContext(&io, mt, rdb, NULL, -1);
-                /* Call the rdb_load method of the module providing the 10 bit
-                 * encoding version in the lower 10 bits of the module ID. */
-                int rc = mt->aux_load(&io, moduleid & 1023, when);
-                if (io.ctx) {
-                    moduleFreeContext(io.ctx);
-                    zfree(io.ctx);
-                }
-                if (rc != VALKEYMODULE_OK || io.error) {
-                    moduleTypeNameByID(name, moduleid);
-                    serverLog(LL_WARNING,
-                              "The RDB file contains module AUX data for the module type '%s', that the responsible "
-                              "module is not able to load. Check for modules log above for additional clues.",
-                              name);
-                    goto eoferr;
-                }
-                uint64_t eof = rdbLoadLen(rdb, NULL);
-                if (eof != RDB_MODULE_OPCODE_EOF) {
-                    serverLog(LL_WARNING,
-                              "The RDB file contains module AUX data for the module '%s' that is not terminated by the "
-                              "proper module value EOF marker",
-                              name);
-                    goto eoferr;
-                }
-                continue;
-            } else {
-                /* RDB check mode. */
-                robj *aux = rdbLoadCheckModuleValue(rdb, name);
-                decrRefCount(aux);
-                continue; /* Read next opcode. */
-            }
-        } else if (type == RDB_OPCODE_FUNCTION_PRE_GA) {
-            rdbReportCorruptRDB("Pre-release function format not supported.");
-            exit(1);
-        } else if (type == RDB_OPCODE_FUNCTION2) {
-            sds err = NULL;
-            if (rdbFunctionLoad(rdb, rdbver, rdb_loading_ctx->functions_lib_ctx, rdbflags, 0, &err) != C_OK) {
-                serverLog(LL_WARNING, "Failed loading library, %s", err);
-                sdsfree(err);
-                goto eoferr;
-            }
-            continue;
-        }
-
-        /* If there is no slot info, it means that it's either not cluster mode or we are trying to load legacy RDB
-         * file. In this case we want to estimate number of keys per slot and resize accordingly. */
-        if (should_expand_db) {
-            dbExpand(db, db_size, 0);
-            dbExpandExpires(db, expires_size, 0);
-            should_expand_db = 0;
-        }
-
-        /* Read key */
-        if ((key = rdbGenericLoadStringObject(rdb, RDB_LOAD_SDS, NULL)) == NULL) goto eoferr;
-        /* Read value */
-        val = rdbLoadObject(type, rdb, key, db->id, &error, rdbflags, now);
-
-        /* Check if the key already expired. This function is used when loading
-         * an RDB file from disk, either at startup, or when an RDB was
-         * received from the primary. In the latter case, the primary is
-         * responsible for key expiry. If we would expire keys here, the
-         * snapshot taken by the primary may not be reflected on the replica.
-         * Similarly, if the base AOF is RDB format, we want to load all
-         * the keys they are, since the log of operations in the incr AOF
-         * is assumed to work in the exact keyspace state. */
-        if (val == NULL) {
-            /* Since we used to have bug that could lead to empty keys
-             * (See #8453), we rather not fail when empty key is encountered
-             * in an RDB file, instead we will silently discard it and
-             * continue loading. */
-            if (error == RDB_LOAD_ERR_EMPTY_KEY) {
-                if (empty_keys_skipped++ < 10) {
-                    if (server.hide_user_data_from_log) {
-                        serverLog(LL_NOTICE, "rdbLoadObject skipping empty key");
-                    } else {
-                        serverLog(LL_NOTICE, "rdbLoadObject skipping empty key: %s", key);
-                    }
-                }
-                sdsfree(key);
-            } else if (error == RDB_LOAD_ERR_UNKNOWN_TYPE) {
-                sdsfree(key);
-                serverLog(LL_WARNING, "Unknown type or opcode when loading DB. Unrecoverable error, aborting now.");
-                goto loaderr;
-            } else if (error == RDB_LOAD_ERR_ALL_ITEMS_EXPIRED) {
-                rdb_last_load_all_fields_expired++;
-                sdsfree(key);
-            } else {
-                sdsfree(key);
-                goto eoferr;
-            }
-        } else if (expiretime < -1 ||
-                   (iAmPrimary() && !(rdbflags & RDBFLAGS_AOF_PREAMBLE) && expiretime != -1 && expiretime < now)) {
-            /* A negative expire is dropped on every node, not just a primary,
-             * since active expire asserts that expire times are non-negative. */
-            if (rdbflags & RDBFLAGS_FEED_REPL) {
-                /* Caller should have created replication backlog,
-                 * and now this path only works when rebooting,
-                 * so we don't have replicas yet. */
-                serverAssert(server.repl_backlog != NULL && listLength(server.replicas) == 0);
-                robj keyobj;
-                initStaticStringObject(keyobj, key);
-                robj *argv[2];
-                argv[0] = server.lazyfree_lazy_expire ? shared.unlink : shared.del;
-                argv[1] = &keyobj;
-                replicationFeedReplicas(dbid, argv, 2);
-            }
-            sdsfree(key);
-            decrRefCount(val);
-            server.rdb_last_load_keys_expired++;
-        } else {
-            robj keyobj;
-            initStaticStringObject(keyobj, key);
-
-            /* Add the new object in the hash table */
-            int added = dbAddRDBLoad(db, key, &val);
-            server.rdb_last_load_keys_loaded++;
-            if (!added) {
-                if (rdbflags & RDBFLAGS_ALLOW_DUP) {
-                    /* This flag is useful for DEBUG RELOAD special modes.
-                     * When it's set we allow new keys to replace the current
-                     * keys with the same name. */
-                    dbSyncDelete(db, &keyobj);
-                    added = dbAddRDBLoad(db, key, &val);
-                    serverAssert(added);
-                } else {
-                    if (server.hide_user_data_from_log) {
-                        serverLog(LL_WARNING, "RDB has duplicated key in DB %d", db->id);
-                    } else {
-                        serverLog(LL_WARNING, "RDB has duplicated key '%s' in DB %d", key, db->id);
-                    }
-                    serverPanic("Duplicated key found in RDB file");
-                }
-            }
-
-            /* Set the expire time if needed */
-            if (expiretime != -1) {
-                val = setExpire(NULL, db, &keyobj, expiretime);
-            }
-
-            /* Set usage information (for eviction). */
-            objectSetLRUOrLFU(val, lfu_freq, lru_idle);
-
-            /* call key space notification on key loaded for modules only */
-            moduleNotifyKeyspaceEvent(NOTIFY_LOADED, "loaded", &keyobj, db->id);
-
-            /* Release key (sds), dictEntry stores a copy of it in embedded data */
-            sdsfree(key);
-        }
-
-        /* Loading the database more slowly is useful in order to test
-         * certain edge cases. */
-        if (server.key_load_delay) debugDelay(server.key_load_delay);
-
-        /* Reset the state that is key-specified and is populated by
-         * opcodes before the key, so that we start from scratch again. */
-        expiretime = -1;
-        lfu_freq = -1;
-        lru_idle = -1;
     }
+    *rdb_loading_ctx = local.loading_ctx;
+    empty_keys_skipped = local.empty_keys_skipped;
+    rdb_last_load_all_fields_expired = local.all_fields_expired;
     /* Verify the checksum if RDB version is >= 5 */
     if (rdbver >= 5) {
         uint64_t cksum, expected = rdb->cksum;
