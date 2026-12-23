@@ -645,6 +645,59 @@ static void test_v2_codecs_overflow_lineage_and_tiebreaks(void) {
     printf("[PASS] test_v2_codecs_overflow_lineage_and_tiebreaks (PN+ORSet subset)\n");
 }
 
+static void test_remediation_regressions(void) {
+    const char *err = NULL;
+    int cr = 0;
+    char outv[128];
+    size_t outl = 0;
+    /* 2. HINCRBYFLOAT nan atomic rollback (missing field, tombstoned field with TTL meta, existing HF_STR) */
+    aaHash *rh = aaHashCreate();
+    assert(aaHashLocalIncrByFloat(rh, "phantom", 7, "nan", 3, 1000, 100, 1, 1, 0xaaULL,
+                                  NULL, outv, sizeof(outv), &outl, &err) == 0);
+    assert(aaHashLen(rh, 1000) == 0);
+    assert(aaHashExists(rh, "phantom", 7, 1000) == 0);
+    assert(rh->u.dict->active_count == 0 && rh->u.dict->total_entries == 0);
+
+    /* Tombstoned field with preserved ttl_hlc & expire_at_ms */
+    const char *rf = "tf", *rv = "5";
+    size_t rfl = 2, rvl = 1;
+    int er = 0;
+    assert(aaHashLocalSet(rh, &rf, &rfl, &rv, &rvl, 1, -1, 1000, 110, 1, NULL, &cr) == 1);
+    assert(aaHashLocalDel(rh, &rf, &rfl, 1, 1001, 120, 1, NULL) == 1);
+    aaHashField *rtf = NULL;
+    for (size_t i = 0; i < rh->u.dict->num_buckets; i++) {
+        for (aaHashField *p = rh->u.dict->buckets[i]; p; p = p->next) {
+            if (p->field_len == rfl && memcmp(p->field, rf, rfl) == 0) rtf = p;
+        }
+    }
+    assert(rtf != NULL && rtf->kind == HF_TOMB);
+    rtf->expire_at_ms = 9999;
+    rtf->ttl_hlc = 123;
+    rtf->ttl_deployment = 2;
+    size_t act_before = rh->u.dict->active_count;
+    assert(aaHashLocalIncrByFloat(rh, rf, rfl, "nan", 3, 1002, 130, 1, 1, 0xaaULL,
+                                  NULL, outv, sizeof(outv), &outl, &err) == 0);
+    assert(rtf->kind == HF_TOMB && rtf->pn == NULL);
+    assert(rtf->expire_at_ms == 9999 && rtf->ttl_hlc == 123 && rtf->ttl_deployment == 2);
+    assert(rh->u.dict->active_count == act_before);
+
+    /* Existing HF_STR promoted then failing HINCRBYFLOAT nan restores HF_STR intact */
+    const char *sf = "sf", *sv = "10";
+    size_t sfl = 2, svl = 2;
+    assert(aaHashLocalSet(rh, &sf, &sfl, &sv, &svl, 1, -1, 1000, 140, 1, NULL, &cr) == 1);
+    assert(aaHashLocalIncrByFloat(rh, sf, sfl, "nan", 3, 1003, 150, 1, 1, 0xaaULL,
+                                  NULL, outv, sizeof(outv), &outl, &err) == 0);
+    char *got = NULL;
+    size_t gl = 0;
+    assert(aaHashLen(rh, 1003) == 1);
+    assert(aaHashGet(rh, sf, sfl, 1003, &got, &gl) && strcmp(got, "10") == 0);
+    crdt_free(got);
+    (void)er;
+    aaHashFree(rh);
+
+    printf("[PASS] test_remediation_regressions (HINCRBYFLOAT nan subset)\n");
+}
+
 typedef struct testArchiveFrameRec {
     uint8_t *data;
     size_t len;
@@ -1849,6 +1902,8 @@ int main(void) {
     test_hash_listpack_ttl_and_clash();
 
     test_v2_codecs_overflow_lineage_and_tiebreaks();
+
+    test_remediation_regressions();
 
     test_archived_base_compaction_and_tiebreak();
 
