@@ -4,6 +4,7 @@
 #include "aa_lineage.h"
 #include "rdb.h"
 #include <stdlib.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 
 #define AA_PEER_MAX_CTRL_LINE_LEN (64U * 1024U)
@@ -20,6 +21,9 @@ enum {
 };
 
 static void aaFullSyncSenderDestroy(aaFullSyncSender *s, int kill_mode);
+static int aaCanStartFullSync(client *c, const char **out_err);
+static void aaSendFullSyncRdb(client *c, const uint8_t *slot_filter_bmp, const char *mode, uint64_t sync_gen);
+static void aaTriggerReverseForkPull(const aaShardId *peer_uuid, uint16_t peer_deployment_id);
 
 static pid_t *orphan_fullsync_pids = NULL;
 static size_t orphan_fullsync_count = 0;
@@ -4220,16 +4224,30 @@ void psyncAACommand(client *c) {
     }
 
     if (!strcasecmp(objectGetVal(c->argv[count_idx]), "?")) {
-        static const char fs_req[] = "-AAFULLSYNC_REQUIRED full sync unavailable in this build\r\n";
-        aaWritePeerProto(c, fs_req, sizeof(fs_req) - 1);
+        const char *fs_err = NULL;
+        if (!aaCanStartFullSync(c, &fs_err)) {
+            if (fs_err) aaWritePeerProto(c, fs_err, strlen(fs_err));
+            else if (!c->conn) freeClientAsync(c);
+            return;
+        }
+        c->flag.icr_peer = 1;
+        c->flag.reply_off = 1;
+        aaSendFullSyncRdb(c, aas->peer_has_slots ? aas->peer_slots : NULL, "SYNC", 0);
         return;
     }
 
     long long n_pairs = 0;
     if (getLongLongFromObject(c->argv[count_idx], &n_pairs) != C_OK || n_pairs < 0 ||
         c->argc < count_idx + 1 + n_pairs) {
-        static const char fs_req[] = "-AAFULLSYNC_REQUIRED full sync unavailable in this build\r\n";
-        aaWritePeerProto(c, fs_req, sizeof(fs_req) - 1);
+        const char *fs_err = NULL;
+        if (!aaCanStartFullSync(c, &fs_err)) {
+            if (fs_err) aaWritePeerProto(c, fs_err, strlen(fs_err));
+            else if (!c->conn) freeClientAsync(c);
+            return;
+        }
+        c->flag.icr_peer = 1;
+        c->flag.reply_off = 1;
+        aaSendFullSyncRdb(c, aas->peer_has_slots ? aas->peer_slots : NULL, "SYNC", 0);
         return;
     }
 
@@ -4239,6 +4257,7 @@ void psyncAACommand(client *c) {
     char req_self_replid[AA_REPLID_SIZE + 1] = {0};
     int found_self = 0;
     int need_fullsync = 0;
+    int fork_detected = 0;
 
     aaShardId seen_foreign_stack[64];
     aaShardId *seen_foreign = seen_foreign_stack;
@@ -4273,6 +4292,7 @@ void psyncAACommand(client *c) {
                     need_fullsync = 1;
                 } else if (r[0] && !aaBacklogMatchesLineage(ob, r, ep, off)) {
                     need_fullsync = 1;
+                    fork_detected = 1;
                     server.aa_fork_detected_total++;
                 }
             } else {
@@ -4342,6 +4362,7 @@ void psyncAACommand(client *c) {
         } else if (req_self_replid[0] &&
                    !aaBacklogMatchesLineage(self_b, req_self_replid, req_self_epoch, req_self_off)) {
             need_fullsync = 1;
+            fork_detected = 1;
             server.aa_fork_detected_total++;
         }
     } else if (found_self && req_self_off > 0) {
@@ -4349,8 +4370,16 @@ void psyncAACommand(client *c) {
     }
 
     if (need_fullsync) {
-        static const char fs_req[] = "-AAFULLSYNC_REQUIRED full sync unavailable in this build\r\n";
-        aaWritePeerProto(c, fs_req, sizeof(fs_req) - 1);
+        const char *fs_err = NULL;
+        if (!aaCanStartFullSync(c, &fs_err)) {
+            if (fs_err) aaWritePeerProto(c, fs_err, strlen(fs_err));
+            else if (!c->conn) freeClientAsync(c);
+            return;
+        }
+        if (fork_detected) aaTriggerReverseForkPull(&peer_uuid, aas->peer_deployment_id);
+        c->flag.icr_peer = 1;
+        c->flag.reply_off = 1;
+        aaSendFullSyncRdb(c, aas->peer_has_slots ? aas->peer_slots : NULL, fork_detected ? "FORK" : "SYNC", 0);
         return;
     }
 
@@ -5813,7 +5842,7 @@ static void aaFullSyncSendChunkHandler(connection *conn) {
     }
 }
 
-void aaFullSyncPipeReadyHandler(aeEventLoop *el, int fd, void *privdata, int mask) {
+static void aaFullSyncPipeReadyHandler(aeEventLoop *el, int fd, void *privdata, int mask) {
     UNUSED(el);
     UNUSED(mask);
     aaFullSyncSender *s = privdata;
@@ -5892,4 +5921,436 @@ void aaFullSyncPipeReadyHandler(aeEventLoop *el, int fd, void *privdata, int mas
         return;
     }
     aaFullSyncSendChunkHandler(s->peer->conn);
+}
+
+static int aaMakeTempPath(const char *prefix, char *out, size_t out_len) {
+    static uint64_t tmp_seq = 0;
+    int n = snprintf(out, out_len, "%s-%d-%llu-XXXXXX",
+                     prefix, (int)getpid(), (unsigned long long)(++tmp_seq));
+    if (n <= 0 || (size_t)n >= out_len) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    return mkostemp(out, O_CLOEXEC);
+}
+
+static int aaCanStartFullSync(client *c, const char **out_err) {
+    if (!c || !c->conn) {
+        if (out_err) *out_err = NULL;
+        return 0;
+    }
+    if ((c->aa && c->aa->fullsync_sender) ||
+        c->flag.aa_outbound_peer ||
+        (server.aa_outbound_peers && listSearchKey(server.aa_outbound_peers, c) != NULL)) {
+        if (out_err) *out_err = NULL; /* Never inject -TRYAGAIN mid-stream into raw RDB or AAFRAME bytes. */
+        return 0;
+    }
+    if (server.aa_active_fullsyncs >= server.aa_max_concurrent_fullsyncs) {
+        if (out_err) *out_err = "-TRYAGAIN max concurrent FULLSYNC_AA reached\r\n";
+        return 0;
+    }
+    return 1;
+}
+
+static void aaSendFullSyncRdb(client *c, const uint8_t *slot_filter_bmp, const char *mode, uint64_t sync_gen) {
+    const char *err = NULL;
+    if (!aaCanStartFullSync(c, &err)) {
+        if (err && (!c->aa || !c->aa->fullsync_sender)) {
+            aaWritePeerProto(c, err, strlen(err));
+        } else if (!c->conn) {
+            freeClientAsync(c);
+        }
+        return;
+    }
+    aaClientState *aas = aaEnsureClientState(c);
+    if (!server.aa_fullsync_senders) server.aa_fullsync_senders = listCreate();
+
+    aaFullSyncSender *s = zcalloc(sizeof(*s));
+    s->peer = c;
+    s->child_pid = -1;
+    s->status_pipe_read_fd = -1;
+    s->tmp_fd = -1;
+    s->sync_gen = sync_gen;
+    s->peer_shard_id = aas->peer_shard_id;
+    s->peer_deployment_id = aas->peer_deployment_id;
+    if (slot_filter_bmp) {
+        memcpy(s->slot_filter_bmp, slot_filter_bmp, AA_SLOT_BITMAP_BYTES);
+        s->has_slot_filter = 1;
+    }
+
+    /* Capture full per-stream fork-time vector (COW point-in-time). */
+    size_t bl_cnt = server.aa_origin_backlogs ? listLength(server.aa_origin_backlogs) : 0;
+    s->fork_origins = zcalloc(sizeof(aaFullSyncForkOrigin) * (bl_cnt + 1));
+    int saw_self = 0;
+    if (server.aa_origin_backlogs) {
+        listIter li;
+        listNode *ln;
+        listRewind(server.aa_origin_backlogs, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            aaOriginBacklog *b = ln->value;
+            aaFullSyncForkOrigin *fo = &s->fork_origins[s->fork_origin_count++];
+            fo->shard_id = b->shard_id;
+            fo->deployment_id = b->deployment_id;
+            fo->end_offset = b->end_offset;
+            fo->failover_epoch = b->failover_epoch;
+            aaCopyReplid(fo->active_replid, b->active_replid);
+            if (aaShardIdEq(&b->shard_id, &server.aa_shard_id)) {
+                saw_self = 1;
+                s->self_end_offset = b->end_offset;
+            }
+        }
+    }
+    if (!saw_self) {
+        aaFullSyncForkOrigin *fo = &s->fork_origins[s->fork_origin_count++];
+        fo->shard_id = server.aa_shard_id;
+        fo->deployment_id = (uint16_t)server.aa_deployment_id;
+        fo->end_offset = 0;
+        fo->failover_epoch = aaCurrentEpoch();
+        aaCopyReplid(fo->active_replid, server.replid);
+        s->self_end_offset = 0;
+    }
+
+    char path[256];
+    int tmp_fd = aaMakeTempPath("temp-aa-send", path, sizeof(path));
+    if (tmp_fd < 0) {
+        serverLog(LL_WARNING, "AA: Failed to create FULLSYNC_AA temp file: %s", strerror(errno));
+        zfree(s->fork_origins);
+        zfree(s);
+        freeClientAsync(c);
+        return;
+    }
+    s->tmpfile = sdsnew(path);
+
+    int pfds[2] = {-1, -1};
+    if (anetPipe(pfds, O_NONBLOCK | O_CLOEXEC, O_CLOEXEC) != 0) {
+        serverLog(LL_WARNING, "AA: Failed to create FULLSYNC_AA status pipe: %s", strerror(errno));
+        close(tmp_fd);
+        unlink(s->tmpfile);
+        sdsfree(s->tmpfile);
+        zfree(s->fork_origins);
+        zfree(s);
+        freeClientAsync(c);
+        return;
+    }
+
+    c->flag.aa_outbound_peer = 1;
+    server.aa_active_fullsyncs++;
+
+    /* Pre-format header prefix before fork so parent only appends $<rdb_size>\r\n. */
+    uint64_t self_end = s->self_end_offset;
+    char self_uuid_str[AA_SHARD_ID_STR_MAX + 1];
+    aaShardIdToStr(&server.aa_shard_id, self_uuid_str);
+    sds hdr_prefix = sdscatprintf(sdsempty(),
+                                  "+FULLRESYNC_AA %s %s %llu %llu %s 1 %s:%s:%llu:%llu SYNCGEN %llu\r\n",
+                                  self_uuid_str,
+                                  server.replid,
+                                  (unsigned long long)aaCurrentEpoch(),
+                                  (unsigned long long)self_end,
+                                  mode ? mode : "SYNC",
+                                  self_uuid_str,
+                                  server.replid,
+                                  (unsigned long long)aaCurrentEpoch(),
+                                  (unsigned long long)self_end,
+                                  (unsigned long long)sync_gen);
+
+    pid_t pid = fork();
+    if (pid == 0) {
+        /* Child: isolate completely from parent sockets, child_info_pipe, and other senders. */
+        setupChildSignalHandlers();
+        closeChildUnusedResourceAfterFork();
+        setOOMScoreAdj(CONFIG_OOM_BGCHILD);
+        updateDictResizePolicy();
+        dismissMemoryInChild();
+        if (server.child_info_pipe[0] != -1) {
+            close(server.child_info_pipe[0]);
+            server.child_info_pipe[0] = -1;
+        }
+        if (server.child_info_pipe[1] != -1) {
+            close(server.child_info_pipe[1]);
+            server.child_info_pipe[1] = -1;
+        }
+        if (c->conn && c->conn->fd != -1) {
+            close(c->conn->fd);
+            c->conn->fd = -1;
+        }
+        close(pfds[0]);
+        if (server.aa_fullsync_senders) {
+            listIter li;
+            listNode *ln;
+            listRewind(server.aa_fullsync_senders, &li);
+            while ((ln = listNext(&li)) != NULL) {
+                aaFullSyncSender *other = ln->value;
+                if (other->status_pipe_read_fd != -1) {
+                    close(other->status_pipe_read_fd);
+                    other->status_pipe_read_fd = -1;
+                }
+                if (other->tmp_fd != -1) {
+                    close(other->tmp_fd);
+                    other->tmp_fd = -1;
+                }
+                if (other->peer && other->peer->conn && other->peer->conn->fd != -1) {
+                    close(other->peer->conn->fd);
+                    other->peer->conn->fd = -1;
+                }
+            }
+        }
+        if (server.aa_peer_links) {
+            listIter li;
+            listNode *ln;
+            listRewind(server.aa_peer_links, &li);
+            while ((ln = listNext(&li)) != NULL) {
+                aaPeerLink *link = ln->value;
+                if (link->conn && link->conn->fd != -1) {
+                    close(link->conn->fd);
+                    link->conn->fd = -1;
+                }
+                if (link->icr_client && link->icr_client->conn && link->icr_client->conn->fd != -1) {
+                    close(link->icr_client->conn->fd);
+                    link->icr_client->conn->fd = -1;
+                }
+                if (link->rdb_fd != -1) {
+                    close(link->rdb_fd);
+                    link->rdb_fd = -1;
+                }
+            }
+        }
+        if (server.clients) {
+            listIter li;
+            listNode *ln;
+            listRewind(server.clients, &li);
+            while ((ln = listNext(&li)) != NULL) {
+                client *cl = ln->value;
+                if (cl && cl->conn && cl->conn->fd != -1) {
+                    close(cl->conn->fd);
+                    cl->conn->fd = -1;
+                }
+            }
+        }
+        serverSetProcTitle("valkey-aa-rdb-sender");
+
+        int rc = C_ERR;
+        uint64_t rdb_size = 0;
+        FILE *fp = fdopen(tmp_fd, "w");
+        if (fp) {
+            rio rdb;
+            int error = 0;
+            rioInitWithFile(&rdb, fp);
+            rc = rdbSaveRioWithSlotFilter(ALGO_NONE, REPLICA_REQ_NONE, RDB_VERSION_AA,
+                                          &rdb, &error, RDBFLAGS_AA_SENDER, NULL,
+                                          s->has_slot_filter ? s->slot_filter_bmp : NULL);
+            if (rc == C_OK && fflush(fp) == 0) {
+                struct stat stbuf;
+                if (fstat(fileno(fp), &stbuf) == 0 && stbuf.st_size >= 0) {
+                    rdb_size = (uint64_t)stbuf.st_size;
+                } else {
+                    rc = C_ERR;
+                }
+            } else {
+                rc = C_ERR;
+            }
+            fclose(fp);
+        } else {
+            close(tmp_fd);
+        }
+
+        uint8_t msg[9];
+        msg[0] = (rc == C_OK) ? 0 : 1;
+        aaPutLE64(msg + 1, rdb_size);
+        (void)aaWriteAllFd(pfds[1], (const char *)msg, sizeof(msg));
+        close(pfds[1]);
+        exitFromChild(rc == C_OK ? 0 : 1);
+    }
+
+    if (pid < 0) {
+        serverLog(LL_WARNING, "AA: fork() failed for FULLSYNC_AA: %s", strerror(errno));
+        sdsfree(hdr_prefix);
+        close(tmp_fd);
+        close(pfds[0]);
+        close(pfds[1]);
+        unlink(s->tmpfile);
+        sdsfree(s->tmpfile);
+        zfree(s->fork_origins);
+        zfree(s);
+        if (server.aa_active_fullsyncs > 0) server.aa_active_fullsyncs--;
+        const char *ferr = "-ERR fork failed for FULLSYNC_AA\r\n";
+        aaWritePeerProto(c, ferr, strlen(ferr));
+        freeClientAsync(c);
+        return;
+    }
+
+    close(tmp_fd);
+    close(pfds[1]);
+    s->child_pid = pid;
+    s->status_pipe_read_fd = pfds[0];
+    s->header_buf = hdr_prefix;
+    aas->fullsync_sender = s;
+    listAddNodeTail(server.aa_fullsync_senders, s);
+
+    if (aeCreateFileEvent(server.el, pfds[0], AE_READABLE, aaFullSyncPipeReadyHandler, s) == AE_ERR) {
+        aaFullSyncSenderDestroy(s, AA_FS_KILL_ASYNC);
+        freeClientAsync(c);
+    }
+}
+
+static uint64_t aaBumpPendingSyncGen(aaKnownPeer *kp) {
+    if (!kp || !kp->reintegration_fenced) return 0;
+    if (kp->pending_sync_gen == UINT64_MAX || kp->sync_gen == UINT64_MAX) return 0;
+    kp->pending_sync_gen = (kp->pending_sync_gen > kp->sync_gen)
+                               ? (kp->pending_sync_gen + 1)
+                               : (kp->sync_gen + 1);
+    return kp->pending_sync_gen;
+}
+
+static void aaTriggerReverseForkPull(const aaShardId *peer_uuid, uint16_t peer_deployment_id) {
+    if (!server.aa_peer_links || !peer_uuid || !aaShardIdIsValid(peer_uuid)) return;
+    listIter li;
+    listNode *ln;
+    listRewind(server.aa_peer_links, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        aaPeerLink *link = ln->value;
+        if (link->has_peer_uuid && aaShardIdEq(&link->peer_shard_id, peer_uuid)) {
+            link->force_fullsync = 1;
+            if (aaLineageSetPeerForceFullsync(peer_uuid, peer_deployment_id, 1) != C_OK) {
+                char ustr[AA_SHARD_ID_STR_MAX + 1];
+                aaShardIdToStr(peer_uuid, ustr);
+                serverLog(LL_WARNING, "AA: Failed to persist force_fullsync for uuid=%s on reverse fork pull",
+                          ustr);
+            }
+            return;
+        }
+    }
+}
+
+void fullsyncAACommand(client *c) {
+    if (!server.aa_enabled) {
+        addReplyError(c, "Active-Active is not enabled");
+        return;
+    }
+    if (!aaIsInboundTlsAllowed(c)) {
+        addReplyError(c, "TLS required for Active-Active peer commands");
+        return;
+    }
+    if (!iAmPrimary()) {
+        addReplyError(c, "FULLSYNC_AA is only allowed on primary");
+        return;
+    }
+    aaCheckClusterTopology();
+    if (aaIsTopologyFenced()) {
+        static const char topo_msg[] = "-DUPLICATE_SHARD_ID intra-deployment multi-primary\r\n";
+        aaWritePeerProto(c, topo_msg, sizeof(topo_msg) - 1);
+        c->flag.close_after_reply = 1;
+        return;
+    }
+    if (!c->aa || !c->aa->has_peer_uuid || c->aa->peer_deployment_id == 0) {
+        addReplyError(c, "REPLCONF aa-peer and deployment-id (or region-id) required before FULLSYNC_AA");
+        return;
+    }
+
+    aaClientState *aas = c->aa;
+    uint8_t slot_bmp[AA_SLOT_BITMAP_BYTES];
+    const uint8_t *filter_ptr = NULL;
+    aaShardId peer_uuid;
+    uint64_t peer_epoch = 0;
+    int has_peer_epoch = 0;
+    int arg_idx = 2;
+
+    if (c->argc < 2) {
+        addReplyErrorObject(c, shared.syntaxerr);
+        return;
+    }
+    sds arg1 = objectGetVal(c->argv[1]);
+    if (aaShardIdFromStr(arg1, sdslen(arg1), &peer_uuid) != C_OK || !aaShardIdIsValid(&peer_uuid)) {
+        addReplyError(c, "invalid peer shard_id");
+        return;
+    }
+    if (!aaShardIdEq(&peer_uuid, &aas->peer_shard_id)) {
+        addReplyError(c, "peer shard_id mismatch with REPLCONF");
+        return;
+    }
+    if (c->argc >= 4 && aaIsHex40(objectGetVal(c->argv[2]), sdslen(objectGetVal(c->argv[2]))) &&
+        aaParseU64(objectGetVal(c->argv[3]), sdslen(objectGetVal(c->argv[3])), &peer_epoch) == C_OK) {
+        aaCopyReplid(aas->peer_replid, objectGetVal(c->argv[2]));
+        aas->peer_epoch = peer_epoch;
+        has_peer_epoch = 1;
+        arg_idx = 4;
+    }
+    /* Check cross-deployment shard_id collisions before self zombie-epoch fencing.
+     * Zombie-fence checks compare shard_id (never deployment_id) because multiple
+     * active shards in the same deployment legitimately share deployment_id with
+     * independent failover epochs. */
+    aaKnownPeer *existing_kp = aaFindKnownPeer(&peer_uuid);
+    if ((aaShardIdEq(&peer_uuid, &server.aa_shard_id) && aas->peer_deployment_id != (uint16_t)server.aa_deployment_id) ||
+        (existing_kp && existing_kp->deployment_id != 0 && existing_kp->deployment_id != aas->peer_deployment_id)) {
+        server.aa_duplicate_shard_id_total++;
+        char pstr[AA_SHARD_ID_STR_MAX + 1];
+        aaShardIdToStr(&peer_uuid, pstr);
+        serverLog(LL_WARNING, "AA: Rejecting sync due to cross-deployment duplicate shard_id=%s deployment=%u",
+                  pstr, (unsigned)aas->peer_deployment_id);
+        static const char dup_msg[] = "-DUPLICATE_SHARD_ID cross-deployment shard_id collision\r\n";
+        aaWritePeerProto(c, dup_msg, sizeof(dup_msg) - 1);
+        c->flag.close_after_reply = 1;
+        return;
+    }
+    if (aaShardIdEq(&peer_uuid, &server.aa_shard_id)) {
+        if (has_peer_epoch && peer_epoch > aaCurrentEpoch()) {
+            server.aa_zombie_write_fenced = 1;
+            server.aa_zombie_fenced = 1;
+            sds zerr = sdscatprintf(sdsempty(), "-AAFENCED_ZOMBIE %d %llu\r\n",
+                                    server.aa_deployment_id, (unsigned long long)peer_epoch);
+            aaWritePeerProto(c, zerr, sdslen(zerr));
+            sdsfree(zerr);
+            c->flag.close_after_reply = 1;
+            if (aaLineageConfSaveAtomic() != C_OK) {
+                serverLog(LL_WARNING, "AA: Failed to persist zombie fence to aa-lineage.conf");
+            }
+            return;
+        }
+        addReplyError(c, "cannot sync with self shard_id");
+        return;
+    }
+    if (aaIsShardIdRetired(&peer_uuid)) {
+        static const char retired_msg[] = "-AARETIRED stream retired\r\n";
+        aaWritePeerProto(c, retired_msg, sizeof(retired_msg) - 1);
+        c->flag.close_after_reply = 1;
+        return;
+    }
+
+    if (arg_idx + 1 < c->argc && aaStrEq(c->argv[arg_idx], "SLOTS")) {
+        sds rle = objectGetVal(c->argv[arg_idx + 1]);
+        if (aaSlotBitmapDecodeRle(rle, sdslen(rle), slot_bmp) != C_OK) {
+            addReplyError(c, "invalid SLOTS bitmap");
+            return;
+        }
+        memcpy(aas->peer_slots, slot_bmp, AA_SLOT_BITMAP_BYTES);
+        aas->peer_has_slots = 1;
+        filter_ptr = slot_bmp;
+    } else if (aas->peer_has_slots) {
+        filter_ptr = aas->peer_slots;
+    }
+
+    const char *fs_err = NULL;
+    if (!aaCanStartFullSync(c, &fs_err)) {
+        if (fs_err) {
+            aaWritePeerProto(c, fs_err, strlen(fs_err));
+        } else if (!c->conn) {
+            freeClientAsync(c);
+        }
+        return;
+    }
+
+    uint64_t sync_gen = 0;
+    aaKnownPeer *kp = aaGetOrCreateKnownPeer(&peer_uuid, aas->peer_deployment_id, 1);
+
+    if (kp->reintegration_fenced) {
+        sync_gen = aaBumpPendingSyncGen(kp);
+        if (sync_gen == 0) {
+            freeClientAsync(c);
+            return;
+        }
+    }
+    kp->last_ack_mstime = mstime();
+    /* Promote icr_peer strictly after enabled/role/auth/fence/cap checks pass. */
+    c->flag.icr_peer = 1;
+    c->flag.reply_off = 1;
+    aaSendFullSyncRdb(c, filter_ptr, "SYNC", sync_gen);
 }

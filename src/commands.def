@@ -12818,7 +12818,25 @@ struct COMMAND_ARG WATCH_Args[] = {
 };
 
 /* Main command table */
+/********** FULLSYNC_AA ********************/
+
+#ifndef SKIP_CMD_HISTORY_TABLE
+/* FULLSYNC_AA history */
+#define FULLSYNC_AA_History NULL
+#endif
+
+#ifndef SKIP_CMD_TIPS_TABLE
+/* FULLSYNC_AA tips */
+#define FULLSYNC_AA_Tips NULL
+#endif
+
+#ifndef SKIP_CMD_KEY_SPECS_TABLE
+/* FULLSYNC_AA key specs */
+#define FULLSYNC_AA_Keyspecs NULL
+#endif
+
 struct COMMAND_STRUCT serverCommandTable[] = {
+{MAKE_CMD("fullsync_aa","Non-destructive Active-Active full RDB synchronization command.",NULL,"10.0.0",CMD_DOC_SYSCMD,NULL,NULL,"server",COMMAND_GROUP_SERVER,FULLSYNC_AA_History,0,FULLSYNC_AA_Tips,0,fullsyncAACommand,-1,CMD_ADMIN|CMD_NOSCRIPT|CMD_STALE|CMD_NO_MULTI|CMD_NO_ASYNC_LOADING,ACL_CATEGORY_ADMIN|ACL_CATEGORY_DANGEROUS|ACL_CATEGORY_SLOW,NULL,FULLSYNC_AA_Keyspecs,0,NULL,0)},
 /* bitmap */
 {MAKE_CMD("bitcount","Counts the number of set bits (population counting) in a string.","O(N)","2.6.0",CMD_DOC_NONE,NULL,NULL,"bitmap",COMMAND_GROUP_BITMAP,BITCOUNT_History,2,BITCOUNT_Tips,0,bitcountCommand,-2,CMD_READONLY,ACL_CATEGORY_BITMAP|ACL_CATEGORY_READ|ACL_CATEGORY_SLOW,NULL,BITCOUNT_Keyspecs,1,NULL,2),.args=BITCOUNT_Args},
 {MAKE_CMD("bitfield","Performs arbitrary bitfield integer operations on strings.","O(1) for each subcommand specified","3.2.0",CMD_DOC_NONE,NULL,NULL,"bitmap",COMMAND_GROUP_BITMAP,BITFIELD_History,0,BITFIELD_Tips,0,bitfieldCommand,-2,CMD_WRITE|CMD_DENYOOM,ACL_CATEGORY_BITMAP|ACL_CATEGORY_SLOW|ACL_CATEGORY_WRITE,NULL,BITFIELD_Keyspecs,1,bitfieldGetKeys,2),.args=BITFIELD_Args},
