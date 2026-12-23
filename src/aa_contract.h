@@ -34,6 +34,9 @@ typedef struct aaShardId {
 
 AA_STATIC_ASSERT(sizeof(aaShardId) == AA_SHARD_ID_WIRE_BYTES, "aaShardId must be 21 bytes");
 
+/* RDB 82 format version for Active-Active snapshots (preserves 242 RDB_OPCODE_UPDATE) */
+#define RDB_VERSION_AA 82
+
 /* Metadata Slot Registry IDs (composable per-object metadata) */
 #define AA_META_SLOT_KEY 0
 #define AA_META_SLOT_BGITER 1
