@@ -6174,6 +6174,49 @@ void psyncAACommand(client *c) {
     }
 }
 
+static int aaReadUleb128(const uint8_t **pp, const uint8_t *end, uint64_t *out) {
+    uint64_t val = 0;
+    unsigned shift = 0;
+    while (*pp < end) {
+        uint8_t b = *(*pp)++;
+        if (shift == 63 && b > 1) return 0;
+        val |= ((uint64_t)(b & 0x7FU)) << shift;
+        if ((b & 0x80U) == 0) {
+            *out = val;
+            return 1;
+        }
+        shift += 7;
+        if (shift > 63) return 0;
+    }
+    return 0;
+}
+
+static int aaIsPnArchiveDeltaFrame(uint8_t crdt_id, const char *buf, size_t len) {
+    if (!buf || len == 0) return 0;
+    const uint8_t *p = (const uint8_t *)buf;
+    const uint8_t *end = p + len;
+    if (crdt_id == 1) {
+        /* Raw PN-Counter delta: byte 0 is PN_DELTA_OP_ARCHIVE (7). */
+        return p[0] == 7;
+    }
+    if (crdt_id == 3) {
+        /* Hash-wrapped delta: [raw_op][reset_hlc:8][opt reset_deployment:2][flen:uleb][field][plen:uleb][pn_delta]. */
+        if (len < 1 + 8) return 0;
+        uint8_t raw_op = *p++;
+        uint8_t op = (uint8_t)(raw_op & ~0x10U);
+        if (op != 3 || (raw_op & ~0x1FU) != 0) return 0;
+        size_t hdr_rest = 8U + ((raw_op & 0x10U) ? 2U : 0U);
+        if ((size_t)(end - p) < hdr_rest) return 0;
+        p += hdr_rest;
+        uint64_t flen = 0, plen = 0;
+        if (!aaReadUleb128(&p, end, &flen) || flen > (uint64_t)(end - p)) return 0;
+        p += (size_t)flen;
+        if (!aaReadUleb128(&p, end, &plen) || plen == 0 || plen > (uint64_t)(end - p)) return 0;
+        return p[0] == 7;
+    }
+    return 0;
+}
+
 static void aaReemitOrphanFrame(serverDb *db,
                                 const aaFrameHdrV4 *h,
                                 uint64_t prev_hlc,
@@ -6182,7 +6225,34 @@ static void aaReemitOrphanFrame(serverDb *db,
                                 int sub_argc) {
     uint16_t rec_flags = (uint16_t)((h->flags & ~(AA_FLAG_LOCAL_HA_REPL | AA_FLAG_HAS_DEPLOYMENT_OVERFLOW)) |
                                     AA_FLAG_SPLIT_RECONCILED);
-    UNUSED(db);
+    if ((h->op_type == AA_OP_CRDT_DELTA || h->op_type == AA_OP_CRDT_STATE) && sub_argc >= 1) {
+        /* Re-emit orphan CRDT mutations as idempotent AA_OP_CRDT_STATE so every
+         * writer's exact (deployment_id, author_epoch, replid_tag) travels inside the
+         * state payload regardless of the relay's (epoch, replid) envelope. */
+        robj *key_obj = sub_argv[0];
+        robj *live = dbFind(db, objectGetVal(key_obj));
+        if (!live) return;
+        uint8_t cid = 0;
+        sds state_sds = aaCrdtEncodeObjStateForAA(live, &cid);
+        if (!state_sds) return;
+        robj *state_obj = createStringObject(state_sds, sdslen(state_sds));
+        sdsfree(state_sds);
+        uint16_t crdt_flags = (uint16_t)AA_FRAME_SET_CRDT_TYPE(rec_flags, cid);
+        long long exp = objectGetExpire(live);
+        if (exp >= 0) {
+            robj *pxat_obj = createStringObjectFromLongLong(exp);
+            robj *state_argv[4] = {key_obj, state_obj, shared.pxat, pxat_obj};
+            aaEmitFrame(AA_OP_CRDT_STATE, h->dbid, crdt_flags, h->hlc,
+                        h->deployment_id, &server.aa_shard_id, 0, 0, 0, state_argv, 4);
+            decrRefCount(pxat_obj);
+        } else {
+            robj *state_argv[2] = {key_obj, state_obj};
+            aaEmitFrame(AA_OP_CRDT_STATE, h->dbid, crdt_flags, h->hlc,
+                        h->deployment_id, &server.aa_shard_id, 0, 0, 0, state_argv, 2);
+        }
+        decrRefCount(state_obj);
+        return;
+    }
     /* Non-CRDT ops preserve original author deployment_id for LWW/tombstone tie-break. */
     aaEmitFrame(h->op_type, h->dbid, rec_flags, h->hlc,
                 h->deployment_id, &server.aa_shard_id,
@@ -6493,16 +6563,25 @@ void aaframeCommand(client *c) {
     /* Reject late CRDT deltas from retired streams/writers without stalling the
      * relaying peer's cursor (is_pn_archive exemption lands with CRDT hooks). */
     if (!is_aof_replay && !is_slot_migration && !is_local_ha_repl) {
+        int is_pn_archive = 0;
+        if (hdr.op_type == AA_OP_CRDT_DELTA) {
+            uint8_t crdt_id = (uint8_t)AA_FRAME_GET_CRDT_TYPE(hdr.flags);
+            sds dp = (sub_argc >= 2 && sub_argv[1] && sdsEncodedObject(sub_argv[1]))
+                         ? objectGetVal(sub_argv[1])
+                         : NULL;
+            size_t dlen = dp ? sdslen(dp) : 0;
+            is_pn_archive = aaIsPnArchiveDeltaFrame(crdt_id, dp, dlen);
+        }
         int is_split_hdr = (hdr.flags & AA_FLAG_SPLIT_RECONCILED) != 0;
         aaRetiredWriter *rw = NULL;
         int writer_closed = 0;
-        if (hdr.op_type == AA_OP_CRDT_DELTA && !is_split_hdr) {
+        if (!is_pn_archive && hdr.op_type == AA_OP_CRDT_DELTA && !is_split_hdr) {
             rw = aaFindRetiredWriter(hdr.deployment_id, hdr.failover_epoch, aaReplidTag64(replid_str));
             if (rw != NULL && rw->retired_hlc > 0 && aaComputeGlobalCausalFloor() > rw->retired_hlc) {
                 writer_closed = 1;
             }
         }
-        if (aaIsShardIdRetired(&hdr_sid) || writer_closed) {
+        if (!is_pn_archive && (aaIsShardIdRetired(&hdr_sid) || writer_closed)) {
             server.aa_lww_remote_lost_total++;
             lost_frame = 1;
             goto relay_and_aof;
@@ -6567,7 +6646,7 @@ void aaframeCommand(client *c) {
         sdsfree(canon_frame);
         goto done;
     }
-    robj *key = sub_argv[1];
+    robj *key = (hdr.op_type == AA_OP_CRDT_DELTA || hdr.op_type == AA_OP_CRDT_STATE) ? sub_argv[0] : sub_argv[1];
     sds ksds = objectGetVal(key);
     size_t klen = sdslen(ksds);
 
@@ -6580,6 +6659,15 @@ void aaframeCommand(client *c) {
         goto relay_and_aof;
     }
 
+
+    if ((hdr.op_type == AA_OP_CRDT_DELTA || hdr.op_type == AA_OP_CRDT_STATE) && aa_hooks.on_remote_apply) {
+        if (aa_hooks.on_remote_apply(c, &hdr, sub_argv, sub_argc, prev_hlc, val_hlc) == C_OK) {
+            server.aa_lww_remote_won_total++;
+            goto relay_and_aof;
+        }
+        sdsfree(canon_frame);
+        goto done;
+    }
 
     if (hdr.op_type == AA_OP_TOMBSTONE) {
         robj *cur = dbFind(db, ksds);
@@ -6605,6 +6693,7 @@ void aaframeCommand(client *c) {
                         km->hlc = hdr.hlc;
                         km->deployment_id = hdr.deployment_id;
                     }
+                    if (!is_aof_replay && !is_local_ha_repl) aaCrdtPropagateLocalState(db, key, cur);
                     goto relay_and_aof;
                 }
             }
@@ -6616,8 +6705,11 @@ void aaframeCommand(client *c) {
         }
         aaTtlMetaDelete(db, ksds, klen);
         aaTombstoneRecord(db, ksds, klen, hdr.hlc, hdr.deployment_id, 0);
-        if (!is_aof_replay && !is_local_ha_repl && sub_argc >= 2 && dbFind(db, ksds) == NULL) {
-            aaPropagateLocalOnly(db, sub_argv, 2);
+        if (!is_aof_replay && !is_local_ha_repl && sub_argc >= 2) {
+            if (dbFind(db, ksds) == NULL)
+                aaPropagateLocalOnly(db, sub_argv, 2);
+            else
+                aaCrdtPropagateLocalState(db, key, dbFind(db, ksds));
         }
         server.aa_lww_remote_won_total++;
     } else if (hdr.op_type == AA_OP_TTL_ONLY) {
@@ -6789,7 +6881,19 @@ void aaframeCommand(client *c) {
                         goto relay_and_aof;
                     }
                 } else if (cmp_val < 0) {
-                    if ((hdr.flags & AA_FLAG_HAS_VAL_HLC) &&
+                    /* Apply losing non-CRDT write as a CRDT reset at eff_val_hlc (not TTL
+                     * hdr.hlc) so live AAFRAME matches aaMergeRdbEntry() and CRDT merge
+                     * semantics (e.g., SADD x@50 + SET "old"@100 + SADD y@200 -> {y}). */
+                    int crdt_survived = 1;
+                    if ((km->flags & AA_KEY_FLAG_IS_CRDT) && aa_hooks.on_tombstone_apply) {
+                        server.aa_type_clash_total++;
+                        crdt_survived = aa_hooks.on_tombstone_apply(db, ksds, klen, eff_val_hlc, hdr.deployment_id);
+                        signalModifiedKey(NULL, db, key);
+                        server.dirty++;
+                        cur = crdt_survived ? dbFind(db, ksds) : NULL;
+                        km = cur ? aaGetKeyMeta(cur) : NULL;
+                    }
+                    if (crdt_survived && cur && km && (hdr.flags & AA_FLAG_HAS_VAL_HLC) &&
                         aaHlcCompare(eff_ttl_hlc, hdr.deployment_id, km->hlc, km->deployment_id) > 0) {
                         uint64_t old_ttl_hlc = 0;
                         uint16_t old_ttl_reg = 0;

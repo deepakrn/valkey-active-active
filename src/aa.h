@@ -500,6 +500,8 @@ int aaCrdtExecuteCommand(struct client *c, uint8_t crdt_type_id);
 int aaCrdtTryGetReply(struct client *c, robj *o, robj *key_obj);
 const char *aaCrdtGetTypeName(const robj *o);
 uint8_t aaCrdtCheckNonAaModuleRead(struct client *c);
+sds aaCrdtEncodeObjStateForAA(robj *val, uint8_t *out_crdt_type_id);
+void aaCrdtPropagateLocalState(struct serverDb *db, robj *key_obj, robj *crdt_val);
 void psyncAACommand(client *c);
 
 #endif /* VALKEY_AA_H */
