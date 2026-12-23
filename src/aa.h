@@ -7,6 +7,15 @@
 struct serverObject;
 typedef struct serverObject robj;
 
+/* UUIDv4 & unified aaShardId helpers */
+void aaUuidGenerateV4(uint8_t out[AA_UUID_BYTES]);
+void aaUuidToStr(const uint8_t uuid[AA_UUID_BYTES], char out[AA_UUID_STR_LEN + 1]);
+int aaUuidFromStr(const char *s, size_t len, uint8_t out[AA_UUID_BYTES]);
+int aaUuidIsV4Str(const char *s, size_t len);
+uint64_t aaUuidHash64(const uint8_t uuid[AA_UUID_BYTES]);
+void aaShardIdToStr(const aaShardId *id, char out[AA_SHARD_ID_STR_MAX + 1]);
+int aaShardIdFromStr(const char *s, size_t len, aaShardId *out);
+
 /* Server lifecycle and startup validation */
 void aaInitServer(void);
 void aaCheckStartupConfig(void);

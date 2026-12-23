@@ -1,6 +1,121 @@
 #include "server.h"
 #include <stdlib.h>
 
+/* ---------- UUIDv4 & Unified Shard ID Helpers ---------- */
+
+AA_STATIC_ASSERT(AA_REPLID_SIZE == CONFIG_RUN_ID_SIZE, "AA_REPLID_SIZE must match CONFIG_RUN_ID_SIZE");
+
+static int aaHexNibbleLower(char ch) {
+    if (ch >= '0' && ch <= '9') return ch - '0';
+    if (ch >= 'a' && ch <= 'f') return 10 + (ch - 'a');
+    return -1;
+}
+
+void aaUuidGenerateV4(uint8_t out[AA_UUID_BYTES]) {
+    getRandomBytes(out, AA_UUID_BYTES);
+    out[6] = (uint8_t)((out[6] & 0x0FU) | 0x40U);
+    out[8] = (uint8_t)((out[8] & 0x3FU) | 0x80U);
+}
+
+void aaUuidToStr(const uint8_t uuid[AA_UUID_BYTES], char out[AA_UUID_STR_LEN + 1]) {
+    static const char hex[] = "0123456789abcdef";
+    static const uint8_t zero[AA_UUID_BYTES] = {0};
+    const uint8_t *src = uuid ? uuid : zero;
+    size_t pos = 0;
+    for (size_t i = 0; i < AA_UUID_BYTES; i++) {
+        if (i == 4 || i == 6 || i == 8 || i == 10) out[pos++] = '-';
+        out[pos++] = hex[(src[i] >> 4) & 0x0FU];
+        out[pos++] = hex[src[i] & 0x0FU];
+    }
+    out[pos] = '\0';
+}
+
+int aaUuidFromStr(const char *s, size_t len, uint8_t out[AA_UUID_BYTES]) {
+    if (!s || len != AA_UUID_STR_LEN) return C_ERR;
+    uint8_t tmp[AA_UUID_BYTES];
+    size_t bi = 0;
+    for (size_t i = 0; i < AA_UUID_STR_LEN; ) {
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (s[i] != '-') return C_ERR;
+            i++;
+            continue;
+        }
+        int hi = aaHexNibbleLower(s[i]);
+        int lo = aaHexNibbleLower(s[i + 1]);
+        if (hi < 0 || lo < 0 || bi >= AA_UUID_BYTES) return C_ERR;
+        tmp[bi++] = (uint8_t)((hi << 4) | lo);
+        i += 2;
+    }
+    if (bi != AA_UUID_BYTES || aaUuidIsZero(tmp)) return C_ERR;
+    if (out) memcpy(out, tmp, AA_UUID_BYTES);
+    return C_OK;
+}
+
+int aaUuidIsV4Str(const char *s, size_t len) {
+    uint8_t tmp[AA_UUID_BYTES];
+    if (aaUuidFromStr(s, len, tmp) != C_OK) return 0;
+    return ((tmp[6] >> 4) == 4 && (tmp[8] >> 6) == 2);
+}
+
+uint64_t aaUuidHash64(const uint8_t uuid[AA_UUID_BYTES]) {
+    if (!uuid) return 0;
+    uint64_t h = 0xcbf29ce484222325ULL;
+    for (size_t i = 0; i < AA_UUID_BYTES; i++) {
+        h ^= (uint64_t)uuid[i];
+        h *= 0x100000001b3ULL;
+    }
+    return h;
+}
+
+void aaShardIdToStr(const aaShardId *id, char out[AA_SHARD_ID_STR_MAX + 1]) {
+    static const char hex[] = "0123456789abcdef";
+    if (!out) return;
+    if (!id || id->kind == AA_SHARD_ID_KIND_NONE) {
+        out[0] = '\0';
+        return;
+    }
+    if (id->kind == AA_SHARD_ID_UUID4) {
+        aaUuidToStr(id->raw, out);
+        return;
+    }
+    if (id->kind == AA_SHARD_ID_CLUSTER_HEX40) {
+        size_t pos = 0;
+        for (size_t i = 0; i < AA_SHARD_ID_RAW_BYTES; i++) {
+            out[pos++] = hex[(id->raw[i] >> 4) & 0x0FU];
+            out[pos++] = hex[id->raw[i] & 0x0FU];
+        }
+        out[pos] = '\0';
+        return;
+    }
+    out[0] = '\0';
+}
+
+int aaShardIdFromStr(const char *s, size_t len, aaShardId *out) {
+    if (!s) return C_ERR;
+    aaShardId tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    if (len == AA_UUID_STR_LEN) {
+        if (aaUuidFromStr(s, len, tmp.raw) != C_OK) return C_ERR;
+        tmp.kind = AA_SHARD_ID_UUID4;
+        if (!aaShardIdIsValid(&tmp)) return C_ERR;
+        if (out) *out = tmp;
+        return C_OK;
+    }
+    if (len == AA_CLUSTER_SHARD_HEX) {
+        for (size_t i = 0; i < AA_SHARD_ID_RAW_BYTES; i++) {
+            int hi = aaHexNibbleLower(s[i * 2]);
+            int lo = aaHexNibbleLower(s[i * 2 + 1]);
+            if (hi < 0 || lo < 0) return C_ERR;
+            tmp.raw[i] = (uint8_t)((hi << 4) | lo);
+        }
+        tmp.kind = AA_SHARD_ID_CLUSTER_HEX40;
+        if (!aaShardIdIsValid(&tmp)) return C_ERR;
+        if (out) *out = tmp;
+        return C_OK;
+    }
+    return C_ERR;
+}
+
 /* ---------- Lifecycle & Startup Validation ---------- */
 
 void aaInitServer(void) {
