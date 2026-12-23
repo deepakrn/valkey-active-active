@@ -421,6 +421,8 @@ ssize_t aaRespNextMultibulkLen(const char *buf, size_t len);
 int aaPeerDrainOnlineRecvBuf(aaPeerLink *link);
 void aaParseStreamStartHeader(aaPeerLink *link, const char *line_after_uuid, int is_fullsync);
 void aaPeerTriggerOverflowCapBackoff(aaPeerLink *link, const char *detail);
+void aaConnectPeerLink(aaPeerLink *link);
+void aaCron(void);
 
 void psyncAACommand(client *c);
 
