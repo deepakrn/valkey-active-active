@@ -348,6 +348,10 @@ int getGenericCommand(client *c) {
     if ((o = lookupKeyReadOrReply(c, c->argv[1], shared.null[c->resp])) == NULL)
         return C_OK;
 
+    if (o->type == OBJ_MODULE && aaCrdtTryGetReply(c, o, c->argv[1]) == C_OK) {
+        return C_OK;
+    }
+
     if (checkType(c, o, OBJ_STRING)) {
         return C_ERR;
     }
@@ -578,6 +582,8 @@ void mgetCommand(client *c) {
         robj *o = lookupKeyRead(c->db, c->argv[j]);
         if (o == NULL) {
             addReplyNull(c);
+        } else if (o->type == OBJ_MODULE && aaCrdtTryGetReply(c, o, c->argv[j]) == C_OK) {
+            continue;
         } else {
             if (o->type != OBJ_STRING) {
                 addReplyNull(c);
