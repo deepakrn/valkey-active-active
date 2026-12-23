@@ -2637,12 +2637,22 @@ struct valkeyServer {
     struct spaceSavingManager *hotkeys_manager;
     /* Active-Active (AA) configuration and state */
     int aa_enabled;
+    int aa_proto_version;
     int aa_deployment_id;
     bool aa_deployment_id_set; /* Distinguish an explicit zero from the default. */
     bool aa_deployment_id_conflict;
+    char *aa_shard_uuid_cfg;
+    aaShardId aa_shard_id;
+    int aa_topology_fenced;
+    mstime_t aa_failover_grace_until;
+    char aa_failover_former_primary[AA_CLUSTER_SHARD_HEX]; /* Matches CLUSTER_NAMELEN */
+    uint64_t aa_last_emitted_epoch;
+    int aa_emitted_at_epoch;
+    uint64_t aa_duplicate_shard_id_total;
     long long aa_max_hlc_borrow_ms;
     long long aa_max_clock_skew_ms;
     int aa_embed_threshold_bytes;
+    uint64_t aa_failover_epoch;
     hlcClock aa_clock;
 };
 
