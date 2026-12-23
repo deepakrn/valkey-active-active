@@ -115,12 +115,16 @@ bool rdbHasFileSignature(const char *buf, size_t len) {
  * indicates that an RDB file with the VALKEY magic string was parsed.
  * `is_redis_magic` indicates a legacy RDB file with the REDIS magic string.
  * When there is no magic string such as in DUMP/RESTORE, set both to false. */
+int rdbEmitVersion(void) {
+    return server.aa_enabled ? RDB_VERSION_AA : RDB_VERSION;
+}
+
 bool rdbIsVersionAccepted(int rdbver, bool is_valkey_magic, bool is_redis_magic) {
     if (rdbver < 1) return false;
     if (is_valkey_magic && rdbver <= RDB_FOREIGN_VERSION_MAX) return false;
     if (is_redis_magic && rdbver > RDB_FOREIGN_VERSION_MAX) return false;
     if (server.rdb_version_check == RDB_VERSION_CHECK_STRICT) {
-        if (rdbver > RDB_VERSION) return false; /* future version */
+        if (rdbver > RDB_VERSION_AA) return false; /* future version */
         if (rdbIsForeignVersion(rdbver)) return false;
     }
     return true;
@@ -1561,7 +1565,7 @@ ssize_t rdbSaveDb(rio *rdb, int dbid, int rdbflags, int rdbver, long *key_counte
         /* Update child info every 1 second (approximately).
          * in order to avoid calling mstime() on each iteration, we will
          * check the diff every 1024 keys */
-        if (((*key_counter)++ & 1023) == 0) {
+        if (!(rdbflags & RDBFLAGS_AA_SENDER) && ((*key_counter)++ & 1023) == 0) {
             long long now = mstime();
             if (now - info_updated_time >= 1000) {
                 sendChildInfo(CHILD_INFO_TYPE_CURRENT_INFO, *key_counter, pname);
@@ -1758,7 +1762,7 @@ static int rdbSaveInternal(int req, const char *filename, rdbSaveInfo *rsi, int 
         if (!(rdbflags & RDBFLAGS_KEEP_CACHE)) rioSetReclaimCache(&rdb, 1);
     }
 
-    if (rdbSaveRio(compression_algo, req, RDB_VERSION, &rdb, &error, rdbflags, rsi) == C_ERR) {
+    if (rdbSaveRio(compression_algo, req, rdbEmitVersion(), &rdb, &error, rdbflags, rsi) == C_ERR) {
         errno = error;
         err_op = "rdbSaveRio";
         goto werr;
@@ -1867,6 +1871,14 @@ int resolveBgsaveType(void) {
     /* forkless-policy can only be set to prefer-forkless when the infrastructure
      * is enabled (enforced by config validation), so it must be enabled here. */
     serverAssert(server.forkless_infrastructure_enabled);
+
+    /* Active-Active snapshots must capture out-of-band db->tombstones, db->ttl_meta,
+     * and HFE metadata atomically; bgIterator over db->keys alone does not include them. */
+    if (server.aa_enabled) {
+        serverLog(LL_NOTICE, "Falling back to fork-based save: Active-Active is enabled and "
+                             "requires COW fork snapshots for tombstones and TTL metadata");
+        return RDB_BGSAVE_TYPE_FORK;
+    }
 
     if (!moduleAllModulesHandleForkless()) {
         server.stat_forkless_fallbacks_module++;
@@ -4820,7 +4832,7 @@ int rdbWriteHeader(rio *rdb, int req, int rdbver, int rdbflags, rdbSaveInfo *rsi
     }
 
     const char *magic_prefix = rdbUseValkeyMagic(rdbver) ? "VALKEY" : "REDIS0";
-    serverAssert(rdbver >= 0 && rdbver <= RDB_VERSION);
+    serverAssert(rdbver >= 0 && rdbver <= RDB_VERSION_AA);
     snprintf(magic, sizeof(magic), "%s%03d", magic_prefix, rdbver);
     if (rdbWriteRaw(rdb, magic, 9) == -1) return C_ERR;
     if (rdbSaveInfoAuxFields(rdb, rdbflags, rsi) == -1) return C_ERR;
