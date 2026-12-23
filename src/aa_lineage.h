@@ -49,6 +49,10 @@ int aaOnNonSyncReloadLineageRotate(const char *reason);
 /* RDB opcode 236 preamble (written BEFORE any DBs load; explicit LE encoding). */
 int aaRdbSaveOriginLineage(rio *rdb, const uint8_t *slot_filter_bmp);
 int aaRdbLoadOriginLineage(rio *rdb, int rdbflags);
+/* Deferred standby shard_id adoption (committed strictly after RDB EOF/CRC). */
+int aaRdbHasPendingStandbyAdopt(void);
+int aaRdbCommitPendingStandbyAdopt(void);
+void aaRdbDiscardPendingStandbyAdopt(void);
 
 /* RLE slot bitmap helpers (16384 slots; canonical grammar). */
 sds aaSlotBitmapEncodeRle(const uint8_t bmp[AA_SLOT_BITMAP_BYTES]);

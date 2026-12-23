@@ -1361,6 +1361,24 @@ int clusterShardHasDuplicatePrimary(const char *shard_id,
     return 0;
 }
 
+int clusterSetMyShardIdFromSync(const char *shard_id) {
+    if (!server.cluster || !myself || !shard_id) return C_ERR;
+    int all_zero = 1;
+    for (int i = 0; i < CLUSTER_NAMELEN; i++) {
+        char ch = shard_id[i];
+        int is_hex = ((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'));
+        if (!is_hex) return C_ERR;
+        if (ch != '0') all_zero = 0;
+    }
+    if (all_zero) return C_ERR;
+    if (memcmp(myself->shard_id, shard_id, CLUSTER_NAMELEN) != 0) {
+        clusterRemoveNodeFromShard(myself);
+        memcpy(myself->shard_id, shard_id, CLUSTER_NAMELEN);
+        clusterAddNodeToShard(shard_id, myself);
+    }
+    return C_OK;
+}
+
 /* Lock the cluster config using flock(), and retain the file descriptor used to
  * acquire the lock so that the file will be locked as long as the process is up.
  *
