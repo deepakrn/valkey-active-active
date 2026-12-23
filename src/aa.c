@@ -818,12 +818,23 @@ static inline void aaPutLE16(uint8_t *dst, uint16_t v) {
     dst[1] = (uint8_t)((v >> 8) & 0xFFU);
 }
 
+static inline void aaPutLE32(uint8_t *dst, uint32_t v) {
+    dst[0] = (uint8_t)(v & 0xFFU);
+    dst[1] = (uint8_t)((v >> 8) & 0xFFU);
+    dst[2] = (uint8_t)((v >> 16) & 0xFFU);
+    dst[3] = (uint8_t)((v >> 24) & 0xFFU);
+}
+
 static inline void aaPutLE64(uint8_t *dst, uint64_t v) {
     for (int i = 0; i < 8; i++) dst[i] = (uint8_t)((v >> (i * 8)) & 0xFFU);
 }
 
 static inline uint16_t aaGetLE16(const uint8_t *src) {
     return (uint16_t)src[0] | ((uint16_t)src[1] << 8);
+}
+
+static inline uint32_t aaGetLE32(const uint8_t *src) {
+    return (uint32_t)src[0] | ((uint32_t)src[1] << 8) | ((uint32_t)src[2] << 16) | ((uint32_t)src[3] << 24);
 }
 
 static inline uint64_t aaGetLE64(const uint8_t *src) {
@@ -4245,4 +4256,256 @@ done:
     if (!c->flag.reply_off && c->id != CLIENT_ID_AOF) {
         addReply(c, shared.ok);
     }
+}
+
+static void aaPurgeSupersededInSlots(serverDb *db,
+                                     const uint8_t *slot_bmp,
+                                     uint64_t flush_hlc,
+                                     uint16_t flush_reg) {
+    kvstoreIterator *it = kvstoreIteratorInit(db->keys, HASHTABLE_ITER_SAFE);
+    void *entry;
+    while (kvstoreIteratorNext(it, &entry)) {
+        robj *o = entry;
+        sds ksds = objectGetKey(o);
+        if (slot_bmp && server.cluster_enabled) {
+            int slot = (int)keyHashSlot(ksds, (int)sdslen(ksds));
+            if (!aaSlotBitmapTest(slot_bmp, slot)) continue;
+        }
+        aaKeyMeta *km = aaGetKeyMeta(o);
+        if (!km || aaHlcCompare(km->hlc, km->deployment_id, flush_hlc, flush_reg) <= 0) {
+            robj kobj;
+            initStaticStringObject(kobj, ksds);
+            dbSyncDelete(db, &kobj);
+        }
+    }
+    kvstoreIteratorRelease(it);
+
+    if (db->tombstones && kvstoreSize(db->tombstones) > 0) {
+        kvstoreIterator *tit = kvstoreIteratorInit(db->tombstones, HASHTABLE_ITER_SAFE);
+        while (kvstoreIteratorNext(tit, &entry)) {
+            aaTombstone *t = entry;
+            sds ksds = t->key_data + t->key_hdr_size;
+            if (slot_bmp && server.cluster_enabled) {
+                int slot = (int)keyHashSlot(ksds, (int)sdslen(ksds));
+                if (!aaSlotBitmapTest(slot_bmp, slot)) continue;
+            }
+            if (aaHlcCompare(t->delete_hlc, t->deployment_id, flush_hlc, flush_reg) <= 0) {
+                int didx = aaKeyIndex(ksds, sdslen(ksds));
+                kvstoreHashtableDelete(db->tombstones, didx, ksds);
+            }
+        }
+        kvstoreIteratorRelease(tit);
+    }
+}
+
+int aaRdbSaveDbExtras(rio *rdb, serverDb *db, int rdbver, const uint8_t *slot_filter_bmp) {
+    UNUSED(rdbver);
+    ssize_t written = 0, res = 0;
+
+    if (db->aa_db_epoch > 0 || db->aa_hlc_flush > 0 || db->aa_slot_flush_meta != NULL) {
+        uint32_t slot_cnt = 0;
+        if (db->aa_slot_flush_meta) {
+            for (int s = 0; s < CLUSTER_SLOTS; s++) {
+                if (db->aa_slot_flush_meta[s].flush_hlc > 0 &&
+                    (!slot_filter_bmp || aaSlotBitmapTest(slot_filter_bmp, s))) {
+                    slot_cnt++;
+                }
+            }
+        }
+        {
+            uint8_t ver = 1;
+            uint8_t sender_bmp[AA_SLOT_BITMAP_BYTES];
+            if (slot_filter_bmp) {
+                memcpy(sender_bmp, slot_filter_bmp, AA_SLOT_BITMAP_BYTES);
+            } else {
+                aaSlotBitmapGetSelf(sender_bmp);
+            }
+            uint8_t hdr[8 + 8 + 2 + 4];
+            aaPutLE64(hdr, db->aa_db_epoch);
+            aaPutLE64(hdr + 8, db->aa_hlc_flush);
+            aaPutLE16(hdr + 16, db->aa_flush_deployment);
+            aaPutLE32(hdr + 18, slot_cnt);
+
+            if ((res = rdbSaveType(rdb, RDB_OPCODE_AA_DB_EPOCH_V2)) < 0) return -1;
+            written += res;
+            if (rdbWriteRaw(rdb, &ver, 1) == -1) return -1;
+            if (rdbWriteRaw(rdb, sender_bmp, AA_SLOT_BITMAP_BYTES) == -1) return -1;
+            if (rdbWriteRaw(rdb, hdr, sizeof(hdr)) == -1) return -1;
+            written += 1 + AA_SLOT_BITMAP_BYTES + (ssize_t)sizeof(hdr);
+            if (slot_cnt > 0) {
+                for (uint32_t s = 0; s < CLUSTER_SLOTS; s++) {
+                    const aaSlotFlushMeta *sm = &db->aa_slot_flush_meta[s];
+                    if (sm->flush_hlc > 0 && (!slot_filter_bmp || aaSlotBitmapTest(slot_filter_bmp, (int)s))) {
+                        uint8_t tup[4 + 8 + 2 + 8];
+                        aaPutLE32(tup, s);
+                        aaPutLE64(tup + 4, sm->flush_hlc);
+                        aaPutLE16(tup + 12, sm->flush_deployment);
+                        aaPutLE64(tup + 14, sm->flush_epoch);
+                        if (rdbWriteRaw(rdb, tup, sizeof(tup)) == -1) return -1;
+                        written += (ssize_t)sizeof(tup);
+                    }
+                }
+            }
+        }
+    }
+
+    if (db->tombstones && kvstoreSize(db->tombstones) > 0) {
+        kvstoreIterator *it = kvstoreIteratorInit(db->tombstones, HASHTABLE_ITER_SAFE);
+        void *entry;
+        while (kvstoreIteratorNext(it, &entry)) {
+            aaTombstone *t = entry;
+            sds k = t->key_data + t->key_hdr_size;
+            if (slot_filter_bmp && server.cluster_enabled) {
+                int slot = (int)keyHashSlot(k, (int)sdslen(k));
+                if (!aaSlotBitmapTest(slot_filter_bmp, slot)) continue;
+            }
+            if ((res = rdbSaveType(rdb, RDB_OPCODE_AA_TOMBSTONE)) < 0) {
+                kvstoreIteratorRelease(it);
+                return -1;
+            }
+            written += res;
+            ssize_t klen = rdbSaveRawString(rdb, (unsigned char *)k, sdslen(k));
+            if (klen < 0) {
+                kvstoreIteratorRelease(it);
+                return -1;
+            }
+            written += klen;
+            uint8_t tbuf[8 + 2 + 1];
+            aaPutLE64(tbuf, t->delete_hlc);
+            aaPutLE16(tbuf + 8, t->deployment_id);
+            tbuf[10] = t->flags;
+            if (rdbWriteRaw(rdb, tbuf, sizeof(tbuf)) == -1) {
+                kvstoreIteratorRelease(it);
+                return -1;
+            }
+            written += (ssize_t)sizeof(tbuf);
+        }
+        kvstoreIteratorRelease(it);
+    }
+    return (int)written;
+}
+
+int aaRdbSaveReplVector(rio *rdb) {
+    /* Suppressed because RDB opcode 236 supersedes opcode 239. */
+    UNUSED(rdb);
+    return 0;
+}
+
+int aaRdbLoadTombstone(rio *rdb, serverDb *db, int rdbflags) {
+    sds key = rdbGenericLoadStringObject(rdb, RDB_LOAD_SDS, NULL);
+    if (!key) return C_ERR;
+    uint8_t tbuf[8 + 2 + 1];
+    if (rioRead(rdb, tbuf, sizeof(tbuf)) == 0) {
+        sdsfree(key);
+        return C_ERR;
+    }
+    uint64_t delete_hlc = aaGetLE64(tbuf);
+    uint16_t deployment_id = aaGetLE16(tbuf + 8);
+    uint8_t flags = tbuf[10];
+
+    if (rdbflags & RDBFLAGS_AA_MERGE) {
+        if (aa_hooks.on_tombstone_apply) {
+            aa_hooks.on_tombstone_apply(db, key, sdslen(key), delete_hlc, deployment_id);
+        }
+        robj *cur = dbFind(db, key);
+        if (cur != NULL) {
+            aaKeyMeta *km = aaGetKeyMeta(cur);
+            if (!km || km->hlc == 0 || aaHlcCompare(delete_hlc, deployment_id, km->hlc, km->deployment_id) >= 0) {
+                if (km && km->hlc != 0 && aaHlcCompare(delete_hlc, deployment_id, km->hlc, km->deployment_id) == 0) {
+                    aaLogSameDeploymentTie("rdb-tombstone-vs-live", NULL, deployment_id, 0, NULL, delete_hlc, key);
+                }
+                robj keyobj;
+                initStaticStringObject(keyobj, key);
+                dbSyncDelete(db, &keyobj);
+                signalModifiedKey(NULL, db, &keyobj);
+                aaTtlMetaDelete(db, key, sdslen(key));
+                aaTombstoneRecord(db, key, sdslen(key), delete_hlc, deployment_id, flags);
+            }
+        } else {
+            aaTombstoneRecord(db, key, sdslen(key), delete_hlc, deployment_id, flags);
+        }
+    } else {
+        aaTombstoneRecord(db, key, sdslen(key), delete_hlc, deployment_id, flags);
+    }
+    sdsfree(key);
+    return C_OK;
+}
+
+int aaRdbLoadDbEpoch(rio *rdb, serverDb *db, int rdbflags, int is_v2) {
+    uint8_t sender_bmp[AA_SLOT_BITMAP_BYTES];
+    uint8_t eff_bmp[AA_SLOT_BITMAP_BYTES];
+    int has_bmp = 0;
+
+    if (is_v2) {
+        uint8_t ver = 0;
+        if (rioRead(rdb, &ver, 1) == 0 || ver != 1) return C_ERR;
+        if (rioRead(rdb, sender_bmp, AA_SLOT_BITMAP_BYTES) == 0) return C_ERR;
+        has_bmp = 1;
+        uint8_t self_bmp[AA_SLOT_BITMAP_BYTES];
+        aaSlotBitmapGetSelf(self_bmp);
+        for (size_t i = 0; i < AA_SLOT_BITMAP_BYTES; i++) {
+            eff_bmp[i] = sender_bmp[i] & self_bmp[i];
+        }
+    }
+
+    uint8_t hdr[8 + 8 + 2 + 4];
+    if (rioRead(rdb, hdr, sizeof(hdr)) == 0) return C_ERR;
+    uint64_t epoch = aaGetLE64(hdr);
+    uint64_t hlc_flush = aaGetLE64(hdr + 8);
+    uint16_t flush_reg = aaGetLE16(hdr + 16);
+    uint32_t slot_cnt = aaGetLE32(hdr + 18);
+    if (slot_cnt > CLUSTER_SLOTS) return C_ERR;
+
+    if (hlc_flush > 0 && aaHlcCompare(hlc_flush, flush_reg, db->aa_hlc_flush, db->aa_flush_deployment) > 0) {
+        if (!server.cluster_enabled || !(rdbflags & RDBFLAGS_AA_MERGE)) {
+            db->aa_hlc_flush = hlc_flush;
+            db->aa_flush_deployment = flush_reg;
+            if (epoch > db->aa_db_epoch) db->aa_db_epoch = epoch;
+        }
+        if (rdbflags & RDBFLAGS_AA_MERGE) {
+            if (server.cluster_enabled) {
+                if (has_bmp) aaPurgeSupersededInSlots(db, eff_bmp, hlc_flush, flush_reg);
+            } else {
+                aaPurgeSupersededInSlots(db, NULL, hlc_flush, flush_reg);
+            }
+        }
+    }
+
+    for (uint32_t i = 0; i < slot_cnt; i++) {
+        uint32_t s = 0;
+        uint64_t shlc = 0;
+        uint16_t sreg = flush_reg;
+        uint64_t sepoch = epoch;
+        if (is_v2) {
+            uint8_t tup[4 + 8 + 2 + 8];
+            if (rioRead(rdb, tup, sizeof(tup)) == 0) return C_ERR;
+            s = aaGetLE32(tup);
+            shlc = aaGetLE64(tup + 4);
+            sreg = aaGetLE16(tup + 12);
+            sepoch = aaGetLE64(tup + 14);
+        } else {
+            uint8_t tup[4 + 8];
+            if (rioRead(rdb, tup, sizeof(tup)) == 0) return C_ERR;
+            s = aaGetLE32(tup);
+            shlc = aaGetLE64(tup + 4);
+        }
+        if (shlc > 0 && s < CLUSTER_SLOTS && (!server.cluster_enabled || !has_bmp || aaSlotBitmapTest(eff_bmp, (int)s))) {
+            aaSetSlotFlushMeta(db, (int)s, shlc, sreg, sepoch);
+        }
+    }
+    return C_OK;
+}
+
+int aaRdbLoadReplVector(rio *rdb, int rdbflags) {
+    /* Legacy RDB opcode 239 carries uint16_t origin IDs only; skip safely under v3. */
+    UNUSED(rdbflags);
+    uint8_t hdr[2 + 4];
+    if (rioRead(rdb, hdr, sizeof(hdr)) == 0) return C_ERR;
+    uint32_t cnt = aaGetLE32(hdr + 2);
+    if (cnt > AA_MAX_RDB_VECTOR_ENTRIES) return C_ERR;
+    for (uint32_t i = 0; i < cnt; i++) {
+        uint8_t ent[2 + 8];
+        if (rioRead(rdb, ent, sizeof(ent)) == 0) return C_ERR;
+    }
+    return C_OK;
 }
