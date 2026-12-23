@@ -2629,6 +2629,104 @@ def test_cross_deployment_duplicate_shard_id_no_zombie_fence() -> None:
             assert c1.aa_info()["aa_zombie_write_fenced"] == "0"
 
 
+
+
+def _try_retire(c: RespClient, uuid_str: str) -> bool:
+    try:
+        return c.cmd("AA", "STREAM", "RETIRE", uuid_str) == "OK"
+    except RespError as exc:
+        if "active" in str(exc).lower():
+            return False
+        raise
+
+def test_stream_retire_and_gc_no_resurrection() -> None:
+    """AA STREAM RETIRE enforces preconditions, returns -AARETIRED, GCs stream past retired_hlc, and resists ack resurrection."""
+    with (
+        ValkeyNode(deployment_id=1, extra_args=["--aa-peer-eject-timeout-ms", "600000", "--aa-max-tombstone-bytes", "0"]) as s1a,
+        ValkeyNode(deployment_id=1, extra_args=["--aa-peer-eject-timeout-ms", "600000", "--aa-max-tombstone-bytes", "0"]) as s1b,
+        ValkeyNode(deployment_id=2, extra_args=["--aa-peer-eject-timeout-ms", "600000", "--aa-max-tombstone-bytes", "0"]) as s2,
+    ):
+        uuids = connect_mesh([s1a, s1b, s2])
+        u1a, u1b, u2 = uuids[s1a], uuids[s1b], uuids[s2]
+        with s1a.client() as ca, s1b.client() as cb, s2.client() as c2:
+            # Preconditions: reject self, unknown, and still-active peer.
+            expect_resp_error(lambda: ca.cmd("AA", "STREAM", "RETIRE", u1a), "self", "retire self")
+            expect_resp_error(lambda: ca.cmd("AA", "STREAM", "RETIRE", make_test_uuid(888)), "unknown", "retire unknown")
+            expect_resp_error(lambda: ca.cmd("AA", "STREAM", "RETIRE", u1b), "active", "retire active link")
+
+            assert cb.cmd("SET", "ret:from1b", "bye") == "OK"
+            wait_until(lambda: c2.cmd_str("GET", "ret:from1b") == "bye", timeout=6.0, desc="s1b write replicated")
+            assert ca.cmd("SET", "ret:tomb", "v") == "OK"
+            assert ca.cmd("DEL", "ret:tomb") == 1
+
+            # Remove links to s1b on both survivors, then retire s1b.
+            assert ca.cmd("AA", "PEER", "DEL", "127.0.0.1", s1b.port) == "OK"
+            assert c2.cmd("AA", "PEER", "DEL", "127.0.0.1", s1b.port) == "OK"
+        s1b.stop(cleanup_dir=True)
+
+        with s1a.client() as ca, s2.client() as c2:
+            # Wait briefly so outbound socket closes cleanly before AA STREAM RETIRE.
+            wait_until(
+                lambda: _try_retire(ca, u1b) and _try_retire(c2, u1b),
+                timeout=6.0,
+                desc="AA STREAM RETIRE succeeded on both survivors",
+            )
+            assert u1b in parse_lineage_conf(s2.lineage_path()).get("retired_streams", "")
+
+            # Reconnect using retired u1b must return -AARETIRED and close.
+            with s2.client() as cr_ret:
+                expect_resp_error(
+                    lambda: cr_ret.cmd("REPLCONF", "aa-proto", "4", "aa-peer", u1b, "region-id", "1"),
+                    "AARETIRED",
+                    "retired stream rejected on REPLCONF aa-peer",
+                )
+
+            # Delayed AAFRAME from retired u1b while still retired must be dropped.
+            late_hdr = pack_aaframe_hdr_v4(
+                AA_OP_LWW_BLIND,
+                deployment_id=1,
+                dbid=0,
+                flags=0,
+                hlc=hlc_pack(int(time.time() * 1000) + 50, 1),
+                shard_id=u1b,
+                origin_replid="b" * AA_REPLID_SIZE,
+                origin_offset=99,
+            )
+            assert c2.cmd("AAFRAME", late_hdr, "SET", "ret:zombie", "bad") == "OK"
+            assert c2.cmd("GET", "ret:zombie") is None
+
+            # Tombstones and retired stream descriptor GC cleanly once global_floor_hlc > retired_hlc.
+            wait_until(
+                lambda: int(s2_info["streams_retired_gc_total"]) >= 1
+                and int(s2_info["tombstone_count"]) == 0
+                and u1b not in parse_v_repl2(s2_info.get("v_repl2", ""))
+                and not any(u1b in line for line in c2.cmd_str("AA", "STREAM", "LIST"))
+                if (s2_info := c2.aa_info())
+                else False,
+                timeout=8.0,
+                desc="retired stream s1b GC'd from v_repl2 and AA STREAM LIST",
+            )
+            assert c2.cmd("GET", "ret:tomb") is None
+            wait_until(
+                lambda: int(ca.aa_info()["streams_retired_gc_total"]) >= 1
+                and int(ca.aa_info()["tombstone_count"]) == 0,
+                timeout=8.0,
+                desc="s1a also GC'd retired stream s1b",
+            )
+            # Post-GC stale REPLCONF aa-ack from authenticated peer u1a referencing u1b must NOT resurrect u1b.
+            spoof_hlc = hlc_pack(int(time.time() * 1000) + 1000, 1)
+            p_1a, _ = open_authenticated_aa_peer(s2, u1a, peer_deployment_id=1)
+            try:
+                p_1a.send_raw(
+                    encode_resp("REPLCONF", "aa-ack", u1a, str(spoof_hlc), f"{u2}=0@{spoof_hlc},{u1b}=1@{spoof_hlc}")
+                )
+                time.sleep(0.2)
+            finally:
+                p_1a.close()
+            assert u1b not in c2.aa_info().get("origin_stable_horizon", ""), "post-GC aa-ack resurrected u1b in osh"
+            assert not any(u1b in line for line in c2.cmd_str("AA", "STREAM", "LIST")), "post-GC aa-ack resurrected u1b"
+
+
 TESTS: List[Tuple[str, Callable[[], None]]] = [
     ("mesh-hop-v1", test_mesh_v2_hop_overflow_and_v1_gate),
     ("force-fullsync", test_persisted_force_fullsync_across_restart),
@@ -2655,6 +2753,7 @@ TESTS: List[Tuple[str, Callable[[], None]]] = [
     ("fullsync-caps-dos", test_fullsync_concurrency_cap_and_rlen_dos_cap),
     ("uuid-lifecycle", test_uuid_lifecycle_and_v1_lineage_refusal),
     ("ha-uuid-inheritance-failover", test_ha_uuid_inheritance_and_failover),
+    ("stream-retire-gc", test_stream_retire_and_gc_no_resurrection),
     ("inline-ttl-del-convergence", test_inline_ttl_del_convergence),
     ("cme-native-shard-id-epoch", test_cme_native_shard_id_and_epoch_reuse),
     ("cme-failover-force-takeover", test_cme_failover_force_and_takeover_epoch_history),

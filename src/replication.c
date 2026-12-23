@@ -2383,6 +2383,12 @@ void replconfCommand(client *c) {
                 addReplyError(c, "invalid aa-peer shard_id");
                 return;
             }
+            if (aaIsShardIdRetired(&peer_id)) {
+                static const char retired_err[] = "-AARETIRED stream retired\r\n";
+                aaWritePeerProto(c, retired_err, sizeof(retired_err) - 1);
+                c->flag.close_after_reply = 1;
+                return;
+            }
             aaClientState *aas = aaEnsureClientState(c);
             aaKnownPeer *kp = aaFindKnownPeer(&peer_id);
             uint16_t eff_dep = has_pending_dep ? pending_dep : aas->peer_deployment_id;
