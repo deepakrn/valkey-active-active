@@ -208,6 +208,7 @@ enum RdbType {
 #define RDBFLAGS_EMPTY_DATA (1 << 5)    /* Flush the database after validating magic and rdb version*/
 #define RDBFLAGS_FORKLESS_SAVE (1 << 6) /* Save is performed by forkless save (background thread). */
 #define RDBFLAGS_AOF_INTEGRITY (1 << 7) /* Load an AOF base written with integrity: a zero checksum is an error. */
+#define RDBFLAGS_AA_MERGE (1 << 8)      /* Non-destructive Active-Active merge load (no emptyData). */
 #define RDBFLAGS_AA_SENDER (1 << 9)     /* Forked FULLSYNC_AA sender (skip sendChildInfo). */
 
 /* When rdbLoadObject() returns NULL, the err flag is
