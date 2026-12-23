@@ -2561,6 +2561,7 @@ int freeClient(client *c) {
      * places where active clients may be referenced. */
     unlinkClient(c);
 
+    aaPeerOnDisconnect(c);
     aaFreeClientState(c);
     freeClientReplicationData(c);
 
@@ -6915,6 +6916,8 @@ int getClientTypeByName(char *name) {
         return CLIENT_TYPE_PUBSUB;
     else if (!strcasecmp(name, "master") || !strcasecmp(name, "primary"))
         return CLIENT_TYPE_PRIMARY;
+    else if (!strcasecmp(name, "aa-peer"))
+        return CLIENT_TYPE_AA_PEER;
     else
         return -1;
 }
@@ -6927,6 +6930,7 @@ char *getClientTypeName(int client_class) {
     case CLIENT_TYPE_PRIMARY: return "master";
     case CLIENT_TYPE_SLOT_IMPORT: return "slot-import";
     case CLIENT_TYPE_SLOT_EXPORT: return "slot-export";
+    case CLIENT_TYPE_AA_PEER: return "aa-peer";
     default: return NULL;
     }
 }
@@ -6946,16 +6950,8 @@ int checkClientOutputBufferLimits(client *c) {
     if (used_mem > REPLY_BUFFER_SIZE_UNAUTHENTICATED_CLIENT && authRequired(c) && !clientEverAuthenticated(c))
         return 1;
 
-    class = getClientType(c);
-    /* For the purpose of output buffer limiting, primaries are handled
-     * like normal clients. */
-    if (class == CLIENT_TYPE_PRIMARY) class = CLIENT_TYPE_NORMAL;
-
-    /* Slot import clients are treated as normal as well */
-    if (class == CLIENT_TYPE_SLOT_IMPORT) class = CLIENT_TYPE_NORMAL;
-
-    /* Slot export clients are treated as replicas */
-    if (class == CLIENT_TYPE_SLOT_EXPORT) class = CLIENT_TYPE_REPLICA;
+    class = getClientObufClass(getClientType(c));
+    if (class < 0) class = CLIENT_OBUF_NORMAL;
 
     /* Note that it doesn't make sense to set the replica clients output buffer
      * limit lower than the repl-backlog-size config (partial sync will succeed
@@ -6965,9 +6961,9 @@ int checkClientOutputBufferLimits(client *c) {
      * will share the backlog buffers memory. */
     size_t hard_limit_bytes = server.client_obuf_limits[class].hard_limit_bytes;
     size_t soft_limit_bytes = server.client_obuf_limits[class].soft_limit_bytes;
-    if (class == CLIENT_TYPE_REPLICA && hard_limit_bytes && (long long)hard_limit_bytes < server.repl_backlog_size)
+    if (class == CLIENT_OBUF_REPLICA && hard_limit_bytes && (long long)hard_limit_bytes < server.repl_backlog_size)
         hard_limit_bytes = server.repl_backlog_size;
-    if (class == CLIENT_TYPE_REPLICA && soft_limit_bytes && (long long)soft_limit_bytes < server.repl_backlog_size)
+    if (class == CLIENT_OBUF_REPLICA && soft_limit_bytes && (long long)soft_limit_bytes < server.repl_backlog_size)
         soft_limit_bytes = server.repl_backlog_size;
     if (server.client_obuf_limits[class].hard_limit_bytes && used_mem >= hard_limit_bytes) hard = 1;
     if (server.client_obuf_limits[class].soft_limit_bytes && used_mem >= soft_limit_bytes) soft = 1;

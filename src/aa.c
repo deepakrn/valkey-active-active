@@ -392,6 +392,7 @@ static void aaClearSupersededExpiryOnCrdtReset(serverDb *db,
 static void aaFreeAllBacklogOverflow(aaOriginBacklog *b);
 
 void aaInitServer(void) {
+    server.aa_tls_reloads_total = 0;
     server.aa_spoofed_admin_aaframe_total = 0;
     server.aa_unexpected_evict_blocked_total = 0;
     atomic_store_explicit(&server.aa_ttl_meta_mem, 0, memory_order_relaxed);
@@ -410,8 +411,10 @@ void aaInitServer(void) {
     if (server.aa_dedup_max_entries == 0) server.aa_dedup_max_entries = AA_DEDUP_MAX_ENTRIES_DEFAULT;
     server.aa_dedup_evictions_total = 0;
     server.aa_v_repl = listCreate();
+    server.aa_outbound_peers = listCreate();
     server.aa_applied_hlc_watermark = 0;
     server.aa_durable_hlc_watermark = 0;
+    server.aa_router_reroutes_total = 0;
     server.aa_global_hlc_flush = 0;
     server.aa_global_flush_deployment = 0;
     server.aa_failover_epoch = 0;
@@ -468,6 +471,13 @@ void aaCheckPreClusterStartupConfig(void) {
 void aaCheckStartupConfig(void) {
     if (!server.aa_enabled) return;
     aaCheckPreClusterStartupConfig();
+    if (!server.cluster_enabled && !aaShardIdIsValid(&server.aa_shard_id) &&
+        server.aa_shard_uuid_cfg && server.aa_shard_uuid_cfg[0] != '\0') {
+        aaShardId cfg_id;
+        if (aaShardIdFromStr(server.aa_shard_uuid_cfg, strlen(server.aa_shard_uuid_cfg), &cfg_id) == C_OK) {
+            server.aa_shard_id = cfg_id;
+        }
+    }
 }
 
 void aaFreeServerState(void) {
@@ -486,6 +496,13 @@ void aaFreeServerState(void) {
         listRelease(server.aa_origin_backlogs);
         server.aa_origin_backlogs = NULL;
         server.aa_backlog_total_bytes = 0;
+    }
+    if (server.aa_outbound_peers) {
+        while (listLength(server.aa_outbound_peers) > 0) {
+            listDelNode(server.aa_outbound_peers, listFirst(server.aa_outbound_peers));
+        }
+        listRelease(server.aa_outbound_peers);
+        server.aa_outbound_peers = NULL;
     }
     if (server.aa_v_repl) {
         while (listLength(server.aa_v_repl) > 0) {
@@ -1623,11 +1640,83 @@ void aaPropagateLocalOnly(serverDb *db, robj **argv, int argc) {
     }
 }
 
+int aaValidateAllowedSansConfig(const char *allowed_csv, const char **err) {
+    if (!allowed_csv || allowed_csv[0] == '\0') return 1;
+    const char *p = allowed_csv;
+    for (;;) {
+        const char *comma = strchr(p, ',');
+        size_t tlen = comma ? (size_t)(comma - p) : strlen(p);
+        while (tlen > 0 && (*p == ' ' || *p == '\t')) { p++; tlen--; }
+        while (tlen > 0 && (p[tlen - 1] == ' ' || p[tlen - 1] == '\t')) { tlen--; }
+        if (tlen == 0 || tlen >= NET_HOST_STR_LEN) {
+            if (err) *err = "aa-peer-allowed-sans contains an empty or oversized entry";
+            return 0;
+        }
+        char tok[NET_HOST_STR_LEN];
+        memcpy(tok, p, tlen);
+        tok[tlen] = '\0';
+        const char *norm = tok;
+        char unbr[NET_HOST_STR_LEN];
+        if (tok[0] == '[' || tok[tlen - 1] == ']') {
+            if (tlen < 3 || tok[0] != '[' || tok[tlen - 1] != ']') {
+                if (err) *err = "aa-peer-allowed-sans contains malformed IPv6 brackets";
+                return 0;
+            }
+            memcpy(unbr, tok + 1, tlen - 2);
+            unbr[tlen - 2] = '\0';
+            struct in6_addr a6;
+            if (inet_pton(AF_INET6, unbr, &a6) != 1) {
+                if (err) *err = "aa-peer-allowed-sans bracketed entry must be a valid IPv6 literal";
+                return 0;
+            }
+            norm = unbr;
+        } else {
+            unsigned char abuf[sizeof(struct in6_addr)];
+            if (inet_pton(AF_INET, norm, abuf) != 1 && inet_pton(AF_INET6, norm, abuf) != 1) {
+                const char *d = norm;
+                if (strncmp(d, "*.", 2) == 0) {
+                    d += 2;
+                    if (*d == '\0') {
+                        if (err) *err = "aa-peer-allowed-sans wildcard entry is invalid";
+                        return 0;
+                    }
+                }
+                int label_len = 0;
+                for (; *d; d++) {
+                    unsigned char ch = (unsigned char)*d;
+                    if (ch == '.') {
+                        if (label_len == 0) {
+                            if (err) *err = "aa-peer-allowed-sans contains an empty DNS label";
+                            return 0;
+                        }
+                        label_len = 0;
+                    } else if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                               (ch >= '0' && ch <= '9') || ch == '-' || ch == '_') {
+                        label_len++;
+                    } else {
+                        if (err) *err = "aa-peer-allowed-sans contains an invalid DNS or IP entry";
+                        return 0;
+                    }
+                }
+                if (label_len == 0) {
+                    if (err) *err = "aa-peer-allowed-sans contains a trailing dot or empty label";
+                    return 0;
+                }
+            }
+        }
+        if (!comma) break;
+        p = comma + 1;
+    }
+    return 1;
+}
+
 int aaIsInboundTlsAllowed(client *c) {
     if (c && c->conn && connIsTLS(c->conn)) {
         /* connHasVerifiedPeerCert() enforces TLS_CLIENT_AUTH_NO for server-side
          * sockets only, so verified client-side outbound pull links remain allowed. */
-        if (!connHasVerifiedPeerCert(c->conn)) {
+        if (!connHasVerifiedPeerCert(c->conn) ||
+            (server.aa_peer_allowed_sans && server.aa_peer_allowed_sans[0] != '\0' &&
+             !connPeerCertMatchesAnySan(c->conn, server.aa_peer_allowed_sans))) {
             return 0;
         }
         return 1;
@@ -1642,8 +1731,87 @@ int aaIsAuthorizedAaFrameClient(client *c) {
     if (c->id == CLIENT_ID_AOF) return 1;
     if (c->slot_migration_job != NULL) return isImportSlotMigrationJob(c->slot_migration_job) ? 1 : 0;
     if (c->flag.primary) return 1;
-    if (c->flag.icr_peer) return 1;
+    if (c->flag.icr_peer && !c->flag.aa_outbound_peer) return 1;
     return 0;
+}
+
+int aaCheckInboundPeerPrincipal(client *c, const char *cmdname) {
+    if (!aaIsInboundTlsAllowed(c)) {
+        addReplyErrorFormat(c, "TLS required for Active-Active %s", cmdname ? cmdname : "peer commands");
+        return C_ERR;
+    }
+    if (server.aa_peer_user && server.aa_peer_user[0] != '\0') {
+        if (!c || !c->user || !c->user->name || strcmp(c->user->name, server.aa_peer_user) != 0) {
+            static mstime_t last_warn_ms = 0;
+            mstime_t now = mstime();
+            if (now - last_warn_ms >= 1000) {
+                last_warn_ms = now;
+                serverLog(LL_WARNING,
+                          "AA: Rejecting %s from user='%s' (expected aa-peer-user='%s')",
+                          cmdname ? cmdname : "peer command",
+                          (c && c->user && c->user->name) ? c->user->name : "(null)",
+                          server.aa_peer_user);
+            }
+            addReplyErrorFormat(c, "-NOPERM %s requires configured aa-peer-user",
+                                cmdname ? cmdname : "peer command");
+            return C_ERR;
+        }
+    }
+    return C_OK;
+}
+
+int aaIsAllowedOutboundPeerCommand(client *c) {
+    if (!c || !c->cmd) return 0;
+    if (c->cmd->proc == pingCommand || c->cmd->proc == quitCommand) return 1;
+    if (c->cmd->proc == replconfCommand && c->argc >= 2) {
+        const char *sub = objectGetVal(c->argv[1]);
+        if (!strcasecmp(sub, "aa-ack") || !strcasecmp(sub, "aa-skew") || !strcasecmp(sub, "aa-moved")) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+void aaOnTlsContextReload(void) {
+    if (!server.aa_enabled) return;
+    /* When tls-replication is enabled, drain plaintext links too so enabling
+     * TLS live cannot leave preexisting plaintext replication sessions active. */
+    int force_all = server.tls_replication ? 1 : 0;
+    size_t drained_pull = 0, drained_push = 0;
+    if (server.aa_outbound_peers) {
+        listIter li;
+        listNode *ln;
+        listRewind(server.aa_outbound_peers, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            client *c = ln->value;
+            if (!c || !c->conn) continue;
+            if (!force_all && !connIsTLS(c->conn)) continue;
+            if (!c->flag.close_asap) freeClientAsync(c);
+            drained_push++;
+        }
+    }
+    server.aa_tls_reloads_total++;
+    serverLog(LL_NOTICE, "AA: TLS context reloaded; drained %zu pull link(s) and %zu outbound peer(s)",
+              drained_pull, drained_push);
+}
+
+void aaOnPeerAuthConfigChanged(int sans_changed) {
+    if (!server.aa_enabled) return;
+    if (sans_changed) {
+        aaOnTlsContextReload();
+        return;
+    }
+    if (!server.aa_peer_user || server.aa_peer_user[0] == '\0' || !server.aa_outbound_peers) return;
+    listIter li;
+    listNode *ln;
+    listRewind(server.aa_outbound_peers, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        client *c = ln->value;
+        if (!c || c->flag.close_asap) continue;
+        if (!c->user || !c->user->name || strcmp(c->user->name, server.aa_peer_user) != 0) {
+            freeClientAsync(c);
+        }
+    }
 }
 
 static int aaRdbTypeToObjType(int rdbtype) {
@@ -1689,6 +1857,22 @@ int aaWriteAllFd(int fd, const char *buf, size_t len) {
         written += (size_t)n;
     }
     return C_OK;
+}
+
+void aaWritePeerProto(client *c, const char *buf, size_t len) {
+    if (!c || c->flag.close_asap || c->flag.close_after_reply || !c->conn) return;
+    uint64_t old_push = c->flag.pushing;
+    c->flag.pushing = 1;
+    addReplyProto(c, buf, len);
+    c->flag.pushing = old_push;
+}
+
+void aaPeerOnDisconnect(client *c) {
+    if (!c) return;
+    if (server.aa_outbound_peers) {
+        listNode *ln = listSearchKey(server.aa_outbound_peers, c);
+        if (ln) listDelNode(server.aa_outbound_peers, ln);
+    }
 }
 
 aaOriginBacklog *aaFindOriginBacklog(const aaShardId *shard_uuid) {

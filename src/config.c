@@ -203,9 +203,10 @@ configEnum repl_compression_enum[] = {{"no", REPL_COMPRESSION_NO},
 
 /* Output buffer limits presets. */
 clientBufferLimitsConfig clientBufferLimitsDefaults[CLIENT_TYPE_OBUF_COUNT] = {
-    {0, 0, 0},                                 /* normal */
-    {1024 * 1024 * 256, 1024 * 1024 * 64, 60}, /* replica */
-    {1024 * 1024 * 32, 1024 * 1024 * 8, 60}    /* pubsub */
+    {0, 0, 0},                                  /* normal */
+    {1024 * 1024 * 256, 1024 * 1024 * 64, 60},  /* replica */
+    {1024 * 1024 * 32, 1024 * 1024 * 8, 60},    /* pubsub */
+    {1024 * 1024 * 512, 1024 * 1024 * 128, 60}  /* aa-peer */
 };
 
 /* OOM Score defaults */
@@ -457,7 +458,9 @@ static int updateClientOutputBufferLimit(sds *args, int arg_len, const char **er
      * error in a single client class is present. */
     for (j = 0; j < arg_len; j += 4) {
         class = getClientTypeByName(args[j]);
-        if (class == -1 || class == CLIENT_TYPE_PRIMARY) {
+        int obuf_class = getClientObufClass(class);
+        if (class == -1 || class == CLIENT_TYPE_PRIMARY || class == CLIENT_TYPE_SLOT_IMPORT ||
+            class == CLIENT_TYPE_SLOT_EXPORT || obuf_class < 0) {
             if (err)
                 *err = "Invalid client class specified in "
                        "buffer limit configuration.";
@@ -474,10 +477,10 @@ static int updateClientOutputBufferLimit(sds *args, int arg_len, const char **er
             return 0;
         }
 
-        values[class].hard_limit_bytes = hard;
-        values[class].soft_limit_bytes = soft;
-        values[class].soft_limit_seconds = soft_seconds;
-        classes[class] = 1;
+        values[obuf_class].hard_limit_bytes = hard;
+        values[obuf_class].soft_limit_bytes = soft;
+        values[obuf_class].soft_limit_seconds = soft_seconds;
+        classes[obuf_class] = 1;
     }
 
     /* Finally set the new config. */
@@ -1632,7 +1635,7 @@ void rewriteConfigClientOutputBufferLimitOption(standardConfig *config,
         rewriteConfigFormatMemory(hard, sizeof(hard), server.client_obuf_limits[j].hard_limit_bytes);
         rewriteConfigFormatMemory(soft, sizeof(soft), server.client_obuf_limits[j].soft_limit_bytes);
 
-        char *typename = getClientTypeName(j);
+        char *typename = getClientTypeName(obufClassToClientType(j));
         if (!strcmp(typename, "slave")) typename = "replica";
         line = sdscatprintf(sdsempty(), "%s %s %s %s %ld", name, typename, hard, soft,
                             (long)server.client_obuf_limits[j].soft_limit_seconds);
@@ -2924,6 +2927,14 @@ int updateAppendFsync(const char **err) {
     return 1;
 }
 
+static int isValidAaAllowV1Compat(int val, const char **err) {
+    if (val && server.aa_enabled) {
+        if (err) *err = "aa-allow-v1-compat yes is rejected when aa-enabled yes";
+        return 0;
+    }
+    return 1;
+}
+
 static int updateBioAofOffloadEnabled(const char **err) {
     UNUSED(err);
     replyBlockingReset();
@@ -3017,9 +3028,7 @@ static int updateClusterAvailabilityZone(const char **err) {
     return 1;
 }
 
-static int applyTlsCfg(const char **err) {
-    UNUSED(err);
-
+static int applyTlsCfgNoDrain(const char **err) {
     /* If TLS is enabled, try to configure OpenSSL. */
     if ((server.tls_port || server.tls_replication || server.tls_cluster) &&
         connTypeConfigure(connectionTypeTls(), &server.tls_ctx_config, 1) == C_ERR) {
@@ -3030,11 +3039,39 @@ static int applyTlsCfg(const char **err) {
     return 1;
 }
 
+static int applyTlsCfg(const char **err) {
+    if (!applyTlsCfgNoDrain(err)) return 0;
+    aaOnTlsContextReload();
+    return 1;
+}
+
+static int applyTlsAuthClients(const char **err) {
+    UNUSED(err);
+    aaOnTlsContextReload();
+    return 1;
+}
+
 static int maxmemoryPolicyIsValid(int val, const char **err) {
     if (server.aa_enabled && val != MAXMEMORY_NO_EVICTION) {
         if (err) *err = "Active-Active requires maxmemory-policy noeviction";
         return 0;
     }
+    return 1;
+}
+
+static int isValidAaPeerAllowedSans(char *val, const char **err) {
+    return aaValidateAllowedSansConfig(val, err);
+}
+
+static int applyAaPeerUserCfg(const char **err) {
+    UNUSED(err);
+    aaOnPeerAuthConfigChanged(0);
+    return 1;
+}
+
+static int applyAaPeerAllowedSansCfg(const char **err) {
+    UNUSED(err);
+    aaOnPeerAuthConfigChanged(1);
     return 1;
 }
 
@@ -3057,6 +3094,7 @@ static int applyTLSPort(const char **err) {
         return 0;
     }
     tlsResetCertInfo();
+    aaOnTlsContextReload();
     return 1;
 }
 
@@ -3162,7 +3200,8 @@ static sds getConfigClientOutputBufferLimitOption(standardConfig *config) {
     sds buf = sdsempty();
     int j;
     for (j = 0; j < CLIENT_TYPE_OBUF_COUNT; j++) {
-        buf = sdscatprintf(buf, "%s %llu %llu %ld", getClientTypeName(j), server.client_obuf_limits[j].hard_limit_bytes,
+        buf = sdscatprintf(buf, "%s %llu %llu %ld", getClientTypeName(obufClassToClientType(j)),
+                           server.client_obuf_limits[j].hard_limit_bytes,
                            server.client_obuf_limits[j].soft_limit_bytes,
                            (long)server.client_obuf_limits[j].soft_limit_seconds);
         if (j != CLIENT_TYPE_OBUF_COUNT - 1) buf = sdscatlen(buf, " ", 1);
@@ -3603,6 +3642,7 @@ standardConfig static_configs[] = {
     createBoolConfig("io-threads-always-active", NULL, MODIFIABLE_CONFIG | HIDDEN_CONFIG, server.io_threads_always_active, 0, NULL, NULL),
     createBoolConfig("bio-aof-offload-enabled", NULL, MODIFIABLE_CONFIG, server.bio_aof_offload_enabled, 0, NULL, updateBioAofOffloadEnabled),
     createBoolConfig("aa-enabled", NULL, IMMUTABLE_CONFIG, server.aa_enabled, 0, NULL, NULL),
+    createBoolConfig("aa-allow-v1-compat", NULL, MODIFIABLE_CONFIG, server.aa_allow_v1_compat, 0, isValidAaAllowV1Compat, NULL),
     createBoolConfig("aa-lww-fallback-on-collections", NULL, MODIFIABLE_CONFIG, server.aa_lww_fallback_on_collections, 0, NULL, NULL),
     createBoolConfig("aa-unsafe-nx-predicates", NULL, MODIFIABLE_CONFIG, server.aa_unsafe_nx_predicates, 0, NULL, NULL),
     createBoolConfig("aa-allow-insecure-plaintext", NULL, IMMUTABLE_CONFIG | PROTECTED_CONFIG, server.aa_allow_insecure_plaintext, 0, NULL, NULL),
@@ -3640,6 +3680,8 @@ standardConfig static_configs[] = {
     createStringConfig("locale-collate", NULL, MODIFIABLE_CONFIG, ALLOW_EMPTY_STRING, server.locale_collate, "", NULL, updateLocaleCollate),
     createStringConfig("debug-context", NULL, MODIFIABLE_CONFIG | DEBUG_CONFIG | HIDDEN_CONFIG, ALLOW_EMPTY_STRING, server.debug_context, "", NULL, NULL),
     createStringConfig("aa-shard-uuid", NULL, IMMUTABLE_CONFIG, ALLOW_EMPTY_STRING, server.aa_shard_uuid_cfg, "", NULL, NULL),
+    createStringConfig("aa-peer-user", NULL, MODIFIABLE_CONFIG | PROTECTED_CONFIG, ALLOW_EMPTY_STRING, server.aa_peer_user, "", NULL, applyAaPeerUserCfg),
+    createStringConfig("aa-peer-allowed-sans", NULL, MODIFIABLE_CONFIG | PROTECTED_CONFIG, ALLOW_EMPTY_STRING, server.aa_peer_allowed_sans, "", isValidAaPeerAllowedSans, applyAaPeerAllowedSansCfg),
 
     /* SDS Configs */
     createSDSConfig("primaryauth", "masterauth", MODIFIABLE_CONFIG | SENSITIVE_CONFIG, EMPTY_STRING_IS_NULL, server.primary_auth, NULL, NULL, NULL),
@@ -3802,15 +3844,15 @@ standardConfig static_configs[] = {
 
     /* Tls configs */
     createIntConfig("tls-port", NULL, MODIFIABLE_CONFIG, 0, 65535, server.tls_port, 0, INTEGER_CONFIG, NULL, applyTLSPort), /* TCP port. */
-    createIntConfig("tls-session-cache-size", NULL, MODIFIABLE_CONFIG, 0, INT_MAX, server.tls_ctx_config.session_cache_size, 20 * 1024, INTEGER_CONFIG, NULL, applyTlsCfg),
-    createIntConfig("tls-session-cache-timeout", NULL, MODIFIABLE_CONFIG, 0, INT_MAX, server.tls_ctx_config.session_cache_timeout, 300, INTEGER_CONFIG, NULL, applyTlsCfg),
-    createIntConfig("tls-auto-reload-interval", NULL, MODIFIABLE_CONFIG, 0, INT_MAX, server.tls_ctx_config.auto_reload_interval, 0, INTEGER_CONFIG, NULL, applyTlsCfg),
+    createIntConfig("tls-session-cache-size", NULL, MODIFIABLE_CONFIG, 0, INT_MAX, server.tls_ctx_config.session_cache_size, 20 * 1024, INTEGER_CONFIG, NULL, applyTlsCfgNoDrain),
+    createIntConfig("tls-session-cache-timeout", NULL, MODIFIABLE_CONFIG, 0, INT_MAX, server.tls_ctx_config.session_cache_timeout, 300, INTEGER_CONFIG, NULL, applyTlsCfgNoDrain),
+    createIntConfig("tls-auto-reload-interval", NULL, MODIFIABLE_CONFIG, 0, INT_MAX, server.tls_ctx_config.auto_reload_interval, 0, INTEGER_CONFIG, NULL, applyTlsCfgNoDrain),
     createBoolConfig("tls-cluster", NULL, MODIFIABLE_CONFIG, server.tls_cluster, 0, NULL, applyTlsCfg),
     createBoolConfig("tls-replication", NULL, MODIFIABLE_CONFIG, server.tls_replication, 0, NULL, applyTlsCfg),
-    createEnumConfig("tls-auth-clients", NULL, MODIFIABLE_CONFIG, tls_auth_clients_enum, server.tls_auth_clients, TLS_CLIENT_AUTH_YES, NULL, NULL),
+    createEnumConfig("tls-auth-clients", NULL, MODIFIABLE_CONFIG, tls_auth_clients_enum, server.tls_auth_clients, TLS_CLIENT_AUTH_YES, NULL, applyTlsAuthClients),
     createEnumConfig("tls-auth-clients-user", NULL, MODIFIABLE_CONFIG, tls_client_auth_user_enum, server.tls_ctx_config.client_auth_user, TLS_CLIENT_FIELD_OFF, NULL, NULL),
     createBoolConfig("tls-prefer-server-ciphers", NULL, MODIFIABLE_CONFIG, server.tls_ctx_config.prefer_server_ciphers, 0, NULL, applyTlsCfg),
-    createBoolConfig("tls-session-caching", NULL, MODIFIABLE_CONFIG, server.tls_ctx_config.session_caching, 1, NULL, applyTlsCfg),
+    createBoolConfig("tls-session-caching", NULL, MODIFIABLE_CONFIG, server.tls_ctx_config.session_caching, 1, NULL, applyTlsCfgNoDrain),
     createStringConfig("tls-cert-file", NULL, VOLATILE_CONFIG | MODIFIABLE_CONFIG, EMPTY_STRING_IS_NULL, server.tls_ctx_config.cert_file, NULL, NULL, applyTlsCfg),
     createStringConfig("tls-key-file", NULL, VOLATILE_CONFIG | MODIFIABLE_CONFIG, EMPTY_STRING_IS_NULL, server.tls_ctx_config.key_file, NULL, NULL, applyTlsCfg),
     createStringConfig("tls-key-file-pass", NULL, MODIFIABLE_CONFIG | SENSITIVE_CONFIG, EMPTY_STRING_IS_NULL, server.tls_ctx_config.key_file_pass, NULL, NULL, applyTlsCfg),

@@ -4853,6 +4853,21 @@ int processCommand(client *c) {
         }
         c->cmd = c->lastcmd = c->realcmd = cmd;
 
+        /* Outbound AA peer streams may only send control acks, PING, or QUIT. */
+        if (c->flag.aa_outbound_peer && !aaIsAllowedOutboundPeerCommand(c)) {
+            static mstime_t last_ob_warn_ms = 0;
+            server.aa_spoofed_admin_aaframe_total++;
+            mstime_t now = mstime();
+            if (now - last_ob_warn_ms >= 1000) {
+                last_ob_warn_ms = now;
+                serverLog(LL_WARNING,
+                          "AA: Disconnecting aa_outbound_peer attempting disallowed command '%s'",
+                          (c->argc > 0 && c->argv[0]) ? (char *)objectGetVal(c->argv[0]) : "?");
+            }
+            freeClientAsync(c);
+            return C_ERR;
+        }
+
         if (authRequired(c)) {
             /* AUTH and HELLO and no auth commands are valid even in
              * non-authenticated state. */
@@ -6967,6 +6982,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 "mem_replicas_repl_buffer:%zu\r\n", server.pending_repl_data.mem,
                 "mem_clients_slaves:%zu\r\n", mh->clients_replicas,
                 "mem_clients_normal:%zu\r\n", mh->clients_normal,
+                "mem_clients_aa_peer:%zu\r\n", mh->clients_aa_peer,
                 "mem_cluster_links:%zu\r\n", mh->cluster_links,
                 "mem_cluster_slot_import:%zu\r\n", mh->cluster_slot_import,
                 "mem_cluster_slot_export:%zu\r\n", mh->cluster_slot_export,

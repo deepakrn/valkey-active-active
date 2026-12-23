@@ -1591,6 +1591,9 @@ struct serverMemOverhead *getMemoryOverheadData(void) {
                          server.stat_clients_type_memory[CLIENT_TYPE_NORMAL];
     mem_total += mh->clients_normal;
 
+    mh->clients_aa_peer = server.stat_clients_type_memory[CLIENT_TYPE_AA_PEER];
+    mem_total += mh->clients_aa_peer;
+
     mh->cluster_slot_import = server.stat_clients_type_memory[CLIENT_TYPE_SLOT_IMPORT];
     mh->cluster_slot_export = server.stat_clients_type_memory[CLIENT_TYPE_SLOT_EXPORT];
     mem_total += mh->cluster_slot_import + mh->cluster_slot_export;
