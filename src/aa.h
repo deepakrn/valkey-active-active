@@ -403,6 +403,12 @@ void aaPeerTriggerOverflowCapBackoff(aaPeerLink *link, const char *detail);
 void aaConnectPeerLink(aaPeerLink *link);
 void aaCron(void);
 
+int aaRdbSaveDbExtras(rio *rdb, struct serverDb *db, int rdbver, const uint8_t *slot_filter_bmp);
+int aaRdbSaveReplVector(rio *rdb);
+int aaRdbLoadTombstone(rio *rdb, struct serverDb *db, int rdbflags);
+int aaRdbLoadDbEpoch(rio *rdb, struct serverDb *db, int rdbflags, int is_v2);
+int aaRdbLoadReplVector(rio *rdb, int rdbflags);
+
 sds aaFormatVReplString(int durable_only);
 sds aaFormatVRepl2String(int durable_only);
 void aaCommand(client *c);

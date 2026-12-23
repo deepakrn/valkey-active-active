@@ -1317,6 +1317,40 @@ int rdbSaveKeyValuePair(rio *rdb, robj *key, robj *val, long long expiretime, in
     int savelru = server.maxmemory_policy & MAXMEMORY_FLAG_LRU;
     int savelfu = server.maxmemory_policy & MAXMEMORY_FLAG_LFU;
 
+    /* Save Active-Active key metadata (RDB 82, opcodes 241 and 237, explicit LE) before key/val */
+    if (server.aa_enabled && rdbver >= RDB_VERSION_AA) {
+        aaKeyMeta *aam = aaGetKeyMeta(val);
+        if (aam != NULL && aam->hlc != 0) {
+            uint8_t ver = 1;
+            unsigned char km_buf[12];
+            for (int i = 0; i < 8; i++) km_buf[i] = (unsigned char)((aam->hlc >> (i * 8)) & 0xFFU);
+            km_buf[8] = (unsigned char)(aam->deployment_id & 0xFFU);
+            km_buf[9] = (unsigned char)((aam->deployment_id >> 8) & 0xFFU);
+            km_buf[10] = (unsigned char)(aam->flags & 0xFFU);
+            km_buf[11] = (unsigned char)((aam->flags >> 8) & 0xFFU);
+            if (rdbSaveType(rdb, RDB_OPCODE_AA_KEY_META) == -1) return -1;
+            if (rdbWriteRaw(rdb, &ver, 1) == -1) return -1;
+            if (rdbSaveLen(rdb, sizeof(km_buf)) == -1) return -1;
+            if (rdbWriteRaw(rdb, km_buf, sizeof(km_buf)) == -1) return -1;
+
+            if ((aam->flags & AA_KEY_FLAG_HAS_TTL_META) && dbid >= 0 && dbid < server.dbnum && server.db[dbid] != NULL) {
+                uint64_t ttl_hlc = 0;
+                uint16_t ttl_orig = 0;
+                uint8_t persisted = 0;
+                sds kstr = objectGetVal(key);
+                if (aaTtlMetaFind(server.db[dbid], kstr, sdslen(kstr), &ttl_hlc, &ttl_orig, &persisted)) {
+                    unsigned char tm_buf[11];
+                    for (int i = 0; i < 8; i++) tm_buf[i] = (unsigned char)((ttl_hlc >> (i * 8)) & 0xFFU);
+                    tm_buf[8] = (unsigned char)(ttl_orig & 0xFFU);
+                    tm_buf[9] = (unsigned char)((ttl_orig >> 8) & 0xFFU);
+                    tm_buf[10] = persisted;
+                    if (rdbSaveType(rdb, RDB_OPCODE_AA_TTL_META) == -1) return -1;
+                    if (rdbWriteRaw(rdb, tm_buf, sizeof(tm_buf)) == -1) return -1;
+                }
+            }
+        }
+    }
+
     /* Save the expire time */
     if (expiretime != -1) {
         if (rdbSaveType(rdb, RDB_OPCODE_EXPIRETIME_MS) == -1) return -1;
@@ -1531,7 +1565,22 @@ ssize_t rdbSaveDb(rio *rdb, int dbid, int rdbflags, int rdbver, long *key_counte
     serverDb *db = server.db[dbid];
     if (db == NULL) return 0;
     unsigned long long int db_size = kvstoreSize(db->keys) + kvstoreImportingSize(db->keys);
-    if (db_size == 0) return 0;
+    bool has_aa_slot_flush = false;
+    if (server.aa_enabled && rdbver >= RDB_VERSION_AA && db->aa_slot_flush_meta != NULL) {
+        for (int s = 0; s < CLUSTER_SLOTS; s++) {
+            if (db->aa_slot_flush_meta[s].flush_hlc > 0) {
+                has_aa_slot_flush = true;
+                break;
+            }
+        }
+    }
+    bool has_aa_extras = server.aa_enabled && rdbver >= RDB_VERSION_AA &&
+                         ((db->tombstones && kvstoreSize(db->tombstones) > 0) ||
+                          (db->ttl_meta && kvstoreSize(db->ttl_meta) > 0) ||
+                          db->aa_db_epoch > 0 ||
+                          db->aa_hlc_flush > 0 ||
+                          has_aa_slot_flush);
+    if (db_size == 0 && !has_aa_extras) return 0;
 
     /* Write the SELECT DB opcode */
     if ((res = rdbSaveType(rdb, RDB_OPCODE_SELECTDB)) < 0) goto werr;
@@ -1576,6 +1625,11 @@ ssize_t rdbSaveDb(rio *rdb, int dbid, int rdbflags, int rdbver, long *key_counte
         }
     }
     kvstoreIteratorRelease(kvs_it);
+    if (server.aa_enabled && rdbver >= RDB_VERSION_AA) {
+        ssize_t extra_written = aaRdbSaveDbExtras(rdb, db, rdbver, NULL);
+        if (extra_written < 0) return -1;
+        written += extra_written;
+    }
     return written;
 
 werr:
@@ -3786,6 +3840,20 @@ enum {
     RDB_ITEM_ERR_INLINE_OOM
 };
 
+static inline uint16_t rdbAaGetLE16(const unsigned char *src) {
+    return (uint16_t)src[0] | ((uint16_t)src[1] << 8);
+}
+
+static inline uint32_t rdbAaGetLE32(const unsigned char *src) {
+    return (uint32_t)src[0] | ((uint32_t)src[1] << 8) | ((uint32_t)src[2] << 16) | ((uint32_t)src[3] << 24);
+}
+
+static inline uint64_t rdbAaGetLE64(const unsigned char *src) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; i++) v |= ((uint64_t)src[i]) << (i * 8);
+    return v;
+}
+
 typedef struct rdbLoadItemState {
     int rdbver;
     bool is_redis_magic;
@@ -3799,6 +3867,12 @@ typedef struct rdbLoadItemState {
     long long lru_idle;
     long long lfu_freq;
     long long expiretime;
+    aaKeyMeta pending_aa_meta;
+    uint64_t pending_ttl_hlc;
+    uint16_t pending_ttl_deployment_id;
+    uint8_t pending_ttl_persisted;
+    int has_aa_meta;
+    int has_aa_ttl;
     long long empty_keys_skipped;
     long long all_fields_expired;
 } rdbLoadItemState;
@@ -3946,8 +4020,61 @@ static int rdbLoadOneItem(rio *rdb,
             s->should_expand_db = 0;
         }
         return RDB_ITEM_MORE; /* Read next opcode. */
+    } else if (type == RDB_OPCODE_AA_KEY_META) {
+        uint8_t ver = 0;
+        uint64_t mlen = 0;
+        unsigned char km_buf[12];
+        if (rioRead(rdb, &ver, 1) == 0) goto eoferr;
+        if ((mlen = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto eoferr;
+        if (ver != 1 || mlen < sizeof(km_buf) || mlen > AA_MAX_KEY_META_LEN) goto loaderr;
+        if (rioRead(rdb, km_buf, sizeof(km_buf)) == 0) goto eoferr;
+        s->pending_aa_meta.hlc = rdbAaGetLE64(km_buf);
+        s->pending_aa_meta.deployment_id = rdbAaGetLE16(km_buf + 8);
+        s->pending_aa_meta.flags = rdbAaGetLE16(km_buf + 10);
+        if (mlen > sizeof(km_buf)) {
+            size_t skip = (size_t)(mlen - sizeof(km_buf));
+            char scratch[256];
+            while (skip > 0) {
+                size_t chunk = skip > sizeof(scratch) ? sizeof(scratch) : skip;
+                if (rioRead(rdb, scratch, chunk) == 0) goto eoferr;
+                skip -= chunk;
+            }
+        }
+        s->has_aa_meta = 1;
+        return RDB_ITEM_MORE;
+    } else if (type == RDB_OPCODE_AA_TTL_META) {
+        unsigned char tm_buf[11];
+        if (rioRead(rdb, tm_buf, sizeof(tm_buf)) == 0) goto eoferr;
+        s->pending_ttl_hlc = rdbAaGetLE64(tm_buf);
+        s->pending_ttl_deployment_id = rdbAaGetLE16(tm_buf + 8);
+        s->pending_ttl_persisted = tm_buf[10];
+        s->has_aa_ttl = 1;
+        return RDB_ITEM_MORE;
     } else if (type == RDB_OPCODE_AA_ORIGIN_LINEAGE) {
         if (aaRdbLoadOriginLineage(rdb, rdbflags) == C_ERR) goto loaderr;
+        return RDB_ITEM_MORE;
+    } else if (type == RDB_OPCODE_AA_DB_EPOCH_V2) {
+        if (aaRdbLoadDbEpoch(rdb, s->db, rdbflags, 1) == C_ERR) goto eoferr;
+        return RDB_ITEM_MORE;
+    } else if (type == RDB_OPCODE_AA_TOMBSTONE) {
+        if (aaRdbLoadTombstone(rdb, s->db, rdbflags) == C_ERR) goto eoferr;
+        return RDB_ITEM_MORE;
+    } else if (type == RDB_OPCODE_AA_DB_EPOCH) {
+        if (aaRdbLoadDbEpoch(rdb, s->db, rdbflags, 0) == C_ERR) goto eoferr;
+        return RDB_ITEM_MORE;
+    } else if (type == RDB_OPCODE_AA_REPL_VECTOR) {
+        if (server.aa_proto_version >= AA_FRAME_HDR_VERSION_V3) {
+            unsigned char rvb[2 + 4];
+            if (rioRead(rdb, rvb, sizeof(rvb)) == 0) goto eoferr;
+            uint32_t cnt = rdbAaGetLE32(rvb + 2);
+            if (cnt > AA_MAX_RDB_VECTOR_ENTRIES) goto loaderr;
+            for (uint32_t i = 0; i < cnt; i++) {
+                unsigned char vb[10];
+                if (rioRead(rdb, vb, sizeof(vb)) == 0) goto eoferr;
+            }
+        } else {
+            if (aaRdbLoadReplVector(rdb, rdbflags) == C_ERR) goto eoferr;
+        }
         return RDB_ITEM_MORE;
     } else if (type == RDB_OPCODE_SLOT_IMPORT) {
         if (clusterRDBLoadSlotImport(rdb, rdb_loading_ctx->dbarray) == C_ERR) goto eoferr;
@@ -4228,6 +4355,14 @@ static int rdbLoadOneItem(rio *rdb,
             val = setExpire(NULL, s->db, &keyobj, s->expiretime);
         }
 
+        if (server.aa_enabled && s->has_aa_meta) {
+            aaStampKeyMeta(val, s->pending_aa_meta.hlc, s->pending_aa_meta.deployment_id, s->pending_aa_meta.flags);
+            if (s->has_aa_ttl) {
+                aaTtlMetaSet(s->db, key, sdslen(key), s->pending_ttl_hlc, s->pending_ttl_deployment_id,
+                             s->pending_ttl_persisted);
+            }
+        }
+
         /* Set usage information (for eviction). */
         objectSetLRUOrLFU(val, s->lfu_freq, s->lru_idle);
 
@@ -4247,6 +4382,12 @@ static int rdbLoadOneItem(rio *rdb,
     s->expiretime = -1;
     s->lfu_freq = -1;
     s->lru_idle = -1;
+    s->has_aa_meta = 0;
+    s->has_aa_ttl = 0;
+    memset(&s->pending_aa_meta, 0, sizeof(s->pending_aa_meta));
+    s->pending_ttl_hlc = 0;
+    s->pending_ttl_deployment_id = 0;
+    s->pending_ttl_persisted = 0;
     return RDB_ITEM_MORE;
 
 loaderr:

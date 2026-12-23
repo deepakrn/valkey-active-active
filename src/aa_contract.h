@@ -36,7 +36,14 @@ AA_STATIC_ASSERT(sizeof(aaShardId) == AA_SHARD_ID_WIRE_BYTES, "aaShardId must be
 
 /* RDB 82 format version for Active-Active snapshots (preserves 242 RDB_OPCODE_UPDATE) */
 #define RDB_VERSION_AA 82
+#define RDB_OPCODE_AA_DB_EPOCH_V2 235    /* Versioned LE slot-scoped flush epoch */
 #define RDB_OPCODE_AA_ORIGIN_LINEAGE 236 /* Preamble written before DBs */
+#define RDB_OPCODE_AA_TTL_META 237       /* Frozen v1 layout in this release */
+#define RDB_OPCODE_AA_DB_EPOCH 238       /* Legacy unversioned read-only compat */
+#define RDB_OPCODE_AA_REPL_VECTOR 239    /* Legacy read-only compat (skipped when aa-proto-version>=3) */
+#define RDB_OPCODE_AA_TOMBSTONE 240
+#define RDB_OPCODE_AA_KEY_META 241       /* Frozen ver=1 layout in this release */
+#define AA_MAX_KEY_META_LEN 4096U
 #define AA_MAX_RDB_VECTOR_ENTRIES 65536U
 #define AA_MAX_RDB_LINEAGE_SKIP_LEN (64ULL * 1024ULL * 1024ULL)
 
