@@ -34,6 +34,7 @@ int aaCheckNonEmptyDataDir(void);
 
 /* Atomic aa-lineage.conf v3 persistence (write-tmp -> fsync -> rename -> dirfsync). */
 int aaLineageConfSaveAtomic(void);
+int aaLineageConfLoadAndReconcile(int data_dir_nonempty);
 int aaVerifyLoadedRdbIdentity(const char *context);
 void aaClearLoadedRdbIdentity(void);
 int aaStashLoadedIdentity(uint16_t deployment_id, const aaShardId *shard_id, uint8_t epoch_mode);

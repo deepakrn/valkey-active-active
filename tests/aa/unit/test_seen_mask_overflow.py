@@ -147,7 +147,8 @@ def main():
 
     with tempfile.TemporaryDirectory() as td:
         # Case 1: region 64 loop guard via seen_mask bit 63.
-        p1, port1, s1 = start_server(bin_path, td, 64)
+        td64 = os.path.join(td, "r64"); os.makedirs(td64)
+        p1, port1, s1 = start_server(bin_path, td64, 64)
         try:
             base = hlc_now()
             hdr_drop = pack_hdr_v4(AA_OP_LWW_BLIND, 2, 0, base, 1 << 63, 1)
@@ -164,7 +165,8 @@ def main():
             p1.wait(timeout=5)
 
         # Case 2: region 65 loop guard and validation via wire-only overflow trailer.
-        p2, port2, s2 = start_server(bin_path, td, 65)
+        td65 = os.path.join(td, "r65"); os.makedirs(td65)
+        p2, port2, s2 = start_server(bin_path, td65, 65)
         try:
             base = hlc_now()
             ov_self = struct.pack("<H", 65)
