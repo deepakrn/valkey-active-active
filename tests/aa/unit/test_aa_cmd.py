@@ -135,7 +135,7 @@ def main():
             assert kv["aa_region_id"] == "1"
             assert kv["aa_shard_id"] == SELF_UUID
             assert kv["aa_shard_id_kind"] == "uuid4"
-            assert kv["aa_epoch_source"] == "standalone_failover_epoch"
+            assert kv["aa_epoch_source"] == "standalone_persisted"
 
             # AA META on missing, live, TTL, and tombstone keys.
             assert cmd(s, "AA", "META", "missing") == ("$", None)
