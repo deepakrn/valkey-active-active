@@ -65,6 +65,109 @@ AA_STATIC_ASSERT(sizeof(aaShardId) == AA_SHARD_ID_WIRE_BYTES, "aaShardId must be
 #define AA_TIE_RANK_TOMBSTONE 3
 #define AA_TIE_RANK_FLUSH 4
 
+/* Frame versions, limits */
+#define AA_FRAME_HDR_VERSION_V1 1 /* Reject-only under v4 */
+#define AA_FRAME_HDR_VERSION_V2 2 /* Reject-only under v4 */
+#define AA_FRAME_HDR_VERSION_V3 3 /* Reject-only under v4 */
+#define AA_FRAME_HDR_VERSION_V4 4
+#define AA_SEEN_MASK_MAX_DEPLOYMENT     64U
+#define AA_DEPLOYMENT_HAS_MASK_BIT(reg) ((reg) >= 1U && (reg) <= AA_SEEN_MASK_MAX_DEPLOYMENT)
+#define AA_DEPLOYMENT_MASK_BIT(reg)     (1ULL << ((uint32_t)(reg) - 1U))
+#define AA_MAX_DEPLOYMENT_OVERFLOW      64U /* 64 * 2 B = 128 B max wire-only trailer */
+#define AA_LINEAGE_HISTORY_CAP 8
+#define AA_SLOT_BITMAP_BYTES 2048 /* 16384 bits */
+
+/* aaFrameHdrV4 op_type values */
+typedef enum aaFrameOpType {
+    AA_OP_LWW_BLIND = 0x01,
+    AA_OP_TTL_ONLY = 0x02,
+    AA_OP_TOMBSTONE = 0x03,
+    AA_OP_CRDT_DELTA = 0x04,
+    AA_OP_CRDT_STATE = 0x05,
+    AA_OP_DB_EPOCH = 0x06,
+    AA_OP_ORIGIN_LINEAGE = 0x07
+} aaFrameOpType;
+
+/* aaFrameHdrV4 flags: bits [7:0] are core flags, bits [15:8] carry uint8_t crdt_type_id */
+#define AA_FLAG_KEEPTTL (1U << 0)
+#define AA_FLAG_HAS_PREV_HLC (1U << 1)
+#define AA_FLAG_LOCAL_REPL_ONLY (1U << 2)
+#define AA_FLAG_FORCE_STATE (1U << 3)
+#define AA_FLAG_HAS_VAL_HLC (1U << 4)
+#define AA_FLAG_HAS_DEPLOYMENT_OVERFLOW (1U << 5) /* Wire-only; excluded from canonical offset */
+#define AA_FLAG_SPLIT_RECONCILED (1U << 6) /* Fork/orphan recovery marker */
+#define AA_FLAG_LOCAL_HA_REPL (1U << 7)    /* Wire-only; excluded from canonical offset */
+#define AA_FLAG_CRDT_TYPE_SHIFT 8
+#define AA_FLAG_CRDT_TYPE_MASK 0xFF00U
+#define AA_FRAME_SET_CRDT_TYPE(flags, id) \
+    ((uint16_t)(((flags) & ~AA_FLAG_CRDT_TYPE_MASK) | (((uint16_t)(id) & 0xFFU) << AA_FLAG_CRDT_TYPE_SHIFT)))
+#define AA_FRAME_GET_CRDT_TYPE(flags) ((uint8_t)(((flags) & AA_FLAG_CRDT_TYPE_MASK) >> AA_FLAG_CRDT_TYPE_SHIFT))
+
+/* Legacy 24-byte v1 header (retained for error rejection under v4) */
+typedef struct __attribute__((packed)) aaFrameHdr {
+    uint8_t ver;        /* 0: 1 */
+    uint8_t op_type;    /* 1: aaFrameOpType */
+    uint16_t origin_id; /* 2: originating shard uint16_t */
+    uint16_t dbid;      /* 4: target logical DB ID */
+    uint16_t flags;     /* 6: bits[7:0]=AA_FLAG_*, bits[15:8]=crdt_type_id */
+    uint64_t hlc;       /* 8: HLC-64 */
+    uint64_t seen_mask; /* 16: 64-bit hop bitmask */
+} aaFrameHdr;
+
+AA_STATIC_ASSERT(sizeof(aaFrameHdr) == 24, "legacy v1 reject size");
+
+/* Legacy 80-byte little-endian v2 header (retained for error rejection under v4) */
+typedef struct __attribute__((packed)) aaFrameHdrV2 {
+    uint8_t ver;                             /* Byte  0:     2 */
+    uint8_t op_type;                         /* Byte  1:     aaFrameOpType (1..7) */
+    uint16_t origin_id;                      /* Bytes 2..3:  Logical shard ID (1..65534) */
+    uint16_t dbid;                           /* Bytes 4..5:  Target logical DB ID */
+    uint16_t flags;                          /* Bytes 6..7:  [7:0] AA_FLAG_*, [15:8] crdt_type_id */
+    uint64_t hlc;                            /* Bytes 8..15: HLC-64 timestamp */
+    uint64_t seen_mask;                      /* Bytes 16..23: 64-bit region hop bitmask */
+    uint64_t failover_epoch;                 /* Bytes 24..31: Writer persisted failover epoch */
+    uint64_t origin_offset;                  /* Bytes 32..39: Canonical exclusive end-offset */
+    char origin_replid[AA_REPLID_SIZE];      /* Bytes 40..79: 40-byte lowercase hex run ID */
+} aaFrameHdrV2;
+
+AA_STATIC_ASSERT(sizeof(aaFrameHdrV2) == 80, "legacy v2 reject size");
+
+/* Legacy 96-byte little-endian v3 header (retained for error rejection under v4) */
+typedef struct __attribute__((packed)) aaFrameHdrV3 {
+    uint8_t ver;                        /* Byte   0:      3 (AA_FRAME_HDR_VERSION_V3) */
+    uint8_t op_type;                    /* Byte   1:      aaFrameOpType (1..7) */
+    uint16_t region_id;                 /* Bytes  2..3:   Regional authorship ID (1..65534) */
+    uint16_t dbid;                      /* Bytes  4..5:   Target logical DB ID */
+    uint16_t flags;                     /* Bytes  6..7:   [7:0] AA_FLAG_*, [15:8] crdt_type_id */
+    uint64_t hlc;                       /* Bytes  8..15:  HLC-64 timestamp */
+    uint64_t seen_mask;                 /* Bytes 16..23:  64-bit hop bitmask */
+    uint64_t failover_epoch;            /* Bytes 24..31:  Writer persisted failover epoch */
+    uint64_t origin_offset;             /* Bytes 32..39:  Canonical exclusive end-offset */
+    uint8_t shard_uuid[AA_UUID_BYTES];  /* Bytes 40..55:  128-bit logical shard stream UUID */
+    char origin_replid[AA_REPLID_SIZE]; /* Bytes 56..95:  40-byte lowercase hex run ID */
+} aaFrameHdrV3;
+
+AA_STATIC_ASSERT(sizeof(aaFrameHdrV3) == 96, "legacy v3 reject size");
+
+/* Canonical 104-byte little-endian v4 header (deployment_id authorship + tagged aaShardId) */
+typedef struct __attribute__((packed)) aaFrameHdrV4 {
+    uint8_t ver;                                /* Byte   0:      4 (AA_FRAME_HDR_VERSION_V4) */
+    uint8_t op_type;                            /* Byte   1:      aaFrameOpType (1..7) */
+    uint16_t deployment_id;                         /* Bytes  2..3:   Logical deployment authorship ID (1..65534) */
+    uint16_t dbid;                              /* Bytes  4..5:   Target logical DB ID */
+    uint16_t flags;                             /* Bytes  6..7:   [7:0] AA_FLAG_*, [15:8] crdt_type_id */
+    uint64_t hlc;                               /* Bytes  8..15:  HLC-64 timestamp */
+    uint64_t seen_mask;                         /* Bytes 16..23:  64-bit visited-deployment mask (bit deployment_id - 1) */
+    uint64_t failover_epoch;                    /* Bytes 24..31:  Writer epoch (configEpoch in CME, persisted in standalone) */
+    uint64_t origin_offset;                     /* Bytes 32..39:  Canonical exclusive end-offset */
+    uint8_t shard_id_kind;                      /* Byte  40:      AA_SHARD_ID_UUID4 | AA_SHARD_ID_CLUSTER_HEX40 */
+    uint8_t reserved[3];                        /* Bytes 41..43:  Must be 0 */
+    uint8_t shard_id_raw[AA_SHARD_ID_RAW_BYTES]; /* Bytes 44..63: 16 B UUID (+4 zero) or 20 B cluster shard_id */
+    char origin_replid[AA_REPLID_SIZE];         /* Bytes 64..103: 40-byte lowercase hex run ID */
+} aaFrameHdrV4;
+
+AA_STATIC_ASSERT(sizeof(aaFrameHdrV4) == 104, "aaFrameHdrV4 must be 104 bytes");
+
 /* aaKeyMeta.flags bitfields */
 #define AA_KEY_CRDT_TYPE_MASK 0x00FFU
 #define AA_KEY_FLAG_IS_CRDT (1U << 8)
