@@ -565,6 +565,7 @@ ENGINE_SERVER_OBJ = \
     geohash.o \
     geohash_helper.o \
     hashtable.o \
+    hlc.o \
     hotkeys.o \
     space_saving.o \
     hyperloglog.o \
