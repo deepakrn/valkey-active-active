@@ -89,6 +89,32 @@ static int lpReadNext(const aaHash *h, crdtReader *r, const uint8_t *base, lpPar
     return 1;
 }
 
+static void lpEncodeEntry(const aaHash *h, const lpParsedEntry *e, crdtBuf *b) {
+    uint8_t flags = 0;
+    if (e->flags & LPF_TOMB) {
+        flags = LPF_TOMB;
+        crdtBufPutU8(b, flags);
+        crdtBufPutLenBytes(b, e->field, e->flen);
+        crdtBufPutSLEB128(b, crdtHlcDelta(e->tomb_hlc, h->base_hlc));
+        crdtBufPutULEB128(b, e->tomb_deployment);
+        return;
+    }
+    if (e->val_hlc != h->base_hlc || e->val_deployment != h->base_deployment) flags |= LPF_HAS_META;
+    if (e->expire_at_ms != -1 || e->ttl_hlc != 0) flags |= LPF_HAS_TTL;
+    crdtBufPutU8(b, flags);
+    crdtBufPutLenBytes(b, e->field, e->flen);
+    if (flags & LPF_HAS_META) {
+        crdtBufPutSLEB128(b, crdtHlcDelta(e->val_hlc, h->base_hlc));
+        crdtBufPutULEB128(b, e->val_deployment);
+    }
+    if (flags & LPF_HAS_TTL) {
+        crdtBufPutSLEB128(b, e->expire_at_ms);
+        crdtBufPutSLEB128(b, crdtHlcDelta(e->ttl_hlc, h->base_hlc));
+        crdtBufPutULEB128(b, e->ttl_deployment);
+    }
+    crdtBufPutLenBytes(b, e->val, e->vlen);
+}
+
 static int lpFind(const aaHash *h, const char *field, size_t flen, lpParsedEntry *out) {
     const crdtListpack *lp = h->u.lp;
     if (!lp || lp->used == 0) return 0;
@@ -102,6 +128,50 @@ static int lpFind(const aaHash *h, const char *field, size_t flen, lpParsedEntry
         }
     }
     return 0;
+}
+
+static int lpCanHold(const aaHash *h, const char *field, size_t flen, const char *val, size_t vlen) {
+    (void)field;
+    (void)val;
+    if (flen > CRDT_LP_MAX_ELEM_BYTES || vlen > CRDT_LP_MAX_ELEM_BYTES) return 0;
+    if (!h->is_dict && h->u.lp && h->u.lp->num_entries >= CRDT_LP_MAX_FIELDS) return 0;
+    return 1;
+}
+
+static int lpReplaceOrAppend(aaHash *h, const lpParsedEntry *new_e, int has_old, size_t old_off, size_t old_bytes) {
+    crdtBuf eb;
+    crdtBufInit(&eb);
+    lpEncodeEntry(h, new_e, &eb);
+
+    crdtListpack *lp = h->u.lp;
+    uint32_t old_used = lp->used;
+    uint32_t new_used = has_old ? (old_used - (uint32_t)old_bytes + (uint32_t)eb.len) : (old_used + (uint32_t)eb.len);
+
+    if (new_used > lp->cap) {
+        uint32_t ncap = lp->cap ? lp->cap * 2 : 64;
+        while (ncap < new_used) ncap *= 2;
+        lp = (crdtListpack *)crdt_realloc(lp, sizeof(crdtListpack) + ncap);
+        if (!lp) {
+            crdtBufFree(&eb);
+            return 0;
+        }
+        lp->cap = ncap;
+        h->u.lp = lp;
+    }
+
+    if (has_old) {
+        size_t tail = old_used - (old_off + old_bytes);
+        if (tail > 0 && eb.len != old_bytes) {
+            memmove(lp->buf + old_off + eb.len, lp->buf + old_off + old_bytes, tail);
+        }
+        memcpy(lp->buf + old_off, eb.data, eb.len);
+    } else {
+        memcpy(lp->buf + old_used, eb.data, eb.len);
+        lp->num_entries++;
+    }
+    lp->used = new_used;
+    crdtBufFree(&eb);
+    return 1;
 }
 
 /* ======================== aaHashDict Implementation ======================= */
@@ -450,4 +520,260 @@ int64_t aaHashFieldTTL(aaHash *h, const char *field, size_t flen, int64_t now_ms
     int64_t ttl = exp_at - now_ms;
     if (ttl < 0) ttl = 0;
     return in_millis ? ttl : ((ttl + 500) / 1000);
+}
+
+/* Apply LWW field set at (val_hlc, val_deployment) into aaHashDict field.
+ * ttl_mode: 0 = clear TTL (plain HSET), 1 = explicit TTL, 2 = KEEPTTL. */
+static int hashDictMergeFieldStr(aaHash *h,
+                                 aaHashField *f,
+                                 const char *val,
+                                 size_t vlen,
+                                 uint64_t val_hlc,
+                                 uint16_t val_deployment,
+                                 int ttl_mode,
+                                 int64_t expire_at_ms,
+                                 uint64_t ttl_hlc,
+                                 uint16_t ttl_deployment,
+                                 int *out_created) {
+    if (out_created) *out_created = 0;
+    if (aaHlcCompare(val_hlc, val_deployment, h->reset_hlc, h->reset_deployment) <= 0) return 0;
+    if (f->tomb_hlc != 0 && aaHlcCompare(val_hlc, val_deployment, f->tomb_hlc, f->tomb_deployment) <= 0) {
+        /* Value lost to tombstone, unless a promoted TTL resurrection has ttl_hlc > tomb_hlc */
+        if (ttl_mode != 1 || aaHlcCompare(ttl_hlc, ttl_deployment, f->tomb_hlc, f->tomb_deployment) <= 0) return 0;
+    }
+
+    int was_active = (f->kind != HF_TOMB);
+    if (f->kind == HF_PN) {
+        /* Whole-field LWW vs Field PN-Counter (preserve HF_PN on equal HLC/origin tie) */
+        if (aaHlcCompare(val_hlc, val_deployment, f->val_hlc, f->val_deployment) <= 0) {
+            int changed = 0;
+            /* Self-base guard: ignore re-delivery of the exact string base that promoted this PN-Counter. */
+            if (!(f->pn && f->pn->has_base &&
+                  f->pn->base_hlc == val_hlc &&
+                  f->pn->base_deployment == val_deployment)) {
+                changed |= pnCounterOnReset(f->pn, val_hlc, val_deployment);
+            }
+            if (ttl_mode == 1 && aaHlcCompare(ttl_hlc, ttl_deployment, f->ttl_hlc, f->ttl_deployment) > 0) {
+                f->expire_at_ms = expire_at_ms;
+                f->ttl_hlc = ttl_hlc;
+                f->ttl_deployment = ttl_deployment;
+                changed = 1;
+            }
+            return changed;
+        }
+        pnCounterFree(f->pn);
+        f->pn = NULL;
+    } else if (was_active && aaHlcCompare(val_hlc, val_deployment, f->val_hlc, f->val_deployment) < 0) {
+        if (ttl_mode == 1 && aaHlcCompare(ttl_hlc, ttl_deployment, f->ttl_hlc, f->ttl_deployment) > 0) {
+            f->expire_at_ms = expire_at_ms;
+            f->ttl_hlc = ttl_hlc;
+            f->ttl_deployment = ttl_deployment;
+            return 1;
+        }
+        return 0;
+    }
+
+    if (!was_active) {
+        h->u.dict->active_count++;
+        if (out_created) *out_created = 1;
+    }
+    f->kind = HF_STR;
+    crdt_free(f->val);
+    f->val = crdt_strdup_n(val, vlen);
+    f->val_len = vlen;
+    f->val_hlc = val_hlc;
+    f->val_deployment = val_deployment;
+    if (ttl_mode == 1) {
+        if (aaHlcCompare(ttl_hlc, ttl_deployment, f->ttl_hlc, f->ttl_deployment) >= 0) {
+            f->expire_at_ms = expire_at_ms;
+            f->ttl_hlc = ttl_hlc;
+            f->ttl_deployment = ttl_deployment;
+        }
+    } else if (ttl_mode == 0) {
+        if (!was_active || aaHlcCompare(val_hlc, val_deployment, f->ttl_hlc, f->ttl_deployment) > 0) {
+            f->expire_at_ms = -1;
+            f->ttl_hlc = val_hlc;
+            f->ttl_deployment = val_deployment;
+        }
+    } else {
+        /* ttl_mode == 2 (KEEPTTL): preserve active field's TTL/ttl_hlc; initialize empty if newly created */
+        if (!was_active) {
+            f->expire_at_ms = -1;
+            f->ttl_hlc = 0;
+            f->ttl_deployment = 0;
+        }
+    }
+    return 1;
+}
+
+int aaHashLocalSet(aaHash *h,
+                   const char *const *fields,
+                   const size_t *flens,
+                   const char *const *vals,
+                   const size_t *vlens,
+                   size_t n,
+                   int64_t expire_at_ms,
+                   int64_t now_ms,
+                   uint64_t hlc,
+                   uint16_t deployment_id,
+                   crdtBuf *out_delta,
+                   int *out_created) {
+    if (out_created) *out_created = 0;
+    if (!h || n == 0) return 0;
+
+    if (!h->is_dict) {
+        if (h->base_hlc == 0 && h->u.lp->num_entries == 0) {
+            h->base_hlc = hlc;
+            h->base_deployment = deployment_id;
+        }
+        int need_upgrade = (expire_at_ms >= 0) || (h->u.lp->num_entries + n > CRDT_LP_MAX_FIELDS);
+        if (!need_upgrade) {
+            for (size_t i = 0; i < n; i++) {
+                if (!lpCanHold(h, fields[i], flens[i], vals[i], vlens[i])) {
+                    need_upgrade = 1;
+                    break;
+                }
+            }
+        }
+        if (need_upgrade) aaHashUpgradeToDict(h);
+    }
+
+    int created_total = 0;
+    if (!h->is_dict) {
+        lpSweepExpired(h, now_ms);
+        if (!h->is_dict) {
+            for (size_t i = 0; i < n; i++) {
+                lpParsedEntry old_e = {0};
+                int found = lpFind(h, fields[i], flens[i], &old_e);
+                int was_active = (found && !(old_e.flags & LPF_TOMB));
+                lpParsedEntry ne;
+                memset(&ne, 0, sizeof(ne));
+                ne.flags = 0;
+                ne.field = fields[i];
+                ne.flen = flens[i];
+                ne.val = vals[i];
+                ne.vlen = vlens[i];
+                ne.val_hlc = hlc;
+                ne.val_deployment = deployment_id;
+                ne.expire_at_ms = (expire_at_ms == -2 && was_active) ? old_e.expire_at_ms : -1;
+                if (expire_at_ms == -2) {
+                    ne.ttl_hlc = was_active ? old_e.ttl_hlc : 0;
+                    ne.ttl_deployment = was_active ? old_e.ttl_deployment : 0;
+                } else {
+                    ne.ttl_hlc = (was_active && old_e.ttl_hlc != 0) ? hlc : 0;
+                    ne.ttl_deployment = (was_active && old_e.ttl_hlc != 0) ? deployment_id : 0;
+                }
+                if (!lpReplaceOrAppend(h, &ne, found, old_e.entry_offset, old_e.entry_bytes)) return 0;
+                if (!was_active) {
+                    created_total++;
+                    h->u.lp->active_count++;
+                }
+                if (h->u.lp->num_entries > CRDT_LP_MAX_FIELDS) {
+                    aaHashUpgradeToDict(h);
+                    /* remaining entries continue in dict branch */
+                    int ttl_mode = (expire_at_ms >= 0) ? 1 : ((expire_at_ms == -2) ? 2 : 0);
+                    int64_t exp = (expire_at_ms >= 0) ? expire_at_ms : -1;
+                    for (size_t j = i + 1; j < n; j++) {
+                        aaHashField *f = hashDictFindOrCreate(h->u.dict, fields[j], flens[j], 1);
+                        int c1 = 0;
+                        hashDictMergeFieldStr(h, f, vals[j], vlens[j], hlc, deployment_id,
+                                              ttl_mode, exp, hlc, deployment_id, &c1);
+                        created_total += c1;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    if (h->is_dict) {
+        int ttl_mode = (expire_at_ms >= 0) ? 1 : ((expire_at_ms == -2) ? 2 : 0);
+        int64_t exp = (expire_at_ms >= 0) ? expire_at_ms : -1;
+        for (size_t i = 0; i < n; i++) {
+            aaHashField *f = hashDictFindOrCreate(h->u.dict, fields[i], flens[i], 1);
+            hashFieldLazyExpire(h, f, now_ms);
+            int c1 = 0;
+            hashDictMergeFieldStr(h, f, vals[i], vlens[i], hlc, deployment_id, ttl_mode, exp, hlc, deployment_id, &c1);
+            created_total += c1;
+        }
+    }
+    if (out_created) *out_created = created_total;
+
+    if (out_delta) {
+        crdtBufInit(out_delta);
+        if (expire_at_ms >= 0) {
+            crdtBufPutU8(out_delta, (uint8_t)(HASH_DELTA_SET_TTL | HASH_DELTA_V2_FLAG));
+            crdtBufPutU64(out_delta, h->reset_hlc);
+            crdtBufPutU16(out_delta, h->reset_deployment);
+            crdtBufPutI64(out_delta, expire_at_ms);
+        } else if (expire_at_ms == -2) {
+            crdtBufPutU8(out_delta, (uint8_t)(HASH_DELTA_SET_KEEPTTL | HASH_DELTA_V2_FLAG));
+            crdtBufPutU64(out_delta, h->reset_hlc);
+            crdtBufPutU16(out_delta, h->reset_deployment);
+        } else {
+            crdtBufPutU8(out_delta, (uint8_t)(HASH_DELTA_SET | HASH_DELTA_V2_FLAG));
+            crdtBufPutU64(out_delta, h->reset_hlc);
+            crdtBufPutU16(out_delta, h->reset_deployment);
+        }
+        crdtBufPutULEB128(out_delta, (uint64_t)n);
+        for (size_t i = 0; i < n; i++) {
+            crdtBufPutLenBytes(out_delta, fields[i], flens[i]);
+            crdtBufPutLenBytes(out_delta, vals[i], vlens[i]);
+        }
+    }
+    return (int)n;
+}
+
+int aaHashLocalDel(aaHash *h,
+                   const char *const *fields,
+                   const size_t *flens,
+                   size_t n,
+                   int64_t now_ms,
+                   uint64_t hlc,
+                   uint16_t deployment_id,
+                   crdtBuf *out_delta) {
+    if (!h || n == 0) return 0;
+    if (!h->is_dict) lpSweepExpired(h, now_ms);
+    if (!h->is_dict) aaHashUpgradeToDict(h); /* Keep field tombstones cleanly in aaHashDict */
+
+    int deleted = 0;
+    const char **del_fields = (const char **)crdt_malloc(n * sizeof(char *));
+    size_t *del_flens = (size_t *)crdt_malloc(n * sizeof(size_t));
+
+    for (size_t i = 0; i < n; i++) {
+        aaHashField *f = hashDictFindOrCreate(h->u.dict, fields[i], flens[i], 0);
+        if (!f) continue;
+        hashFieldLazyExpire(h, f, now_ms);
+        if (!hashFieldIsActive(h, f)) continue;
+
+        f->kind = HF_TOMB;
+        crdtMaxHlcUpdate(&f->tomb_hlc, &f->tomb_deployment, hlc, deployment_id);
+        f->expire_at_ms = -1;
+        f->ttl_hlc = 0;
+        f->ttl_deployment = 0;
+        crdt_free(f->val);
+        f->val = NULL;
+        f->val_len = 0;
+        if (f->pn) {
+            pnCounterFree(f->pn);
+            f->pn = NULL;
+        }
+        h->u.dict->active_count--;
+        del_fields[deleted] = fields[i];
+        del_flens[deleted] = flens[i];
+        deleted++;
+    }
+
+    if (deleted > 0 && out_delta) {
+        crdtBufInit(out_delta);
+        crdtBufPutU8(out_delta, (uint8_t)(HASH_DELTA_DEL | HASH_DELTA_V2_FLAG));
+        crdtBufPutU64(out_delta, h->reset_hlc);
+        crdtBufPutU16(out_delta, h->reset_deployment);
+        crdtBufPutULEB128(out_delta, (uint64_t)deleted);
+        for (int i = 0; i < deleted; i++) {
+            crdtBufPutLenBytes(out_delta, del_fields[i], del_flens[i]);
+        }
+    }
+    crdt_free(del_fields);
+    crdt_free(del_flens);
+    return deleted;
 }

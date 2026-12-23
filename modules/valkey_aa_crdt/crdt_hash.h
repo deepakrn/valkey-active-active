@@ -83,6 +83,29 @@ void aaHashFreePairs(aaHashPair *pairs, size_t count);
 /* Returns remaining TTL in ms (>=0), -1 if persistent, -2 if field does not exist. */
 int64_t aaHashFieldTTL(aaHash *h, const char *field, size_t flen, int64_t now_ms, int in_millis);
 
+/* Local mutations: return count of created/updated/deleted fields; out_delta populated if >=1 mutated. */
+int aaHashLocalSet(aaHash *h,
+                   const char *const *fields,
+                   const size_t *flens,
+                   const char *const *vals,
+                   const size_t *vlens,
+                   size_t n,
+                   int64_t expire_at_ms, /* -1 if none, -2 if keep_ttl */
+                   int64_t now_ms,
+                   uint64_t hlc,
+                   uint16_t deployment_id,
+                   crdtBuf *out_delta,
+                   int *out_created);
+
+int aaHashLocalDel(aaHash *h,
+                   const char *const *fields,
+                   const size_t *flens,
+                   size_t n,
+                   int64_t now_ms,
+                   uint64_t hlc,
+                   uint16_t deployment_id,
+                   crdtBuf *out_delta);
+
 /* Field TTL flags matching Valkey HEXPIRE */
 #define AA_HEXPIRE_NX (1U << 0)
 #define AA_HEXPIRE_XX (1U << 1)
