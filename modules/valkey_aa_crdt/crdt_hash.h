@@ -68,6 +68,7 @@ typedef struct aaHashPair {
 } aaHashPair;
 
 aaHash *aaHashCreate(void);
+aaHash *aaHashClone(const aaHash *src);
 void aaHashFree(aaHash *h);
 size_t aaHashMemUsage(const aaHash *h);
 
@@ -160,6 +161,10 @@ int aaHashLocalExpire(aaHash *h,
  * returns -1 (INVALID), 0 (MUTATION), or 1 (MAINTENANCE). */
 int hashClassifyDelta(const char *delta, size_t delta_len);
 
+/* Binary state codec (RDB & OP_CRDT_STATE); always writes v2, decodes v1 & v2 */
+int aaHashEncodeState(const aaHash *h, crdtBuf *out);
+aaHash *aaHashDecodeState(const char *buf, size_t len);
+
 /* Replication merges & causal reset / GC */
 int aaHashMergeDelta(aaHash *h,
                      const char *delta,
@@ -168,6 +173,12 @@ int aaHashMergeDelta(aaHash *h,
                      uint16_t remote_deployment,
                      uint64_t writer_epoch,
                      uint64_t replid_tag);
+int aaHashMergeState(aaHash *h,
+                     const char *state,
+                     size_t state_len,
+                     uint64_t remote_hlc,
+                     uint16_t remote_deployment);
+int aaHashMergeObject(aaHash *dst, const aaHash *src);
 int aaHashOnReset(aaHash *h, uint64_t reset_hlc, uint16_t reset_deployment);
 size_t aaHashGcTombstones(aaHash *h,
                           uint64_t (*query_deployment)(const void *ctx, uint16_t deployment_id),
