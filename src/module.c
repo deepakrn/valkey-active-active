@@ -73,6 +73,7 @@
 #include "cluster_migrateslots.h"
 #include "bgiteration.h"
 #include "forkless.h"
+#include "aa_lineage.h"
 #include <dlfcn.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -13957,8 +13958,12 @@ int parseLoadexArguments(ValkeyModuleString ***module_argv, int *module_argc) {
     return VALKEYMODULE_OK;
 }
 
+static int aaModuleHasLiveCrdtKeys(ValkeyModule *mod);
+static void aaCrdtUnregisterForModule(ValkeyModule *mod);
+
 /* Unregister module-related things, called when moduleLoad fails or moduleUnload. */
 void moduleUnregisterCleanup(ValkeyModule *module) {
+    aaCrdtUnregisterForModule(module);
     moduleFreeAuthenticatedClients(module);
     moduleUnregisterCommands(module);
     moduleUnsubscribeNotifications(module);
@@ -14219,6 +14224,9 @@ static int moduleUnloadInternal(struct ValkeyModule *module, const char **errmsg
     if (listLength(module->types)) {
         *errmsg = "the module exports one or more module-side data "
                   "types, can't unload";
+        return C_ERR;
+    } else if (aaModuleHasLiveCrdtKeys(module)) {
+        *errmsg = "the module has live CRDT keys in the dataset, can't unload";
         return C_ERR;
     } else if (listLength(module->usedby)) {
         *errmsg = "the module exports APIs used by other modules. "
@@ -15054,6 +15062,9 @@ int VM_RdbLoad(ValkeyModuleCtx *ctx, ValkeyModuleRdbStream *stream, int flags) {
 
     serverAssert(stream->type == VALKEYMODULE_RDB_STREAM_FILE);
     int ret = rdbLoad(stream->data.filename, NULL, RDBFLAGS_EMPTY_DATA);
+    if (ret == RDB_OK) {
+        aaOnNonSyncReloadLineageRotate("vm-rdbload");
+    }
 
     if (server.current_client) unprotectClient(server.current_client);
 
@@ -15838,6 +15849,315 @@ int VM_ACLCheckKeyPrefixPermissions(ValkeyModuleUser *user, const char *key, siz
     return VALKEYMODULE_OK;
 }
 
+/* --------------------------------------------------------------------------
+ * ## Active-Active CRDT Hook ABI
+ * -------------------------------------------------------------------------- */
+
+#define AA_CRDT_MAX_TYPES 256
+
+typedef struct aaCrdtEntry {
+    int active;
+    ValkeyModule *module;
+    moduleType *mt;
+    ValkeyModuleAACRDTMethodsV3 methods;
+} aaCrdtEntry;
+
+static aaCrdtEntry aa_crdt_registry[AA_CRDT_MAX_TYPES];
+static int aa_crdt_count = 0;
+
+static int aaCrdtOnClassifyDelta(uint8_t crdt_type_id, const char *payload, size_t payload_len) {
+    if (crdt_type_id == 0 || crdt_type_id >= AA_CRDT_MAX_TYPES || !aa_crdt_registry[crdt_type_id].active) {
+        return AA_DELTA_CLASS_UNKNOWN_TYPE;
+    }
+    if (!payload || payload_len == 0) {
+        return AA_DELTA_CLASS_INVALID;
+    }
+    aaCrdtEntry *e = &aa_crdt_registry[crdt_type_id];
+    if (!e->methods.classify_delta) {
+        return AA_DELTA_CLASS_MUTATION;
+    }
+    int rc = e->methods.classify_delta(payload, payload_len);
+    if (rc == VALKEYMODULE_AACRDT_DELTA_INVALID ||
+        rc == VALKEYMODULE_AACRDT_DELTA_MUTATION ||
+        rc == VALKEYMODULE_AACRDT_DELTA_MAINTENANCE) {
+        return rc;
+    }
+    return AA_DELTA_CLASS_INVALID;
+}
+
+static int aaCrdtHasCapability(uint64_t cap_bit) {
+    if (cap_bit == 0 || aa_crdt_count == 0) return 0;
+    for (int i = 1; i < AA_CRDT_MAX_TYPES; i++) {
+        if (aa_crdt_registry[i].active && (aa_crdt_registry[i].methods.capabilities & cap_bit) == cap_bit) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static aaCrdtEntry *aaCrdtFindByMt(moduleType *mt) {
+    if (!mt || aa_crdt_count == 0) return NULL;
+    for (int i = 1; i < AA_CRDT_MAX_TYPES; i++) {
+        if (aa_crdt_registry[i].active && aa_crdt_registry[i].mt == mt) return &aa_crdt_registry[i];
+    }
+    return NULL;
+}
+
+static aaCrdtEntry *aaCrdtFindByObj(const robj *o) {
+    if (!o || objectGetType(o) != OBJ_MODULE || aa_crdt_count == 0) return NULL;
+    moduleValue *mv = objectGetVal(o);
+    return aaCrdtFindByMt(mv->type);
+}
+
+
+typedef struct aaModuleTypeLiveCtx {
+    ValkeyModule *module;
+    int found;
+} aaModuleTypeLiveCtx;
+
+static void aaCheckModuleTypeLiveCb(void *privdata, void *elem, int didx) {
+    UNUSED(didx);
+    aaModuleTypeLiveCtx *lc = (aaModuleTypeLiveCtx *)privdata;
+    if (lc->found) return;
+    robj *o = (robj *)elem;
+    aaCrdtEntry *e = aaCrdtFindByObj(o);
+    if (e && e->module == lc->module) lc->found = 1;
+}
+
+static int aaModuleHasLiveCrdtKeys(ValkeyModule *mod) {
+    if (!mod || aa_crdt_count == 0) return 0;
+    int has_any = 0;
+    for (int i = 1; i < AA_CRDT_MAX_TYPES; i++) {
+        if (aa_crdt_registry[i].active && aa_crdt_registry[i].module == mod) {
+            has_any = 1;
+            break;
+        }
+    }
+    if (!has_any) return 0;
+    aaModuleTypeLiveCtx lc = {.module = mod, .found = 0};
+    for (int dbid = 0; dbid < server.dbnum && !lc.found; dbid++) {
+        serverDb *db = server.db[dbid];
+        if (!db || !db->keys || kvstoreSize(db->keys) == 0) continue;
+        unsigned long long cursor = 0;
+        do {
+            cursor = kvstoreScan(db->keys, cursor, -1, -1, aaCheckModuleTypeLiveCb, NULL, &lc);
+        } while (cursor != 0 && !lc.found);
+    }
+    return lc.found;
+}
+
+static void aaClearCmdCrdtId(uint8_t id) {
+    if (!server.commands || id == 0) return;
+    hashtableIterator iter;
+    void *next;
+    hashtableInitIterator(&iter, server.commands, HASHTABLE_ITER_SAFE);
+    while (hashtableNext(&iter, &next)) {
+        struct serverCommand *cmd = next;
+        if (cmd->aa_crdt_write_id == id) cmd->aa_crdt_write_id = 0;
+        if (cmd->aa_crdt_read_id == id) cmd->aa_crdt_read_id = 0;
+        if (cmd->subcommands_ht) {
+            hashtableIterator siter;
+            void *snext;
+            hashtableInitIterator(&siter, cmd->subcommands_ht, HASHTABLE_ITER_SAFE);
+            while (hashtableNext(&siter, &snext)) {
+                struct serverCommand *sub = snext;
+                if (sub->aa_crdt_write_id == id) sub->aa_crdt_write_id = 0;
+                if (sub->aa_crdt_read_id == id) sub->aa_crdt_read_id = 0;
+            }
+            hashtableCleanupIterator(&siter);
+        }
+    }
+    hashtableCleanupIterator(&iter);
+}
+
+static void aaCrdtUnregisterForModule(ValkeyModule *mod) {
+    if (!mod || aa_crdt_count == 0) return;
+    for (int i = 1; i < AA_CRDT_MAX_TYPES; i++) {
+        if (aa_crdt_registry[i].active && aa_crdt_registry[i].module == mod) {
+            aaClearCmdCrdtId((uint8_t)i);
+            memset(&aa_crdt_registry[i], 0, sizeof(aa_crdt_registry[i]));
+            aa_crdt_count--;
+        }
+    }
+    if (aa_crdt_count <= 0) {
+        aa_crdt_count = 0;
+        /* Preserve core AA command gate; only clear module-registered callbacks. */
+        aa_hooks.on_command_gate = aaCommandGate;
+        aa_hooks.on_local_mutation = NULL;
+        aa_hooks.on_classify_delta = NULL;
+        aa_hooks.has_capability = NULL;
+        aa_hooks.on_remote_apply = NULL;
+        aa_hooks.on_fullsync_merge = NULL;
+        aa_hooks.on_tombstone_apply = NULL;
+    }
+}
+
+int VM_RegisterAACRDTType(ValkeyModuleCtx *ctx,
+                          moduleType *mt,
+                          const ValkeyModuleAACRDTMethodsV3 *methods,
+                          const char *const *write_cmds,
+                          size_t num_write_cmds,
+                          const char *const *read_cmds,
+                          size_t num_read_cmds) {
+    if (!ctx || !mt || !methods) return VALKEYMODULE_ERR;
+    if (methods->version != VALKEYMODULE_AACRDT_VERSION) {
+        serverLog(LL_WARNING,
+                  "AA: incompatible CRDT module ABI version %llu (expected %d); upgrade module together with server",
+                  (unsigned long long)methods->version, VALKEYMODULE_AACRDT_VERSION);
+        return VALKEYMODULE_ERR;
+    }
+    if (methods->crdt_type_id == 0 || methods->crdt_type_id >= AA_CRDT_MAX_TYPES) return VALKEYMODULE_ERR;
+    if ((methods->capabilities & ~VALKEYMODULE_AACRDT_CAP_ALL_KNOWN) != 0) {
+        serverLog(LL_WARNING,
+                  "AA: rejecting CRDT type id=%u with unknown capability bits 0x%llx",
+                  (unsigned)methods->crdt_type_id, (unsigned long long)methods->capabilities);
+        return VALKEYMODULE_ERR;
+    }
+    if (server.aa_enabled && server.aa_fenced_rejoin_policy == AA_REJOIN_MERGE_POST_GC &&
+        (methods->capabilities & VALKEYMODULE_AACRDT_CAP_REQUIRES_DESTRUCTIVE_REJOIN)) {
+        serverLog(LL_WARNING,
+                  "AA: merge-post-gc rejoin policy is unsupported with loaded CRDT capabilities (type id=%u); registration rejected",
+                  (unsigned)methods->crdt_type_id);
+        return VALKEYMODULE_ERR;
+    }
+    if (!methods->intercept_cmd || !methods->merge_delta ||
+        !methods->merge_state || !methods->encode_state) {
+        return VALKEYMODULE_ERR;
+    }
+    if ((num_write_cmds > 0 && !write_cmds) || (num_read_cmds > 0 && !read_cmds)) {
+        return VALKEYMODULE_ERR;
+    }
+
+    aaCrdtEntry *e = &aa_crdt_registry[methods->crdt_type_id];
+    /* Reject collisions instead of silently overwriting an active CRDT type or command binding. */
+    if (e->active) return VALKEYMODULE_ERR;
+    for (size_t i = 0; i < num_write_cmds; i++) {
+        struct serverCommand *cmd = write_cmds[i] ? lookupCommandByCString((char *)write_cmds[i]) : NULL;
+        if (cmd && cmd->aa_crdt_write_id != 0) return VALKEYMODULE_ERR;
+    }
+    for (size_t i = 0; i < num_read_cmds; i++) {
+        struct serverCommand *cmd = read_cmds[i] ? lookupCommandByCString((char *)read_cmds[i]) : NULL;
+        if (cmd && cmd->aa_crdt_read_id != 0) return VALKEYMODULE_ERR;
+    }
+    aa_crdt_count++;
+    e->active = 1;
+    e->module = ctx->module;
+    e->mt = mt;
+    e->methods = *methods;
+
+    for (size_t i = 0; i < num_write_cmds; i++) {
+        struct serverCommand *cmd = write_cmds[i] ? lookupCommandByCString((char *)write_cmds[i]) : NULL;
+        if (cmd) cmd->aa_crdt_write_id = methods->crdt_type_id;
+    }
+    for (size_t i = 0; i < num_read_cmds; i++) {
+        struct serverCommand *cmd = read_cmds[i] ? lookupCommandByCString((char *)read_cmds[i]) : NULL;
+        if (cmd) cmd->aa_crdt_read_id = methods->crdt_type_id;
+    }
+
+    aa_hooks.on_classify_delta = aaCrdtOnClassifyDelta;
+    aa_hooks.has_capability = aaCrdtHasCapability;
+    return VALKEYMODULE_OK;
+}
+
+int VM_UnregisterAACRDTType(ValkeyModuleCtx *ctx) {
+    if (!ctx || !ctx->module) return VALKEYMODULE_ERR;
+    if (aaModuleHasLiveCrdtKeys(ctx->module)) return VALKEYMODULE_ERR;
+    aaCrdtUnregisterForModule(ctx->module);
+    return VALKEYMODULE_OK;
+}
+
+static int aaGetKeyMetaFromDb(serverDb *db,
+                              robj *key_name,
+                              aaKeyMeta *out_meta,
+                              uint64_t *out_tomb_hlc,
+                              uint16_t *out_tomb_deployment) {
+    if (!db || !key_name) return 0;
+
+    sds ksds = objectGetVal(key_name);
+    size_t klen = sdslen(ksds);
+    robj *v = dbFind(db, ksds);
+    if (out_meta) {
+        memset(out_meta, 0, sizeof(*out_meta));
+        if (v) {
+            aaKeyMeta *km = aaGetKeyMeta(v);
+            if (km) *out_meta = *km;
+        }
+    }
+
+    uint64_t th = 0;
+    uint16_t to = 0;
+    int found_tomb = aaTombstoneFind(db, ksds, klen, &th, &to, NULL);
+    uint64_t fh = 0;
+    uint16_t fo = 0;
+    aaMaxFlushMetaForKey(db, ksds, &fh, &fo);
+    if (fh > 0 && (!found_tomb || aaHlcCompare(fh, fo, th, to) > 0)) {
+        th = fh;
+        to = fo;
+        found_tomb = 1;
+    }
+    if (out_tomb_hlc) *out_tomb_hlc = th;
+    if (out_tomb_deployment) *out_tomb_deployment = to;
+
+    if (v) return 1;
+    if (found_tomb) return 2;
+    return 0;
+}
+
+int VM_GetKeyAAMetaDb(ValkeyModuleCtx *ctx,
+                      int dbid,
+                      robj *key_name,
+                      aaKeyMeta *out_meta,
+                      uint64_t *out_tomb_hlc,
+                      uint16_t *out_tomb_deployment) {
+    UNUSED(ctx);
+    if (!key_name || dbid < 0 || dbid >= server.dbnum || !server.db[dbid]) return 0;
+    return aaGetKeyMetaFromDb(server.db[dbid], key_name, out_meta, out_tomb_hlc, out_tomb_deployment);
+}
+
+int VM_GetKeyAAMeta(ValkeyModuleCtx *ctx,
+                    robj *key_name,
+                    aaKeyMeta *out_meta,
+                    uint64_t *out_tomb_hlc,
+                    uint16_t *out_tomb_deployment) {
+    if (!key_name) return 0;
+    serverDb *db = (ctx && ctx->client && ctx->client->db) ? ctx->client->db : server.db[0];
+    return aaGetKeyMetaFromDb(db, key_name, out_meta, out_tomb_hlc, out_tomb_deployment);
+}
+
+int VM_SetKeyAAMeta(ValkeyModuleKey *key, uint64_t hlc, uint16_t deployment_id, uint16_t flags) {
+    if (!key || !key->value || !server.aa_enabled) return VALKEYMODULE_ERR;
+    aaStampKeyMeta(key->value, hlc, deployment_id, flags);
+    if (key->db && key->key) {
+        sds ksds = objectGetVal(key->key);
+        uint64_t th = 0;
+        uint16_t tr = 0;
+        if (aaTombstoneFind(key->db, ksds, sdslen(ksds), &th, &tr, NULL) &&
+            aaHlcCompare(hlc, deployment_id, th, tr) > 0) {
+            aaTombstoneRemove(key->db, ksds, sdslen(ksds));
+        }
+    }
+    return VALKEYMODULE_OK;
+}
+
+int VM_EmitAAFrame(ValkeyModuleCtx *ctx,
+                   robj *key_name,
+                   uint8_t op_type,
+                   uint8_t crdt_type_id,
+                   uint64_t hlc,
+                   uint16_t deployment_id,
+                   uint16_t flags,
+                   const char *payload,
+                   size_t payload_len) {
+    if (!server.aa_enabled || !key_name) return VALKEYMODULE_ERR;
+    uint16_t dbid = (ctx && ctx->client && ctx->client->db) ? (uint16_t)ctx->client->db->id : 0;
+    robj *pobj = createStringObject(payload ? payload : "", payload ? payload_len : 0);
+    robj *sub[2] = {key_name, pobj};
+    uint16_t eff_flags = (uint16_t)AA_FRAME_SET_CRDT_TYPE(flags, crdt_type_id);
+    int rc = aaEmitFrame(op_type, dbid, eff_flags, hlc, deployment_id, &server.aa_shard_id, 0, 0, 0, sub, 2);
+    decrRefCount(pobj);
+    return (rc == C_OK) ? VALKEYMODULE_OK : VALKEYMODULE_ERR;
+}
+
 /* Register all the APIs we export. Keep this function at the end of the
  * file so that's easy to seek it to add new entries. */
 void moduleRegisterCoreAPI(void) {
@@ -16222,4 +16542,10 @@ void moduleRegisterCoreAPI(void) {
     REGISTER_API(ScriptingEngineDebuggerFlushLogs);
     REGISTER_API(ScriptingEngineDebuggerProcessCommands);
     REGISTER_API(ACLCheckKeyPrefixPermissions);
+    REGISTER_API(RegisterAACRDTType);
+    REGISTER_API(UnregisterAACRDTType);
+    REGISTER_API(GetKeyAAMeta);
+    REGISTER_API(GetKeyAAMetaDb);
+    REGISTER_API(SetKeyAAMeta);
+    REGISTER_API(EmitAAFrame);
 }
