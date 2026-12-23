@@ -34,6 +34,8 @@
 
 #include "hashtable.h"
 #include "server.h"
+#include "aa.h"
+#include "aa_lineage.h"
 #include "ordered_index.h"
 #include "lzf.h" /* LZF compression library */
 #include "zipmap.h"
@@ -1596,6 +1598,10 @@ static int rdbSaveRioInternal(int req, int rdbver, rio *rdb, int *error, int rdb
 
     /* save all databases, skip this if we're in functions-only mode */
     if (!(req & REPLICA_REQ_RDB_EXCLUDE_DATA)) {
+        /* Emit Active-Active origin lineage preamble (opcode 236) before any SELECTDB. */
+        if (server.aa_enabled && rdbver >= RDB_VERSION_AA) {
+            if (aaRdbSaveOriginLineage(rdb, NULL) == C_ERR) goto werr;
+        }
         /* RDB slot import info is encoded in a required opcode since exposing
          * importing slots is a consistency problem. */
         if (clusterRDBSaveSlotImports(rdb, rdbver) == C_ERR) goto werr;

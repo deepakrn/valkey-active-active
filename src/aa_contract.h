@@ -36,7 +36,23 @@ AA_STATIC_ASSERT(sizeof(aaShardId) == AA_SHARD_ID_WIRE_BYTES, "aaShardId must be
 
 /* RDB 82 format version for Active-Active snapshots (preserves 242 RDB_OPCODE_UPDATE) */
 #define RDB_VERSION_AA 82
+#define RDB_OPCODE_AA_ORIGIN_LINEAGE 236 /* Preamble written before DBs */
 #define AA_MAX_RDB_VECTOR_ENTRIES 65536U
+#define AA_MAX_RDB_LINEAGE_SKIP_LEN (64ULL * 1024ULL * 1024ULL)
+
+/* Shared RDB 236 v3 constants (used by aa_lineage.c, rdb.c, and valkey-check-rdb.c) */
+#define AA_LINEAGE_RDB_VER 3
+#define AA_LINEAGE_RDB_HDR_BYTES 138           /* 1+2+21+1+8+8+40+40+8+8+1 */
+#define AA_LINEAGE_RDB_HIST_BYTES 64           /* 40+8+8+8 */
+#define AA_LINEAGE_RDB_PEER_BYTES 50           /* 21+2+8+1+1+1+8+8 */
+#define AA_LINEAGE_RDB_VREPL_BYTES 87          /* 21+2+40+8+8+8 */
+#define AA_LINEAGE_RDB_RETIRED_WRITER_BYTES 27 /* 2+8+8+8+1 */
+
+AA_STATIC_ASSERT(AA_LINEAGE_RDB_HDR_BYTES == 1 + 2 + AA_SHARD_ID_WIRE_BYTES + 1 + 8 + 8 + 40 + 40 + 8 + 8 + 1, "hdr 138 B");
+AA_STATIC_ASSERT(AA_LINEAGE_RDB_HIST_BYTES == 40 + 8 + 8 + 8, "hist 64 B");
+AA_STATIC_ASSERT(AA_LINEAGE_RDB_PEER_BYTES == AA_SHARD_ID_WIRE_BYTES + 2 + 8 + 1 + 1 + 1 + 8 + 8, "peer 50 B");
+AA_STATIC_ASSERT(AA_LINEAGE_RDB_VREPL_BYTES == AA_SHARD_ID_WIRE_BYTES + 2 + 40 + 8 + 8 + 8, "vrepl 87 B");
+AA_STATIC_ASSERT(AA_LINEAGE_RDB_RETIRED_WRITER_BYTES == 2 + 8 + 8 + 8 + 1, "retired_writer 27 B");
 
 /* Metadata Slot Registry IDs (composable per-object metadata) */
 #define AA_META_SLOT_KEY 0
