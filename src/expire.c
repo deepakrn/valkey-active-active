@@ -679,7 +679,7 @@ int checkAlreadyExpired(mstime_t when) {
      *
      * If the server is receiving the key from a slot migration, we will accept
      * expired keys and wait for the source to propagate deletion. */
-    if (server.current_client && server.current_client->slot_migration_job) return 0;
+    if (server.current_client && (server.current_client->slot_migration_job || server.current_client->flag.icr_peer)) return 0;
     return (when <= commandTimeSnapshot() && !server.loading && !server.primary_host && !server.import_mode);
 }
 
@@ -1003,8 +1003,9 @@ expirationPolicy getExpirationPolicyWithFlags(int flags) {
     if (server.primary_host != NULL) {
         if (server.current_client && (server.current_client->flag.primary)) return POLICY_IGNORE_EXPIRE;
         if (!(flags & EXPIRE_FORCE_DELETE_EXPIRED)) return POLICY_KEEP_EXPIRED;
-    } else if (server.current_client && server.current_client->slot_migration_job) {
-        /* Slot migration client should be treated like a primary */
+    } else if (server.current_client &&
+               (server.current_client->slot_migration_job || server.current_client->flag.icr_peer)) {
+        /* Slot migration or AA ICR_PEER client should not expire incoming keys. */
         return POLICY_IGNORE_EXPIRE;
     } else if (server.import_mode) {
         /* If we are running in the import mode on a primary, instead of
