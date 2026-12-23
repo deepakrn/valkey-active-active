@@ -31,6 +31,7 @@
 #include "server.h"
 #include "ordered_index.h"
 #include "rdb.h"
+#include "aa_lineage.h"
 #include "module.h"
 #include "cluster.h"
 #include "hdr_histogram.h"
@@ -45,6 +46,34 @@
 void createSharedObjects(void);
 void rdbLoadProgressCallback(rio *r, const void *buf, size_t len);
 void computeDatasetProfile(int dbid, robj *keyobj, robj *o, long long expiretime);
+
+static inline uint16_t vcrGetLE16(const unsigned char *src) {
+    return (uint16_t)src[0] | ((uint16_t)src[1] << 8);
+}
+
+static inline uint32_t vcrGetLE32(const unsigned char *src) {
+    return (uint32_t)src[0] | ((uint32_t)src[1] << 8) |
+           ((uint32_t)src[2] << 16) | ((uint32_t)src[3] << 24);
+}
+
+static inline uint64_t vcrGetLE64(const unsigned char *src) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; i++) v |= ((uint64_t)src[i]) << (i * 8);
+    return v;
+}
+
+static inline void vcrGetShardId(const unsigned char *src, aaShardId *out) {
+    out->kind = src[0];
+    memcpy(out->raw, src + 1, AA_SHARD_ID_RAW_BYTES);
+}
+
+static int vcrIsLowerHex40(const unsigned char *s) {
+    for (int i = 0; i < AA_REPLID_SIZE; i++) {
+        unsigned char ch = s[i];
+        if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))) return 0;
+    }
+    return 1;
+}
 
 int rdbCheckMode = 0;
 int rdbCheckStats = 0;
@@ -694,7 +723,9 @@ int redis_check_rdb(char *rdbfilename, FILE *fp) {
         (rdbver > RDB_FOREIGN_VERSION_MAX && !is_valkey_magic)) {
         rdbCheckError("Can't handle RDB format version %d", rdbver);
         goto err;
-    } else if (rdbver > RDB_VERSION) {
+    } else if (rdbver == RDB_VERSION_AA) {
+        rdbCheckInfo("Active-Active RDB version %d detected", rdbver);
+    } else if (rdbver > RDB_VERSION_AA) {
         rdbCheckInfo("Future RDB version %d detected", rdbver);
     } else if (rdbIsForeignVersion(rdbver)) {
         rdbCheckInfo("Foreign RDB version %d detected", rdbver);
@@ -782,6 +813,279 @@ int redis_check_rdb(char *rdbfilename, FILE *fp) {
             if (rdbLoadLen(rdb, NULL) == RDB_LENERR) goto eoferr;
             if (rdbLoadLen(rdb, NULL) == RDB_LENERR) goto eoferr;
             continue; /* Read type again. */
+        } else if (type == RDB_OPCODE_AA_ORIGIN_LINEAGE) {
+            /* Reject AA-only opcodes in pre-82 RDB files so malformed legacy files fail cleanly. */
+            if (rdbver < RDB_VERSION_AA) {
+                rdbCheckError("Unexpected AA opcode %d in RDB version %d", type, rdbver);
+                goto err;
+            }
+            uint8_t ver = 0, hist_cnt = 0, has_slot_filter = 0;
+            uint32_t peer_cnt = 0, vrepl_cnt = 0;
+            unsigned char hdr[AA_LINEAGE_RDB_HDR_BYTES];
+            if (rioRead(rdb, hdr, sizeof(hdr)) == 0) goto eoferr;
+            ver = hdr[0];
+            if (ver != AA_LINEAGE_RDB_VER) {
+                rdbCheckError("Unsupported RDB_OPCODE_AA_ORIGIN_LINEAGE version %u", (unsigned)ver);
+                goto err;
+            }
+            uint16_t src_deployment_id = vcrGetLE16(hdr + 1);
+            if (src_deployment_id == 0 || src_deployment_id > 65534) {
+                rdbCheckError("Invalid AA lineage src_deployment_id %u", (unsigned)src_deployment_id);
+                goto err;
+            }
+            aaShardId src_id;
+            vcrGetShardId(hdr + 3, &src_id);
+            if (!aaShardIdIsValid(&src_id)) {
+                rdbCheckError("Invalid AA lineage src_shard_id (kind=%u)", (unsigned)src_id.kind);
+                goto err;
+            }
+            uint8_t epoch_mode = hdr[3 + AA_SHARD_ID_WIRE_BYTES];
+            if (epoch_mode != AA_EPOCH_MODE_STANDALONE && epoch_mode != AA_EPOCH_MODE_CLUSTER) {
+                rdbCheckError("Invalid AA lineage epoch_mode %u", (unsigned)epoch_mode);
+                goto err;
+            }
+            size_t r1_off = 3 + AA_SHARD_ID_WIRE_BYTES + 1 + 16;
+            if (!vcrIsLowerHex40(hdr + r1_off) ||
+                !vcrIsLowerHex40(hdr + r1_off + AA_REPLID_SIZE)) {
+                rdbCheckError("Invalid AA lineage header replid");
+                goto err;
+            }
+            hist_cnt = hdr[sizeof(hdr) - 1];
+            if (hist_cnt > AA_LINEAGE_HISTORY_CAP) {
+                rdbCheckError("Invalid AA lineage history count %u", (unsigned)hist_cnt);
+                goto err;
+            }
+            for (uint8_t i = 0; i < hist_cnt; i++) {
+                unsigned char hb[AA_LINEAGE_RDB_HIST_BYTES];
+                if (rioRead(rdb, hb, sizeof(hb)) == 0) goto eoferr;
+                if (!vcrIsLowerHex40(hb)) {
+                    rdbCheckError("Invalid AA lineage history replid at index %u", (unsigned)i);
+                    goto err;
+                }
+            }
+            unsigned char pc_buf[4];
+            if (rioRead(rdb, pc_buf, sizeof(pc_buf)) == 0) goto eoferr;
+            peer_cnt = vcrGetLE32(pc_buf);
+            if (peer_cnt > AA_MAX_RDB_VECTOR_ENTRIES) {
+                rdbCheckError("Invalid AA lineage peer count %u", (unsigned)peer_cnt);
+                goto err;
+            }
+            for (uint32_t i = 0; i < peer_cnt; i++) {
+                unsigned char pb[AA_LINEAGE_RDB_PEER_BYTES];
+                if (rioRead(rdb, pb, sizeof(pb)) == 0) goto eoferr;
+                aaShardId pid;
+                vcrGetShardId(pb, &pid);
+                if (!aaShardIdIsValid(&pid)) {
+                    rdbCheckError("Invalid AA lineage peer shard_id at index %u (kind=%u)",
+                                  (unsigned)i, (unsigned)pid.kind);
+                    goto err;
+                }
+                uint16_t preg = vcrGetLE16(pb + AA_SHARD_ID_WIRE_BYTES);
+                if (preg == 0 || preg > 65534) {
+                    rdbCheckError("Invalid AA lineage peer deployment_id %u", (unsigned)preg);
+                    goto err;
+                }
+                size_t flg_off = AA_SHARD_ID_WIRE_BYTES + 2 + 8;
+                if (pb[flg_off] > 1 || pb[flg_off + 1] > 1 || pb[flg_off + 2] > 1) {
+                    rdbCheckError("Invalid AA lineage peer boolean flags at index %u", (unsigned)i);
+                    goto err;
+                }
+            }
+            unsigned char vc_buf[4];
+            if (rioRead(rdb, vc_buf, sizeof(vc_buf)) == 0) goto eoferr;
+            vrepl_cnt = vcrGetLE32(vc_buf);
+            if (vrepl_cnt > AA_MAX_RDB_VECTOR_ENTRIES) {
+                rdbCheckError("Invalid AA lineage vrepl count %u", (unsigned)vrepl_cnt);
+                goto err;
+            }
+            for (uint32_t i = 0; i < vrepl_cnt; i++) {
+                unsigned char vb[AA_LINEAGE_RDB_VREPL_BYTES];
+                if (rioRead(rdb, vb, sizeof(vb)) == 0) goto eoferr;
+                aaShardId vid;
+                vcrGetShardId(vb, &vid);
+                if (!aaShardIdIsValid(&vid)) {
+                    rdbCheckError("Invalid AA lineage vrepl shard_id at index %u (kind=%u)",
+                                  (unsigned)i, (unsigned)vid.kind);
+                    goto err;
+                }
+                uint16_t vreg = vcrGetLE16(vb + AA_SHARD_ID_WIRE_BYTES);
+                if (vreg == 0 || vreg > 65534) {
+                    rdbCheckError("Invalid AA lineage vrepl deployment_id %u", (unsigned)vreg);
+                    goto err;
+                }
+                if (!vcrIsLowerHex40(vb + AA_SHARD_ID_WIRE_BYTES + 2)) {
+                    rdbCheckError("Invalid AA lineage vrepl replid at index %u", (unsigned)i);
+                    goto err;
+                }
+            }
+            unsigned char rc_buf[4];
+            if (rioRead(rdb, rc_buf, sizeof(rc_buf)) == 0) goto eoferr;
+            uint32_t rw_cnt = vcrGetLE32(rc_buf);
+            if (rw_cnt > AA_MAX_RETIRED_WRITERS) {
+                rdbCheckError("Invalid AA lineage retired_writers count %u", (unsigned)rw_cnt);
+                goto err;
+            }
+            for (uint32_t i = 0; i < rw_cnt; i++) {
+                unsigned char rb[AA_LINEAGE_RDB_RETIRED_WRITER_BYTES];
+                if (rioRead(rdb, rb, sizeof(rb)) == 0) goto eoferr;
+                uint16_t rw_reg = vcrGetLE16(rb);
+                uint64_t rw_tag = vcrGetLE64(rb + 10);
+                uint8_t rw_owned = rb[26];
+                if (rw_reg == 0 || rw_reg > 65534) {
+                    rdbCheckError("Invalid AA lineage retired_writer deployment_id %u at index %u",
+                                  (unsigned)rw_reg, (unsigned)i);
+                    goto err;
+                }
+                if (rw_tag == 0) {
+                    rdbCheckError("Invalid zero AA lineage retired_writer replid_tag at index %u", (unsigned)i);
+                    goto err;
+                }
+                if (rw_owned > 1) {
+                    rdbCheckError("Invalid AA lineage retired_writer self_owned %u at index %u",
+                                  (unsigned)rw_owned, (unsigned)i);
+                    goto err;
+                }
+            }
+            if (rioRead(rdb, &has_slot_filter, 1) == 0) goto eoferr;
+            if (has_slot_filter > 1) {
+                rdbCheckError("Invalid AA lineage has_slot_filter flag %u", (unsigned)has_slot_filter);
+                goto err;
+            }
+            if (has_slot_filter == 1) {
+                unsigned char bmp[AA_SLOT_BITMAP_BYTES];
+                if (rioRead(rdb, bmp, sizeof(bmp)) == 0) goto eoferr;
+            }
+            uint64_t skip_len = rdbLoadLen(rdb, NULL);
+            if (skip_len == RDB_LENERR || skip_len > AA_MAX_RDB_LINEAGE_SKIP_LEN) {
+                rdbCheckError("Invalid AA lineage skip length %llu", (unsigned long long)skip_len);
+                goto err;
+            }
+            char scratch[256];
+            while (skip_len > 0) {
+                size_t chunk = skip_len > sizeof(scratch) ? sizeof(scratch) : (size_t)skip_len;
+                if (rioRead(rdb, scratch, chunk) == 0) goto eoferr;
+                skip_len -= chunk;
+            }
+            continue;
+        } else if (type == RDB_OPCODE_AA_DB_EPOCH_V2) {
+            if (rdbver < RDB_VERSION_AA) {
+                rdbCheckError("Unexpected AA opcode %d in RDB version %d", type, rdbver);
+                goto err;
+            }
+            uint8_t ver = 0;
+            unsigned char bmp[AA_SLOT_BITMAP_BYTES];
+            unsigned char meta[8 + 8 + 2 + 4];
+            if (rioRead(rdb, &ver, 1) == 0) goto eoferr;
+            if (ver != 1) {
+                rdbCheckError("Unsupported RDB_OPCODE_AA_DB_EPOCH_V2 version %u", (unsigned)ver);
+                goto err;
+            }
+            if (rioRead(rdb, bmp, sizeof(bmp)) == 0) goto eoferr;
+            if (rioRead(rdb, meta, sizeof(meta)) == 0) goto eoferr;
+            uint32_t scnt = vcrGetLE32(meta + 18);
+            if (scnt > CLUSTER_SLOTS) {
+                rdbCheckError("Invalid AA DB epoch v2 slot count %u", (unsigned)scnt);
+                goto err;
+            }
+            for (uint32_t i = 0; i < scnt; i++) {
+                unsigned char sb[4 + 8 + 2 + 8];
+                if (rioRead(rdb, sb, sizeof(sb)) == 0) goto eoferr;
+                uint32_t s = vcrGetLE32(sb);
+                if (s >= CLUSTER_SLOTS) {
+                    rdbCheckError("Invalid AA DB epoch v2 slot %u", (unsigned)s);
+                    goto err;
+                }
+            }
+            continue;
+        } else if (type == RDB_OPCODE_AA_KEY_META) {
+            if (rdbver < RDB_VERSION_AA) {
+                rdbCheckError("Unexpected AA opcode %d in RDB version %d", type, rdbver);
+                goto err;
+            }
+            uint8_t ver = 0;
+            uint64_t mlen = 0;
+            if (rioRead(rdb, &ver, 1) == 0 || (mlen = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto eoferr;
+            if (ver != 1 || mlen < 12 || mlen > AA_MAX_KEY_META_LEN) {
+                rdbCheckError("Invalid AA key meta header (ver=%u len=%llu)",
+                              (unsigned)ver, (unsigned long long)mlen);
+                goto err;
+            }
+            while (mlen--) {
+                uint8_t b;
+                if (rioRead(rdb, &b, 1) == 0) goto eoferr;
+            }
+            continue;
+        } else if (type == RDB_OPCODE_AA_TTL_META) {
+            if (rdbver < RDB_VERSION_AA) {
+                rdbCheckError("Unexpected AA opcode %d in RDB version %d", type, rdbver);
+                goto err;
+            }
+            char buf[11];
+            if (rioRead(rdb, buf, sizeof(buf)) == 0) goto eoferr;
+            continue;
+        } else if (type == RDB_OPCODE_AA_TOMBSTONE) {
+            if (rdbver < RDB_VERSION_AA) {
+                rdbCheckError("Unexpected AA opcode %d in RDB version %d", type, rdbver);
+                goto err;
+            }
+            robj *k = rdbLoadStringObject(rdb);
+            if (!k) goto eoferr;
+            decrRefCount(k);
+            unsigned char buf[11];
+            if (rioRead(rdb, buf, sizeof(buf)) == 0) goto eoferr;
+            uint16_t reg = vcrGetLE16(buf + 8);
+            if (reg == 0 || reg > 65534) {
+                rdbCheckError("Invalid AA tombstone deployment_id %u", (unsigned)reg);
+                goto err;
+            }
+            continue;
+        } else if (type == RDB_OPCODE_AA_DB_EPOCH) {
+            if (rdbver < RDB_VERSION_AA) {
+                rdbCheckError("Unexpected AA opcode %d in RDB version %d", type, rdbver);
+                goto err;
+            }
+            unsigned char dbeb[8 + 8 + 2 + 4];
+            if (rioRead(rdb, dbeb, sizeof(dbeb)) == 0) goto eoferr;
+            uint64_t ep = vcrGetLE64(dbeb);
+            uint64_t hlc = vcrGetLE64(dbeb + 8);
+            uint16_t orig = vcrGetLE16(dbeb + 16);
+            uint32_t scnt = vcrGetLE32(dbeb + 18);
+            UNUSED(ep);
+            UNUSED(hlc);
+            UNUSED(orig);
+            if (scnt > CLUSTER_SLOTS) {
+                rdbCheckError("Invalid AA DB epoch slot count %u", (unsigned)scnt);
+                goto err;
+            }
+            for (uint32_t i = 0; i < scnt; i++) {
+                unsigned char sb[12];
+                if (rioRead(rdb, sb, sizeof(sb)) == 0) goto eoferr;
+                uint32_t s = vcrGetLE32(sb);
+                if (s >= CLUSTER_SLOTS) {
+                    rdbCheckError("Invalid AA DB epoch slot %u", (unsigned)s);
+                    goto err;
+                }
+            }
+            continue;
+        } else if (type == RDB_OPCODE_AA_REPL_VECTOR) {
+            if (rdbver < RDB_VERSION_AA) {
+                rdbCheckError("Unexpected AA opcode %d in RDB version %d", type, rdbver);
+                goto err;
+            }
+            unsigned char rvb[2 + 4];
+            if (rioRead(rdb, rvb, sizeof(rvb)) == 0) goto eoferr;
+            uint16_t lo = vcrGetLE16(rvb);
+            uint32_t cnt = vcrGetLE32(rvb + 2);
+            UNUSED(lo);
+            if (cnt > AA_MAX_RDB_VECTOR_ENTRIES) {
+                rdbCheckError("Invalid AA repl vector entry count %u", (unsigned)cnt);
+                goto err;
+            }
+            for (uint32_t i = 0; i < cnt; i++) {
+                char vb[10];
+                if (rioRead(rdb, vb, sizeof(vb)) == 0) goto eoferr;
+            }
+            continue;
         } else if (type == RDB_OPCODE_SLOT_IMPORT) {
             robj *job_name;
             if ((job_name = rdbLoadStringObject(rdb)) == NULL) goto eoferr;
@@ -882,7 +1186,7 @@ int redis_check_rdb(char *rdbfilename, FILE *fp) {
             rdbCheckError("Unknown object type %d in RDB file with foreign version %d", type, rdbver);
             goto err;
         } else if (!rdbIsObjectType(type)) {
-            if (rdbver > RDB_VERSION) {
+            if (rdbver > RDB_VERSION_AA) {
                 rdbCheckError("Unknown object type %d in RDB file with future version %d", type, rdbver);
             } else {
                 rdbCheckError("Invalid object type: %d", type);
@@ -1051,7 +1355,7 @@ int redis_check_rdb_main(int argc, char **argv, FILE *fp) {
     int retval = redis_check_rdb(argv[1], fp);
     rdbCheckInfo("Check RDB returned error code %d (0 means success)", retval);
     if (retval == 0) {
-        if (rdbIsForeignVersion(rdbstate.rdbver) || rdbstate.rdbver > RDB_VERSION) {
+        if (rdbIsForeignVersion(rdbstate.rdbver) || rdbstate.rdbver > RDB_VERSION_AA) {
             rdbCheckInfo("\\o/ RDB looks OK, but loading requires config 'rdb-version-check relaxed'");
         } else {
             rdbCheckInfo("\\o/ RDB looks OK! \\o/");
