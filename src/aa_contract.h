@@ -56,6 +56,15 @@ AA_STATIC_ASSERT(sizeof(aaShardId) == AA_SHARD_ID_WIRE_BYTES, "aaShardId must be
 
 #define AA_REPLID_SIZE 40
 
+/* Same-deployment equal-(hlc, deployment_id) canonical kind ranks.
+ * Using a zero-RAM total order (kind rank + payload bytes + ABSTTL) guarantees
+ * associative convergence across 3+ deployments without maintaining an evictable
+ * tie-break cache that could drop entries unevenly under memory pressure. */
+#define AA_TIE_RANK_LIVE_STR 1
+#define AA_TIE_RANK_CRDT 2
+#define AA_TIE_RANK_TOMBSTONE 3
+#define AA_TIE_RANK_FLUSH 4
+
 /* aaKeyMeta.flags bitfields */
 #define AA_KEY_CRDT_TYPE_MASK 0x00FFU
 #define AA_KEY_FLAG_IS_CRDT (1U << 8)
@@ -145,6 +154,15 @@ static inline uint64_t aaReplidTag64(const char *replid) {
     }
     if (n == 0 || all_zero) return 0;
     return h;
+}
+
+/* Deterministic total-order HLC-64 + deployment_id winner check */
+static inline int aaHlcCompare(uint64_t hlc_a, uint16_t deployment_a, uint64_t hlc_b, uint16_t deployment_b) {
+    if (hlc_a > hlc_b) return 1;
+    if (hlc_a < hlc_b) return -1;
+    if (deployment_a > deployment_b) return 1;
+    if (deployment_a < deployment_b) return -1;
+    return 0;
 }
 
 #ifdef __cplusplus

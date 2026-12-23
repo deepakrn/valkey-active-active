@@ -234,6 +234,7 @@ void aaInitServer(void) {
     server.aa_emitted_at_epoch = 0;
     server.aa_failover_epoch = 0;
     server.aa_duplicate_shard_id_total = 0;
+    server.aa_same_deployment_tie_total = 0;
     if (server.aa_enabled) {
         /* Slot 0 MUST register before Slot 1 (BgIteration) so aaKeyMeta stays at offset 0. */
         objectRegisterMetadataSlot(AA_META_SLOT_KEY, sizeof(aaKeyMeta));
@@ -318,4 +319,56 @@ int aaHlcBorrowExhausted(void) {
     uint16_t prev_log = AA_HLC_LOGICAL(server.aa_clock.last_hlc);
     return (now_u <= prev_ms && prev_log >= AA_HLC_LOGICAL_MASK &&
             server.aa_clock.local_borrowed_ms >= server.aa_max_hlc_borrow_ms);
+}
+
+/* ---------- Same-Deployment Equal-(hlc, deployment_id) ACI Tie-Break Helpers ---------- */
+
+static long long aaNormExpireForTie(long long exp_ms) {
+    return (exp_ms == EXPIRY_NONE || exp_ms == -1) ? INT64_MAX : exp_ms;
+}
+
+void aaObjBytesForTie(robj *o, char sbuf[LONG_STR_SIZE], const char **out_ptr, size_t *out_len) {
+    if (o->encoding == OBJ_ENCODING_INT) {
+        *out_len = (size_t)ll2string(sbuf, LONG_STR_SIZE, (long)objectGetVal(o));
+        *out_ptr = sbuf;
+    } else {
+        *out_ptr = objectGetVal(o);
+        *out_len = stringObjectLen(o);
+    }
+}
+
+int aaCompareLivePayloadForTie(int type_a,
+                               const char *ptr_a,
+                               size_t len_a,
+                               long long exp_a,
+                               int type_b,
+                               const char *ptr_b,
+                               size_t len_b,
+                               long long exp_b) {
+    if (type_a != type_b) return (type_a > type_b) ? 1 : -1;
+    if (len_a != len_b) return (len_a > len_b) ? 1 : -1;
+    if (len_a > 0) {
+        int mc = memcmp(ptr_a, ptr_b, len_a);
+        if (mc != 0) return (mc > 0) ? 1 : -1;
+    }
+    long long ea = aaNormExpireForTie(exp_a);
+    long long eb = aaNormExpireForTie(exp_b);
+    if (ea != eb) return (ea > eb) ? 1 : -1;
+    return 0;
+}
+
+void aaLogSameDeploymentTie(const char *kind,
+                        const aaShardId *shard_uuid,
+                        uint16_t deployment_id,
+                        uint64_t epoch,
+                        const char *replid,
+                        uint64_t hlc,
+                        const char *key) {
+    char us[AA_SHARD_ID_STR_MAX + 1];
+    aaShardIdToStr(shard_uuid, us);
+    server.aa_same_deployment_tie_total++;
+    serverLog(LL_WARNING,
+              "AA: Same-deployment equal-(hlc,deployment_id) tie [%s] key='%s' hlc=%llu deployment=%u stream=%s epoch=%llu replid=%s",
+              kind, key ? key : "?", (unsigned long long)hlc, deployment_id, us,
+              (unsigned long long)epoch, replid ? replid : "-");
 }
