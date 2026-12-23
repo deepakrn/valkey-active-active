@@ -986,6 +986,13 @@ typedef struct replBufBlock {
     char buf[];
 } replBufBlock;
 
+/* Per-slot flush metadata for slot-scoped FLUSHSLOT ordering */
+typedef struct aaSlotFlushMeta {
+    uint64_t flush_hlc;
+    uint16_t flush_deployment;
+    uint64_t flush_epoch;
+} aaSlotFlushMeta;
+
 /* Database representation. There are multiple databases identified
  * by integers from 0 (the default database) up to the max configured
  * database. The database number is the 'id' field in the structure. */
@@ -1009,6 +1016,14 @@ typedef struct serverDb {
      * for consistent writes with reply-blocking */
     hashtable *uncommitted_keys; /* Map of dirty keys to the offset that must be durably committed */
     long long dirty_repl_offset; /* Replication offset for a dirty DB */
+
+    /* Active-Active (L1-L4) state */
+    kvstore *tombstones;                  /* Slot-sharded active delete tombstones (aaTombstone) */
+    kvstore *ttl_meta;                    /* Sparse standalone-TTL causal metadata (aaTtlMeta) */
+    uint64_t aa_db_epoch;                 /* O(1) FLUSHDB/FLUSHALL epoch */
+    uint64_t aa_hlc_flush;                /* Latest HLC of database flush */
+    uint16_t aa_flush_deployment;             /* Originating shard of database flush */
+    aaSlotFlushMeta *aa_slot_flush_meta;  /* Sparse CLUSTER_SLOTS array for CLUSTER FLUSHSLOT */
 } serverDb;
 
 /* forward declaration for functions ctx */
@@ -2655,6 +2670,10 @@ struct valkeyServer {
     uint64_t aa_unsafe_fallback_total;
     int aa_lww_fallback_on_collections;
     int aa_unsafe_nx_predicates;
+    unsigned long long aa_max_tombstone_bytes;
+    _Atomic size_t aa_tombstone_mem;
+    unsigned long long aa_ttl_inline_value_bytes;
+    long long aa_expire_grace_ms;
     long long aa_max_hlc_borrow_ms;
     long long aa_max_clock_skew_ms;
     int aa_embed_threshold_bytes;
