@@ -9,6 +9,20 @@
 
 crdtAllocators g_crdt_alloc = {0};
 
+typedef struct testVecGcState {
+    uint64_t horizon[8];
+    uint64_t global_floor;
+    int force_zero;
+} testVecGcState;
+
+static uint64_t testVecGcQuery(const void *ctx, uint16_t deployment_id) {
+    const testVecGcState *st = (const testVecGcState *)ctx;
+    if (!st || st->force_zero || deployment_id == 0 || deployment_id >= 8) return 0;
+    uint64_t oh = st->horizon[deployment_id];
+    if (oh == 0 || st->global_floor == 0) return 0;
+    return (oh < st->global_floor) ? oh : st->global_floor;
+}
+
 static void test_pncounter_reset_and_float(void) {
     /* 1. DEL@200 vs INCR@250 causal reset convergence across two DCs */
     aaPNCounter *a = pnCounterCreate();
@@ -146,6 +160,53 @@ static void test_orset_intset_and_add_wins(void) {
     printf("  500-int64 crdt_intset mem_usage = %zu B (<= 4500 B vs 48000 B dict)\n", mem500);
     assert(mem500 <= 4500);
 
+    /* 2. Concurrent SADD vs SREM Add-Wins convergence */
+    aaORSet *s1 = orSetCreate();
+    aaORSet *s2 = orSetCreate();
+    const char *x = "item_x";
+    size_t xl = strlen(x);
+    crdtBuf d_init, d_rem, d_add;
+    assert(orSetLocalAdd(s1, &x, &xl, 1, 100, 1, 1, 0xaaaULL, &d_init) == 1);
+    assert(orSetMergeDelta(s2, (const char *)d_init.data, d_init.len, 100, 1, 1, 0xaaaULL) >= 0);
+    crdtBufFree(&d_init);
+
+    assert(orSetLocalRem(s1, &x, &xl, 1, 150, 1, 1, 0xaaaULL, &d_rem) == 1);
+    assert(orSetLocalAdd(s2, &x, &xl, 1, 160, 2, 1, 0xbbbULL, &d_add) == 0);
+    assert(d_add.len > 0);
+
+    assert(orSetMergeDelta(s1, (const char *)d_add.data, d_add.len, 160, 2, 1, 0xbbbULL) >= 0);
+    assert(orSetMergeDelta(s2, (const char *)d_rem.data, d_rem.len, 150, 1, 1, 0xaaaULL) >= 0);
+    crdtBufFree(&d_rem);
+    crdtBufFree(&d_add);
+
+    assert(orSetIsMember(s1, x, xl) == 1);
+    assert(orSetIsMember(s2, x, xl) == 1);
+
+    /* 3. GC tombstones at per-origin causal stability horizon (fail-closed + 3-region C lagging) */
+    const char *y = "42";
+    size_t yl = 2;
+    assert(orSetLocalAdd(s1, &y, &yl, 1, 200, 1, 1, 0xaaaULL, &d) == 1);
+    crdtBufFree(&d);
+    assert(orSetLocalRem(s1, &y, &yl, 1, 210, 1, 1, 0xaaaULL, &d) == 1);
+    crdtBufFree(&d);
+    assert(orSetGcTombstones(s1, NULL, NULL) == 0);
+    testVecGcState gs = {0};
+    gs.horizon[1] = 210;
+    gs.horizon[3] = 50;
+    gs.global_floor = 50;
+    assert(orSetGcTombstones(s1, testVecGcQuery, &gs) == 0);
+    assert(orSetHasPendingTombstones(s1) == 1);
+    /* Strict < boundary: at horizon 210, "item_x"@150 purges (1) while "42"@210 stays pending. */
+    gs.horizon[3] = 210;
+    gs.global_floor = 210;
+    assert(orSetGcTombstones(s1, testVecGcQuery, &gs) == 1);
+    assert(orSetHasPendingTombstones(s1) == 1);
+    gs.horizon[1] = 211;
+    gs.horizon[3] = 211;
+    gs.global_floor = 211;
+    assert(orSetGcTombstones(s1, testVecGcQuery, &gs) == 1);
+    assert(orSetHasPendingTombstones(s1) == 0);
+
     /* 4. 500 individual sequential SADD calls check */
     aaORSet *seq = orSetCreate();
     for (int i = 0; i < 500; i++) {
@@ -159,9 +220,62 @@ static void test_orset_intset_and_add_wins(void) {
     assert(seq_mem <= 8500);
     orSetFree(seq);
 
+    /* 5. SPOP deterministic delta replay & 513-int crdt_intset -> aaORHash upgrade */
+    aaORSet *pop1 = orSetCreate();
+    aaORSet *pop2 = orSetCreate();
+    for (int i = 0; i < 513; i++) {
+        char mb[16];
+        size_t ml = (size_t)snprintf(mb, sizeof(mb), "%d", i + 1);
+        const char *mp = mb;
+        crdtBuf dp;
+        orSetLocalAdd(pop1, &mp, &ml, 1, (uint64_t)(100 + i), 1, 0, 0, &dp);
+        orSetMergeDelta(pop2, (const char *)dp.data, dp.len, (uint64_t)(100 + i), 1, 0, 0);
+        crdtBufFree(&dp);
+    }
+    assert(pop1->is_hash == 1 && pop2->is_hash == 1);
+    assert(orSetCard(pop1) == 513 && orSetCard(pop2) == 513);
+    aaORMemberSlice *popped = NULL;
+    size_t pn = 0;
+    crdtBuf dpop;
+    orSetLocalPop(pop1, 10, 900, 1, 0, 0, &popped, &pn, &dpop);
+    assert(pn == 10);
+    assert(orSetMergeDelta(pop2, (const char *)dpop.data, dpop.len, 900, 1, 0, 0) >= 0);
+    assert(orSetCard(pop1) == 503 && orSetCard(pop2) == 503);
+    for (size_t i = 0; i < pn; i++) {
+        assert(!orSetIsMember(pop2, popped[i].ptr, popped[i].len));
+    }
+    orSetFreeMembersList(popped, pn);
+    crdtBufFree(&dpop);
+    orSetFree(pop1);
+    orSetFree(pop2);
+
     orSetFree(big);
-    printf("[PASS] test_orset_intset_and_add_wins (add/intset subset)\n");
+    orSetFree(s1);
+    orSetFree(s2);
+
+    /* 6. Regression: crdtIntset multi-origin concurrent same-member SADD -> SREM convergence */
+    aaORSet *ms1 = orSetCreate();
+    aaORSet *ms2 = orSetCreate();
+    const char *m10 = "10";
+    size_t m10l = 2;
+    crdtBuf dms1, dms2, dms_rem;
+    assert(orSetLocalAdd(ms1, &m10, &m10l, 1, 500, 1, 0, 0, &dms1) == 1);
+    assert(orSetLocalAdd(ms2, &m10, &m10l, 1, 510, 2, 0, 0, &dms2) == 1);
+    assert(orSetMergeDelta(ms1, (const char *)dms2.data, dms2.len, 510, 2, 0, 0) >= 0);
+    assert(orSetMergeDelta(ms2, (const char *)dms1.data, dms1.len, 500, 1, 0, 0) >= 0);
+    crdtBufFree(&dms1);
+    crdtBufFree(&dms2);
+    assert(orSetLocalRem(ms1, &m10, &m10l, 1, 520, 1, 0, 0, &dms_rem) == 1);
+    assert(orSetMergeDelta(ms2, (const char *)dms_rem.data, dms_rem.len, 520, 1, 0, 0) >= 0);
+    crdtBufFree(&dms_rem);
+    assert(orSetCard(ms1) == 0 && orSetCard(ms2) == 0);
+    assert(orSetIsMember(ms1, m10, m10l) == 0 && orSetIsMember(ms2, m10, m10l) == 0);
+    orSetFree(ms1);
+    orSetFree(ms2);
+
+    printf("[PASS] test_orset_intset_and_add_wins\n");
 }
+
 
 static void test_v2_codecs_overflow_lineage_and_tiebreaks(void) {
     /* 1. FNV-1a 64-bit replid_tag contract */
@@ -356,7 +470,153 @@ static void test_v2_codecs_overflow_lineage_and_tiebreaks(void) {
     crdtBufFree(&rd_hi);
     pnCounterFree(pn);
 
-    printf("[PASS] test_v2_codecs_overflow_lineage_and_tiebreaks (PN subset)\n");
+    /* 4. OR-Set v2 state round-trip + del_deployment reset tie-break + split-brain dots + v1 compat */
+    aaORSet *os = orSetCreate();
+    const char *m_str = "alpha";
+    size_t m_len = 5;
+    assert(orSetLocalAdd(os, &m_str, &m_len, 1, 100, 1, 3, tag_a, &d) == 1);
+    crdtBufFree(&d);
+    /* Split-brain dot: same (hlc=100, orig=1), different (epoch=4, tag_b) */
+    assert(orSetLocalAdd(os, &m_str, &m_len, 1, 100, 1, 4, tag_b, &d) == 0);
+    crdtBufFree(&d);
+    assert(os->u.ht->buckets[crdtHashBytes(m_str, m_len) & (os->u.ht->num_buckets - 1)]->num_dots == 2);
+
+    /* Rem records del_deployment=5, del_epoch=9, del_replid_tag=tag_b */
+    assert(orSetLocalRem(os, &m_str, &m_len, 1, 150, 5, 9, tag_b, &d) == 1);
+    crdtBufFree(&d);
+    assert(orSetHasPendingTombstones(os) == 1);
+
+    /* Encode/decode v2 state preserves is_hash=1, dot/del epoch & tag, and del_deployment=5 */
+    crdtBuf ost;
+    assert(orSetEncodeState(os, &ost));
+    assert(ost.data[0] == 2 && ost.data[11] == 1); /* ver=2, is_hash=1 */
+    aaORSet *os_rt = orSetDecodeState((const char *)ost.data, ost.len);
+    crdtBufFree(&ost);
+    assert(os_rt != NULL && os_rt->is_hash == 1);
+    /* Reset at (150, 3): tomb del=(150, 5) MUST survive (hardcoded 0 bug regression!) */
+    orSetOnReset(os_rt, 150, 3);
+    assert(orSetHasPendingTombstones(os_rt) == 1);
+    /* Reset at (150, 5): tomb del=(150, 5) MUST now be pruned */
+    orSetOnReset(os_rt, 150, 5);
+    assert(orSetHasPendingTombstones(os_rt) == 0);
+    orSetFree(os_rt);
+    orSetFree(os);
+
+    /* OR-Set intset v2 extra_tombs round-trip */
+    aaORSet *ois = orSetCreate();
+    const char *m_int = "77";
+    size_t mi_len = 2;
+    assert(orSetLocalAdd(ois, &m_int, &mi_len, 1, 100, 1, 2, tag_a, &d) == 1);
+    crdtBufFree(&d);
+    assert(orSetLocalRem(ois, &m_int, &mi_len, 1, 120, 6, 4, tag_b, &d) == 1);
+    crdtBufFree(&d);
+    assert(ois->is_hash == 0);
+    assert(orSetEncodeState(ois, &ost));
+    assert(ost.data[0] == 2 && ost.data[11] == 0); /* ver=2, is_hash=0 */
+    aaORSet *ois_rt = orSetDecodeState((const char *)ost.data, ost.len);
+    crdtBufFree(&ost);
+    assert(ois_rt != NULL && orSetHasPendingTombstones(ois_rt) == 1);
+    orSetOnReset(ois_rt, 120, 5);
+    assert(orSetHasPendingTombstones(ois_rt) == 1);
+    orSetOnReset(ois_rt, 120, 6);
+    assert(orSetHasPendingTombstones(ois_rt) == 0);
+    orSetFree(ois_rt);
+    orSetFree(ois);
+
+    /* OR-Set equal-HLC reset tie-break via v2 delta header (opcode 3) */
+    aaORSet *or_tie = orSetCreate();
+    orSetOnReset(or_tie, 200, 1);
+    assert(orSetLocalAdd(or_tie, &m_str, &m_len, 1, 200, 2, 1, tag_a, NULL) == 1);
+    crdtBuf ord;
+    crdtBufInit(&ord);
+    crdtBufPutU8(&ord, 3); /* ORSET_DELTA_ADD_V2 */
+    crdtBufPutU64(&ord, 200);
+    crdtBufPutU16(&ord, 2); /* delta_reset_orig=2 > reset_deployment=1 */
+    crdtBufPutULEB128(&ord, 1);
+    crdtBufPutLenBytes(&ord, "beta", 4);
+    assert(orSetMergeDelta(or_tie, (const char *)ord.data, ord.len, 210, 3, 1, tag_b) == 1);
+    crdtBufFree(&ord);
+    assert(or_tie->reset_deployment == 2);
+    assert(orSetIsMember(or_tie, m_str, m_len) == 0);
+    assert(orSetIsMember(or_tie, "beta", 4) == 1);
+    orSetFree(or_tie);
+
+    /* Unambiguous v2 delta: malformed ORSET_DELTA_ADD_V2 must fail (-1), never fall back to v1 */
+    aaORSet *or_bad = orSetCreate();
+    crdtBufInit(&ord);
+    crdtBufPutU8(&ord, 3); /* ORSET_DELTA_ADD_V2 missing 2-byte delta_reset_orig */
+    crdtBufPutU64(&ord, 0);
+    crdtBufPutULEB128(&ord, 1);
+    crdtBufPutLenBytes(&ord, "x", 1);
+    assert(orSetMergeDelta(or_bad, (const char *)ord.data, ord.len, 50, 1, 0, 0) == -1);
+    crdtBufFree(&ord);
+    orSetFree(or_bad);
+
+    /* Out-of-order ORSET_DELTA_REM_V2 preserves (dot_epoch, dot_replid_tag) and prevents resurrection */
+    aaORSet *or_a = orSetCreate();
+    aaORSet *or_b = orSetCreate();
+    crdtBuf d_sadd, d_srem;
+    const char *oo_mem = "ghost";
+    size_t oo_len = 5;
+    assert(orSetLocalAdd(or_a, &oo_mem, &oo_len, 1, 300, 1, 7, tag_a, &d_sadd) == 1);
+    assert(orSetLocalRem(or_a, &oo_mem, &oo_len, 1, 310, 1, 7, tag_a, &d_srem) == 1);
+    assert(d_srem.data[0] == 4); /* ORSET_DELTA_REM_V2 */
+    /* Deliver REM_V2 BEFORE ADD_V2 on or_b */
+    assert(orSetMergeDelta(or_b, (const char *)d_srem.data, d_srem.len, 310, 1, 7, tag_a) == 1);
+    assert(orSetMergeDelta(or_b, (const char *)d_sadd.data, d_sadd.len, 300, 1, 7, tag_a) == 0);
+    assert(orSetIsMember(or_b, oo_mem, oo_len) == 0);
+    /* Same out-of-order check on crdtIntset path */
+    aaORSet *oi_a = orSetCreate();
+    aaORSet *oi_b = orSetCreate();
+    const char *oo_int = "42";
+    size_t ooi_len = 2;
+    crdtBuf di_add, di_rem;
+    assert(orSetLocalAdd(oi_a, &oo_int, &ooi_len, 1, 300, 1, 9, tag_b, &di_add) == 1);
+    assert(orSetLocalRem(oi_a, &oo_int, &ooi_len, 1, 310, 1, 9, tag_b, &di_rem) == 1);
+    assert(orSetMergeDelta(oi_b, (const char *)di_rem.data, di_rem.len, 310, 1, 9, tag_b) == 1);
+    assert(orSetMergeDelta(oi_b, (const char *)di_add.data, di_add.len, 300, 1, 9, tag_b) == 0);
+    assert(orSetIsMember(oi_b, oo_int, ooi_len) == 0);
+    crdtBufFree(&d_sadd); crdtBufFree(&d_srem);
+    crdtBufFree(&di_add); crdtBufFree(&di_rem);
+    orSetFree(or_a); orSetFree(or_b);
+    orSetFree(oi_a); orSetFree(oi_b);
+
+    /* OR-Set intset sparse-tail reset when base_hlc > reset_hlc */
+    aaORSet *oi_rst = orSetCreate();
+    const char *i1 = "10", *i2 = "20";
+    size_t i1l = 2, i2l = 2;
+    assert(orSetLocalAdd(oi_rst, &i1, &i1l, 1, 500, 1, 1, tag_a, NULL) == 1);
+    assert(orSetLocalAdd(oi_rst, &i2, &i2l, 1, 100, 2, 1, tag_b, NULL) == 1);
+    assert(oi_rst->is_hash == 0 && oi_rst->base_hlc == 500);
+    orSetOnReset(oi_rst, 200, 1);
+    assert(orSetIsMember(oi_rst, i1, i1l) == 1);
+    assert(orSetIsMember(oi_rst, i2, i2l) == 0);
+    orSetFree(oi_rst);
+
+    /* OR-Set clone deep copy */
+    aaORSet *or_orig = orSetCreate();
+    assert(orSetLocalAdd(or_orig, &m_str, &m_len, 1, 100, 1, 3, tag_a, NULL) == 1);
+    aaORSet *or_copy = orSetClone(or_orig);
+    assert(or_copy != NULL && orSetIsMember(or_copy, m_str, m_len) == 1);
+    orSetLocalRem(or_copy, &m_str, &m_len, 1, 110, 1, 3, tag_a, NULL);
+    assert(orSetIsMember(or_orig, m_str, m_len) == 1);
+    assert(orSetIsMember(or_copy, m_str, m_len) == 0);
+    orSetFree(or_orig);
+    orSetFree(or_copy);
+
+    /* OR-Set legacy v1 delta read-only compat */
+    aaORSet *or_v1 = orSetCreate();
+    crdtBufInit(&ord);
+    crdtBufPutU8(&ord, 1);
+    crdtBufPutU64(&ord, 0); /* no delta_reset_orig in v1 */
+    crdtBufPutULEB128(&ord, 1);
+    crdtBufPutLenBytes(&ord, "old", 3);
+    assert(orSetMergeDelta(or_v1, (const char *)ord.data, ord.len, 50, 1, 0, 0) == 1);
+    crdtBufFree(&ord);
+    assert(orSetIsMember(or_v1, "old", 3) == 1);
+    orSetFree(or_v1);
+
+    printf("[PASS] test_v2_codecs_overflow_lineage_and_tiebreaks (PN+ORSet subset)\n");
 }
 
 typedef struct testArchiveFrameRec {
