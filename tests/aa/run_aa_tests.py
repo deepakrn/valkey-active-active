@@ -5194,6 +5194,261 @@ def test_post_promotion_pre_closure_orphan_crdt_delta_reemitted() -> None:
             finally:
                 cap3.close()
 
+
+def test_zero_freeze_fullsync_latency_and_convergence() -> None:
+    """Load >=20,000 keys, assert AA INFO slice counters, LOADING_RDB, conflicting Phase-B, big keys & cleanup."""
+    num_keys = 22000
+    mid_writes = 200
+    flush_slot = 777
+    flush_tag_key = make_key_for_slot("zff", flush_slot)
+    flush_tag = flush_tag_key[flush_tag_key.find("{") + 1 : flush_tag_key.find("}")]
+    budget_args = [
+        "--aa-fullsync-load-budget-us", "2000",
+        "--aa-fullsync-load-max-keys", "256",
+    ]
+    with (
+        ValkeyNode(deployment_id=1, cluster_enabled=True, extra_args=budget_args) as sender,
+        ValkeyNode(deployment_id=2, cluster_enabled=True, extra_args=budget_args) as receiver,
+    ):
+        with sender.client(timeout=15.0) as cs, receiver.client(timeout=15.0) as cr:
+            cs.cmd("CLUSTER", "ADDSLOTSRANGE", "0", "16383")
+            cr.cmd("CLUSTER", "ADDSLOTSRANGE", "0", "16383")
+            wait_cluster_ok(cs)
+            wait_cluster_ok(cr)
+            batch = 500
+            for base in range(0, num_keys, batch):
+                end = min(base + batch, num_keys)
+                cmds = [("SET", f"zf:init:{i}", f"val:{i:06d}") for i in range(base, end)]
+                res = cs.cmd_pipeline(cmds)
+                assert all(r == "OK" for r in res)
+            flush_cmds = [("SET", f"zf:flush:{i}:{{{flush_tag}}}", f"fl{i}") for i in range(20)]
+            assert all(r == "OK" for r in cs.cmd_pipeline(flush_cmds))
+            assert cs.cmd("DBSIZE") == num_keys + 20
+
+        stop_evt = threading.Event()
+        saw_loading_rdb = threading.Event()
+        sender_lat_ms: list[float] = []
+        receiver_lat_ms: list[float] = []
+        probe_errors: list[str] = []
+
+        def probe_loop(node: ValkeyNode, out: list[float], tag: str) -> None:
+            idx = 0
+            try:
+                with node.client(timeout=5.0) as c:
+                    while not stop_evt.is_set():
+                        op = idx % 3
+                        t0 = time.perf_counter()
+                        if op == 0:
+                            r = c.cmd("PING")
+                            assert r == "PONG", f"{tag} PING got {r!r}"
+                        elif op == 1:
+                            c.cmd("GET", f"zf:init:{idx % num_keys}")
+                        else:
+                            r = c.cmd("SET", f"zf:probe:{tag}:{idx % 50}", str(idx))
+                            assert r == "OK", f"{tag} SET got {r!r}"
+                        out.append((time.perf_counter() - t0) * 1000.0)
+                        idx += 1
+                        time.sleep(0.002)
+            except Exception as exc:  # noqa: BLE001
+                probe_errors.append(f"{tag}: {exc!r}")
+
+        def state_poller() -> None:
+            try:
+                with receiver.client(timeout=5.0) as cp:
+                    while not stop_evt.is_set():
+                        if any("state=8 " in s for s in cp.cmd_str("AA", "PEER", "LIST")):
+                            saw_loading_rdb.set()
+                            return
+                        time.sleep(0.002)
+            except Exception:  # noqa: BLE001
+                pass
+
+        t_s = threading.Thread(target=probe_loop, args=(sender, sender_lat_ms, "sender"), daemon=True)
+        t_r = threading.Thread(target=probe_loop, args=(receiver, receiver_lat_ms, "receiver"), daemon=True)
+        t_st = threading.Thread(target=state_poller, daemon=True)
+        t_s.start()
+        t_r.start()
+        t_st.start()
+        sync_t0 = time.monotonic()
+        u_sender = sender.fetch_shard_id()
+        u_receiver = receiver.fetch_shard_id()
+        try:
+            with sender.client(timeout=10.0) as cs, receiver.client(timeout=10.0) as cr:
+                assert cr.cmd("AA", "PEER", "ADD", "127.0.0.1", sender.port, u_sender) == "OK"
+                # Stream conflicting writes, DELs, FLUSHSLOT, and mid-Phase-B keys on sender.
+                for i in range(50):
+                    assert cs.cmd("SET", f"zf:init:{i}", f"conflict:{i}") == "OK"
+                for i in range(50, 100):
+                    assert cs.cmd("DEL", f"zf:init:{i}") == 1
+                assert cs.cmd("CLUSTER", "FLUSHSLOT", str(flush_slot)) == "OK"
+                for i in range(mid_writes):
+                    assert cs.cmd("SET", f"zf:mid:{i}", f"m{i}") == "OK"
+                    if i % 20 == 0:
+                        time.sleep(0.002)
+                # Wait for receiver link ONLINE and full convergence.
+                wait_until(
+                    lambda: any("state=9 " in s for s in cr.cmd_str("AA", "PEER", "LIST")),
+                    timeout=30.0,
+                    interval=0.02,
+                    desc="receiver FULLSYNC_AA reached ONLINE",
+                )
+                wait_until(
+                    lambda: cr.cmd_str("GET", f"zf:init:{num_keys - 1}") == f"val:{num_keys - 1:06d}"
+                    and cr.cmd_str("GET", f"zf:mid:{mid_writes - 1}") == f"m{mid_writes - 1}"
+                    and cr.cmd("GET", f"zf:flush:0:{{{flush_tag}}}") is None,
+                    timeout=15.0,
+                    interval=0.05,
+                    desc="initial + conflicting Phase-B writes + FLUSHSLOT converged on receiver",
+                )
+                sync_dt = time.monotonic() - sync_t0
+                # Also connect sender -> receiver for reverse convergence of zf:probe:receiver:*.
+                assert cs.cmd("AA", "PEER", "ADD", "127.0.0.1", receiver.port, u_receiver) == "OK"
+                stop_evt.set()
+                t_s.join(timeout=3.0)
+                t_r.join(timeout=3.0)
+                t_st.join(timeout=3.0)
+
+                # Verify AA INFO slice counters and LOADING_RDB observation.
+                r_info = cr.aa_info()
+                load_slices = int(r_info.get("fullsync_load_slices", "0"))
+                load_keys = int(r_info.get("fullsync_load_keys", "0"))
+                load_max_us = int(r_info.get("fullsync_load_max_slice_us", "0"))
+                assert load_slices >= 5, f"expected fullsync_load_slices >= 5, got {load_slices} ({r_info})"
+                assert load_keys >= num_keys, f"expected fullsync_load_keys >= {num_keys}, got {load_keys}"
+                assert saw_loading_rdb.is_set(), "never observed peer state=8 (LOADING_RDB) during active probes"
+
+                # Verify 100% of initial, conflicting, deleted, flushed, and mid-Phase-B keys.
+                from aa_testlib import crc16_slot as _crc16_slot
+                for base in range(0, num_keys, 1000):
+                    end = min(base + 1000, num_keys)
+                    got = cr.cmd_pipeline([("GET", f"zf:init:{i}") for i in range(base, end)])
+                    for off, val in enumerate(got):
+                        k_idx = base + off
+                        if _crc16_slot(f"zf:init:{k_idx}") == flush_slot:
+                            assert val is None, f"FLUSHSLOT key zf:init:{k_idx} (slot {flush_slot}) survived: {val!r}"
+                        elif k_idx < 50:
+                            exp = f"conflict:{k_idx}".encode("ascii")
+                            assert val == exp, f"conflict mismatch zf:init:{k_idx}: got {val!r} != {exp!r}"
+                        elif k_idx < 100:
+                            assert val is None, f"deleted zf:init:{k_idx} resurrected: {val!r}"
+                        else:
+                            exp = f"val:{k_idx:06d}".encode("ascii")
+                            assert val == exp, f"missing/mismatch zf:init:{k_idx}: got {val!r} != {exp!r}"
+                flush_got = cr.cmd_pipeline([("GET", f"zf:flush:{i}:{{{flush_tag}}}") for i in range(20)])
+                assert all(v is None for v in flush_got), f"FLUSHSLOT keys survived on receiver: {flush_got!r}"
+                mid_got = cr.cmd_pipeline([("GET", f"zf:mid:{i}") for i in range(mid_writes)])
+                for i, val in enumerate(mid_got):
+                    exp = f"m{i}".encode("ascii")
+                    assert val == exp, f"missing/mismatch zf:mid:{i}: got {val!r} != {exp!r}"
+
+                # Reverse convergence check for receiver probe writes.
+                wait_until(
+                    lambda: any("state=9 " in s for s in cs.cmd_str("AA", "PEER", "LIST")),
+                    timeout=10.0,
+                    desc="sender reverse link ONLINE",
+                )
+                probe_expect = cr.cmd_pipeline([("GET", f"zf:probe:receiver:{i}") for i in range(50)])
+                wait_until(
+                    lambda: cs.cmd_pipeline([("GET", f"zf:probe:receiver:{i}") for i in range(50)]) == probe_expect,
+                    timeout=10.0,
+                    desc="zf:probe:receiver:* reverse converged to sender",
+                )
+                assert sender.proc is not None and receiver.proc is not None
+                assert not defunct_child_pids(sender.proc.pid), "defunct child left on sender"
+                assert not defunct_child_pids(receiver.proc.pid), "defunct child left on receiver"
+                assert not temp_aa_files(sender.data_dir), f"leftover temp-aa files on sender: {temp_aa_files(sender.data_dir)}"
+                assert not temp_aa_files(receiver.data_dir), f"leftover temp-aa files on receiver: {temp_aa_files(receiver.data_dir)}"
+        finally:
+            stop_evt.set()
+            t_s.join(timeout=3.0)
+            t_r.join(timeout=3.0)
+            t_st.join(timeout=3.0)
+
+        assert not probe_errors, f"probe errors during FULLSYNC_AA: {probe_errors}"
+        assert len(sender_lat_ms) >= 5 and len(receiver_lat_ms) >= 5, (
+            f"too few probes collected: sender={len(sender_lat_ms)} receiver={len(receiver_lat_ms)}"
+        )
+        s_p50 = percentile(sender_lat_ms, 50)
+        s_p95 = percentile(sender_lat_ms, 95)
+        s_p99 = percentile(sender_lat_ms, 99)
+        s_max = max(sender_lat_ms)
+        r_p50 = percentile(receiver_lat_ms, 50)
+        r_p95 = percentile(receiver_lat_ms, 95)
+        r_p99 = percentile(receiver_lat_ms, 99)
+        r_max = max(receiver_lat_ms)
+        print(
+            f"  [LATENCY] zero-freeze FULLSYNC_AA ({num_keys} init + {mid_writes} mid keys, {sync_dt:.2f}s, "
+            f"slices={load_slices}, load_keys={load_keys}, max_slice_us={load_max_us}): "
+            f"sender n={len(sender_lat_ms)} p50={s_p50:.2f}ms p95={s_p95:.2f}ms p99={s_p99:.2f}ms max={s_max:.2f}ms | "
+            f"receiver n={len(receiver_lat_ms)} p50={r_p50:.2f}ms p95={r_p95:.2f}ms p99={r_p99:.2f}ms max={r_max:.2f}ms"
+        )
+        assert s_max < 50.0, f"sender max latency {s_max:.2f}ms >= 50.0ms"
+        assert r_max < 50.0, f"receiver max latency {r_max:.2f}ms >= 50.0ms"
+
+    # Big-key / large CRDT Hash sub-test (10 MiB string + 50k-field CRDT Hash).
+    big_str_len = 10 * 1024 * 1024
+    big_payload = (b"0123456789abcdef" * (big_str_len // 16))
+    big_hash_fields = 50000
+    with (
+        ValkeyNode(deployment_id=1, load_crdt=True, extra_args=budget_args) as bs,
+        ValkeyNode(deployment_id=2, load_crdt=True, extra_args=budget_args) as br,
+    ):
+        with bs.client(timeout=20.0) as cs:
+            assert cs.cmd("SET", "big:str", big_payload) == "OK"
+            for base in range(0, big_hash_fields, 1000):
+                args: list[str] = ["HSET", "big:hash"]
+                for i in range(base, min(base + 1000, big_hash_fields)):
+                    args.append(f"f{i}")
+                    args.append(f"v{i}")
+                cs.cmd(*args)
+            assert cs.cmd("HLEN", "big:hash") == big_hash_fields
+
+        big_stop = threading.Event()
+        big_lat_ms: list[float] = []
+        big_probe_errors: list[str] = []
+
+        def big_probe() -> None:
+            try:
+                with br.client(timeout=10.0) as cp:
+                    while not big_stop.is_set():
+                        t0 = time.perf_counter()
+                        assert cp.cmd("PING") == "PONG"
+                        big_lat_ms.append((time.perf_counter() - t0) * 1000.0)
+                        time.sleep(0.005)
+            except Exception as exc:  # noqa: BLE001
+                big_probe_errors.append(repr(exc))
+
+        bt = threading.Thread(target=big_probe, daemon=True)
+        bt.start()
+        u_bs = bs.fetch_shard_id()
+        try:
+            with br.client(timeout=30.0) as cr:
+                assert cr.cmd("AA", "PEER", "ADD", "127.0.0.1", bs.port, u_bs) == "OK"
+                wait_until(
+                    lambda: any("state=9 " in s for s in cr.cmd_str("AA", "PEER", "LIST"))
+                    and cr.cmd("STRLEN", "big:str") == big_str_len
+                    and cr.cmd("HLEN", "big:hash") == big_hash_fields,
+                    timeout=30.0,
+                    interval=0.05,
+                    desc="big-key 10MiB string + 50k CRDT hash synced",
+                )
+                assert cr.cmd("GET", "big:str") == big_payload
+                assert cr.cmd_str("HGET", "big:hash", "f0") == "v0"
+                assert cr.cmd_str("HGET", "big:hash", f"f{big_hash_fields - 1}") == f"v{big_hash_fields - 1}"
+        finally:
+            big_stop.set()
+            bt.join(timeout=3.0)
+        assert not big_probe_errors, f"big_probe thread failed: {big_probe_errors}"
+        assert len(big_lat_ms) >= 1, "big_probe recorded zero latency samples"
+        assert bs.proc is not None and br.proc is not None
+        assert not defunct_child_pids(bs.proc.pid) and not defunct_child_pids(br.proc.pid)
+        assert not temp_aa_files(bs.data_dir) and not temp_aa_files(br.data_dir)
+        print(
+            f"  [LATENCY] zero-freeze big-key (10MiB str + {big_hash_fields} CRDT hash fields): "
+            f"receiver n={len(big_lat_ms)} p50={percentile(big_lat_ms, 50):.2f}ms "
+            f"p99={percentile(big_lat_ms, 99):.2f}ms max={max(big_lat_ms) if big_lat_ms else 0.0:.2f}ms"
+        )
+
 TESTS: List[Tuple[str, Callable[[], None]]] = [
     ("mesh-hop-v1", test_mesh_v2_hop_overflow_and_v1_gate),
     ("force-fullsync", test_persisted_force_fullsync_across_restart),
@@ -5256,6 +5511,7 @@ TESTS: List[Tuple[str, Callable[[], None]]] = [
     ("fetch-missing-orphan-pn", test_fetch_missing_orphan_pn_and_fullsync_crdt),
     ("split-reconciled-pn-no-double-count", test_split_reconciled_pn_no_double_count),
     ("post-promo-orphan-crdt", test_post_promotion_pre_closure_orphan_crdt_delta_reemitted),
+    ("zero-freeze-fullsync", test_zero_freeze_fullsync_latency_and_convergence),
 ]
 
 
