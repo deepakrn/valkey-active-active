@@ -38,9 +38,9 @@ crdt_hash_test: crdt_hash_test.c crdt_hash.c crdt_hash.h crdt_pncounter.c crdt_p
 test-hash: crdt_hash_test
 	ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./crdt_hash_test
 
-crdt_unit_test: crdt_unit_test.c crdt_pncounter.c crdt_orset.c crdt_common.h ../../src/aa_contract.h
+crdt_unit_test: crdt_unit_test.c crdt_pncounter.c crdt_orset.c crdt_hash.c crdt_common.h ../../src/aa_contract.h
 	$(CC) -std=gnu11 -Wall -Wextra -Wstrict-prototypes -Werror $(SAN_FLAGS) \
-		crdt_unit_test.c crdt_pncounter.c crdt_orset.c -o $@ -lm
+		crdt_unit_test.c crdt_pncounter.c crdt_orset.c crdt_hash.c -o $@ -lm
 
 test-unit: crdt_unit_test
 	ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./crdt_unit_test
