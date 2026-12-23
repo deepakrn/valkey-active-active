@@ -39,4 +39,22 @@ uint64_t aaNextLocalHlc(int *out_stalled);
 int aaAdvanceLocalHlcPast(uint64_t max_hlc);
 int aaHlcBorrowExhausted(void);
 
+/* Same-deployment equal-(hlc, deployment_id) tie-break helpers */
+void aaObjBytesForTie(robj *o, char sbuf[LONG_STR_SIZE], const char **out_ptr, size_t *out_len);
+int aaCompareLivePayloadForTie(int type_a,
+                               const char *ptr_a,
+                               size_t len_a,
+                               long long exp_a,
+                               int type_b,
+                               const char *ptr_b,
+                               size_t len_b,
+                               long long exp_b);
+void aaLogSameDeploymentTie(const char *kind,
+                        const aaShardId *shard_uuid,
+                        uint16_t deployment_id,
+                        uint64_t epoch,
+                        const char *replid,
+                        uint64_t hlc,
+                        const char *key);
+
 #endif /* VALKEY_AA_H */

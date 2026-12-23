@@ -2649,6 +2649,7 @@ struct valkeyServer {
     uint64_t aa_last_emitted_epoch;
     int aa_emitted_at_epoch;
     uint64_t aa_duplicate_shard_id_total;
+    uint64_t aa_same_deployment_tie_total;
     long long aa_max_hlc_borrow_ms;
     long long aa_max_clock_skew_ms;
     int aa_embed_threshold_bytes;
