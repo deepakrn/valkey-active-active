@@ -139,4 +139,21 @@ sds aaBuildFrameResp(uint8_t op_type,
                      robj **sub_argv,
                      int sub_argc);
 
+/* Wire-only seen-region overflow helpers (regions >= 65) */
+int aaDeploymentOverflowContains(const uint16_t *ov, size_t count, uint16_t target);
+int aaDeploymentOverflowMerge(const uint16_t *a,
+                          size_t a_len,
+                          const uint16_t *b,
+                          size_t b_len,
+                          uint16_t extra_reg,
+                          uint16_t out[AA_MAX_DEPLOYMENT_OVERFLOW],
+                          size_t *out_len);
+int aaExtractHdrFromRawFrame(const char *buf, size_t len, size_t *out_hdr_off, aaFrameHdrV4 *out_hdr);
+int aaAppendDeploymentOverflowToFrame(const char *canon,
+                                  size_t len,
+                                  const uint16_t *in_overflow,
+                                  size_t in_count,
+                                  uint16_t extra_reg,
+                                  sds *out_wire);
+
 #endif /* VALKEY_AA_H */
