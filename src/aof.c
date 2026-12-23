@@ -3989,6 +3989,21 @@ int rewriteSlotToAppendOnlyFileRio(rio *aof, int db_num, int hashslot, size_t *k
                 }
             }
 
+            if (server.aa_enabled && o->type == OBJ_MODULE) {
+                sds frame = NULL;
+                if (aaCrdtBuildSlotMigrateFrame(o, db_num, &frame) == C_OK && frame != NULL) {
+                    int ok = rioWrite(aof, frame, sdslen(frame));
+                    sdsfree(frame);
+                    if (!ok) {
+                        kvstoreReleaseHashtableIterator(iter);
+                        return C_ERR;
+                    }
+                    continue;
+                }
+                kvstoreReleaseHashtableIterator(iter);
+                return C_ERR;
+            }
+
             if (rewriteObjectRio(aof, o, db_num) == C_ERR) {
                 kvstoreReleaseHashtableIterator(iter);
                 return C_ERR;

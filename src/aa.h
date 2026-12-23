@@ -73,10 +73,38 @@ void aaResetDbState(struct serverDb *db, int clear_kvstores, int async);
 void aaCheckPreClusterStartupConfig(void);
 void aaCheckStartupConfig(void);
 uint64_t aaCurrentEpoch(void);
+typedef struct aaGcHorizon {
+    uint64_t global_floor_hlc;
+    uint64_t (*query_deployment)(const void *ctx, uint16_t deployment_id);
+    uint64_t (*query_global_floor)(const void *ctx);
+    uint64_t (*query_writer_retired)(const void *ctx,
+                                     uint16_t deployment_id,
+                                     uint64_t writer_epoch,
+                                     uint64_t replid_tag);
+    int (*alloc_fold_hlc)(const void *ctx, uint64_t *out_fold_hlc);
+    int (*emit_archive_delta)(const void *ctx,
+                              int dbid,
+                              const char *key,
+                              size_t key_len,
+                              uint8_t crdt_type_id,
+                              const char *delta,
+                              size_t delta_len,
+                              uint64_t fold_hlc);
+    int (*is_canonical_folder)(const void *ctx);
+    int (*is_canonical_for_writer)(const void *ctx,
+                                   uint16_t deployment_id,
+                                   uint64_t writer_epoch,
+                                   uint64_t replid_tag);
+    int is_canonical;
+    void (*mark_fold_incomplete)(void);
+    const void *ctx;
+} aaGcHorizon;
+
 int aaIsNodeFenced(void);
 void aaMarkPeerForceFullsyncDirty(void);
 int aaIsTopologyFenced(void);
 void aaCheckFencedClients(void);
+int aaHasRegisteredPNCounter(void);
 int aaIsFencedCommandBlocked(struct client *c);
 void aaCheckClusterTopology(void);
 int aaOnSelfClusterShardIdChanged(const char *old_hex40, const char *new_hex40);
@@ -255,6 +283,7 @@ uint64_t aaComputeStableHorizon(void);
 uint64_t aaComputeOriginStableHorizon(const aaShardId *shard_id);
 uint64_t aaComputeDeploymentStableHorizon(uint16_t deployment_id);
 uint64_t aaComputeGlobalCausalFloor(void);
+void aaBuildGcHorizon(aaGcHorizon *out);
 void aaRecordPeerAck(const aaShardId *shard_id,
                      uint16_t deployment_id,
                      uint64_t acked_hlc,
@@ -501,7 +530,10 @@ int aaCrdtTryGetReply(struct client *c, robj *o, robj *key_obj);
 const char *aaCrdtGetTypeName(const robj *o);
 uint8_t aaCrdtCheckNonAaModuleRead(struct client *c);
 sds aaCrdtEncodeObjStateForAA(robj *val, uint8_t *out_crdt_type_id);
+int aaCrdtCronGc(const aaGcHorizon *horizon);
+int aaCrdtBuildSlotMigrateFrame(robj *o, int db_num, sds *out_frame);
 void aaCrdtPropagateLocalState(struct serverDb *db, robj *key_obj, robj *crdt_val);
+int aaCrdtHasPNCounter(void);
 void psyncAACommand(client *c);
 
 #endif /* VALKEY_AA_H */
