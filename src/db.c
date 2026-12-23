@@ -1524,6 +1524,13 @@ void lastsaveCommand(client *c) {
 void typeCommand(client *c) {
     robj *o;
     o = lookupKeyReadWithFlags(c->db, c->argv[1], LOOKUP_NOTOUCH);
+    if (o && o->type == OBJ_MODULE) {
+        const char *cname = aaCrdtGetTypeName(o);
+        if (cname) {
+            addReplyStatus(c, cname);
+            return;
+        }
+    }
     addReplyStatus(c, getObjectTypeName(o));
 }
 

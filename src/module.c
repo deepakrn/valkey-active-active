@@ -15909,6 +15909,120 @@ static aaCrdtEntry *aaCrdtFindByObj(const robj *o) {
     return aaCrdtFindByMt(mv->type);
 }
 
+static aaCmdGateAction aaCrdtCommandGate(client *c, bool is_multi_queue, uint8_t *out_crdt_type_id) {
+    if (out_crdt_type_id) *out_crdt_type_id = 0;
+    if (!c || !c->cmd) return AA_GATE_PASS_LOCAL_NO_AA;
+    if (c->flag.icr_peer || c->id == CLIENT_ID_AOF || c->slot_migration_job) return AA_GATE_PASS_LOCAL_NO_AA;
+
+    uint8_t cid = c->cmd->aa_crdt_write_id ? c->cmd->aa_crdt_write_id : c->cmd->aa_crdt_read_id;
+    if (cid > 0 && cid < AA_CRDT_MAX_TYPES && aa_crdt_registry[cid].active) {
+        if (out_crdt_type_id) *out_crdt_type_id = cid;
+        return AA_GATE_DELEGATE_CRDT;
+    }
+    return aaCommandGateCore(c, is_multi_queue, out_crdt_type_id);
+}
+
+int aaCrdtExecuteCommand(client *c, uint8_t crdt_type_id) {
+    if (crdt_type_id == 0 || crdt_type_id >= AA_CRDT_MAX_TYPES || !aa_crdt_registry[crdt_type_id].active ||
+        c->argc < 2) {
+        return AA_INTERCEPT_PASSTHROUGH;
+    }
+    aaCrdtEntry *e = &aa_crdt_registry[crdt_type_id];
+    if (!e->methods.intercept_cmd) return AA_INTERCEPT_PASSTHROUGH;
+
+    int is_write = (c->cmd->aa_crdt_write_id == crdt_type_id);
+    int stalled = 0;
+    uint64_t hlc = is_write ? aaNextLocalHlc(&stalled) : 0;
+    if (is_write && stalled) {
+        server.aa_clock.borrow_stalls_total++;
+        addReplyError(c, "-TRYAGAIN HLC borrow budget exhausted");
+        return AA_INTERCEPT_HANDLED_NO_SYNC;
+    }
+
+    ValkeyModuleCtx ctx;
+    moduleCreateContext(&ctx, e->module, VALKEYMODULE_CTX_COMMAND);
+    ctx.client = c;
+
+    int mode = is_write ? (VALKEYMODULE_READ | VALKEYMODULE_WRITE) : VALKEYMODULE_READ;
+    ValkeyModuleKey *mk = VM_OpenKey(&ctx, c->argv[1], mode);
+    if (is_write && mk == NULL) {
+        moduleFreeContext(&ctx);
+        return AA_INTERCEPT_PASSTHROUGH;
+    }
+
+    int had_diff_type = (is_write && mk && mk->value && aaCrdtFindByObj(mk->value) != e);
+    ValkeyModuleString *delta_frame = NULL;
+    int rc = e->methods.intercept_cmd(&ctx, mk, (ValkeyModuleString **)c->argv, c->argc, hlc,
+                                      (uint16_t)server.aa_deployment_id, aaCurrentEpoch(),
+                                      server.replid, &delta_frame);
+
+    if (had_diff_type && (rc == AA_INTERCEPT_EMIT_DELTA || rc == AA_INTERCEPT_EMIT_STATE) &&
+        mk->value && aaCrdtFindByObj(mk->value) == e) {
+        server.aa_type_clash_total++;
+    }
+
+    if (mk) VM_CloseKey(mk);
+    /* Detach delta_frame from AutoMemory without bumping refcount on non-AM modules. */
+    if (delta_frame != NULL) {
+        (void)autoMemoryFreed(&ctx, VALKEYMODULE_AM_STRING, delta_frame);
+    }
+    moduleFreeContext(&ctx);
+
+    if ((rc == AA_INTERCEPT_EMIT_DELTA || rc == AA_INTERCEPT_EMIT_STATE) && delta_frame != NULL) {
+        uint8_t op = (rc == AA_INTERCEPT_EMIT_STATE) ? AA_OP_CRDT_STATE : AA_OP_CRDT_DELTA;
+        uint16_t flags = (uint16_t)AA_FRAME_SET_CRDT_TYPE(0, crdt_type_id);
+        robj *sub[2] = {c->argv[1], (robj *)delta_frame};
+        aaEmitFrame(op, (uint16_t)c->db->id, flags, hlc, (uint16_t)server.aa_deployment_id,
+                    &server.aa_shard_id, 0, 0, 0, sub, 2);
+    }
+    if (delta_frame != NULL) decrRefCount((robj *)delta_frame);
+    return rc;
+}
+
+
+int aaCrdtTryGetReply(client *c, robj *o, robj *key_obj) {
+    if (!c || !o || !key_obj) return C_ERR;
+    aaCrdtEntry *e = aaCrdtFindByObj(o);
+    if (!e || !e->methods.intercept_cmd ||
+        !(e->methods.capabilities & VALKEYMODULE_AACRDT_CAP_LAZY_GET_REPLY)) {
+        return C_ERR;
+    }
+
+    robj *get_verb = createStringObject("GET", 3);
+
+    ValkeyModuleCtx ctx;
+    moduleCreateContext(&ctx, e->module, VALKEYMODULE_CTX_COMMAND);
+    ctx.client = c;
+
+    ValkeyModuleKey mk;
+    memset(&mk, 0, sizeof(mk));
+    mk.ctx = &ctx;
+    mk.db = c->db;
+    mk.key = key_obj;
+    mk.value = o;
+    mk.mode = VALKEYMODULE_READ;
+
+    ValkeyModuleString *gargv[2] = {(ValkeyModuleString *)get_verb, (ValkeyModuleString *)key_obj};
+    ValkeyModuleString *dummy = NULL;
+    int rc = e->methods.intercept_cmd(&ctx, &mk, gargv, 2, 0, 0, 0, "", &dummy);
+    decrRefCount(get_verb);
+    if (dummy) decrRefCount((robj *)dummy);
+    moduleFreeContext(&ctx);
+    return (rc != AA_INTERCEPT_PASSTHROUGH) ? C_OK : C_ERR;
+}
+
+const char *aaCrdtGetTypeName(const robj *o) {
+    aaCrdtEntry *e = aaCrdtFindByObj(o);
+    return (e && e->methods.type_name) ? e->methods.type_name : NULL;
+}
+
+uint8_t aaCrdtCheckNonAaModuleRead(client *c) {
+    if (!c || !c->cmd || c->cmd->aa_crdt_read_id == 0 || c->argc < 2 || !c->db) return 0;
+    robj *o = dbFind(c->db, objectGetVal(c->argv[1]));
+    aaCrdtEntry *e = aaCrdtFindByObj(o);
+    return (e && e->methods.crdt_type_id == c->cmd->aa_crdt_read_id) ? e->methods.crdt_type_id : 0;
+}
+
 
 typedef struct aaModuleTypeLiveCtx {
     ValkeyModule *module;
@@ -16054,6 +16168,8 @@ int VM_RegisterAACRDTType(ValkeyModuleCtx *ctx,
         if (cmd) cmd->aa_crdt_read_id = methods->crdt_type_id;
     }
 
+    aa_hooks.on_command_gate = aaCrdtCommandGate;
+    aa_hooks.on_local_mutation = NULL;
     aa_hooks.on_classify_delta = aaCrdtOnClassifyDelta;
     aa_hooks.has_capability = aaCrdtHasCapability;
     return VALKEYMODULE_OK;
