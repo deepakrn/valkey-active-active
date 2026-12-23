@@ -403,6 +403,14 @@ void aaPeerTriggerOverflowCapBackoff(aaPeerLink *link, const char *detail);
 void aaConnectPeerLink(aaPeerLink *link);
 void aaCron(void);
 
+int aaMergeRdbEntry(struct serverDb *db,
+                    sds key,
+                    robj **valref,
+                    long long expiretime,
+                    const aaKeyMeta *meta,
+                    int has_meta,
+                    const aaTtlMeta *ttl_meta,
+                    int has_ttl_meta);
 int aaRdbSaveDbExtras(rio *rdb, struct serverDb *db, int rdbver, const uint8_t *slot_filter_bmp);
 int aaRdbSaveReplVector(rio *rdb);
 int aaRdbLoadTombstone(rio *rdb, struct serverDb *db, int rdbflags);
