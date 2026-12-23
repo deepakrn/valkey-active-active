@@ -3935,6 +3935,65 @@ void aaframeCommand(client *c) {
 
     robj **sub_argv = &c->argv[idx];
     int sub_argc = c->argc - idx;
+
+    /* AA_OP_ORIGIN_LINEAGE is applied strictly during local AOF replay. */
+    if (hdr.op_type == AA_OP_ORIGIN_LINEAGE) {
+        if (!is_aof_replay || sub_argc < 3 || !aaStrEq(sub_argv[0], "LINEAGE")) goto done;
+        int self_id_loaded = aaShardIdIsValid(&server.aa_shard_id);
+        int id_mismatch = (hdr.deployment_id != (uint16_t)server.aa_deployment_id);
+        if (!id_mismatch) {
+            if (self_id_loaded) {
+                id_mismatch = !aaShardIdEq(&hdr_sid, &server.aa_shard_id);
+            } else {
+                /* Early boot loads AOF before aaLineageConfLoadAndReconcile(): check known identity sources. */
+                uint8_t expect_kind = server.cluster_enabled ? AA_SHARD_ID_CLUSTER_HEX40 : AA_SHARD_ID_UUID4;
+                if (hdr_sid.kind != expect_kind) {
+                    id_mismatch = 1;
+                } else if (server.cluster_enabled && server.cluster && getMyClusterNode()) {
+                    aaShardId cid;
+                    if (aaShardIdFromStr(clusterNodeGetShardId(getMyClusterNode()), CLUSTER_NAMELEN, &cid) != C_OK ||
+                        !aaShardIdEq(&hdr_sid, &cid)) {
+                        id_mismatch = 1;
+                    }
+                } else if (!server.cluster_enabled && server.aa_shard_uuid_cfg && server.aa_shard_uuid_cfg[0] != '\0') {
+                    aaShardId cfg_id;
+                    if (aaShardIdFromStr(server.aa_shard_uuid_cfg, strlen(server.aa_shard_uuid_cfg), &cfg_id) != C_OK ||
+                        !aaShardIdEq(&hdr_sid, &cfg_id)) {
+                        id_mismatch = 1;
+                    }
+                }
+                if (!id_mismatch) {
+                    uint8_t mode = (hdr_sid.kind == AA_SHARD_ID_CLUSTER_HEX40)
+                                       ? AA_EPOCH_MODE_CLUSTER
+                                       : AA_EPOCH_MODE_STANDALONE;
+                    if (aaStashLoadedIdentity(hdr.deployment_id, &hdr_sid, mode) != C_OK) {
+                        id_mismatch = 1;
+                    }
+                }
+            }
+        }
+        if (id_mismatch) {
+            char hs[AA_SHARD_ID_STR_MAX + 1], ls[AA_SHARD_ID_STR_MAX + 1];
+            aaShardIdToStr(&hdr_sid, hs);
+            aaShardIdToStr(&server.aa_shard_id, ls);
+            serverLog(LL_WARNING,
+                      "Fatal: AOF AA_OP_ORIGIN_LINEAGE identity mismatch (got deployment=%u shard_id=%s, local deployment=%d shard_id=%s)",
+                      (unsigned)hdr.deployment_id, hs, server.aa_deployment_id, ls);
+            exit(1);
+        }
+        uint64_t rec_epoch = 0;
+        if (!server.cluster_enabled &&
+            aaParseU64(objectGetVal(sub_argv[1]), sdslen(objectGetVal(sub_argv[1])), &rec_epoch) == C_OK) {
+            if (rec_epoch > server.aa_aof_hdr_max_epoch) server.aa_aof_hdr_max_epoch = rec_epoch;
+            if (rec_epoch > server.aa_failover_epoch) server.aa_failover_epoch = rec_epoch;
+        }
+        sds v2 = objectGetVal(sub_argv[2]);
+        if (!(sdslen(v2) == 1 && v2[0] == '-')) {
+            aaApplyAofLineageHeader(NULL, 0, v2, sdslen(v2));
+        }
+        goto done;
+    }
+
     uint16_t self_reg = (uint16_t)server.aa_deployment_id;
     char replid_str[AA_REPLID_SIZE + 1];
     memcpy(replid_str, hdr.origin_replid, AA_REPLID_SIZE);
@@ -4508,4 +4567,68 @@ int aaRdbLoadReplVector(rio *rdb, int rdbflags) {
         if (rioRead(rdb, ent, sizeof(ent)) == 0) return C_ERR;
     }
     return C_OK;
+}
+
+void aaParseVReplHeaderField(const char *val, size_t len) {
+    if (!val || len == 0) return;
+    sds copy = sdsnewlen(val, len);
+    int cnt = 0;
+    sds *parts = sdssplitlen(copy, (int)sdslen(copy), ",", 1, &cnt);
+    for (int i = 0; i < cnt; i++) {
+        char *eq = strchr(parts[i], '=');
+        if (!eq) continue;
+        aaShardId u;
+        uint64_t off = 0;
+        if (aaShardIdFromStr(parts[i], (size_t)(eq - parts[i]), &u) == C_OK && aaShardIdIsValid(&u) &&
+            aaParseU64(eq + 1, strlen(eq + 1), &off) == C_OK) {
+            aaSetVReplDurable(&u, 0, off);
+        }
+    }
+    sdsfreesplitres(parts, cnt);
+    sdsfree(copy);
+}
+
+void aaApplyAofLineageHeader(const char *vrepl, size_t vrepl_len, const char *vrepl2, size_t vrepl2_len) {
+    if (vrepl && vrepl_len > 0) {
+        aaParseVReplHeaderField(vrepl, vrepl_len);
+    }
+    if (!vrepl2 || vrepl2_len == 0) return;
+    sds copy = sdsnewlen(vrepl2, vrepl2_len);
+    int cnt = 0;
+    sds *parts = sdssplitlen(copy, (int)sdslen(copy), ",", 1, &cnt);
+    for (int i = 0; i < cnt; i++) {
+        char *eq = strchr(parts[i], '=');
+        if (!eq) continue;
+        char *at = memchr(parts[i], '@', (size_t)(eq - parts[i]));
+        if (!at) continue;
+        aaShardId u;
+        uint64_t reg = 0;
+        if (aaShardIdFromStr(parts[i], (size_t)(at - parts[i]), &u) != C_OK || !aaShardIdIsValid(&u)) continue;
+        if (aaParseU64(at + 1, (size_t)(eq - (at + 1)), &reg) != C_OK || reg == 0 || reg > 65534) continue;
+        char *c1 = strchr(eq + 1, ':');
+        char *c2 = c1 ? strchr(c1 + 1, ':') : NULL;
+        if (!c1 || !c2) continue;
+        size_t rlen = (size_t)(c1 - (eq + 1));
+        if (!aaIsHex40(eq + 1, rlen)) continue;
+        uint64_t ep = 0, app_off = 0, dur_off = 0;
+        if (aaParseU64(c1 + 1, (size_t)(c2 - (c1 + 1)), &ep) != C_OK) continue;
+        char *c3 = strchr(c2 + 1, ':');
+        if (!c3) continue;
+        if (aaParseU64(c2 + 1, (size_t)(c3 - (c2 + 1)), &app_off) != C_OK) continue;
+        if (aaParseU64(c3 + 1, strlen(c3 + 1), &dur_off) != C_OK) continue;
+
+        aaOriginOffset *v = aaGetOrCreateVRepl(&u, (uint16_t)reg);
+        if (ep > v->epoch) {
+            v->epoch = ep;
+            memcpy(v->origin_replid, eq + 1, AA_REPLID_SIZE);
+            v->origin_replid[AA_REPLID_SIZE] = '\0';
+        }
+        if (app_off > v->offset) v->offset = app_off;
+        if (dur_off > v->durable_offset) v->durable_offset = dur_off;
+        if (aaShardIdEq(&u, &server.aa_shard_id) && ep > server.aa_aof_hdr_max_epoch) {
+            server.aa_aof_hdr_max_epoch = ep;
+        }
+    }
+    sdsfreesplitres(parts, cnt);
+    sdsfree(copy);
 }
