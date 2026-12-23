@@ -2712,6 +2712,7 @@ struct valkeyServer {
     int aa_unsafe_nx_predicates;
     int aa_allow_insecure_plaintext;
     uint64_t aa_frames_recv_total;
+    uint64_t aa_slot_filtered_total;
     uint64_t aa_frames_sent_total;
     uint64_t aa_overflow_drop_total;
     uint64_t aa_fork_detected_total;
