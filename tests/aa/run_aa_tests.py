@@ -3984,6 +3984,242 @@ def test_aacrdt_replay_non_admin_rejected() -> None:
                 "admin AACRDT.REPLAY passes ACL (aa off)",
             )
 
+
+# --- test_pncounter_128bit_and_overflow_e2e (edddfdcf7:tests/aa/run_aa_tests.py:L1696-L1793) ---
+def test_pncounter_128bit_and_overflow_e2e() -> None:
+    # Run ASan + UBSan C unit test suite covering 128-bit codecs, overflow, OR-Set, and Hash.
+    res = subprocess.run([str(CRDT_UNIT_TEST)], capture_output=True, text=True, check=False)
+    assert res.returncode == 0, f"crdt_unit_test failed ({res.returncode}):\n{res.stdout}\n{res.stderr}"
+
+    # Live 3-node E2E genuinely exceeding UINT64_MAX (3 * INT64_MAX = 27670116110564327421 > 2^64 - 1)
+    # over live AAFRAME, PLUS FULLSYNC_AA/RDB sync to a 4th node and valkey-check-rdb verification.
+    with (
+        ValkeyNode(deployment_id=1, load_crdt=True) as n1,
+        ValkeyNode(deployment_id=2, load_crdt=True) as n2,
+        ValkeyNode(deployment_id=3, load_crdt=True) as n3,
+        ValkeyNode(deployment_id=4, load_crdt=True) as n4,
+    ):
+        i64_max = 9223372036854775807
+        expected_u128 = 3 * i64_max
+        assert expected_u128 > (1 << 64) - 1, "test value must genuinely exceed UINT64_MAX"
+        expected = str(expected_u128)
+        with n1.client() as c1, n2.client() as c2, n3.client() as c3:
+            c1.cmd("INCRBY", "pn:big", str(i64_max))
+            c2.cmd("INCRBY", "pn:big", str(i64_max))
+            c3.cmd("INCRBY", "pn:big", str(i64_max))
+        connect_mesh([n1, n2, n3])
+        with n1.client() as c1, n2.client() as c2, n3.client() as c3, n4.client() as c4:
+            wait_until(
+                lambda: c1.cmd_str("GET", "pn:big") == expected
+                and c2.cmd_str("GET", "pn:big") == expected
+                and c3.cmd_str("GET", "pn:big") == expected,
+                timeout=6.0,
+                desc="3*INT64_MAX (>UINT64_MAX) live AAFRAME convergence",
+            )
+            # Sync fresh 4th node via FULLSYNC_AA + RDB and confirm exact >2^64 value survives.
+            u1_pn = n1.fetch_shard_id()
+            assert c4.cmd("AA", "PEER", "ADD", "127.0.0.1", n1.port, u1_pn) == "OK"
+            wait_until(
+                lambda: c4.cmd_str("GET", "pn:big") == expected,
+                timeout=6.0,
+                desc="3*INT64_MAX FULLSYNC_AA/RDB transfer to n4",
+            )
+            c1.cmd("SAVE")
+            rdb_chk = subprocess.run(
+                [str(VALKEY_CHECK_RDB), str(n1.data_dir / "dump.rdb")],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert rdb_chk.returncode == 0, f"valkey-check-rdb failed on >2^64 PN RDB: {rdb_chk.stdout} {rdb_chk.stderr}"
+            # Local INCRBY replies are bounded to signed 64-bit integer range (INT64_MAX).
+            expect_resp_error(lambda: c1.cmd("INCRBY", "pn:big", "100"), "overflow", "INT64 reply cap")
+            assert c1.cmd_str("GET", "pn:big") == expected
+            # Valid small v2 PN delta via live AAFRAME v3 must reply "OK" and increment past expected.
+            ok_delta = struct.pack(
+                "<BB16sQHQQ",
+                5,  # PN_DELTA_OP_P_INT128
+                0,
+                (7).to_bytes(16, "little"),
+                0,
+                0,
+                0,
+                0,
+            )
+            ok_hdr = pack_aaframe_hdr_v4(
+                AA_OP_CRDT_DELTA,
+                deployment_id=8,
+                dbid=0,
+                flags=1 << 8,
+                hlc=hlc_pack(int(time.time() * 1000) + 10, 1),
+                shard_id=make_test_uuid(8),
+                origin_replid="8" * 40,
+                origin_offset=1,
+            )
+            assert c1.cmd("AAFRAME", ok_hdr, "pn:big", ok_delta) == "OK"
+            expected_plus_7 = str(expected_u128 + 7)
+            assert c1.cmd_str("GET", "pn:big") == expected_plus_7
+            # Inject an overflowing v2 PN delta (INT128_MAX) -> server must fail closed cleanly.
+            over_val = (1 << 127) - 1
+            delta = struct.pack(
+                "<BB16sQHQQ",
+                5,  # PN_DELTA_OP_P_INT128
+                0,
+                over_val.to_bytes(16, "little"),
+                0,
+                0,
+                0,
+                0,
+            )
+            hdr = pack_aaframe_hdr_v4(
+                AA_OP_CRDT_DELTA,
+                deployment_id=9,
+                dbid=0,
+                flags=1 << 8,  # crdt_type_id = 1 (PN-Counter)
+                hlc=hlc_pack(int(time.time() * 1000) + 11, 1),
+                shard_id=make_test_uuid(9),
+                origin_replid="9" * 40,
+                origin_offset=1,
+            )
+            reply = c1.cmd("AAFRAME", hdr, "pn:big", delta)
+            assert reply == "OK", f"unexpected AAFRAME reply on overflow drop: {reply!r}"
+            assert c1.cmd_str("GET", "pn:big") == expected_plus_7, "overflow wrapped or corrupted PN-Counter"
+
+# --- test_sticky_zombie_fence_and_crdt_borrow_gate (edddfdcf7:tests/aa/run_aa_tests.py:L1916-L2048) ---
+def test_sticky_zombie_fence_and_crdt_borrow_gate() -> None:
+    # Part A: PSYNC_AA with higher self shard_uuid epoch emits raw -AAFENCED_ZOMBIE, sets sticky
+    # zombie_fenced persisted across restart, blocks CONFIG SET aa-sim-fenced no, and clears
+    # only via AA RESET-LINEAGE FORCE.
+    with tempfile.TemporaryDirectory(prefix="valkey_aa_case_") as td:
+        d = Path(td)
+        n1 = ValkeyNode(data_dir=d, deployment_id=1)
+        try:
+            n1.start()
+            with n1.client() as c, n1.client() as peer:
+                info1 = c.aa_info()
+                r1 = info1["aa_origin_replid"]
+                u1 = info1["aa_shard_id"]
+                replconf_aa_handshake(peer, u1, 1)
+                peer.send_raw(encode_resp("PSYNC_AA", u1, r1, "5", "0"))
+                raw_reply = peer.read_line().decode("utf-8")
+                assert raw_reply.startswith("-AAFENCED_ZOMBIE "), f"expected raw -AAFENCED_ZOMBIE, got {raw_reply!r}"
+                assert not raw_reply.startswith("-ERR "), f"double error prefix: {raw_reply!r}"
+                # Cannot clear zombie fence via runtime CONFIG SET aa-debug-sim-fenced no.
+                expect_resp_error(
+                    lambda: c.cmd("CONFIG", "SET", "aa-debug-sim-fenced", "no"),
+                    "zombie-fenced",
+                    "clear zombie fence via CONFIG SET",
+                )
+                expect_resp_error(lambda: c.cmd("SET", "zf:k", "bad"), "AAFENCED_ZOMBIE", "zombie-fenced SET")
+                assert "aa_zombie_write_fenced:1" in c.cmd_str("AA", "INFO")
+                assert parse_lineage_conf(n1.lineage_path()).get("zombie_fenced") == "1"
+        finally:
+            n1.stop(cleanup_dir=False)
+
+        # Restart must keep sticky zombie fence intact.
+        n1 = ValkeyNode(data_dir=d, deployment_id=1)
+        try:
+            n1.start()
+            with n1.client() as c:
+                assert "aa_zombie_write_fenced:1" in c.cmd_str("AA", "INFO")
+                expect_resp_error(
+                    lambda: c.cmd("CONFIG", "SET", "aa-debug-sim-fenced", "no"),
+                    "zombie-fenced",
+                    "post-restart clear zombie fence",
+                )
+                expect_resp_error(lambda: c.cmd("SET", "zf:k2", "bad"), "AAFENCED_ZOMBIE", "post-restart SET")
+                assert c.cmd("AA", "RESET-LINEAGE", "FORCE") == "OK"
+                assert "aa_zombie_write_fenced:0" in c.cmd_str("AA", "INFO")
+                assert c.cmd("SET", "zf:ok", "1") == "OK"
+                assert parse_lineage_conf(n1.lineage_path()).get("zombie_fenced") == "0"
+        finally:
+            n1.stop(cleanup_dir=False)
+
+    # Part B: RDB 236 merge with same shard_uuid and higher failover_epoch sets sticky zombie_fenced.
+    with (
+        tempfile.TemporaryDirectory(prefix="valkey_aa_case_") as td_e,
+        ValkeyNode(deployment_id=1) as lo_node,
+    ):
+        lo_uuid = lo_node.fetch_shard_id()
+        de = Path(td_e)
+        n_e = ValkeyNode(data_dir=de, deployment_id=1, shard_uuid=lo_uuid)
+        try:
+            n_e.start()
+            with n_e.client() as ce:
+                ce.cmd("SAVE")
+                ce.cmd("DEBUG", "RELOAD")
+                ce.cmd("SAVE")
+        finally:
+            n_e.stop(cleanup_dir=False)
+        n_e = ValkeyNode(data_dir=de, deployment_id=1, shard_uuid=lo_uuid)
+        try:
+            n_e.start()
+            with n_e.client() as ce:
+                hi_epoch = int(ce.aa_info()["aa_failover_epoch"])
+                hi_replid = ce.aa_info()["aa_origin_replid"]
+            hdr_hi, rdb_hi = fetch_fullsync_rdb(n_e, make_test_uuid(9), 9, peer_replid="a" * 40, peer_epoch=0)
+        finally:
+            n_e.stop(cleanup_dir=False)
+        assert hi_epoch > 0, "failed to produce RDB 236 with failover_epoch > 0"
+
+        u9_z = make_test_uuid(9)
+        hdr_hi_wire = hdr_hi.replace(f"+FULLRESYNC_AA {lo_uuid} ", f"+FULLRESYNC_AA {u9_z} ", 1)
+
+        def serve_hi_rdb(conn, _idx: int) -> None:
+            buf = bytearray()
+            while True:
+                argv = read_resp_command_from_sock(conn, buf)
+                cmd = argv[0].decode("ascii", errors="replace").upper()
+                if cmd == "PING":
+                    conn.sendall(b"+PONG\r\n")
+                elif cmd == "REPLCONF":
+                    conn.sendall(b"+OK\r\n")
+                elif cmd == "PSYNC_AA":
+                    conn.sendall(f"{hdr_hi_wire}\r\n${len(rdb_hi)}\r\n".encode("ascii") + rdb_hi)
+                    return
+                else:
+                    conn.sendall(b"+OK\r\n")
+
+        with WirePeerServer(serve_hi_rdb) as wp, lo_node.client() as cl:
+            assert cl.cmd("AA", "PEER", "ADD", "127.0.0.1", wp.port, u9_z) == "OK"
+            wait_until(
+                lambda: parse_lineage_conf(lo_node.lineage_path()).get("zombie_fenced") == "1",
+                timeout=6.0,
+                desc=f"RDB 236 merge zombie fence (epoch={hi_epoch}, replid={hi_replid})",
+            )
+            assert "aa_zombie_write_fenced:1" in cl.cmd_str("AA", "INFO")
+            expect_resp_error(
+                lambda: cl.cmd("CONFIG", "SET", "aa-debug-sim-fenced", "no"),
+                "zombie-fenced",
+                "RDB 236 zombie fence blocks CONFIG SET",
+            )
+
+    # Part C: CRDT commands also enforce pre-mutation HLC borrow gate cleanly.
+    with ValkeyNode(
+        deployment_id=1,
+        load_crdt=True,
+        extra_args=["--aa-max-hlc-borrow-ms", "0", "--aa-max-clock-skew-ms", "5000"],
+    ) as n1:
+        with n1.client() as c:
+            assert c.cmd("INCRBY", "bc", "1") == 1
+            ahead = hlc_pack(int(time.time() * 1000) + 2500, 65534)
+            hdr = pack_aaframe_hdr_v4(
+                AA_OP_LWW_BLIND, deployment_id=2, dbid=0, flags=0, hlc=ahead, shard_id=make_test_uuid(2),
+                origin_replid="d" * 40, origin_offset=1,
+            )
+            assert c.cmd("AAFRAME", hdr, "SET", "bc:fut", "1") == "OK"
+            expect_resp_error(lambda: c.cmd("INCRBY", "bc", "5"), "borrow budget", "CRDT INCRBY borrow gate")
+            expect_resp_error(lambda: c.cmd("SADD", "bs", "x"), "borrow budget", "CRDT SADD borrow gate")
+            expect_resp_error(lambda: c.cmd("HSET", "bh", "f", "v"), "borrow budget", "CRDT HSET borrow gate")
+            assert c.cmd_str("GET", "bc") == "1"
+            assert c.cmd("SMEMBERS", "bs") == []
+            assert c.cmd("HGETALL", "bh") == []
+
+
+# ============================================================================
+# Zero-Freeze, Vector GC, Durability, Migration & Security Tests
+# ============================================================================
+
 TESTS: List[Tuple[str, Callable[[], None]]] = [
     ("mesh-hop-v1", test_mesh_v2_hop_overflow_and_v1_gate),
     ("force-fullsync", test_persisted_force_fullsync_across_restart),
@@ -4030,6 +4266,8 @@ TESTS: List[Tuple[str, Callable[[], None]]] = [
     ("non-empty-boot-mismatch", test_non_empty_boot_mismatch_deployment_shard_id_and_epoch_mode),
     ("deployment-mask-overflow-65plus", test_deployment_mask_1_64_and_overflow_65_plus_offset_invariance),
     ("aacrdt-replay-acl", test_aacrdt_replay_non_admin_rejected),
+    ("pncounter-128", test_pncounter_128bit_and_overflow_e2e),
+    ("sticky-zombie-crdt-borrow", test_sticky_zombie_fence_and_crdt_borrow_gate),
 ]
 
 
