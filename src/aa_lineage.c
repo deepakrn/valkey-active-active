@@ -3,11 +3,17 @@
 #include "aa_lineage.h"
 #include "cluster.h"
 #include "cluster_legacy.h"
+#include "crc64.h"
 
 #include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
+
+#define AA_LINEAGE_MAGIC_V3 "# AA-LINEAGE-V3"
 
 static int aaParseStrictU64(const char *s, size_t len, uint64_t *out) {
     if (!s || len == 0 || !out) return 0;
@@ -66,6 +72,14 @@ void aaCopyReplId40(char out[AA_REPLID_SIZE], const char *in) {
     } else {
         memset(out, '0', AA_REPLID_SIZE);
     }
+}
+
+static int aaIsAllZeroHex40(const char *s) {
+    if (!s) return 1;
+    for (size_t i = 0; i < AA_REPLID_SIZE; i++) {
+        if (s[i] != '0') return 0;
+    }
+    return 1;
 }
 
 int aaParsePeerShardIdCsv(const char *s, size_t len, tmpShardIdRec **out_ids, size_t *out_cnt) {
@@ -292,6 +306,248 @@ int aaCheckNonEmptyDataDir(void) {
         }
     }
     return 0;
+}
+
+/* ---------- Atomic aa-lineage.conf v3 persistence ---------- */
+
+static sds aaLineageConfPath(void) {
+    if (server.aa_lineage_filename && server.aa_lineage_filename[0] != '\0') {
+        return sdsnew(server.aa_lineage_filename);
+    }
+    return sdsnew("aa-lineage.conf");
+}
+
+static sds aaDirnameFromPath(const char *path) {
+    const char *slash = strrchr(path, '/');
+    if (!slash) return sdsnew(".");
+    if (slash == path) return sdsnew("/");
+    return sdsnewlen(path, (size_t)(slash - path));
+}
+
+static int aaFsyncDir(const char *dir_path) {
+    int dfd = open(dir_path, O_RDONLY);
+    if (dfd == -1) return C_ERR;
+    int rc = C_OK;
+    while (fsync(dfd) == -1) {
+        if (errno == EINTR) continue;
+        rc = C_ERR;
+        break;
+    }
+    if (close(dfd) == -1) rc = C_ERR;
+    return rc;
+}
+
+static sds aaFormatPeerShardIdFlagList(int force_fullsync_mode) {
+    sds out = sdsempty();
+    int first = 1;
+    if (server.aa_known_peers) {
+        listIter li;
+        listNode *ln;
+        listRewind(server.aa_known_peers, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            aaKnownPeer *p = ln->value;
+            if (!aaShardIdIsValid(&p->shard_id)) continue;
+            if (p->retired) continue;
+            int match = force_fullsync_mode ? p->force_fullsync_persisted : p->reintegration_fenced;
+            if (!match) continue;
+            char ids[AA_SHARD_ID_STR_MAX + 1];
+            aaShardIdToStr(&p->shard_id, ids);
+            if (!first) out = sdscatlen(out, ",", 1);
+            out = sdscat(out, ids);
+            first = 0;
+        }
+    }
+    if (first) out = sdscatlen(out, "-", 1);
+    return out;
+}
+
+static sds aaFormatRetiredStreamsList(void) {
+    sds out = sdsempty();
+    int first = 1;
+    if (server.aa_known_peers) {
+        listIter li;
+        listNode *ln;
+        listRewind(server.aa_known_peers, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            aaKnownPeer *p = ln->value;
+            if (!p->retired || !aaShardIdIsValid(&p->shard_id) || p->deployment_id == 0) continue;
+            char ids[AA_SHARD_ID_STR_MAX + 1];
+            aaShardIdToStr(&p->shard_id, ids);
+            if (!first) out = sdscatlen(out, ",", 1);
+            out = sdscatprintf(out, "%s@%u@%llu",
+                               ids, (unsigned)p->deployment_id, (unsigned long long)p->retired_hlc);
+            first = 0;
+        }
+    }
+    if (first) out = sdscatlen(out, "-", 1);
+    return out;
+}
+
+static sds aaFormatRetiredWritersList(void) {
+    sds out = sdsempty();
+    int first = 1;
+    if (server.aa_retired_writers) {
+        listIter li;
+        listNode *ln;
+        listRewind(server.aa_retired_writers, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            aaRetiredWriter *rw = ln->value;
+            if (rw->deployment_id == 0 || rw->replid_tag == 0) continue;
+            if (!first) out = sdscatlen(out, ",", 1);
+            out = sdscatprintf(out, "%u@%llu@%016llx@%llu@%u",
+                               (unsigned)rw->deployment_id,
+                               (unsigned long long)rw->writer_epoch,
+                               (unsigned long long)rw->replid_tag,
+                               (unsigned long long)rw->retired_hlc,
+                               rw->self_owned ? 1U : 0U);
+            first = 0;
+        }
+    }
+    if (first) out = sdscatlen(out, "-", 1);
+    return out;
+}
+
+int aaLineageConfSaveAtomic(void) {
+    sds path = aaLineageConfPath();
+    sds dir = aaDirnameFromPath(path);
+    char rand_hex[17];
+    getRandomHexChars(rand_hex, 16);
+    rand_hex[16] = '\0';
+    sds tmp = sdscatprintf(sdsempty(), "%s/temp-aa-lineage-%ld-%s.conf", dir, (long)getpid(), rand_hex);
+
+    char self_id[AA_SHARD_ID_STR_MAX + 1];
+    aaShardIdToStr(&server.aa_shard_id, self_id);
+
+    char r1[AA_REPLID_SIZE + 1];
+    aaCopyReplId40(r1, server.replid);
+    r1[AA_REPLID_SIZE] = '\0';
+
+    char r2[AA_REPLID_SIZE + 1];
+    int has_r2 = aaIsValidHex40(server.aa_origin_replid2, strnlen(server.aa_origin_replid2, AA_REPLID_SIZE)) &&
+                 !aaIsAllZeroHex40(server.aa_origin_replid2);
+    if (has_r2) {
+        memcpy(r2, server.aa_origin_replid2, AA_REPLID_SIZE);
+        r2[AA_REPLID_SIZE] = '\0';
+    } else {
+        r2[0] = '-';
+        r2[1] = '\0';
+    }
+
+    int hcnt = server.aa_lineage_hist_count;
+    if (hcnt < 0) hcnt = 0;
+    if (hcnt > AA_LINEAGE_HISTORY_CAP) hcnt = AA_LINEAGE_HISTORY_CAP;
+
+    sds force_list = aaFormatPeerShardIdFlagList(1);
+    sds fenced_list = aaFormatPeerShardIdFlagList(0);
+    sds retired_streams = aaFormatRetiredStreamsList();
+    sds retired_writers = aaFormatRetiredWritersList();
+
+    sds body = sdsempty();
+    body = sdscatprintf(body,
+                        "%s\n"
+                        "version 3\n"
+                        "region_id %u\n"
+                        "shard_id %s\n"
+                        "epoch_mode %s\n",
+                        AA_LINEAGE_MAGIC_V3,
+                        (unsigned)server.aa_deployment_id,
+                        self_id,
+                        server.cluster_enabled ? "cluster" : "standalone");
+    if (!server.cluster_enabled) {
+        body = sdscatprintf(body,
+                            "failover_epoch %llu\n"
+                            "prev_failover_epoch %llu\n",
+                            (unsigned long long)server.aa_failover_epoch,
+                            (unsigned long long)server.aa_prev_failover_epoch);
+    }
+    body = sdscatprintf(body,
+                        "origin_replid %s\n"
+                        "origin_replid2 %s\n"
+                        "second_replid_offset %llu\n"
+                        "gc_floor_hlc %llu\n"
+                        "hist_count %d\n",
+                        r1,
+                        r2,
+                        (unsigned long long)server.aa_second_replid_offset,
+                        (unsigned long long)server.aa_gc_floor_hlc,
+                        hcnt);
+
+    for (int i = 0; i < hcnt; i++) {
+        int slot = (server.aa_lineage_hist_head + i) % AA_LINEAGE_HISTORY_CAP;
+        const aaLineageHistEntry *e = &server.aa_lineage_history[slot];
+        char hr[AA_REPLID_SIZE + 1];
+        aaCopyReplId40(hr, e->replid);
+        hr[AA_REPLID_SIZE] = '\0';
+        body = sdscatprintf(body, "hist %d %s %llu %llu %llu\n",
+                            i,
+                            hr,
+                            (unsigned long long)e->failover_epoch,
+                            (unsigned long long)e->start_offset,
+                            (unsigned long long)e->end_offset);
+    }
+
+    body = sdscatprintf(body,
+                        "force_fullsync_peers %s\n"
+                        "fenced_peers %s\n"
+                        "retired_streams %s\n"
+                        "retired_writers %s\n"
+                        "zombie_fenced %d\n"
+                        "zombie_write_fenced %d\n",
+                        force_list,
+                        fenced_list,
+                        retired_streams,
+                        retired_writers,
+                        server.aa_zombie_fenced ? 1 : 0,
+                        server.aa_zombie_write_fenced ? 1 : 0);
+    uint64_t cksum = crc64(0, (const unsigned char *)body, sdslen(body));
+    body = sdscatprintf(body, "checksum %016llx\n", (unsigned long long)cksum);
+
+    sdsfree(force_list);
+    sdsfree(fenced_list);
+    sdsfree(retired_streams);
+    sdsfree(retired_writers);
+
+    int rc = C_ERR;
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL, 0644);
+    if (fd == -1) {
+        serverLog(LL_WARNING, "AA: Failed to create temp lineage file %s: %s", tmp, strerror(errno));
+        goto cleanup;
+    }
+    if (aaWriteAllFd(fd, body, sdslen(body)) == C_ERR) {
+        serverLog(LL_WARNING, "AA: Failed writing temp lineage file %s: %s", tmp, strerror(errno));
+        close(fd);
+        unlink(tmp);
+        goto cleanup;
+    }
+    while (fsync(fd) == -1) {
+        if (errno == EINTR) continue;
+        serverLog(LL_WARNING, "AA: Failed fsyncing temp lineage file %s: %s", tmp, strerror(errno));
+        close(fd);
+        unlink(tmp);
+        goto cleanup;
+    }
+    if (close(fd) == -1) {
+        serverLog(LL_WARNING, "AA: Failed closing temp lineage file %s: %s", tmp, strerror(errno));
+        unlink(tmp);
+        goto cleanup;
+    }
+    if (rename(tmp, path) == -1) {
+        serverLog(LL_WARNING, "AA: Failed renaming %s -> %s: %s", tmp, path, strerror(errno));
+        unlink(tmp);
+        goto cleanup;
+    }
+    if (aaFsyncDir(dir) == C_ERR) {
+        serverLog(LL_WARNING, "AA: Failed fsyncing lineage directory %s: %s", dir, strerror(errno));
+        goto cleanup;
+    }
+    rc = C_OK;
+
+cleanup:
+    sdsfree(body);
+    sdsfree(tmp);
+    sdsfree(dir);
+    sdsfree(path);
+    return rc;
 }
 
 /* ---------- RLE slot bitmap helpers (16384 slots) ---------- */
