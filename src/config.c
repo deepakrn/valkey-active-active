@@ -1892,9 +1892,10 @@ int rewriteConfig(char *path, int force_write) {
     dictEntry *de;
     while ((de = dictNext(di)) != NULL) {
         standardConfig *config = dictGetVal(de);
+        const char *name = dictGetKey(de);
         /* Only rewrite the primary names */
         if (config->flags & ALIAS_CONFIG) continue;
-        if (config->interface.rewrite) config->interface.rewrite(config, dictGetKey(de), state);
+        if (config->interface.rewrite) config->interface.rewrite(config, name, state);
     }
     dictReleaseIterator(di);
 
@@ -3017,6 +3018,14 @@ static int applyTlsCfg(const char **err) {
     return 1;
 }
 
+static int maxmemoryPolicyIsValid(int val, const char **err) {
+    if (server.aa_enabled && val != MAXMEMORY_NO_EVICTION) {
+        if (err) *err = "Active-Active requires maxmemory-policy noeviction";
+        return 0;
+    }
+    return 1;
+}
+
 static int applyTLSPort(const char **err) {
     /* Configure TLS in case it wasn't enabled */
     if (connTypeConfigure(connectionTypeTls(), &server.tls_ctx_config, 0) == C_ERR) {
@@ -3514,6 +3523,16 @@ static int isValidDbHashSeed(sds val, const char **err) {
     return 1;
 }
 
+/* The enable flag may follow the ID in the config file. Defer rejection of
+ * conflicting assignments until all startup options have been parsed. */
+static int aaDeploymentIdIsValid(long long val, const char **err) {
+    UNUSED(err);
+    if (server.aa_deployment_id_set && val != server.aa_deployment_id)
+        server.aa_deployment_id_conflict = true;
+    server.aa_deployment_id_set = true;
+    return 1;
+}
+
 standardConfig static_configs[] = {
     /* Bool configs */
     createBoolConfig("rdbchecksum", NULL, IMMUTABLE_CONFIG, server.rdb_checksum, 1, NULL, NULL),
@@ -3571,6 +3590,7 @@ standardConfig static_configs[] = {
     createBoolConfig("import-mode", NULL, DEBUG_CONFIG | MODIFIABLE_CONFIG, server.import_mode, 0, NULL, NULL),
     createBoolConfig("io-threads-always-active", NULL, MODIFIABLE_CONFIG | HIDDEN_CONFIG, server.io_threads_always_active, 0, NULL, NULL),
     createBoolConfig("bio-aof-offload-enabled", NULL, MODIFIABLE_CONFIG, server.bio_aof_offload_enabled, 0, NULL, updateBioAofOffloadEnabled),
+    createBoolConfig("aa-enabled", NULL, IMMUTABLE_CONFIG, server.aa_enabled, 0, NULL, NULL),
 
     /* String Configs */
     createStringConfig("aclfile", NULL, IMMUTABLE_CONFIG, ALLOW_EMPTY_STRING, server.acl_filename, "", NULL, NULL),
@@ -3616,7 +3636,7 @@ standardConfig static_configs[] = {
     createEnumConfig("syslog-facility", NULL, IMMUTABLE_CONFIG, syslog_facility_enum, server.syslog_facility, LOG_LOCAL0, NULL, NULL),
     createEnumConfig("repl-diskless-load", NULL, DEBUG_CONFIG | MODIFIABLE_CONFIG | DENY_LOADING_CONFIG, repl_diskless_load_enum, server.repl_diskless_load, REPL_DISKLESS_LOAD_DISABLED, NULL, NULL),
     createEnumConfig("loglevel", NULL, MODIFIABLE_CONFIG, loglevel_enum, server.verbosity, LL_NOTICE, NULL, NULL),
-    createEnumConfig("maxmemory-policy", NULL, MODIFIABLE_CONFIG, maxmemory_policy_enum, server.maxmemory_policy, MAXMEMORY_NO_EVICTION, NULL, NULL),
+    createEnumConfig("maxmemory-policy", NULL, MODIFIABLE_CONFIG, maxmemory_policy_enum, server.maxmemory_policy, MAXMEMORY_NO_EVICTION, maxmemoryPolicyIsValid, NULL),
     createEnumConfig("appendfsync", NULL, MODIFIABLE_CONFIG, aof_fsync_enum, server.aof_fsync, AOF_FSYNC_EVERYSEC, NULL, updateAppendFsync),
     createEnumConfig("oom-score-adj", NULL, MODIFIABLE_CONFIG, oom_score_adj_enum, server.oom_score_adj, OOM_SCORE_ADJ_NO, NULL, updateOOMScoreAdj),
     createEnumConfig("acl-pubsub-default", NULL, MODIFIABLE_CONFIG, acl_pubsub_default_enum, server.acl_pubsub_default, 0, NULL, NULL),
@@ -3691,6 +3711,8 @@ standardConfig static_configs[] = {
     createIntConfig("hotkeys-sampling-percentage", NULL, MODIFIABLE_CONFIG, 1, 100, server.hotkeys_sampling_percentage, 1, INTEGER_CONFIG, NULL, hotkeysSamplingCallback),
     createIntConfig("hotkeys-top-k", NULL, MODIFIABLE_CONFIG, 0, 1000, server.hotkeys_top_k, 0, INTEGER_CONFIG, NULL, hotkeysTopKCallback),
     createIntConfig("hotkeys-window-seconds", NULL, MODIFIABLE_CONFIG, 1, 300, server.hotkeys_window_seconds, 1, INTEGER_CONFIG, NULL, hotkeysWindowCallback),
+    createIntConfig("aa-deployment-id", NULL, IMMUTABLE_CONFIG, 0, 65534, server.aa_deployment_id, 0, INTEGER_CONFIG, aaDeploymentIdIsValid, NULL),
+    createIntConfig("aa-embed-threshold-bytes", NULL, IMMUTABLE_CONFIG, 128, 144, server.aa_embed_threshold_bytes, 128, INTEGER_CONFIG, NULL, NULL),
 
     /* Unsigned int configs */
     createUIntConfig("maxclients", NULL, MODIFIABLE_CONFIG, 1, UINT_MAX, server.maxclients, 10000, INTEGER_CONFIG, NULL, updateMaxclients),
@@ -3726,6 +3748,8 @@ standardConfig static_configs[] = {
     createLongLongConfig("stream-node-max-entries", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.stream_node_max_entries, 100, INTEGER_CONFIG, NULL, NULL),
     createLongLongConfig("repl-backlog-size", NULL, MODIFIABLE_CONFIG, 1, LLONG_MAX, server.repl_backlog_size, 10 * 1024 * 1024, MEMORY_CONFIG, NULL, updateReplBacklogSize), /* Default: 10mb */
     createLongLongConfig("cluster-manual-failover-timeout", NULL, MODIFIABLE_CONFIG, 1, INT_MAX, server.cluster_mf_timeout, 5000, INTEGER_CONFIG, NULL, NULL),
+    createLongLongConfig("aa-max-hlc-borrow-ms", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.aa_max_hlc_borrow_ms, AA_MAX_BORROW_MS_DEFAULT, INTEGER_CONFIG, NULL, NULL),
+    createLongLongConfig("aa-max-clock-skew-ms", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.aa_max_clock_skew_ms, AA_MAX_SKEW_MS_DEFAULT, INTEGER_CONFIG, NULL, NULL),
 
     /* Unsigned Long Long configs */
     createULongLongConfig("maxmemory", NULL, MODIFIABLE_CONFIG, 0, ULLONG_MAX, server.maxmemory, 0, MEMORY_CONFIG, NULL, updateMaxmemory),

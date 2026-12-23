@@ -521,6 +521,7 @@ ENGINE_TRACE_OBJ = \
     trace/trace_rdb.o \
     trace/trace_server.o
 ENGINE_SERVER_OBJ = \
+    aa.o \
     acl.o \
     adlist.o \
     ae.o \

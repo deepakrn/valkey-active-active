@@ -3228,7 +3228,10 @@ void initServer(void) {
     server.created_db_count = 0;
     server.created_db_capacity = 0;
 
-    /* Set object metadata size before creating any database key objects */
+    /* Set object metadata size before creating any database key objects.
+     * aaInitServer() registers Slot 0 (12 B aaKeyMeta) when aa-enabled is yes,
+     * followed by Slot 1 (4 B BgIteration) when forkless-infrastructure-enabled is yes. */
+    aaInitServer();
     if (server.forkless_infrastructure_enabled) {
         objectRegisterMetadataSlot(AA_META_SLOT_BGITER, BGITERATION_ENTRY_METADATA_SIZE);
     }
@@ -8336,6 +8339,9 @@ __attribute__((weak)) int main(int argc, char **argv) {
     if (!server.sentinel_mode) {
         /* Things not needed when running in Sentinel mode. */
         serverLog(LL_NOTICE, "Server initialized");
+        if (server.aa_enabled) {
+            aaCheckStartupConfig();
+        }
         aofLoadManifestFromDisk();
         loadDataFromDisk();
         aofOpenIfNeededOnServerStart();

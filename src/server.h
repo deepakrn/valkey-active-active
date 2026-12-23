@@ -89,6 +89,7 @@
 #include "entry.h"
 #include "lrulfu.h"
 #include "aa_contract.h"
+#include "hlc.h"
 
 /*
  * Sanity check: we require large-file support. If include order caused
@@ -2634,6 +2635,15 @@ struct valkeyServer {
     int hotkeys_top_k;               /* Number of top keys to track (Space-Saving K); 0 disables detection. */
     int hotkeys_window_seconds;      /* Length of the QPS accounting window in seconds. */
     struct spaceSavingManager *hotkeys_manager;
+    /* Active-Active (AA) configuration and state */
+    int aa_enabled;
+    int aa_deployment_id;
+    bool aa_deployment_id_set; /* Distinguish an explicit zero from the default. */
+    bool aa_deployment_id_conflict;
+    long long aa_max_hlc_borrow_ms;
+    long long aa_max_clock_skew_ms;
+    int aa_embed_threshold_bytes;
+    hlcClock aa_clock;
 };
 
 #define MAX_KEYS_BUFFER 256
@@ -4736,6 +4746,8 @@ void debugPauseProcess(void);
 
 void serverInitThreadAttribute(pthread_attr_t *attr);
 int iAmPrimary(void);
+
+#include "aa.h"
 
 #define STRINGIFY_(x) #x
 #define STRINGIFY(x) STRINGIFY_(x)

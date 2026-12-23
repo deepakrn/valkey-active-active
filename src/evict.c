@@ -466,7 +466,9 @@ int performEvictions(void) {
         goto update_metrics;
     }
 
-    if (server.maxmemory_policy == MAXMEMORY_NO_EVICTION || (iAmPrimary() && server.import_mode)) {
+    if (server.maxmemory_policy == MAXMEMORY_NO_EVICTION ||
+        (server.aa_enabled && server.maxmemory_policy != MAXMEMORY_NO_EVICTION) ||
+        (iAmPrimary() && server.import_mode)) {
         result = EVICT_FAIL; /* We need to free memory, but policy forbids or we are in import mode. */
         goto update_metrics;
     }
