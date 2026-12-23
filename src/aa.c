@@ -30,6 +30,7 @@ static int aaMakeTempPath(const char *prefix, char *out, size_t out_len);
 static uint64_t aaBumpPendingSyncGen(aaKnownPeer *kp);
 static int aaIsHex40(const char *s, size_t len);
 static int aaIsAllZeroHex40(const char *s);
+static void aaPurgeSupersededInSlots(serverDb *db, const uint8_t *slot_bmp, uint64_t flush_hlc, uint16_t flush_reg);
 
 static pid_t *orphan_fullsync_pids = NULL;
 static size_t orphan_fullsync_count = 0;
@@ -1443,6 +1444,78 @@ void aaCheckFencedClients(void) {
     }
 }
 
+int aaDbHasSlotData(serverDb *db, int hashslot) {
+    if (!server.aa_enabled || !db) return 0;
+    if (db->tombstones && kvstoreHashtableSize(db->tombstones, hashslot) > 0) return 1;
+    if (db->ttl_meta && kvstoreHashtableSize(db->ttl_meta, hashslot) > 0) return 1;
+    if (aaGetSlotFlushMeta(db, hashslot, NULL)) return 1;
+    return 0;
+}
+
+int aaRewriteSlotExtrasRio(rio *aof, int db_num, int hashslot, size_t *key_count) {
+    if (!server.aa_enabled) return C_OK;
+    serverDb *db = server.db[db_num];
+    if (!db) return C_OK;
+
+    if (db->tombstones && kvstoreHashtableSize(db->tombstones, hashslot) > 0) {
+        kvstoreHashtableIterator *it = kvstoreGetHashtableIterator(db->tombstones, hashslot, HASHTABLE_ITER_SAFE);
+        void *entry;
+        while (kvstoreHashtableIteratorNext(it, &entry)) {
+            aaTombstone *t = entry;
+            sds k = t->key_data + t->key_hdr_size;
+            robj keyobj;
+            initStaticStringObject(keyobj, k);
+            robj *sub[2] = {shared.del, &keyobj};
+            sds frame = aaBuildFrameResp(AA_OP_TOMBSTONE, (uint16_t)db_num, 0, t->delete_hlc, t->deployment_id,
+                                         &server.aa_shard_id, 0, 0, 0, sub, 2);
+            if (!rioWrite(aof, frame, sdslen(frame))) {
+                sdsfree(frame);
+                kvstoreReleaseHashtableIterator(it);
+                return C_ERR;
+            }
+            sdsfree(frame);
+            if (key_count) (*key_count)++;
+        }
+        kvstoreReleaseHashtableIterator(it);
+    }
+
+    if (db->ttl_meta && kvstoreHashtableSize(db->ttl_meta, hashslot) > 0) {
+        kvstoreHashtableIterator *it = kvstoreGetHashtableIterator(db->ttl_meta, hashslot, HASHTABLE_ITER_SAFE);
+        void *entry;
+        while (kvstoreHashtableIteratorNext(it, &entry)) {
+            aaTtlMeta *tm = entry;
+            sds k = tm->key_data + tm->key_hdr_size;
+            robj *val = dbFind(db, k);
+            if (!val) continue;
+            robj keyobj;
+            initStaticStringObject(keyobj, k);
+            sds frame = NULL;
+            if (tm->persisted) {
+                robj *sub[2] = {shared.persist, &keyobj};
+                frame = aaBuildFrameResp(AA_OP_TTL_ONLY, (uint16_t)db_num, 0, tm->ttl_hlc, tm->deployment_id,
+                                         &server.aa_shard_id, 0, 0, 0, sub, 2);
+            } else {
+                long long exp = objectGetExpire(val);
+                if (exp == EXPIRY_NONE) continue;
+                robj *pxat = createStringObjectFromLongLong(exp);
+                robj *sub[3] = {shared.pexpireat, &keyobj, pxat};
+                frame = aaBuildFrameResp(AA_OP_TTL_ONLY, (uint16_t)db_num, 0, tm->ttl_hlc, tm->deployment_id,
+                                         &server.aa_shard_id, 0, 0, 0, sub, 3);
+                decrRefCount(pxat);
+            }
+            if (!rioWrite(aof, frame, sdslen(frame))) {
+                sdsfree(frame);
+                kvstoreReleaseHashtableIterator(it);
+                return C_ERR;
+            }
+            sdsfree(frame);
+            if (key_count) (*key_count)++;
+        }
+        kvstoreReleaseHashtableIterator(it);
+    }
+    return C_OK;
+}
+
 aaCmdGateAction aaCommandGateCore(client *c, bool is_multi_queue, uint8_t *out_crdt_type_id) {
     UNUSED(is_multi_queue);
     if (out_crdt_type_id) *out_crdt_type_id = 0;
@@ -1610,6 +1683,8 @@ void aaAfterCommandCall(client *c, long long dirty_delta, int propagate_flags) {
             c->db->aa_hlc_flush = hlc;
             c->db->aa_flush_deployment = reg;
         }
+        robj *sub[1] = {c->argv[0]};
+        aaEmitFrame(AA_OP_DB_EPOCH, dbid, 0, hlc, reg, &server.aa_shard_id, 0, 0, 0, sub, 1);
         return;
     }
 
@@ -6449,6 +6524,44 @@ void aaframeCommand(client *c) {
                 goto relay_and_aof;
             }
         }
+    }
+
+    if (hdr.op_type == AA_OP_DB_EPOCH) {
+        if (sub_argc >= 2 && aaStrEq(sub_argv[0], "flushslot")) {
+            long long slot = -1;
+            if (getLongLongFromObject(sub_argv[1], &slot) == C_OK && slot >= 0 && slot < CLUSTER_SLOTS) {
+                aaSlotFlushMeta cur;
+                int has_cur = aaGetSlotFlushMeta(db, (int)slot, &cur);
+                if (!has_cur || aaHlcCompare(hdr.hlc, hdr.deployment_id, cur.flush_hlc, cur.flush_deployment) > 0) {
+                    aaSetSlotFlushMeta(db, (int)slot, hdr.hlc, hdr.deployment_id, hdr.failover_epoch);
+                    uint8_t bmp[AA_SLOT_BITMAP_BYTES];
+                    memset(bmp, 0, sizeof(bmp));
+                    bmp[slot >> 3] = (uint8_t)(1U << (slot & 7));
+                    aaPurgeSupersededInSlots(db, bmp, hdr.hlc, hdr.deployment_id);
+                    if (!is_aof_replay) aaPropagateLocalOnly(db, sub_argv, sub_argc);
+                    server.aa_lww_remote_won_total++;
+                } else {
+                    server.aa_lww_remote_lost_total++;
+                }
+            }
+        } else if (aaHlcCompare(hdr.hlc, hdr.deployment_id, db->aa_hlc_flush, db->aa_flush_deployment) > 0) {
+            db->aa_hlc_flush = hdr.hlc;
+            db->aa_flush_deployment = hdr.deployment_id;
+            db->aa_db_epoch++;
+            if (server.cluster_enabled) {
+                uint8_t self_bmp[AA_SLOT_BITMAP_BYTES];
+                aaSlotBitmapGetSelf(self_bmp);
+                aaPurgeSupersededInSlots(db, self_bmp, hdr.hlc, hdr.deployment_id);
+            } else {
+                int is_all = (sub_argc >= 1 && aaStrEq(sub_argv[0], "flushall"));
+                emptyData(is_all ? -1 : db->id, EMPTYDB_NO_FLAGS | EMPTYDB_NOFUNCTIONS, NULL);
+            }
+            if (!is_aof_replay) aaPropagateLocalOnly(db, sub_argv, sub_argc);
+            server.aa_lww_remote_won_total++;
+        } else {
+            server.aa_lww_remote_lost_total++;
+        }
+        goto relay_and_aof;
     }
 
     if (sub_argc < 2) {
