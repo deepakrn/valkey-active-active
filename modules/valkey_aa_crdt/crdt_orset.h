@@ -69,6 +69,7 @@ typedef struct aaORSet {
 } aaORSet;
 
 aaORSet *orSetCreate(void);
+aaORSet *orSetClone(const aaORSet *src);
 void orSetFree(aaORSet *s);
 size_t orSetMemUsage(const aaORSet *s);
 
@@ -121,7 +122,22 @@ int orSetLocalPop(aaORSet *s,
 
 /* Binary state codec (RDB & OP_CRDT_STATE); always writes v2, decodes v1 & v2 */
 int orSetEncodeState(const aaORSet *s, crdtBuf *out);
+aaORSet *orSetDecodeState(const char *buf, size_t len);
 
+/* Replication merges & causal reset / GC */
+int orSetMergeDelta(aaORSet *s,
+                    const char *delta,
+                    size_t delta_len,
+                    uint64_t remote_hlc,
+                    uint16_t remote_deployment,
+                    uint64_t writer_epoch,
+                    uint64_t replid_tag);
+int orSetMergeState(aaORSet *s,
+                    const char *state,
+                    size_t state_len,
+                    uint64_t remote_hlc,
+                    uint16_t remote_deployment);
+int orSetMergeObject(aaORSet *dst, const aaORSet *src);
 int orSetOnReset(aaORSet *s, uint64_t reset_hlc, uint16_t reset_deployment);
 size_t orSetGcTombstones(aaORSet *s,
                          uint64_t (*query_deployment)(const void *ctx, uint16_t deployment_id),
