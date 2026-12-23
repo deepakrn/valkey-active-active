@@ -7599,6 +7599,18 @@ ValkeyModule *moduleFromCommand(struct serverCommand *cmd) {
     return cp->module;
 }
 
+void *moduleTypeCopyValue(moduleType *mt, robj *fromkey, robj *tokey, int dbid, void *value) {
+    if (!mt || !value) return NULL;
+    if (mt->copy2 != NULL) {
+        ValkeyModuleKeyOptCtx ctx = {fromkey, tokey, dbid, dbid};
+        return mt->copy2(&ctx, value);
+    }
+    if (mt->copy != NULL) {
+        return mt->copy(fromkey, tokey, value);
+    }
+    return NULL;
+}
+
 /* Create a copy of a module type value using the copy callback. If failed
  * or not supported, produce an error reply and return NULL.
  */
