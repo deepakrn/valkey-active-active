@@ -138,10 +138,35 @@ int pnCounterApplyFloatStr(aaPNCounter *c,
                            crdtBuf *out_delta,
                            const char **err_msg);
 
+/* Encode exact 78-byte LE PN_DELTA_OP_ARCHIVE (7) frame (trailing is_float byte). */
+int pnCounterEncodeArchiveDelta(uint64_t reset_hlc,
+                                uint16_t reset_deployment,
+                                uint16_t writer_deployment_id,
+                                uint64_t writer_epoch,
+                                uint64_t replid_tag,
+                                crdt_u128 p_val,
+                                crdt_u128 n_val,
+                                uint64_t max_writer_hlc,
+                                uint64_t fold_hlc,
+                                uint8_t is_float,
+                                crdtBuf *out);
+
+/* Fold retired slots into archived_base (canonical folder only) and purge settled folded[]
+ * markers strictly past global_floor_hlc. Returns total slots folded + markers purged. */
+size_t pnCounterGcArchive(aaPNCounter *c, const aaPNCounterGcOps *ops);
+
 /* Encode/decode full state (for OP_CRDT_STATE and RDB save/load). Always writes v3; decodes v1, v2 & v3. */
 int pnCounterEncodeState(const aaPNCounter *c, crdtBuf *out);
 aaPNCounter *pnCounterDecodeState(const char *buf, size_t len);
 
+/* Merge incoming OP_CRDT_DELTA or OP_CRDT_STATE; returns 1 if state changed, 0 if no-op/stale, -1 on corrupt. */
+int pnCounterMergeDelta(aaPNCounter *c,
+                        const char *delta,
+                        size_t delta_len,
+                        uint64_t remote_hlc,
+                        uint16_t remote_deployment,
+                        uint64_t writer_epoch,
+                        uint64_t replid_tag);
 int pnCounterMergeState(aaPNCounter *c,
                         const char *state,
                         size_t state_len,
