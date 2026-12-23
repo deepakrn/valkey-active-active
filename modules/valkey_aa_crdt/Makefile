@@ -1,14 +1,24 @@
 CC ?= gcc
 CFLAGS ?= -O2 -g -ggdb -std=gnu11 -Wall -Wextra -Wstrict-prototypes -Werror -I../../src
+SHOBJ_CFLAGS ?= -fPIC -fno-common
+SHOBJ_LDFLAGS ?= -shared
 SAN_FLAGS ?= -fsanitize=address,undefined -fno-omit-frame-pointer -g -O1
 
-TEST_BINS = crdt_common_test
-TEST_BINS += crdt_pncounter_test
-TEST_BINS += crdt_orset_test
-TEST_BINS += crdt_hash_test
-TEST_BINS += crdt_unit_test
+CORE_OBJS = crdt_pncounter.xo crdt_orset.xo crdt_hash.xo
+TEST_BINS = crdt_common_test crdt_pncounter_test crdt_orset_test crdt_hash_test crdt_unit_test
 
-.PHONY: test-common test-pncounter test-orset test-hash test-unit clean
+.PHONY: all test-common test-pncounter test-orset test-hash test-unit clean
+
+all: valkey_aa_crdt.so
+
+%.xo: %.c crdt_common.h ../../src/aa_contract.h
+	$(CC) $(CFLAGS) $(SHOBJ_CFLAGS) -c $< -o $@
+
+valkey_aa_crdt.xo: valkey_aa_crdt.c crdt_common.h crdt_pncounter.h crdt_orset.h crdt_hash.h ../../src/valkeymodule.h ../../src/aa_contract.h
+	$(CC) $(CFLAGS) $(SHOBJ_CFLAGS) -c $< -o $@
+
+valkey_aa_crdt.so: valkey_aa_crdt.xo $(CORE_OBJS)
+	$(CC) -o $@ $^ $(SHOBJ_LDFLAGS) -lm -lc
 
 crdt_common_test: crdt_common_test.c crdt_common.h ../../src/aa_contract.h
 	$(CC) -std=gnu11 -Wall -Wextra -Wstrict-prototypes -Werror $(SAN_FLAGS) \
