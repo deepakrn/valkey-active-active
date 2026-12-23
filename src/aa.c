@@ -367,6 +367,10 @@ void aaInitServer(void) {
     server.aa_backlog_total_bytes = 0;
     server.aa_backlog_oversize_reset_total = 0;
     server.aa_v_repl = listCreate();
+    server.aa_known_peers = listCreate();
+    server.aa_retired_writers = listCreate();
+    listSetFreeMethod(server.aa_retired_writers, zfree);
+    server.aa_peer_links = listCreate();
     server.aa_outbound_peers = listCreate();
     server.aa_applied_hlc_watermark = 0;
     server.aa_durable_hlc_watermark = 0;
@@ -430,6 +434,7 @@ void aaCheckStartupConfig(void) {
             server.aa_shard_id = cfg_id;
         }
     }
+    aaSeedClusterPeersConfig();
 }
 
 void aaFreeServerState(void) {
@@ -448,6 +453,33 @@ void aaFreeServerState(void) {
         listRelease(server.aa_origin_backlogs);
         server.aa_origin_backlogs = NULL;
         server.aa_backlog_total_bytes = 0;
+    }
+    if (server.aa_peer_links) {
+        while (listLength(server.aa_peer_links) > 0) {
+            listNode *ln = listFirst(server.aa_peer_links);
+            aaPeerLink *link = ln->value;
+            listDelNode(server.aa_peer_links, ln);
+            aaFreePeerLink(link);
+        }
+        listRelease(server.aa_peer_links);
+        server.aa_peer_links = NULL;
+    }
+    if (server.aa_known_peers) {
+        while (listLength(server.aa_known_peers) > 0) {
+            listNode *ln = listFirst(server.aa_known_peers);
+            aaKnownPeer *kp = ln->value;
+            listDelNode(server.aa_known_peers, ln);
+            aaFreeKnownPeer(kp);
+        }
+        listRelease(server.aa_known_peers);
+        server.aa_known_peers = NULL;
+    }
+    if (server.aa_retired_writers) {
+        while (listLength(server.aa_retired_writers) > 0) {
+            listDelNode(server.aa_retired_writers, listFirst(server.aa_retired_writers));
+        }
+        listRelease(server.aa_retired_writers);
+        server.aa_retired_writers = NULL;
     }
     if (server.aa_outbound_peers) {
         while (listLength(server.aa_outbound_peers) > 0) {
@@ -1330,6 +1362,251 @@ void aaPeerOnDisconnect(client *c) {
         listNode *ln = listSearchKey(server.aa_outbound_peers, c);
         if (ln) listDelNode(server.aa_outbound_peers, ln);
     }
+    if (c->aa && c->aa->peer_link) {
+        aaPeerLink *link = c->aa->peer_link;
+        if (link->recv_buf) sdsclear(link->recv_buf);
+        if (link->send_buf) sdsclear(link->send_buf);
+        link->send_off = 0;
+        link->icr_client = NULL;
+        link->conn = NULL;
+        link->state = AA_PEER_STATE_NONE;
+    }
+}
+
+/* ---------- Retired CRDT Writer Registry ---------- */
+
+aaRetiredWriter *aaFindRetiredWriter(uint16_t deployment_id, uint64_t writer_epoch, uint64_t replid_tag) {
+    if (!server.aa_retired_writers || deployment_id == 0) return NULL;
+    listIter li;
+    listNode *ln;
+    listRewind(server.aa_retired_writers, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        aaRetiredWriter *rw = ln->value;
+        if (rw->deployment_id == deployment_id && rw->writer_epoch == writer_epoch && rw->replid_tag == replid_tag) {
+            return rw;
+        }
+    }
+    return NULL;
+}
+
+int aaRegisterRetiredWriter(uint16_t deployment_id,
+                            uint64_t writer_epoch,
+                            uint64_t replid_tag,
+                            uint64_t retired_hlc,
+                            int check_cap,
+                            uint8_t self_owned) {
+    if (deployment_id == 0 || deployment_id > 65534 || replid_tag == 0) return C_ERR;
+    if (!server.aa_retired_writers) {
+        server.aa_retired_writers = listCreate();
+        listSetFreeMethod(server.aa_retired_writers, zfree);
+    }
+    aaRetiredWriter *existing = aaFindRetiredWriter(deployment_id, writer_epoch, replid_tag);
+    if (existing) {
+        int expanded = (retired_hlc > existing->retired_hlc);
+        int promoted = (self_owned && !existing->self_owned);
+        if (expanded) existing->retired_hlc = retired_hlc;
+        /* Promote self_owned 0 -> 1 only; never downgrade an owned slot. */
+        if (promoted) existing->self_owned = 1;
+        /* Only reset sweep progress when the horizon grows or ownership upgrades. */
+        if (expanded || promoted) existing->sweep_gen = 0;
+        return C_OK;
+    }
+    if (check_cap && listLength(server.aa_retired_writers) >= AA_MAX_RETIRED_WRITERS) {
+        serverLog(LL_WARNING, "AA: Retired writer registry reached cap (%u); refusing new entry",
+                  AA_MAX_RETIRED_WRITERS);
+        return C_ERR;
+    }
+    aaRetiredWriter *rw = zcalloc(sizeof(*rw));
+    rw->deployment_id = deployment_id;
+    rw->writer_epoch = writer_epoch;
+    rw->replid_tag = replid_tag;
+    rw->retired_hlc = retired_hlc;
+    rw->sweep_gen = 0;
+    rw->self_owned = self_owned ? 1 : 0;
+    listAddNodeTail(server.aa_retired_writers, rw);
+    return C_OK;
+}
+
+int aaIsShardIdRetired(const aaShardId *shard_id) {
+    if (!shard_id || !aaShardIdIsValid(shard_id)) return 0;
+    aaKnownPeer *kp = aaFindKnownPeer(shard_id);
+    return (kp && kp->retired) ? 1 : 0;
+}
+
+/* ---------- Known Peer & Outbound Peer Link Lifecycle ---------- */
+
+void aaSetLinkError(aaPeerLink *link, aaKnownPeer *kp, const char *msg) {
+    if (link) {
+        if (link->last_error) sdsfree(link->last_error);
+        link->last_error = msg ? sdsnew(msg) : NULL;
+    }
+    if (kp) {
+        if (kp->last_error) sdsfree(kp->last_error);
+        kp->last_error = msg ? sdsnew(msg) : NULL;
+        kp->last_error_mstime = mstime();
+    }
+}
+
+long long aaNextJitteredBackoff(long long *cur_ms) {
+    long long base = (*cur_ms <= 0) ? 500 : (*cur_ms * 2);
+    if (base > 30000) base = 30000;
+    *cur_ms = base;
+    long long jitter = (base > 4) ? ((long long)(rand() % (int)(base / 4))) : 0;
+    return base + jitter;
+}
+
+aaKnownPeer *aaFindKnownPeer(const aaShardId *shard_uuid) {
+    if (!server.aa_known_peers || !shard_uuid || !aaShardIdIsValid(shard_uuid)) return NULL;
+    listIter li;
+    listNode *ln;
+    listRewind(server.aa_known_peers, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        aaKnownPeer *p = ln->value;
+        if (aaShardIdEq(&p->shard_id, shard_uuid)) return p;
+    }
+    return NULL;
+}
+
+aaKnownPeer *aaGetOrCreateKnownPeer(const aaShardId *shard_uuid, uint16_t deployment_id, int activate_in_quorum) {
+    if (!shard_uuid || !aaShardIdIsValid(shard_uuid)) return NULL;
+    aaKnownPeer *p = aaFindKnownPeer(shard_uuid);
+    if (p) {
+        if (deployment_id > 0 && p->deployment_id == 0) p->deployment_id = deployment_id;
+        return p;
+    }
+    p = zcalloc(sizeof(*p));
+    p->shard_id = *shard_uuid;
+    p->deployment_id = deployment_id;
+    p->last_ack_mstime = mstime();
+    p->active_in_quorum = activate_in_quorum ? 1 : 0;
+    listAddNodeTail(server.aa_known_peers, p);
+    return p;
+}
+
+void aaRegisterPeerMeta(const aaShardId *shard_id, uint16_t deployment_id) {
+    if (!shard_id || !aaShardIdIsValid(shard_id) || aaShardIdEq(shard_id, &server.aa_shard_id)) return;
+    aaKnownPeer *kp = aaFindKnownPeer(shard_id);
+    if (!kp) kp = aaGetOrCreateKnownPeer(shard_id, deployment_id, 1);
+    if (!kp || kp->retired) return;
+    if (deployment_id > 0 && kp->deployment_id == 0) kp->deployment_id = deployment_id;
+}
+
+void aaFreeKnownPeer(aaKnownPeer *p) {
+    if (!p) return;
+    sdsfree(p->last_error);
+    if (p->acked_origins) zfree(p->acked_origins);
+    zfree(p);
+}
+
+void aaFreePendingSync(aaPeerLink *link) {
+    if (!link) return;
+    if (link->pending_sync_ids) {
+        zfree(link->pending_sync_ids);
+        link->pending_sync_ids = NULL;
+    }
+    if (link->pending_sync_deployments) {
+        zfree(link->pending_sync_deployments);
+        link->pending_sync_deployments = NULL;
+    }
+    if (link->pending_sync_replids) {
+        zfree(link->pending_sync_replids);
+        link->pending_sync_replids = NULL;
+    }
+    if (link->pending_sync_epochs) {
+        zfree(link->pending_sync_epochs);
+        link->pending_sync_epochs = NULL;
+    }
+    if (link->pending_sync_offsets) {
+        zfree(link->pending_sync_offsets);
+        link->pending_sync_offsets = NULL;
+    }
+    link->pending_sync_count = 0;
+}
+
+void aaPeerLinkResetConn(aaPeerLink *link) {
+    if (link->icr_client) {
+        client *ic = link->icr_client;
+        if (ic->conn) connSetReadHandler(ic->conn, NULL);
+        if (ic->aa) ic->aa->peer_link = NULL;
+        link->icr_client = NULL;
+        freeClientAsync(ic);
+    }
+    if (link->conn) {
+        connClose(link->conn);
+        link->conn = NULL;
+    }
+    if (link->recv_buf) sdsclear(link->recv_buf);
+    if (link->send_buf) sdsclear(link->send_buf);
+    link->send_off = 0;
+    aaFreePendingSync(link);
+    link->state = AA_PEER_STATE_NONE;
+    link->rdb_expected = -1;
+    link->rdb_read = 0;
+    if (link->rdb_fd != -1) {
+        close(link->rdb_fd);
+        link->rdb_fd = -1;
+    }
+    if (link->rdb_tmpfile) {
+        unlink(link->rdb_tmpfile);
+        sdsfree(link->rdb_tmpfile);
+        link->rdb_tmpfile = NULL;
+    }
+}
+
+void aaFreePeerLink(aaPeerLink *link) {
+    if (!link) return;
+    aaPeerLinkResetConn(link);
+    sdsfree(link->host);
+    sdsfree(link->recv_buf);
+    sdsfree(link->send_buf);
+    link->send_buf = NULL;
+    link->send_off = 0;
+    sdsfree(link->auth_user);
+    sdsfree(link->auth_pass);
+    sdsfree(link->last_error);
+    if (link->stream_origins) zfree(link->stream_origins);
+    if (link->stream_start_offsets) zfree(link->stream_start_offsets);
+    aaFreePendingSync(link);
+    zfree(link);
+}
+
+void aaSeedClusterPeersConfig(void) {
+    if (!server.aa_cluster_peers || server.aa_cluster_peers[0] == '\0') return;
+    sds copy = sdsnew(server.aa_cluster_peers);
+    int cnt = 0;
+    sds *parts = sdssplitlen(copy, (int)sdslen(copy), ",", 1, &cnt);
+    for (int i = 0; i < cnt; i++) {
+        sdstrim(parts[i], " \t");
+        if (sdslen(parts[i]) == 0) continue;
+        char *c1 = strchr(parts[i], ':');
+        if (!c1) continue;
+        *c1 = '\0';
+        char *c2 = strchr(c1 + 1, ':');
+        aaShardId pid;
+        memset(&pid, 0, sizeof(pid));
+        int has_id = 0;
+        if (c2) {
+            *c2 = '\0';
+            if (aaShardIdFromStr(c2 + 1, strlen(c2 + 1), &pid) == C_OK) {
+                has_id = 1;
+            }
+        }
+        long long port = 0;
+        if (!string2ll(c1 + 1, strlen(c1 + 1), &port) || port < 1 || port > 65535) continue;
+        aaPeerLink *link = zcalloc(sizeof(*link));
+        link->host = sdsnew(parts[i]);
+        link->port = (int)port;
+        if (has_id) {
+            link->peer_shard_id = pid;
+            link->has_peer_uuid = 1;
+        }
+        link->rdb_fd = -1;
+        link->rdb_expected = -1;
+        listAddNodeTail(server.aa_peer_links, link);
+        if (has_id) aaGetOrCreateKnownPeer(&pid, 0, 1);
+    }
+    sdsfreesplitres(parts, cnt);
+    sdsfree(copy);
 }
 
 aaOriginBacklog *aaFindOriginBacklog(const aaShardId *shard_uuid) {
