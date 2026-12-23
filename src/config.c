@@ -3616,6 +3616,7 @@ standardConfig static_configs[] = {
 #endif
     createStringConfig("locale-collate", NULL, MODIFIABLE_CONFIG, ALLOW_EMPTY_STRING, server.locale_collate, "", NULL, updateLocaleCollate),
     createStringConfig("debug-context", NULL, MODIFIABLE_CONFIG | DEBUG_CONFIG | HIDDEN_CONFIG, ALLOW_EMPTY_STRING, server.debug_context, "", NULL, NULL),
+    createStringConfig("aa-shard-uuid", NULL, IMMUTABLE_CONFIG, ALLOW_EMPTY_STRING, server.aa_shard_uuid_cfg, "", NULL, NULL),
 
     /* SDS Configs */
     createSDSConfig("primaryauth", "masterauth", MODIFIABLE_CONFIG | SENSITIVE_CONFIG, EMPTY_STRING_IS_NULL, server.primary_auth, NULL, NULL, NULL),
@@ -3703,6 +3704,7 @@ standardConfig static_configs[] = {
     createIntConfig("hotkeys-sampling-percentage", NULL, MODIFIABLE_CONFIG, 1, 100, server.hotkeys_sampling_percentage, 1, INTEGER_CONFIG, NULL, hotkeysSamplingCallback),
     createIntConfig("hotkeys-top-k", NULL, MODIFIABLE_CONFIG, 0, 1000, server.hotkeys_top_k, 0, INTEGER_CONFIG, NULL, hotkeysTopKCallback),
     createIntConfig("hotkeys-window-seconds", NULL, MODIFIABLE_CONFIG, 1, 300, server.hotkeys_window_seconds, 1, INTEGER_CONFIG, NULL, hotkeysWindowCallback),
+    createIntConfig("aa-proto-version", NULL, IMMUTABLE_CONFIG, 4, 4, server.aa_proto_version, 4, INTEGER_CONFIG, NULL, NULL),
     createIntConfig("aa-deployment-id", NULL, IMMUTABLE_CONFIG, 0, 65534, server.aa_deployment_id, 0, INTEGER_CONFIG, aaDeploymentIdIsValid, NULL),
     createIntConfig("aa-embed-threshold-bytes", NULL, IMMUTABLE_CONFIG, 128, 144, server.aa_embed_threshold_bytes, 128, INTEGER_CONFIG, NULL, NULL),
 

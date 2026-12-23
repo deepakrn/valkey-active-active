@@ -8304,6 +8304,9 @@ __attribute__((weak)) int main(int argc, char **argv) {
     if (server.set_proc_title) serverSetProcTitle(NULL);
     serverAsciiArt();
     checkTcpBacklogSettings();
+    if (server.aa_enabled) {
+        aaCheckPreClusterStartupConfig();
+    }
     if (server.cluster_enabled) {
         clusterInit();
     }
