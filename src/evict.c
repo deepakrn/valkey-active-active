@@ -31,6 +31,7 @@
  */
 
 #include "server.h"
+#include "aa.h"
 #include "bio.h"
 #include "script.h"
 #include "cluster_migrateslots.h"
@@ -363,6 +364,7 @@ static int isSafeToPerformEvictions(void) {
 
     /* If 'evict' action is paused, for whatever reason, then return false */
     if (isPausedActionsWithUpdate(PAUSE_ACTION_EVICT)) return 0;
+    if (server.aa_enabled && aaIsNodeFenced()) return 0;
 
     return 1;
 }
