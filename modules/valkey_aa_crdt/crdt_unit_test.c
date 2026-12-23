@@ -1,5 +1,6 @@
 #include "crdt_common.h"
 #include "crdt_pncounter.h"
+#include "crdt_orset.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -123,6 +124,44 @@ static void test_pncounter_reset_and_float(void) {
     printf("[PASS] test_pncounter_reset_and_float\n");
 }
 
+
+static void test_orset_intset_and_add_wins(void) {
+    /* 1. 500-int bulk SADD memory footprint (crdt_intset vs 48KB naive dict) */
+    aaORSet *big = orSetCreate();
+    const char *mems[500];
+    size_t lens[500];
+    char bufs[500][32];
+    for (int i = 0; i < 500; i++) {
+        /* Use 64-bit ints (> INT32_MAX) to match 8-byte intset encoding worst-case */
+        int n = snprintf(bufs[i], sizeof(bufs[i]), "%lld", (long long)(10000000000LL + i));
+        mems[i] = bufs[i];
+        lens[i] = (size_t)n;
+    }
+    crdtBuf d;
+    int added = orSetLocalAdd(big, mems, lens, 500, 1000, 1, 0, 0, &d);
+    assert(added == 500);
+    crdtBufFree(&d);
+    assert(big->is_hash == 0);
+    size_t mem500 = orSetMemUsage(big);
+    printf("  500-int64 crdt_intset mem_usage = %zu B (<= 4500 B vs 48000 B dict)\n", mem500);
+    assert(mem500 <= 4500);
+
+    /* 4. 500 individual sequential SADD calls check */
+    aaORSet *seq = orSetCreate();
+    for (int i = 0; i < 500; i++) {
+        crdtBuf ds;
+        assert(orSetLocalAdd(seq, &mems[i], &lens[i], 1, (uint64_t)(1000 + i), 1, 0, 0, &ds) == 1);
+        crdtBufFree(&ds);
+    }
+    assert(seq->is_hash == 0);
+    size_t seq_mem = orSetMemUsage(seq);
+    printf("  500-int64 sequential crdt_intset mem_usage = %zu B (<= 8500 B vs 48000 B dict)\n", seq_mem);
+    assert(seq_mem <= 8500);
+    orSetFree(seq);
+
+    orSetFree(big);
+    printf("[PASS] test_orset_intset_and_add_wins (add/intset subset)\n");
+}
 
 static void test_v2_codecs_overflow_lineage_and_tiebreaks(void) {
     /* 1. FNV-1a 64-bit replid_tag contract */
@@ -1518,6 +1557,8 @@ static void test_pn_classify_delta_and_no_forward_reset(void) {
 int main(void) {
 
     test_pncounter_reset_and_float();
+
+    test_orset_intset_and_add_wins();
 
     test_v2_codecs_overflow_lineage_and_tiebreaks();
 
