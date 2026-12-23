@@ -372,3 +372,196 @@ void aaLogSameDeploymentTie(const char *kind,
               kind, key ? key : "?", (unsigned long long)hlc, deployment_id, us,
               (unsigned long long)epoch, replid ? replid : "-");
 }
+
+/* ---------- Explicit Little-Endian Wire/Disk Codec Helpers ---------- */
+
+static inline void aaPutLE16(uint8_t *dst, uint16_t v) {
+    dst[0] = (uint8_t)(v & 0xFFU);
+    dst[1] = (uint8_t)((v >> 8) & 0xFFU);
+}
+
+static inline void aaPutLE64(uint8_t *dst, uint64_t v) {
+    for (int i = 0; i < 8; i++) dst[i] = (uint8_t)((v >> (i * 8)) & 0xFFU);
+}
+
+static inline uint16_t aaGetLE16(const uint8_t *src) {
+    return (uint16_t)src[0] | ((uint16_t)src[1] << 8);
+}
+
+static inline uint64_t aaGetLE64(const uint8_t *src) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; i++) v |= ((uint64_t)src[i]) << (i * 8);
+    return v;
+}
+
+static int aaIsHex40(const char *s, size_t len) {
+    if (!s || len != AA_REPLID_SIZE) return 0;
+    for (size_t i = 0; i < len; i++) {
+        char ch = s[i];
+        if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))) return 0;
+    }
+    return 1;
+}
+
+static void aaCopyReplidWire(char dst[AA_REPLID_SIZE], const char *src) {
+    if (src && aaIsHex40(src, strnlen(src, AA_REPLID_SIZE))) {
+        memcpy(dst, src, AA_REPLID_SIZE);
+    } else {
+        memset(dst, '0', AA_REPLID_SIZE);
+    }
+}
+
+void aaEncodeFrameHdrV4(const aaFrameHdrV4 *hdr, uint8_t out[sizeof(aaFrameHdrV4)]) {
+    out[0] = hdr->ver;
+    out[1] = hdr->op_type;
+    aaPutLE16(out + 2, hdr->deployment_id);
+    aaPutLE16(out + 4, hdr->dbid);
+    aaPutLE16(out + 6, hdr->flags);
+    aaPutLE64(out + 8, hdr->hlc);
+    aaPutLE64(out + 16, hdr->seen_mask);
+    aaPutLE64(out + 24, hdr->failover_epoch);
+    aaPutLE64(out + 32, hdr->origin_offset);
+    out[40] = hdr->shard_id_kind;
+    out[41] = 0;
+    out[42] = 0;
+    out[43] = 0;
+    memcpy(out + 44, hdr->shard_id_raw, AA_SHARD_ID_RAW_BYTES);
+    memcpy(out + 64, hdr->origin_replid, AA_REPLID_SIZE);
+}
+
+void aaDecodeFrameHdrV4(const uint8_t in[sizeof(aaFrameHdrV4)], aaFrameHdrV4 *hdr) {
+    hdr->ver = in[0];
+    hdr->op_type = in[1];
+    hdr->deployment_id = aaGetLE16(in + 2);
+    hdr->dbid = aaGetLE16(in + 4);
+    hdr->flags = aaGetLE16(in + 6);
+    hdr->hlc = aaGetLE64(in + 8);
+    hdr->seen_mask = aaGetLE64(in + 16);
+    hdr->failover_epoch = aaGetLE64(in + 24);
+    hdr->origin_offset = aaGetLE64(in + 32);
+    hdr->shard_id_kind = in[40];
+    hdr->reserved[0] = in[41];
+    hdr->reserved[1] = in[42];
+    hdr->reserved[2] = in[43];
+    memcpy(hdr->shard_id_raw, in + 44, AA_SHARD_ID_RAW_BYTES);
+    memcpy(hdr->origin_replid, in + 64, AA_REPLID_SIZE);
+}
+
+/* ---------- Frame Wire Builder ---------- */
+
+static sds aaCatBulkLen(sds frame, size_t len) {
+    char aux[LONG_STR_SIZE + 3];
+    aux[0] = '$';
+    int n = ll2string(aux + 1, sizeof(aux) - 1, (long long)len);
+    aux[n + 1] = '\r';
+    aux[n + 2] = '\n';
+    return sdscatlen(frame, aux, (size_t)n + 3);
+}
+
+static sds aaCatBulkObj(sds frame, robj *o) {
+    if (o->encoding == OBJ_ENCODING_INT) {
+        char aux[LONG_STR_SIZE];
+        size_t dlen = ll2string(aux, sizeof(aux), (long)objectGetVal(o));
+        frame = aaCatBulkLen(frame, dlen);
+        frame = sdscatlen(frame, aux, dlen);
+        return sdscatlen(frame, "\r\n", 2);
+    }
+    size_t len = stringObjectLen(o);
+    frame = aaCatBulkLen(frame, len);
+    frame = sdscatlen(frame, objectGetVal(o), len);
+    return sdscatlen(frame, "\r\n", 2);
+}
+
+sds aaBuildFrameRespV4(const aaFrameHdrV4 *hdr,
+                       uint64_t prev_hlc,
+                       uint64_t val_hlc,
+                       const uint16_t *deployment_overflow,
+                       size_t deployment_overflow_len,
+                       robj **sub_argv,
+                       int sub_argc) {
+    aaFrameHdrV4 eff = *hdr;
+    eff.ver = AA_FRAME_HDR_VERSION_V4;
+    eff.reserved[0] = 0;
+    eff.reserved[1] = 0;
+    eff.reserved[2] = 0;
+    if (deployment_overflow && deployment_overflow_len > 0) {
+        eff.flags |= AA_FLAG_HAS_DEPLOYMENT_OVERFLOW;
+    } else {
+        eff.flags &= (uint16_t)~AA_FLAG_HAS_DEPLOYMENT_OVERFLOW;
+    }
+    uint8_t enc_hdr[sizeof(aaFrameHdrV4)];
+    aaEncodeFrameHdrV4(&eff, enc_hdr);
+
+    int extra_args = 0;
+    if (eff.flags & AA_FLAG_HAS_PREV_HLC) extra_args++;
+    if (eff.flags & AA_FLAG_HAS_VAL_HLC) extra_args++;
+    if (eff.flags & AA_FLAG_HAS_DEPLOYMENT_OVERFLOW) extra_args++;
+
+    int total_argc = 2 + extra_args + sub_argc;
+    sds frame = sdsempty();
+    frame = sdscatfmt(frame, "*%i\r\n$7\r\nAAFRAME\r\n$104\r\n", total_argc);
+    frame = sdscatlen(frame, enc_hdr, sizeof(enc_hdr));
+    frame = sdscatlen(frame, "\r\n", 2);
+    if (eff.flags & AA_FLAG_HAS_PREV_HLC) {
+        uint8_t le[8];
+        aaPutLE64(le, prev_hlc);
+        frame = sdscatlen(frame, "$8\r\n", 4);
+        frame = sdscatlen(frame, le, sizeof(le));
+        frame = sdscatlen(frame, "\r\n", 2);
+    }
+    if (eff.flags & AA_FLAG_HAS_VAL_HLC) {
+        uint8_t le[8];
+        aaPutLE64(le, val_hlc);
+        frame = sdscatlen(frame, "$8\r\n", 4);
+        frame = sdscatlen(frame, le, sizeof(le));
+        frame = sdscatlen(frame, "\r\n", 2);
+    }
+    if (eff.flags & AA_FLAG_HAS_DEPLOYMENT_OVERFLOW) {
+        size_t blen = deployment_overflow_len * 2;
+        frame = aaCatBulkLen(frame, blen);
+        for (size_t i = 0; i < deployment_overflow_len; i++) {
+            uint8_t b[2];
+            aaPutLE16(b, deployment_overflow[i]);
+            frame = sdscatlen(frame, b, 2);
+        }
+        frame = sdscatlen(frame, "\r\n", 2);
+    }
+    for (int i = 0; i < sub_argc; i++) {
+        frame = aaCatBulkObj(frame, sub_argv[i]);
+    }
+    return frame;
+}
+
+sds aaBuildFrameResp(uint8_t op_type,
+                     uint16_t dbid,
+                     uint16_t flags,
+                     uint64_t hlc,
+                     uint16_t deployment_id,
+                     const aaShardId *shard_id,
+                     uint64_t seen_mask,
+                     uint64_t prev_hlc,
+                     uint64_t val_hlc,
+                     robj **sub_argv,
+                     int sub_argc) {
+    const aaShardId *eff_id = (shard_id && aaShardIdIsValid(shard_id)) ? shard_id : &server.aa_shard_id;
+    aaFrameHdrV4 hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.ver = AA_FRAME_HDR_VERSION_V4;
+    hdr.op_type = op_type;
+    hdr.deployment_id = deployment_id ? deployment_id : (uint16_t)server.aa_deployment_id;
+    hdr.dbid = dbid;
+    hdr.flags = (uint16_t)(flags & ~(AA_FLAG_LOCAL_HA_REPL | AA_FLAG_HAS_DEPLOYMENT_OVERFLOW));
+    hdr.hlc = hlc;
+    hdr.seen_mask = seen_mask;
+    hdr.shard_id_kind = eff_id->kind;
+    memcpy(hdr.shard_id_raw, eff_id->raw, AA_SHARD_ID_RAW_BYTES);
+    if (aaShardIdEq(eff_id, &server.aa_shard_id)) {
+        hdr.failover_epoch = aaCurrentEpoch();
+        aaCopyReplidWire(hdr.origin_replid, server.replid);
+    } else {
+        /* Foreign origin backlog lookup is wired once origin backlogs land. */
+        hdr.failover_epoch = 0;
+        aaCopyReplidWire(hdr.origin_replid, NULL);
+    }
+    return aaBuildFrameRespV4(&hdr, prev_hlc, val_hlc, NULL, 0, sub_argv, sub_argc);
+}
