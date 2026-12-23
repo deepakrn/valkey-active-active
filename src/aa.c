@@ -620,6 +620,7 @@ void aaInitServer(void) {
     if (server.aa_fullsync_load_budget_us <= 0) server.aa_fullsync_load_budget_us = (long long)AA_FULLSYNC_LOAD_BUDGET_US_DEFAULT;
     if (server.aa_fullsync_load_max_keys <= 0) server.aa_fullsync_load_max_keys = (int)AA_FULLSYNC_LOAD_MAX_KEYS_DEFAULT;
     server.aa_incr_load = NULL;
+    server.aa_slot_fence_seq = 0;
     server.aa_fenced_drops_total = 0;
     server.aa_router_reroutes_total = 0;
     server.aa_failover_epoch = 0;
