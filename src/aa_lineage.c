@@ -57,6 +57,28 @@ static inline void aaPutLE64(unsigned char *dst, uint64_t v) {
 }
 
 
+static inline uint16_t aaGetLE16(const unsigned char *src) {
+    return (uint16_t)src[0] | ((uint16_t)src[1] << 8);
+}
+
+static inline uint32_t aaGetLE32(const unsigned char *src) {
+    return (uint32_t)src[0] | ((uint32_t)src[1] << 8) |
+           ((uint32_t)src[2] << 16) | ((uint32_t)src[3] << 24);
+}
+
+static inline uint64_t aaGetLE64(const unsigned char *src) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; i++) v |= ((uint64_t)src[i]) << (i * 8);
+    return v;
+}
+
+
+static inline void aaGetShardId(const unsigned char *src, aaShardId *out) {
+    out->kind = src[0];
+    memcpy(out->raw, src + 1, AA_SHARD_ID_RAW_BYTES);
+}
+
+
 static inline void aaPutShardId(unsigned char *dst, const aaShardId *id) {
     dst[0] = id->kind;
     memcpy(dst + 1, id->raw, AA_SHARD_ID_RAW_BYTES);
@@ -1555,6 +1577,494 @@ int aaRdbSaveOriginLineage(rio *rdb, const uint8_t *slot_filter_bmp) {
 
     if (rdbSaveLen(rdb, 0) == -1) return C_ERR;
     return C_OK;
+}
+
+
+int aaRdbLoadOriginLineage(rio *rdb, int rdbflags) {
+    unsigned char hdr[AA_LINEAGE_RDB_HDR_BYTES];
+    if (rioRead(rdb, hdr, sizeof(hdr)) == 0) return C_ERR;
+
+    size_t off = 0;
+    uint8_t ver = hdr[off++];
+    if (ver != AA_LINEAGE_RDB_VER) {
+        serverLog(LL_WARNING, "AA: Unsupported RDB_OPCODE_AA_ORIGIN_LINEAGE version %u", (unsigned)ver);
+        return C_ERR;
+    }
+    uint16_t src_deployment_id = aaGetLE16(hdr + off); off += 2;
+    aaShardId src_shard_id;
+    aaGetShardId(hdr + off, &src_shard_id); off += AA_SHARD_ID_WIRE_BYTES;
+    uint8_t epoch_mode = hdr[off++];
+    if (src_deployment_id == 0 || src_deployment_id > 65534 ||
+        !aaShardIdIsValid(&src_shard_id) ||
+        (epoch_mode != AA_EPOCH_MODE_STANDALONE && epoch_mode != AA_EPOCH_MODE_CLUSTER)) {
+        serverLog(LL_WARNING, "AA: Invalid RDB 236 header identity (deployment=%u, kind=%u, mode=%u).",
+                  (unsigned)src_deployment_id, (unsigned)src_shard_id.kind, (unsigned)epoch_mode);
+        return C_ERR;
+    }
+    uint64_t failover_epoch = aaGetLE64(hdr + off); off += 8;
+    uint64_t prev_failover_epoch = aaGetLE64(hdr + off); off += 8;
+    char origin_replid[AA_REPLID_SIZE + 1];
+    char origin_replid2[AA_REPLID_SIZE + 1];
+    memcpy(origin_replid, hdr + off, AA_REPLID_SIZE); origin_replid[AA_REPLID_SIZE] = '\0'; off += AA_REPLID_SIZE;
+    memcpy(origin_replid2, hdr + off, AA_REPLID_SIZE); origin_replid2[AA_REPLID_SIZE] = '\0'; off += AA_REPLID_SIZE;
+    if (!aaIsValidHex40(origin_replid, AA_REPLID_SIZE) ||
+        !aaIsValidHex40(origin_replid2, AA_REPLID_SIZE)) {
+        serverLog(LL_WARNING, "AA: Invalid non-hex40 replid in RDB 236 header.");
+        return C_ERR;
+    }
+    uint64_t second_replid_offset = aaGetLE64(hdr + off); off += 8;
+    uint64_t gc_floor_hlc = aaGetLE64(hdr + off); off += 8;
+    uint8_t hist_cnt = hdr[off++];
+    if (hist_cnt > AA_LINEAGE_HISTORY_CAP) return C_ERR;
+
+    aaLineageHistEntry hist[AA_LINEAGE_HISTORY_CAP];
+    memset(hist, 0, sizeof(hist));
+    for (uint8_t i = 0; i < hist_cnt; i++) {
+        unsigned char hb[AA_LINEAGE_RDB_HIST_BYTES];
+        if (rioRead(rdb, hb, sizeof(hb)) == 0) return C_ERR;
+        memcpy(hist[i].replid, hb, AA_REPLID_SIZE);
+        hist[i].replid[AA_REPLID_SIZE] = '\0';
+        if (!aaIsValidHex40(hist[i].replid, AA_REPLID_SIZE)) {
+            serverLog(LL_WARNING, "AA: Invalid non-hex40 history replid in RDB 236.");
+            return C_ERR;
+        }
+        hist[i].failover_epoch = aaGetLE64(hb + AA_REPLID_SIZE);
+        hist[i].start_offset = aaGetLE64(hb + AA_REPLID_SIZE + 8);
+        hist[i].end_offset = aaGetLE64(hb + AA_REPLID_SIZE + 16);
+    }
+
+    int is_merge = (rdbflags & RDBFLAGS_AA_MERGE) != 0;
+    unsigned char cnt_buf[4];
+    if (rioRead(rdb, cnt_buf, sizeof(cnt_buf)) == 0) return C_ERR;
+    uint32_t peer_cnt = aaGetLE32(cnt_buf);
+
+    typedef struct tmpPeerRec {
+        aaShardId shard_id;
+        uint16_t deployment_id;
+        uint64_t last_acked_hlc;
+        uint8_t active_in_quorum;
+        uint8_t reintegration_fenced;
+        uint8_t retired;
+        uint64_t sync_gen;
+        uint64_t retired_hlc;
+    } tmpPeerRec;
+
+    tmpPeerRec *peers = NULL;
+    if (peer_cnt > 0) {
+        if (peer_cnt > AA_MAX_RDB_VECTOR_ENTRIES) return C_ERR;
+        peers = zmalloc(peer_cnt * sizeof(tmpPeerRec));
+        for (uint32_t i = 0; i < peer_cnt; i++) {
+            unsigned char pb[AA_LINEAGE_RDB_PEER_BYTES];
+            if (rioRead(rdb, pb, sizeof(pb)) == 0) {
+                zfree(peers);
+                return C_ERR;
+            }
+            size_t poff = 0;
+            aaGetShardId(pb + poff, &peers[i].shard_id); poff += AA_SHARD_ID_WIRE_BYTES;
+            peers[i].deployment_id = aaGetLE16(pb + poff); poff += 2;
+            peers[i].last_acked_hlc = aaGetLE64(pb + poff); poff += 8;
+            peers[i].active_in_quorum = pb[poff++];
+            peers[i].reintegration_fenced = pb[poff++];
+            peers[i].retired = pb[poff++];
+            peers[i].sync_gen = aaGetLE64(pb + poff); poff += 8;
+            peers[i].retired_hlc = aaGetLE64(pb + poff); poff += 8;
+            if (!aaShardIdIsValid(&peers[i].shard_id) ||
+                peers[i].deployment_id == 0 || peers[i].deployment_id > 65534 ||
+                peers[i].active_in_quorum > 1 ||
+                peers[i].reintegration_fenced > 1 ||
+                peers[i].retired > 1) {
+                zfree(peers);
+                return C_ERR;
+            }
+        }
+    }
+
+    if (rioRead(rdb, cnt_buf, sizeof(cnt_buf)) == 0) {
+        zfree(peers);
+        return C_ERR;
+    }
+    uint32_t vrepl_cnt = aaGetLE32(cnt_buf);
+
+    typedef struct tmpVReplRec {
+        aaShardId shard_id;
+        uint16_t deployment_id;
+        char replid[AA_REPLID_SIZE + 1];
+        uint64_t epoch;
+        uint64_t offset;
+        uint64_t durable_offset;
+    } tmpVReplRec;
+
+    tmpVReplRec *vrepls = NULL;
+    if (vrepl_cnt > 0) {
+        if (vrepl_cnt > AA_MAX_RDB_VECTOR_ENTRIES) {
+            zfree(peers);
+            return C_ERR;
+        }
+        vrepls = zmalloc(vrepl_cnt * sizeof(tmpVReplRec));
+        for (uint32_t i = 0; i < vrepl_cnt; i++) {
+            unsigned char vb[AA_LINEAGE_RDB_VREPL_BYTES];
+            if (rioRead(rdb, vb, sizeof(vb)) == 0) {
+                zfree(vrepls);
+                zfree(peers);
+                return C_ERR;
+            }
+            size_t voff = 0;
+            aaGetShardId(vb + voff, &vrepls[i].shard_id); voff += AA_SHARD_ID_WIRE_BYTES;
+            vrepls[i].deployment_id = aaGetLE16(vb + voff); voff += 2;
+            memcpy(vrepls[i].replid, vb + voff, AA_REPLID_SIZE);
+            vrepls[i].replid[AA_REPLID_SIZE] = '\0';
+            voff += AA_REPLID_SIZE;
+            vrepls[i].epoch = aaGetLE64(vb + voff); voff += 8;
+            vrepls[i].offset = aaGetLE64(vb + voff); voff += 8;
+            vrepls[i].durable_offset = aaGetLE64(vb + voff); voff += 8;
+            if (!aaShardIdIsValid(&vrepls[i].shard_id) ||
+                vrepls[i].deployment_id == 0 || vrepls[i].deployment_id > 65534 ||
+                !aaIsValidHex40(vrepls[i].replid, AA_REPLID_SIZE)) {
+                zfree(vrepls);
+                zfree(peers);
+                return C_ERR;
+            }
+        }
+    }
+
+    if (rioRead(rdb, cnt_buf, sizeof(cnt_buf)) == 0) {
+        zfree(vrepls);
+        zfree(peers);
+        return C_ERR;
+    }
+    uint32_t rw_cnt = aaGetLE32(cnt_buf);
+    tmpRetiredWriterRec *rws = NULL;
+    if (rw_cnt > 0) {
+        if (rw_cnt > AA_MAX_RETIRED_WRITERS) {
+            zfree(vrepls);
+            zfree(peers);
+            return C_ERR;
+        }
+        rws = zmalloc(rw_cnt * sizeof(tmpRetiredWriterRec));
+        for (uint32_t i = 0; i < rw_cnt; i++) {
+            unsigned char rb[AA_LINEAGE_RDB_RETIRED_WRITER_BYTES];
+            if (rioRead(rdb, rb, sizeof(rb)) == 0) {
+                zfree(rws);
+                zfree(vrepls);
+                zfree(peers);
+                return C_ERR;
+            }
+            size_t roff = 0;
+            rws[i].deployment_id = aaGetLE16(rb + roff); roff += 2;
+            rws[i].writer_epoch = aaGetLE64(rb + roff); roff += 8;
+            rws[i].replid_tag = aaGetLE64(rb + roff); roff += 8;
+            rws[i].retired_hlc = aaGetLE64(rb + roff); roff += 8;
+            rws[i].self_owned = rb[roff++];
+            if (rws[i].deployment_id == 0 || rws[i].deployment_id > 65534 ||
+                rws[i].replid_tag == 0 || rws[i].self_owned > 1) {
+                zfree(rws);
+                zfree(vrepls);
+                zfree(peers);
+                return C_ERR;
+            }
+        }
+    }
+
+    uint8_t has_slot_filter = 0;
+    if (rioRead(rdb, &has_slot_filter, 1) == 0 || has_slot_filter > 1) {
+        zfree(rws);
+        zfree(vrepls);
+        zfree(peers);
+        return C_ERR;
+    }
+    if (has_slot_filter == 1) {
+        unsigned char bmp[AA_SLOT_BITMAP_BYTES];
+        if (rioRead(rdb, bmp, sizeof(bmp)) == 0) {
+            zfree(rws);
+            zfree(vrepls);
+            zfree(peers);
+            return C_ERR;
+        }
+    }
+
+    uint64_t skip_len = rdbLoadLen(rdb, NULL);
+    if (skip_len == RDB_LENERR || skip_len > AA_MAX_RDB_LINEAGE_SKIP_LEN) {
+        zfree(rws);
+        zfree(vrepls);
+        zfree(peers);
+        return C_ERR;
+    }
+    char scratch[256];
+    while (skip_len > 0) {
+        size_t chunk = skip_len > sizeof(scratch) ? sizeof(scratch) : (size_t)skip_len;
+        if (rioRead(rdb, scratch, chunk) == 0) {
+            zfree(rws);
+            zfree(vrepls);
+            zfree(peers);
+            return C_ERR;
+        }
+        skip_len -= chunk;
+    }
+
+    if (!server.aa_enabled) {
+        zfree(rws);
+        zfree(vrepls);
+        zfree(peers);
+        return C_OK;
+    }
+
+    int rc = C_OK;
+    if (is_merge) {
+        /* Reject cross-deployment shard_id collisions against self and known peers
+         * BEFORE any zombie-fence check so a colliding peer cannot fence self. */
+        aaKnownPeer *src_kp = aaFindKnownPeer(&src_shard_id);
+        if ((aaShardIdEq(&src_shard_id, &server.aa_shard_id) &&
+             src_deployment_id != (uint16_t)server.aa_deployment_id) ||
+            (src_kp && src_kp->deployment_id != 0 && src_kp->deployment_id != src_deployment_id)) {
+            char ids[AA_SHARD_ID_STR_MAX + 1];
+            aaShardIdToStr(&src_shard_id, ids);
+            server.aa_duplicate_shard_id_total++;
+            serverLog(LL_WARNING,
+                      "AA: DUPLICATE_SHARD_ID in RDB 236 merge header (shard_id=%s deployment=%u).",
+                      ids, (unsigned)src_deployment_id);
+            rc = C_ERR;
+            goto cleanup;
+        }
+        for (uint32_t i = 0; i < peer_cnt; i++) {
+            aaKnownPeer *ekp = aaFindKnownPeer(&peers[i].shard_id);
+            if ((aaShardIdEq(&peers[i].shard_id, &server.aa_shard_id) &&
+                 peers[i].deployment_id != (uint16_t)server.aa_deployment_id) ||
+                (ekp && ekp->deployment_id != 0 && ekp->deployment_id != peers[i].deployment_id)) {
+                char ids[AA_SHARD_ID_STR_MAX + 1];
+                aaShardIdToStr(&peers[i].shard_id, ids);
+                server.aa_duplicate_shard_id_total++;
+                serverLog(LL_WARNING,
+                          "AA: DUPLICATE_SHARD_ID in RDB 236 merge peers[%u] (shard_id=%s deployment=%u).",
+                          (unsigned)i, ids, (unsigned)peers[i].deployment_id);
+                rc = C_ERR;
+                goto cleanup;
+            }
+        }
+        for (uint32_t i = 0; i < vrepl_cnt; i++) {
+            aaKnownPeer *ekp = aaFindKnownPeer(&vrepls[i].shard_id);
+            if ((aaShardIdEq(&vrepls[i].shard_id, &server.aa_shard_id) &&
+                 vrepls[i].deployment_id != (uint16_t)server.aa_deployment_id) ||
+                (ekp && ekp->deployment_id != 0 && ekp->deployment_id != vrepls[i].deployment_id)) {
+                char ids[AA_SHARD_ID_STR_MAX + 1];
+                aaShardIdToStr(&vrepls[i].shard_id, ids);
+                server.aa_duplicate_shard_id_total++;
+                serverLog(LL_WARNING,
+                          "AA: DUPLICATE_SHARD_ID in RDB 236 merge vrepls[%u] (shard_id=%s deployment=%u).",
+                          (unsigned)i, ids, (unsigned)vrepls[i].deployment_id);
+                rc = C_ERR;
+                goto cleanup;
+            }
+        }
+
+        uint64_t cur_ep = aaCurrentEpoch();
+        if (aaShardIdEq(&src_shard_id, &server.aa_shard_id) &&
+            src_deployment_id == (uint16_t)server.aa_deployment_id &&
+            failover_epoch > cur_ep) {
+            char ids[AA_SHARD_ID_STR_MAX + 1];
+            aaShardIdToStr(&src_shard_id, ids);
+            serverLog(LL_WARNING,
+                      "AA: Zombie fence triggered from RDB 236 (shard_id=%s deployment=%u, incoming epoch=%llu > local=%llu).",
+                      ids, (unsigned)src_deployment_id,
+                      (unsigned long long)failover_epoch,
+                      (unsigned long long)cur_ep);
+            server.aa_zombie_fenced = 1;
+            server.aa_zombie_write_fenced = 1;
+            if (aaLineageConfSaveAtomic() == C_ERR) {
+                serverLog(LL_WARNING, "AA: Failed to persist zombie fence state from RDB 236.");
+            }
+        }
+        if (gc_floor_hlc > server.aa_gc_floor_hlc) {
+            server.aa_gc_floor_hlc = gc_floor_hlc;
+        }
+        if (!has_slot_filter) {
+            for (uint32_t i = 0; i < peer_cnt; i++) {
+                if (aaShardIdEq(&peers[i].shard_id, &server.aa_shard_id)) continue;
+                aaKnownPeer *existing = aaFindKnownPeer(&peers[i].shard_id);
+                if (!existing && !peers[i].retired && !peers[i].reintegration_fenced) continue;
+                aaKnownPeer *p = existing ? existing : aaGetOrCreateKnownPeer(&peers[i].shard_id, peers[i].deployment_id, 0);
+                if (!p) continue;
+                if (p->deployment_id == 0) p->deployment_id = peers[i].deployment_id;
+                if (peers[i].last_acked_hlc > p->last_acked_hlc) {
+                    p->last_acked_hlc = peers[i].last_acked_hlc;
+                }
+                if (peers[i].sync_gen > p->sync_gen) {
+                    p->sync_gen = peers[i].sync_gen;
+                }
+                if (peers[i].reintegration_fenced) p->reintegration_fenced = 1;
+                if (peers[i].retired) {
+                    p->retired = 1;
+                    p->active_in_quorum = 0;
+                    if (peers[i].retired_hlc > p->retired_hlc) p->retired_hlc = peers[i].retired_hlc;
+                } else if (existing && peers[i].active_in_quorum && !p->reintegration_fenced && !p->retired) {
+                    p->active_in_quorum = 1;
+                }
+            }
+        }
+        for (uint32_t i = 0; i < vrepl_cnt; i++) {
+            if (has_slot_filter) continue;
+            if (aaShardIdEq(&vrepls[i].shard_id, &server.aa_shard_id)) continue;
+            if (aaIsShardIdRetired(&vrepls[i].shard_id)) continue;
+            aaOriginOffset *v = aaGetOrCreateVRepl(&vrepls[i].shard_id, vrepls[i].deployment_id);
+            if (!v) continue;
+            int in_valid = !aaIsAllZeroHex40(vrepls[i].replid);
+            int cur_valid = aaIsValidHex40(v->origin_replid, strnlen(v->origin_replid, AA_REPLID_SIZE)) &&
+                            !aaIsAllZeroHex40(v->origin_replid);
+            if (vrepls[i].epoch > v->epoch) {
+                v->epoch = vrepls[i].epoch;
+                if (in_valid) memcpy(v->origin_replid, vrepls[i].replid, AA_REPLID_SIZE + 1);
+                v->offset = vrepls[i].offset;
+                v->durable_offset = vrepls[i].durable_offset;
+            } else if (vrepls[i].epoch == v->epoch) {
+                if (!cur_valid && in_valid) {
+                    memcpy(v->origin_replid, vrepls[i].replid, AA_REPLID_SIZE + 1);
+                    cur_valid = 1;
+                }
+                if (!in_valid || !cur_valid || memcmp(v->origin_replid, vrepls[i].replid, AA_REPLID_SIZE) == 0) {
+                    if (vrepls[i].offset > v->offset) v->offset = vrepls[i].offset;
+                    if (vrepls[i].durable_offset > v->durable_offset) v->durable_offset = vrepls[i].durable_offset;
+                }
+            }
+        }
+        /* retired_writers are intentionally skipped on is_merge so remote peers
+         * never drop in-flight deltas from non-failover configEpoch bumps. */
+    } else {
+        /* Non-merge load (local restart or HA standby FULLRESYNC inheritance). */
+        uint8_t expected_mode = server.cluster_enabled ? AA_EPOCH_MODE_CLUSTER : AA_EPOCH_MODE_STANDALONE;
+        if (epoch_mode != expected_mode) {
+            serverLog(LL_WARNING,
+                      "AA: Refusing RDB 236 load with epoch_mode=%u (expected %u).",
+                      (unsigned)epoch_mode, (unsigned)expected_mode);
+            rc = C_ERR;
+            goto cleanup;
+        }
+        if (src_deployment_id != (uint16_t)server.aa_deployment_id) {
+            serverLog(LL_WARNING,
+                      "AA: Refusing RDB 236 load from different deployment_id=%u (local aa-deployment-id=%d).",
+                      (unsigned)src_deployment_id, server.aa_deployment_id);
+            rc = C_ERR;
+            goto cleanup;
+        }
+        int is_repl_sync = (rdbflags & RDBFLAGS_REPLICATION) != 0;
+        if (!is_repl_sync) {
+            if (aaStashLoadedIdentity(src_deployment_id, &src_shard_id, epoch_mode) != C_OK) {
+                rc = C_ERR;
+                goto cleanup;
+            }
+            /* On live non-sync reloads (DEBUG RELOAD / LOADAOF), server.aa_shard_id is
+             * already loaded; reject mismatches before mutating live lineage state. */
+            if (aaShardIdIsValid(&server.aa_shard_id) &&
+                !aaShardIdEq(&src_shard_id, &server.aa_shard_id)) {
+                char rs[AA_SHARD_ID_STR_MAX + 1], ls[AA_SHARD_ID_STR_MAX + 1];
+                aaShardIdToStr(&src_shard_id, rs);
+                aaShardIdToStr(&server.aa_shard_id, ls);
+                serverLog(LL_WARNING,
+                          "AA: Refusing RDB 236 reload with shard_id=%s (local shard_id=%s).",
+                          rs, ls);
+                rc = C_ERR;
+                goto cleanup;
+            }
+        }
+
+        if (!server.cluster_enabled && server.aa_shard_uuid_cfg && server.aa_shard_uuid_cfg[0] != '\0') {
+            aaShardId cfg_id;
+            if (!aaUuidIsV4Str(server.aa_shard_uuid_cfg, strlen(server.aa_shard_uuid_cfg)) ||
+                aaShardIdFromStr(server.aa_shard_uuid_cfg, strlen(server.aa_shard_uuid_cfg), &cfg_id) != C_OK ||
+                !aaShardIdEq(&src_shard_id, &cfg_id)) {
+                char ids[AA_SHARD_ID_STR_MAX + 1];
+                aaShardIdToStr(&src_shard_id, ids);
+                serverLog(LL_WARNING,
+                          "AA: Refusing RDB 236 load with shard_id=%s contradicting pinned aa-shard-uuid=%s.",
+                          ids, server.aa_shard_uuid_cfg);
+                rc = C_ERR;
+                goto cleanup;
+            }
+        }
+        const aaShardId *effective_self_id = &server.aa_shard_id;
+        if (!server.cluster_enabled && failover_epoch > server.aa_failover_epoch) {
+            server.aa_failover_epoch = failover_epoch;
+            if (!aaIsAllZeroHex40(origin_replid)) {
+                memcpy(server.replid, origin_replid, AA_REPLID_SIZE + 1);
+            }
+        }
+        if (!server.cluster_enabled && prev_failover_epoch > server.aa_prev_failover_epoch) {
+            server.aa_prev_failover_epoch = prev_failover_epoch;
+        }
+        if (gc_floor_hlc > server.aa_gc_floor_hlc) {
+            server.aa_gc_floor_hlc = gc_floor_hlc;
+        }
+        if (server.aa_lineage_hist_count == 0 && hist_cnt > 0) {
+            memcpy(server.aa_lineage_history, hist, sizeof(hist));
+            server.aa_lineage_hist_head = 0;
+            server.aa_lineage_hist_count = (int)hist_cnt;
+        }
+        if (server.aa_origin_replid2[0] == '\0' && !aaIsAllZeroHex40(origin_replid2)) {
+            memcpy(server.aa_origin_replid2, origin_replid2, AA_REPLID_SIZE + 1);
+            server.aa_second_replid_offset = second_replid_offset;
+        }
+        if (!has_slot_filter) {
+            for (uint32_t i = 0; i < peer_cnt; i++) {
+                if (aaShardIdEq(&peers[i].shard_id, effective_self_id)) continue;
+                aaKnownPeer *existing = aaFindKnownPeer(&peers[i].shard_id);
+                if (!existing && !peers[i].retired && !peers[i].reintegration_fenced) continue;
+                aaKnownPeer *p = existing ? existing : aaGetOrCreateKnownPeer(&peers[i].shard_id, peers[i].deployment_id, 0);
+                if (!p) continue;
+                if (p->deployment_id == 0) p->deployment_id = peers[i].deployment_id;
+                if (peers[i].last_acked_hlc > p->last_acked_hlc) p->last_acked_hlc = peers[i].last_acked_hlc;
+                if (peers[i].sync_gen > p->sync_gen) p->sync_gen = peers[i].sync_gen;
+                if (peers[i].reintegration_fenced) p->reintegration_fenced = 1;
+                if (peers[i].retired) {
+                    p->retired = 1;
+                    p->active_in_quorum = 0;
+                    if (peers[i].retired_hlc > p->retired_hlc) p->retired_hlc = peers[i].retired_hlc;
+                } else if (existing && peers[i].active_in_quorum && !p->reintegration_fenced && !p->retired) {
+                    p->active_in_quorum = 1;
+                }
+            }
+            for (uint32_t i = 0; i < rw_cnt; i++) {
+                if (aaRegisterRetiredWriter(rws[i].deployment_id,
+                                            rws[i].writer_epoch,
+                                            rws[i].replid_tag,
+                                            rws[i].retired_hlc,
+                                            1,
+                                            rws[i].self_owned) != C_OK) {
+                    serverLog(LL_WARNING, "AA: Failed restoring retired_writers from RDB 236.");
+                    rc = C_ERR;
+                    goto cleanup;
+                }
+            }
+        }
+        for (uint32_t i = 0; i < vrepl_cnt; i++) {
+            if (has_slot_filter) continue;
+            if (aaIsShardIdRetired(&vrepls[i].shard_id)) continue;
+            aaOriginOffset *v = aaGetOrCreateVRepl(&vrepls[i].shard_id, vrepls[i].deployment_id);
+            if (!v) continue;
+            int in_valid = !aaIsAllZeroHex40(vrepls[i].replid);
+            int cur_valid = aaIsValidHex40(v->origin_replid, strnlen(v->origin_replid, AA_REPLID_SIZE)) &&
+                            !aaIsAllZeroHex40(v->origin_replid);
+            if (vrepls[i].epoch > v->epoch) {
+                v->epoch = vrepls[i].epoch;
+                if (in_valid) memcpy(v->origin_replid, vrepls[i].replid, AA_REPLID_SIZE + 1);
+                v->offset = vrepls[i].offset;
+                v->durable_offset = vrepls[i].durable_offset;
+            } else if (vrepls[i].epoch == v->epoch) {
+                if (!cur_valid && in_valid) {
+                    memcpy(v->origin_replid, vrepls[i].replid, AA_REPLID_SIZE + 1);
+                    cur_valid = 1;
+                }
+                if (!in_valid || !cur_valid || memcmp(v->origin_replid, vrepls[i].replid, AA_REPLID_SIZE) == 0) {
+                    if (vrepls[i].offset > v->offset) v->offset = vrepls[i].offset;
+                    if (vrepls[i].durable_offset > v->durable_offset) v->durable_offset = vrepls[i].durable_offset;
+                }
+            }
+        }
+        aaMirrorSelfLineageToBacklog();
+    }
+
+cleanup:
+    zfree(rws);
+    zfree(vrepls);
+    zfree(peers);
+    return rc;
 }
 
 

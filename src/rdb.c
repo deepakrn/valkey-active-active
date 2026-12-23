@@ -3946,6 +3946,9 @@ static int rdbLoadOneItem(rio *rdb,
             s->should_expand_db = 0;
         }
         return RDB_ITEM_MORE; /* Read next opcode. */
+    } else if (type == RDB_OPCODE_AA_ORIGIN_LINEAGE) {
+        if (aaRdbLoadOriginLineage(rdb, rdbflags) == C_ERR) goto loaderr;
+        return RDB_ITEM_MORE;
     } else if (type == RDB_OPCODE_SLOT_IMPORT) {
         if (clusterRDBLoadSlotImport(rdb, rdb_loading_ctx->dbarray) == C_ERR) goto eoferr;
         return RDB_ITEM_MORE; /* Read next opcode. */
