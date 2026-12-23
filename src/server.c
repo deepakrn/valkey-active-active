@@ -3858,7 +3858,7 @@ int isReplicatedClient(client *c) {
 
 /* Commands arriving from the primary client or AOF client, should never be rejected. */
 int mustObeyClient(client *c) {
-    return c->id == CLIENT_ID_AOF || isReplicatedClient(c);
+    return c->id == CLIENT_ID_AOF || isReplicatedClient(c) || c->flag.icr_peer;
 }
 
 bool clientSupportStandAloneRedirect(client *c) {
@@ -4298,7 +4298,7 @@ void call(client *c, int flags) {
     /* Call the command. */
     uint8_t aa_crdt_id = 0;
     aaCmdGateAction aa_act = AA_GATE_PASS_LOCAL_NO_AA;
-    if (server.aa_enabled && !c->flag.primary && c->id != CLIENT_ID_AOF && !c->slot_migration_job) {
+    if (server.aa_enabled && !c->flag.icr_peer && !c->flag.primary && c->id != CLIENT_ID_AOF && !c->slot_migration_job) {
         int aa_topo_cluster_block = 0;
         if (aaIsTopologyFenced() && c->cmd->proc == clusterCommand && c->argc >= 2) {
             const char *sub = objectGetVal(c->argv[1]);
@@ -4545,7 +4545,7 @@ void call(client *c, int flags) {
         /* Call alsoPropagate() only if at least one of AOF / replication
          * propagation is needed. */
         if (propagate_flags != PROPAGATE_NONE) alsoPropagate(c->db->id, c->argv, c->argc, propagate_flags, c->slot);
-    } else if (server.aa_enabled && !c->flag.primary && !c->slot_migration_job &&
+    } else if (server.aa_enabled && !c->flag.icr_peer && !c->flag.primary && !c->slot_migration_job &&
                c->id != CLIENT_ID_AOF && aa_act != AA_GATE_DELEGATE_CRDT) {
         aaAfterCommandCall(c, dirty, PROPAGATE_NONE);
     }
@@ -5193,9 +5193,10 @@ int processCommand(client *c) {
         return C_OK;
     }
 
-    /* If the server is paused, block the client until the pause has ended. Replicas and slot
-     * export clients are never paused to allow failover/slot migration to succeed. */
-    if (!c->flag.replica && (!c->slot_migration_job || isImportSlotMigrationJob(c->slot_migration_job)) &&
+    /* If the server is paused, block the client until the pause has ended. Replicas, AA
+     * replication links, and slot export clients are never paused so failover, AA
+     * convergence, and slot migration succeed. */
+    if (!c->flag.replica && !c->flag.icr_peer && (!c->slot_migration_job || isImportSlotMigrationJob(c->slot_migration_job)) &&
         ((isPausedActions(PAUSE_ACTION_CLIENT_ALL)) || ((isPausedActions(PAUSE_ACTION_CLIENT_WRITE)) && is_may_replicate_command))) {
         blockPostponeClient(c);
         return C_OK;
@@ -5217,7 +5218,7 @@ int processCommand(client *c) {
         }
     }
     int aa_topo_block = server.aa_enabled && aaIsTopologyFenced() &&
-                        !c->flag.primary && c->id != CLIENT_ID_AOF && !c->slot_migration_job &&
+                        !c->flag.icr_peer && !c->flag.primary && c->id != CLIENT_ID_AOF && !c->slot_migration_job &&
                         (aa_topo_cluster_block ||
                          (c->cmd->proc != clusterCommand &&
                           c->cmd->proc != configSetCommand && c->cmd->proc != configRewriteCommand &&
@@ -5232,8 +5233,9 @@ int processCommand(client *c) {
         c->cmd->rejected_calls++;
         return C_OK;
     }
-    if (server.aa_enabled && !c->flag.primary && !c->slot_migration_job &&
-        c->id != CLIENT_ID_AOF && (is_exec || is_write_command) && !aaCanReserveCommandHlc(c, is_exec)) {
+    if (server.aa_enabled && !c->flag.icr_peer && !c->flag.primary && !c->slot_migration_job &&
+        c->id != CLIENT_ID_AOF && c->cmd->proc != aaframeCommand &&
+        (is_exec || is_write_command) && !aaCanReserveCommandHlc(c, is_exec)) {
         server.aa_clock.borrow_stalls_total++;
         if (is_exec) discardTransaction(c);
         rejectCommandFormat(c, 1, "-TRYAGAIN HLC borrow budget exhausted");
@@ -5244,7 +5246,7 @@ int processCommand(client *c) {
     if (c->flag.multi && c->cmd->proc != execCommand && c->cmd->proc != discardCommand &&
         c->cmd->proc != quitCommand &&
         c->cmd->proc != resetCommand) {
-        if (server.aa_enabled && !c->flag.primary && !c->slot_migration_job && c->id != CLIENT_ID_AOF) {
+        if (server.aa_enabled && !c->flag.icr_peer && !c->flag.primary && !c->slot_migration_job && c->id != CLIENT_ID_AOF) {
             uint8_t aa_crdt_id = 0;
             aaCmdGateAction aa_act =
                 aa_hooks.on_command_gate ? aa_hooks.on_command_gate(c, true, &aa_crdt_id) : AA_GATE_PASS_LOCAL_NO_AA;

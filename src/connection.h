@@ -166,6 +166,7 @@ typedef struct ConnectionType {
 
     /* TLS specified methods */
     sds (*get_peer_cert)(struct connection *conn);
+    int (*has_verified_peer_cert)(struct connection *conn);
 
     /* Get peer user based on connection type. If cert_username is non-NULL,
      * it is set to the extracted certificate field value. */
@@ -464,6 +465,15 @@ static inline sds connGetPeerCert(connection *conn) {
     }
 
     return NULL;
+}
+
+/* Return 1 iff conn carries a peer certificate verified with X509_V_OK
+ * (and server-side TLS_CLIENT_AUTH_NO is never treated as verified). */
+static inline int connHasVerifiedPeerCert(connection *conn) {
+    if (!conn || !conn->type || !conn->type->has_verified_peer_cert) {
+        return 0;
+    }
+    return conn->type->has_verified_peer_cert(conn);
 }
 
 /* Get peer user based on connection type. If cert_username is non-NULL,

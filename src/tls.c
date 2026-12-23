@@ -2195,6 +2195,26 @@ static sds connTLSGetPeerCert(connection *conn_) {
     return cert_pem;
 }
 
+static int connTLSHasVerifiedPeerCertImpl(connection *conn_) {
+    if (!conn_ || conn_->type != connectionTypeTls()) return 0;
+    tls_connection *conn = (tls_connection *)conn_;
+    if (!conn->ssl) return 0;
+    /* Under SSL_VERIFY_NONE OpenSSL leaves SSL_get_verify_result() == X509_V_OK
+     * even for self-signed client certs; fail closed on server-side sockets. */
+    if (SSL_is_server(conn->ssl) && server.tls_auth_clients == TLS_CLIENT_AUTH_NO) return 0;
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+    X509 *cert = SSL_get0_peer_certificate(conn->ssl);
+#else
+    X509 *cert = SSL_get_peer_certificate(conn->ssl);
+#endif
+    if (!cert) return 0;
+    long vres = SSL_get_verify_result(conn->ssl);
+#if OPENSSL_VERSION_NUMBER < 0x30000000L
+    X509_free(cert);
+#endif
+    return vres == X509_V_OK ? 1 : 0;
+}
+
 static ConnectionType CT_TLS = {
     /* connection type */
     .get_type = connTLSGetType,
@@ -2242,6 +2262,7 @@ static ConnectionType CT_TLS = {
 
     /* TLS specified methods */
     .get_peer_cert = connTLSGetPeerCert,
+    .has_verified_peer_cert = connTLSHasVerifiedPeerCertImpl,
     .get_peer_user = tlsGetPeerUser,
 
     /* Miscellaneous */
