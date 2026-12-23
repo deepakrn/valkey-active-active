@@ -496,6 +496,10 @@ typedef struct aaIncrRdbLoadState {
 void aaCancelIncrRdbLoad(void);
 void aaCommand(client *c);
 void aaFetchMissingCommand(struct client *c);
+int aaCrdtExecuteCommand(struct client *c, uint8_t crdt_type_id);
+int aaCrdtTryGetReply(struct client *c, robj *o, robj *key_obj);
+const char *aaCrdtGetTypeName(const robj *o);
+uint8_t aaCrdtCheckNonAaModuleRead(struct client *c);
 void psyncAACommand(client *c);
 
 #endif /* VALKEY_AA_H */
