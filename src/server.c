@@ -7322,6 +7322,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                             "durable_hlc_watermark:%llu\r\n"
                             "outbound_hold_bytes:%zu\r\n"
                             "aa_backlog_total_bytes:%zu\r\n"
+                            "aa_active_fullsyncs:%d\r\n"
                             "frames_sent_total:%llu\r\n"
                             "frames_recv_total:%llu\r\n"
                             "fenced_drops_total:%llu\r\n"
@@ -7361,6 +7362,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                             (unsigned long long)server.aa_durable_hlc_watermark,
                             server.aa_outbound_hold_bytes,
                             server.aa_backlog_total_bytes,
+                            server.aa_active_fullsyncs,
                             (unsigned long long)server.aa_frames_sent_total,
                             (unsigned long long)server.aa_frames_recv_total,
                             (unsigned long long)server.aa_fenced_drops_total,
@@ -7373,6 +7375,77 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                             (unsigned long long)server.aa_same_deployment_tie_total,
                             (unsigned long long)server.aa_same_deployment_tie_total,
                             retired_streams);
+        {
+            sds ffs = sdsempty();
+            int ffs_first = 1;
+            if (server.aa_known_peers) {
+                listIter ffs_li;
+                listNode *ffs_ln;
+                listRewind(server.aa_known_peers, &ffs_li);
+                while ((ffs_ln = listNext(&ffs_li)) != NULL) {
+                    aaKnownPeer *kp = ffs_ln->value;
+                    if (!aaShardIdIsValid(&kp->shard_id)) continue;
+                    if (kp->force_fullsync_persisted) {
+                        char kp_id[AA_SHARD_ID_STR_MAX + 1];
+                        aaShardIdToStr(&kp->shard_id, kp_id);
+                        if (!ffs_first) ffs = sdscatlen(ffs, ",", 1);
+                        ffs = sdscat(ffs, kp_id);
+                        ffs_first = 0;
+                    }
+                }
+            }
+            sds vr = aaFormatVReplString(0);
+            sds vrf = aaFormatVReplString(1);
+            sds vr2 = aaFormatVRepl2String(0);
+            info = sdscatprintf(info,
+                                "v_repl:%s\r\n"
+                                "v_repl_fsync:%s\r\n"
+                                "v_repl2:%s\r\n"
+                                "force_fullsync_peers:%s\r\n",
+                                (vr && sdslen(vr)) ? vr : "-",
+                                (vrf && sdslen(vrf)) ? vrf : "-",
+                                (vr2 && sdslen(vr2)) ? vr2 : "-",
+                                ffs_first ? "-" : ffs);
+            sdsfree(ffs);
+            sdsfree(vr);
+            sdsfree(vrf);
+            sdsfree(vr2);
+        }
+        if (server.aa_peer_links) {
+            listIter li;
+            listNode *ln;
+            int idx = 0;
+            mstime_t now = mstime();
+            listRewind(server.aa_peer_links, &li);
+            while ((ln = listNext(&li)) != NULL) {
+                aaPeerLink *link = ln->value;
+                aaKnownPeer *kp = link->has_peer_uuid ? aaFindKnownPeer(&link->peer_shard_id) : NULL;
+                char peer_id_str[AA_SHARD_ID_STR_MAX + 1];
+                if (link->has_peer_uuid && aaShardIdIsValid(&link->peer_shard_id)) {
+                    aaShardIdToStr(&link->peer_shard_id, peer_id_str);
+                } else {
+                    peer_id_str[0] = '-';
+                    peer_id_str[1] = '\0';
+                }
+                long long ack_ms = kp ? (now - kp->last_ack_mstime) : -1;
+                const char *lerr = (link->last_error && sdslen(link->last_error)) ? link->last_error :
+                                   (kp && kp->last_error && sdslen(kp->last_error)) ? kp->last_error : "none";
+                info = sdscatprintf(info,
+                                    "peer%d:shard_id=%s,deployment=%u,replid=%s,epoch=%llu,state=%d,ack_ms=%lld,last_error=%s,fenced=%d,quorum=%d,retired=%d,obuf=%zu\r\n",
+                                    idx++,
+                                    peer_id_str,
+                                    (unsigned)link->peer_deployment_id,
+                                    link->remote_replid[0] ? link->remote_replid : "-",
+                                    (unsigned long long)link->remote_epoch,
+                                    (int)link->state,
+                                    ack_ms,
+                                    lerr,
+                                    kp ? kp->reintegration_fenced : 0,
+                                    kp ? kp->active_in_quorum : 0,
+                                    (link->retired || (kp && kp->retired)) ? 1 : 0,
+                                    link->icr_client ? getClientOutputBufferMemoryUsage(link->icr_client) : 0);
+            }
+        }
     }
 
     /* Replication */
