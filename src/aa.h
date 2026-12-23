@@ -79,6 +79,7 @@ void aaAfterCommandCall(struct client *c, long long dirty_delta, int propagate_f
 void aaPropagateLocalOnly(struct serverDb *db, robj **argv, int argc);
 int aaIsInboundTlsAllowed(struct client *c);
 void aaframeCommand(struct client *c);
+void aaHandleExpiredKey(struct serverDb *db, robj *keyobj, const aaKeyMeta *meta, uint64_t ttl_hlc);
 
 /* Key metadata and HLC wrappers */
 aaKeyMeta *aaGetKeyMeta(const robj *o);
