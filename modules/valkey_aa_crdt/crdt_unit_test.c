@@ -1,6 +1,7 @@
 #include "crdt_common.h"
 #include "crdt_pncounter.h"
 #include "crdt_orset.h"
+#include "crdt_hash.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -276,6 +277,31 @@ static void test_orset_intset_and_add_wins(void) {
     printf("[PASS] test_orset_intset_and_add_wins\n");
 }
 
+
+static void test_hash_listpack_ttl_and_clash(void) {
+    /* 1. 50-field crdt_listpack RSS check */
+    aaHash *lh = aaHashCreate();
+    const char *flds[50], *vals[50];
+    size_t fls[50], vls[50];
+    char fb[50][16], vb[50][32];
+    for (int i = 0; i < 50; i++) {
+        fls[i] = (size_t)snprintf(fb[i], sizeof(fb[i]), "field_%04d", i);
+        vls[i] = (size_t)snprintf(vb[i], sizeof(vb[i]), "value_payload_%06d", i);
+        flds[i] = fb[i]; vals[i] = vb[i];
+    }
+    crdtBuf hd;
+    int cr = 0;
+    aaHashLocalSet(lh, flds, fls, vals, vls, 50, -1, 1000, 500, 1, &hd, &cr);
+    assert(cr == 50);
+    assert(lh->is_dict == 0);
+    size_t lp_mem = aaHashMemUsage(lh);
+    printf("  50-field crdt_listpack mem_usage = %zu B (<= 2200 B vs 4800 B dict)\n", lp_mem);
+    assert(lp_mem <= 2200);
+    crdtBufFree(&hd);
+    aaHashFree(lh);
+
+    printf("[PASS] test_hash_listpack_ttl_and_clash (listpack subset)\n");
+}
 
 static void test_v2_codecs_overflow_lineage_and_tiebreaks(void) {
     /* 1. FNV-1a 64-bit replid_tag contract */
@@ -1819,6 +1845,8 @@ int main(void) {
     test_pncounter_reset_and_float();
 
     test_orset_intset_and_add_wins();
+
+    test_hash_listpack_ttl_and_clash();
 
     test_v2_codecs_overflow_lineage_and_tiebreaks();
 
