@@ -167,6 +167,7 @@ typedef struct ConnectionType {
     /* TLS specified methods */
     sds (*get_peer_cert)(struct connection *conn);
     int (*has_verified_peer_cert)(struct connection *conn);
+    int (*peer_cert_matches_any_san)(struct connection *conn, const char *allowed_csv);
 
     /* Get peer user based on connection type. If cert_username is non-NULL,
      * it is set to the extracted certificate field value. */
@@ -474,6 +475,19 @@ static inline int connHasVerifiedPeerCert(connection *conn) {
         return 0;
     }
     return conn->type->has_verified_peer_cert(conn);
+}
+
+/* Return 1 iff allowed_csv is empty, conn is client-side TLS (identity checked by
+ * connTLSSetVerifyHost), or conn's accepted server-side peer cert matches at least
+ * one configured DNS/wildcard/IP entry via RFC 6125 checks. */
+static inline int connPeerCertMatchesAnySan(connection *conn, const char *allowed_csv) {
+    if (!allowed_csv || allowed_csv[0] == '\0') {
+        return 1;
+    }
+    if (!conn || !conn->type || !conn->type->peer_cert_matches_any_san) {
+        return 0;
+    }
+    return conn->type->peer_cert_matches_any_san(conn, allowed_csv);
 }
 
 /* Get peer user based on connection type. If cert_username is non-NULL,

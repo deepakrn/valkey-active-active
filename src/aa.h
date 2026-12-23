@@ -34,7 +34,15 @@ extern hashtableType aaTtlMetaKVStoreType;
 
 /* Heap-allocated per-client Active-Active state (NULL when AA disabled/inactive) */
 typedef struct aaClientState {
+    aaShardId peer_shard_id;
+    uint16_t peer_deployment_id;
+    int has_peer_uuid;
     long long prev_expire;
+    char peer_replid[AA_REPLID_SIZE + 1];
+    uint64_t peer_epoch;
+    uint8_t peer_slots[AA_SLOT_BITMAP_BYTES];
+    int peer_has_slots;
+    uint64_t peer_proto_ver;
     uint8_t *del_exists_bmp;
     size_t del_exists_count;
     sds *optin_keys;
@@ -82,7 +90,12 @@ aaCmdGateAction aaCommandGate(struct client *c, bool is_multi_queue, uint8_t *ou
 void aaBeforeCommandCall(struct client *c);
 void aaAfterCommandCall(struct client *c, long long dirty_delta, int propagate_flags);
 void aaPropagateLocalOnly(struct serverDb *db, robj **argv, int argc);
+void aaOnTlsContextReload(void);
+void aaOnPeerAuthConfigChanged(int sans_changed);
+int aaValidateAllowedSansConfig(const char *allowed_csv, const char **err);
 int aaIsAuthorizedAaFrameClient(struct client *c);
+int aaIsAllowedOutboundPeerCommand(struct client *c);
+int aaCheckInboundPeerPrincipal(struct client *c, const char *cmdname);
 int aaIsInboundTlsAllowed(struct client *c);
 void aaframeCommand(struct client *c);
 void aaHandleExpiredKey(struct serverDb *db, robj *keyobj, const aaKeyMeta *meta, uint64_t ttl_hlc, uint16_t ttl_deployment_id);
@@ -290,5 +303,7 @@ void aaAdvanceVReplEx(const aaShardId *shard_uuid,
                       uint64_t hlc,
                       int advance_offset);
 void aaSetVReplDurable(const aaShardId *shard_uuid, uint16_t deployment_id, uint64_t durable_offset);
+void aaWritePeerProto(client *c, const char *buf, size_t len);
+void aaPeerOnDisconnect(client *c);
 
 #endif /* VALKEY_AA_H */
