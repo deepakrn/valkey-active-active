@@ -368,8 +368,10 @@ void aaInitServer(void) {
     server.aa_backlog_total_bytes = 0;
     server.aa_backlog_oversize_reset_total = 0;
     server.aa_v_repl = listCreate();
+    server.aa_outbound_peers = listCreate();
     server.aa_applied_hlc_watermark = 0;
     server.aa_durable_hlc_watermark = 0;
+    server.aa_router_reroutes_total = 0;
     server.aa_failover_epoch = 0;
     server.aa_duplicate_shard_id_total = 0;
     server.aa_same_deployment_tie_total = 0;
@@ -419,6 +421,13 @@ void aaCheckPreClusterStartupConfig(void) {
 void aaCheckStartupConfig(void) {
     if (!server.aa_enabled) return;
     aaCheckPreClusterStartupConfig();
+    if (!server.cluster_enabled && !aaShardIdIsValid(&server.aa_shard_id) &&
+        server.aa_shard_uuid_cfg && server.aa_shard_uuid_cfg[0] != '\0') {
+        aaShardId cfg_id;
+        if (aaShardIdFromStr(server.aa_shard_uuid_cfg, strlen(server.aa_shard_uuid_cfg), &cfg_id) == C_OK) {
+            server.aa_shard_id = cfg_id;
+        }
+    }
 }
 
 void aaFreeServerState(void) {
@@ -437,6 +446,13 @@ void aaFreeServerState(void) {
         listRelease(server.aa_origin_backlogs);
         server.aa_origin_backlogs = NULL;
         server.aa_backlog_total_bytes = 0;
+    }
+    if (server.aa_outbound_peers) {
+        while (listLength(server.aa_outbound_peers) > 0) {
+            listDelNode(server.aa_outbound_peers, listFirst(server.aa_outbound_peers));
+        }
+        listRelease(server.aa_outbound_peers);
+        server.aa_outbound_peers = NULL;
     }
     if (server.aa_v_repl) {
         while (listLength(server.aa_v_repl) > 0) {
@@ -1296,6 +1312,22 @@ int aaWriteAllFd(int fd, const char *buf, size_t len) {
         written += (size_t)n;
     }
     return C_OK;
+}
+
+void aaWritePeerProto(client *c, const char *buf, size_t len) {
+    if (!c || c->flag.close_asap || c->flag.close_after_reply || !c->conn) return;
+    uint64_t old_push = c->flag.pushing;
+    c->flag.pushing = 1;
+    addReplyProto(c, buf, len);
+    c->flag.pushing = old_push;
+}
+
+void aaPeerOnDisconnect(client *c) {
+    if (!c) return;
+    if (server.aa_outbound_peers) {
+        listNode *ln = listSearchKey(server.aa_outbound_peers, c);
+        if (ln) listDelNode(server.aa_outbound_peers, ln);
+    }
 }
 
 aaOriginBacklog *aaFindOriginBacklog(const aaShardId *shard_uuid) {
