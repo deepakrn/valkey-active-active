@@ -33,6 +33,8 @@ extern hashtableType aaTombstoneKVStoreType;
 extern hashtableType aaTtlMetaKVStoreType;
 
 /* Heap-allocated per-client Active-Active state (NULL when AA disabled/inactive) */
+struct aaFullSyncSender;
+
 typedef struct aaClientState {
     aaShardId peer_shard_id;
     uint16_t peer_deployment_id;
@@ -44,6 +46,7 @@ typedef struct aaClientState {
     uint8_t peer_slots[AA_SLOT_BITMAP_BYTES];
     int peer_has_slots;
     uint64_t peer_proto_ver;
+    struct aaFullSyncSender *fullsync_sender;
     uint8_t *del_exists_bmp;
     size_t del_exists_count;
 } aaClientState;
@@ -421,6 +424,42 @@ sds aaFormatVReplString(int durable_only);
 sds aaFormatVRepl2String(int durable_only);
 void aaApplyAofLineageHeader(const char *vrepl, size_t vrepl_len, const char *vrepl2, size_t vrepl2_len);
 void aaOnDurableCommit(uint64_t committed_seq, int partial_err);
+
+typedef struct aaFullSyncForkOrigin {
+    aaShardId shard_id;
+    uint16_t deployment_id;
+    uint64_t end_offset;
+    uint64_t failover_epoch;
+    char active_replid[AA_REPLID_SIZE + 1];
+} aaFullSyncForkOrigin;
+
+typedef struct aaFullSyncSender {
+    struct client *peer;
+    pid_t child_pid;
+    int status_pipe_read_fd;
+    uint8_t status_buf[9];
+    size_t status_read;
+    int tmp_fd;
+    sds tmpfile;
+    uint64_t rdb_size;
+    uint64_t rdb_sent;
+    uint64_t sync_gen;
+    uint64_t self_end_offset;
+    aaShardId peer_shard_id;
+    uint16_t peer_deployment_id;
+    uint8_t slot_filter_bmp[AA_SLOT_BITMAP_BYTES];
+    int has_slot_filter;
+    aaFullSyncForkOrigin *fork_origins;
+    size_t fork_origin_count;
+    int header_sent;
+    sds header_buf;
+    size_t header_sent_bytes;
+    int aborted;
+} aaFullSyncSender;
+
+void aaAbortActiveFullSyncSenders(void);
+int aaTryReapFullSyncChild(pid_t pid, int exitcode, int bysignal);
+void aaFullSyncPipeReadyHandler(aeEventLoop *el, int fd, void *privdata, int mask);
 void aaCommand(client *c);
 void psyncAACommand(client *c);
 
