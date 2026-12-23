@@ -5449,6 +5449,765 @@ def test_zero_freeze_fullsync_latency_and_convergence() -> None:
             f"p99={percentile(big_lat_ms, 99):.2f}ms max={max(big_lat_ms) if big_lat_ms else 0.0:.2f}ms"
         )
 
+
+def test_cme_non_failover_epoch_bump_case1_psync() -> None:
+    """Non-failover configEpoch bump keeps +CONTINUE_AA, advances old-epoch v_repl, handles restart+ASM, and owner-folds."""
+    with tempfile.TemporaryDirectory(prefix="valkey_aa_case_") as td:
+        d1 = Path(td) / "r1"
+        r1 = ValkeyNode(
+            data_dir=d1,
+            deployment_id=2,  # Non-canonical region (> 1) so owning primary MUST fold its own slot!
+            cluster_enabled=True,
+            load_crdt=True,
+            extra_args=["--appendonly", "yes", "--aa-peer-eject-timeout-ms", "600000", "--aa-max-tombstone-bytes", "0"],
+        )
+        r2 = ValkeyNode(
+            deployment_id=1,  # Canonical region (< 2)
+            cluster_enabled=True,
+            load_crdt=True,
+            extra_args=["--aa-peer-eject-timeout-ms", "600000", "--aa-max-tombstone-bytes", "0"],
+        )
+        try:
+            r1.start()
+            r2.start()
+            with r1.client() as c1, r2.client() as c2:
+                c1.cmd("CLUSTER", "ADDSLOTSRANGE", "0", "16383")
+                c2.cmd("CLUSTER", "ADDSLOTSRANGE", "0", "16383")
+                wait_cluster_ok(c1)
+                wait_cluster_ok(c2)
+                c1.cmd("CLUSTER", "BUMPEPOCH")
+                ep1 = int(c1.aa_info()["aa_failover_epoch"])
+                assert ep1 >= 1
+            sids = connect_mesh([r1, r2])
+            sid1, sid2 = sids[r1], sids[r2]
+            with r1.client() as c1, r2.client() as c2:
+                replid1 = c1.aa_info()["aa_origin_replid"]
+                assert c1.cmd("SET", "cb:k1", "v1") == "OK"
+                assert c1.cmd("INCRBY", "cb:pn", "10") == 10
+                assert c1.cmd("HINCRBY", "cb:h", "f", "7") == 7
+                wait_until(
+                    lambda: c2.cmd_str("GET", "cb:k1") == "v1"
+                    and c2.cmd_str("GET", "cb:pn") == "10"
+                    and c2.cmd_str("HGET", "cb:h", "f") == "7",
+                    timeout=8.0,
+                    desc="initial CME writes converged",
+                )
+                off_after_ep1 = parse_v_repl2(c1.aa_info().get("v_repl2", ""))[sid1][3]
+
+                # BUMPEPOCH (non-failover): meet a peer with higher configEpoch so Valkey BUMPEPOCH genuinely advances ep1 -> ep2.
+                with ValkeyNode(deployment_id=2, cluster_enabled=True) as ep_peer:
+                    with ep_peer.client() as cep:
+                        cep.cmd("CLUSTER", "SET-CONFIG-EPOCH", str(ep1 + 1))
+                        c1.cmd("CLUSTER", "MEET", "127.0.0.1", str(ep_peer.port), str(ep_peer.bus_port))
+                        wait_cluster_nodes(c1, 2)
+                        wait_until(lambda: int(c1.cmd_str("CLUSTER", "INFO").split("cluster_current_epoch:")[1].splitlines()[0]) >= ep1 + 1, timeout=6.0, desc="gossip currentEpoch")
+                        c1.cmd("CLUSTER", "BUMPEPOCH")
+                        c1.cmd("CLUSTER", "FORGET", cep.cmd_str("CLUSTER", "MYID"))
+                ep2 = int(c1.aa_info()["aa_failover_epoch"])
+                assert ep2 > ep1, f"expected ep2 > ep1, got {ep1} -> {ep2}"
+                assert c1.aa_info()["aa_origin_replid"] == replid1
+                rw_list = parse_lineage_conf_v3(r1.lineage_path())["retired_writers_parsed"]
+                assert any(reg == 2 and wep == ep1 and owned == 1 for reg, wep, _tag, _hlc, owned in rw_list), (
+                    f"missing self_owned retired writer for ep1={ep1}: {rw_list}"
+                )
+
+                # Non-canonical owning primary r1 (region 2) folds its own retired slot via OP_ARCHIVE
+                # (run BEFORE synthetic peers connect so they don't pin global_floor_hlc=0).
+                assert c1.cmd("SET", "cb:k2", "v2") == "OK"
+                wait_until(lambda: c2.cmd_str("GET", "cb:k2") == "v2", timeout=8.0, desc="post-bump write converged")
+                wait_until(
+                    lambda: int(c1.aa_info()["crdt_archived_slots_total"]) >= 2,
+                    timeout=10.0,
+                    desc="non-canonical owner r1 folded own (2, ep1, H(replid1)) PN + HF_PN slots via OP_ARCHIVE",
+                )
+                assert c1.cmd_str("GET", "cb:pn") == "10" and c2.cmd_str("GET", "cb:pn") == "10"
+                assert c1.cmd_str("HGET", "cb:h", "f") == "7" and c2.cmd_str("HGET", "cb:h", "f") == "7"
+
+                # Case 1 +CONTINUE_AA using pre-bump ep1 and same replid1.
+                with r1.client() as cr:
+                    replconf_aa_handshake(cr, make_test_cluster_shard_id(77), 3)
+                    cr.send_raw(
+                        encode_resp(
+                            "PSYNC_AA", make_test_cluster_shard_id(77), "7" * 40, "0", "1",
+                            f"{sid1}:{replid1}:{ep1}:{off_after_ep1}",
+                        )
+                    )
+                    rep = cr.read_line().decode("utf-8", errors="replace")
+                    assert rep.startswith(f"+CONTINUE_AA {sid1} {replid1} {ep2} 1 "), (
+                        f"expected Case 1 +CONTINUE_AA after BUMPEPOCH, got {rep!r}"
+                    )
+
+                # Delayed old-epoch frame on same replid still advances foreign v_repl cursor.
+                syn_sid = make_test_cluster_shard_id(91)
+                syn_rid = "9" * AA_REPLID_SIZE
+                now_hlc = hlc_pack(int(time.time() * 1000) + 10, 1)
+                tmp_a = pack_aaframe_hdr_v4(
+                    AA_OP_LWW_BLIND, deployment_id=9, dbid=0, flags=0, hlc=now_hlc,
+                    shard_id=syn_sid, failover_epoch=5, origin_offset=0, origin_replid=syn_rid,
+                )
+                canon_a = len(encode_resp("AAFRAME", tmp_a, "SET", "vr:a", "1"))
+                h_hi = pack_aaframe_hdr_v4(
+                    AA_OP_LWW_BLIND, deployment_id=9, dbid=0, flags=0, hlc=now_hlc,
+                    shard_id=syn_sid, failover_epoch=5, origin_offset=canon_a, origin_replid=syn_rid,
+                )
+                tmp_hdr = pack_aaframe_hdr_v4(
+                    AA_OP_LWW_BLIND, deployment_id=9, dbid=0, flags=0, hlc=now_hlc + 1,
+                    shard_id=syn_sid, failover_epoch=4, origin_offset=0, origin_replid=syn_rid,
+                )
+                canon_len = len(encode_resp("AAFRAME", tmp_hdr, "SET", "vr:b", "2"))
+                h_lo = pack_aaframe_hdr_v4(
+                    AA_OP_LWW_BLIND, deployment_id=9, dbid=0, flags=0, hlc=now_hlc + 1,
+                    shard_id=syn_sid, failover_epoch=4, origin_offset=canon_a + canon_len, origin_replid=syn_rid,
+                )
+                p_syn, _ = open_authenticated_aa_peer(r1, syn_sid, peer_deployment_id=9, replid=syn_rid, epoch=5)
+                try:
+                    p_syn.send_raw(encode_resp("AAFRAME", h_hi, "SET", "vr:a", "1"))
+                    wait_until(
+                        lambda: syn_sid in parse_v_repl2(c1.aa_info()["v_repl2"])
+                        and parse_v_repl2(c1.aa_info()["v_repl2"])[syn_sid][3] == canon_a,
+                        timeout=4.0,
+                        desc="syn_sid initial frame advanced v_repl",
+                    )
+                    p_syn.send_raw(encode_resp("AAFRAME", h_lo, "SET", "vr:b", "2"))
+                    wait_until(
+                        lambda: parse_v_repl2(c1.aa_info()["v_repl2"])[syn_sid][3] == canon_a + canon_len,
+                        timeout=4.0,
+                        desc="older-epoch frame on same replid advanced v_repl cursor",
+                    )
+                finally:
+                    p_syn.close()
+
+                # Post-bump write + peer ack progress (lineage_ok) converges without FULLSYNC_AA.
+                assert c1.cmd("SET", "cb:k3", "v3") == "OK"
+                wait_until(lambda: c2.cmd_str("GET", "cb:k3") == "v3", timeout=8.0, desc="post-bump cb:k3 converged")
+                assert int(c1.aa_info()["aa_active_fullsyncs"]) == 0
+                assert c2.aa_info()["v_repl2"].find(f"{sid1}@2={replid1}:") != -1, (
+                    f"unexpected replid/FULLSYNC_AA after non-failover bump: {c2.aa_info()['v_repl2']}"
+                )
+
+                # Restart between write at ep2 and non-failover BUMPEPOCH (ep2 -> ep3) still restores aa_emitted_at_epoch & retires ep2.
+                assert c1.cmd("INCRBY", "cb:pn", "5") == 15
+                c1.cmd("SAVE")
+            r1.stop(cleanup_dir=False)
+
+            r1 = ValkeyNode(
+                data_dir=d1,
+                deployment_id=2,
+                cluster_enabled=True,
+                load_crdt=True,
+                extra_args=["--appendonly", "yes", "--aa-peer-eject-timeout-ms", "600000", "--aa-max-tombstone-bytes", "0"],
+            )
+            r1.start()
+            with r1.client() as c1, r2.client() as c2:
+                assert c2.cmd("AA", "PEER", "LIST") is not None
+                with ValkeyNode(deployment_id=2, cluster_enabled=True) as ep_peer2:
+                    with ep_peer2.client() as cep2:
+                        cep2.cmd("CLUSTER", "SET-CONFIG-EPOCH", str(ep2 + 1))
+                        c1.cmd("CLUSTER", "MEET", "127.0.0.1", str(ep_peer2.port), str(ep_peer2.bus_port))
+                        wait_cluster_nodes(c1, 2)
+                        wait_until(lambda: int(c1.cmd_str("CLUSTER", "INFO").split("cluster_current_epoch:")[1].splitlines()[0]) >= ep2 + 1, timeout=6.0, desc="gossip currentEpoch 2")
+                        c1.cmd("CLUSTER", "BUMPEPOCH")
+                        c1.cmd("CLUSTER", "FORGET", cep2.cmd_str("CLUSTER", "MYID"))
+                ep3 = int(c1.aa_info()["aa_failover_epoch"])
+                assert ep3 > ep2, f"expected ep3 > ep2, got {ep2} -> {ep3}"
+                rw_after = parse_lineage_conf_v3(r1.lineage_path())["retired_writers_parsed"]
+                assert any(reg == 2 and wep == ep2 and owned == 1 for reg, wep, _tag, _hlc, owned in rw_after), (
+                    f"restart between write & bump failed to retire ep2={ep2}: {rw_after}"
+                )
+                # Real ASM slot migration (CLUSTER MIGRATESLOTS) triggers bump cleanly too.
+                with ValkeyNode(deployment_id=2, cluster_enabled=True, load_crdt=True) as r1_peer:
+                    with r1_peer.client() as cp:
+                        c1.cmd("CLUSTER", "MEET", "127.0.0.1", str(r1_peer.port), str(r1_peer.bus_port))
+                        wait_cluster_nodes(c1, 2)
+                        wait_cluster_nodes(cp, 2)
+                        wait_cluster_ok(c1)
+                        peer_id = cp.cmd_str("CLUSTER", "MYID")
+                        slot = 321
+                        c1.cmd("SET", make_key_for_slot("asm", slot), "v")
+                        assert c1.cmd("CLUSTER", "MIGRATESLOTS", "SLOTSRANGE", str(slot), str(slot), "NODE", peer_id) == "OK"
+                        wait_until(
+                            lambda: any("success" in str(e).lower() for e in (c1.cmd_str("CLUSTER", "GETSLOTMIGRATIONS") or [])),
+                            timeout=12.0,
+                            desc="ASM migration completed",
+                        )
+                        assert int(cp.aa_info()["aa_failover_epoch"]) >= ep3
+        finally:
+            r1.stop(cleanup_dir=False)
+            r2.stop(cleanup_dir=True)
+
+def test_cme_boot_empty_configepoch_zero() -> None:
+    """Fresh CME configEpoch==0 supports CRDT writes, stamps epoch=0 on wire/v_repl2, and bumps 0->1 cleanly."""
+    with (
+        ValkeyNode(deployment_id=1, cluster_enabled=True, load_crdt=True) as n1,
+        ValkeyNode(deployment_id=2, cluster_enabled=True, load_crdt=True) as n2,
+    ):
+        with n1.client() as c1, n2.client() as c2:
+            c1.cmd("CLUSTER", "ADDSLOTSRANGE", "0", "16383")
+            c2.cmd("CLUSTER", "ADDSLOTSRANGE", "0", "16383")
+            wait_cluster_ok(c1)
+            wait_cluster_ok(c2)
+            assert int(c1.aa_info()["aa_failover_epoch"]) == 0
+            assert c1.cmd("INCRBY", "z:pn", "5") == 5
+            assert c1.cmd("SADD", "z:os", "a") == 1
+            assert c1.cmd("HINCRBY", "z:h", "cnt", "3") == 3
+        sids = connect_mesh([n1, n2])
+        sid1 = sids[n1]
+        with n1.client() as c1, n2.client() as c2:
+            wait_until(
+                lambda: c2.cmd_str("GET", "z:pn") == "5"
+                and c2.cmd_str("SMEMBERS", "z:os") == ["a"]
+                and c2.cmd_str("HGET", "z:h", "cnt") == "3",
+                timeout=8.0,
+                desc="configEpoch==0 CRDT writes replicated",
+            )
+            vr2 = parse_v_repl2(c2.aa_info()["v_repl2"])
+            assert vr2[sid1][2] == 0, f"expected v_repl2 epoch==0, got {vr2[sid1]}"
+
+            # Explicit literal epoch=0 PN delta via AAFRAME v4.
+            pn0 = struct.pack("<BB16sQHQQ", 5, 0, (9).to_bytes(16, "little"), 0, 0, 0, 0)
+            h0 = pack_aaframe_hdr_v4(
+                AA_OP_CRDT_DELTA, deployment_id=7, dbid=0, flags=1 << AA_FLAG_CRDT_TYPE_SHIFT,
+                hlc=hlc_pack(int(time.time() * 1000) + 10, 1), shard_id=make_test_cluster_shard_id(7),
+                failover_epoch=0, origin_offset=1, origin_replid="7" * AA_REPLID_SIZE,
+            )
+            assert c1.cmd("AAFRAME", h0, "z:pn0", pn0) == "OK"
+            assert c1.cmd_str("GET", "z:pn0") == "9"
+
+            # Bump 0 -> 1 and confirm subsequent writes replicate and old epoch 0 was retired with self_owned=1.
+            c1.cmd("CLUSTER", "BUMPEPOCH")
+            assert int(c1.aa_info()["aa_failover_epoch"]) == 1
+            rw = parse_lineage_conf_v3(n1.lineage_path())["retired_writers_parsed"]
+            assert any(reg == 1 and wep == 0 and owned == 1 for reg, wep, _t, _h, owned in rw), (
+                f"expected retired writer for epoch 0 -> 1, got {rw}"
+            )
+            assert c1.cmd("INCRBY", "z:pn", "7") == 12
+            wait_until(lambda: c2.cmd_str("GET", "z:pn") == "12", timeout=8.0, desc="post 0->1 bump converged")
+
+def test_cross_mode_cme_and_standalone_peering() -> None:
+    """40-hex CME node and 36-char UUIDv4 standalone node peer cleanly with disjoint aaShardId kinds."""
+    with (
+        ValkeyNode(deployment_id=1, cluster_enabled=True, load_crdt=True) as cme,
+        ValkeyNode(deployment_id=2, cluster_enabled=False, load_crdt=True) as std,
+    ):
+        with cme.client() as cc:
+            cc.cmd("CLUSTER", "ADDSLOTSRANGE", "0", "16383")
+            wait_cluster_ok(cc)
+        sids = connect_mesh([cme, std])
+        c_sid, s_sid = sids[cme], sids[std]
+        assert len(c_sid) == 40 and is_valid_cluster_shard_id(c_sid)
+        assert len(s_sid) == 36 and is_valid_uuid_v4(s_sid)
+        with cme.client() as cc, std.client() as cs:
+            assert cc.aa_info()["aa_shard_id_kind"] == "cluster_hex40"
+            assert cs.aa_info()["aa_shard_id_kind"] == "uuid4"
+            assert cc.cmd("SET", "xm:str1", "from_cme") == "OK"
+            assert cs.cmd("SET", "xm:str2", "from_std") == "OK"
+            assert cc.cmd("INCRBY", "xm:pn", "11") == 11
+            assert cs.cmd("INCRBY", "xm:pn", "17") in (17, 28)
+            assert cc.cmd("SADD", "xm:os", "a") == 1
+            assert cs.cmd("SADD", "xm:os", "b") == 1
+            wait_until(
+                lambda: cs.cmd_str("GET", "xm:str1") == "from_cme"
+                and cc.cmd_str("GET", "xm:str2") == "from_std"
+                and cc.cmd_str("GET", "xm:pn") == "28"
+                and cs.cmd_str("GET", "xm:pn") == "28"
+                and sorted(cc.cmd_str("SMEMBERS", "xm:os")) == ["a", "b"]
+                and sorted(cs.cmd_str("SMEMBERS", "xm:os")) == ["a", "b"],
+                timeout=8.0,
+                desc="cross-mode CME + standalone convergence",
+            )
+            vr_c = parse_v_repl2(cc.aa_info()["v_repl2"])
+            assert c_sid in vr_c and s_sid in vr_c
+            cc.cmd("SAVE")
+            chk = subprocess.run([str(VALKEY_CHECK_RDB), str(cme.data_dir / "dump.rdb")], capture_output=True, text=True, check=False)
+            assert chk.returncode == 0, f"valkey-check-rdb failed on cross-mode RDB: {chk.stdout} {chk.stderr}"
+
+def test_v3_contract_edge_regressions() -> None:
+    """(a) Mid-bump crash + R1->R2 fold; (b) rogue 3rd 0-slot primary; (c) -AAOVERFLOW_CAP backoff; (d) save-error rollback/abort."""
+    # (a) Mid-bump crash (nodes.conf bumped 1->2 while aa-lineage.conf stayed behind) + R1->R2 HA fold.
+    with tempfile.TemporaryDirectory(prefix="valkey_aa_case_") as td:
+        d1 = Path(td) / "r1"
+        r1 = ValkeyNode(
+            data_dir=d1, deployment_id=2, cluster_enabled=True, load_crdt=True,
+            extra_args=["--repl-diskless-sync-delay", "0", "--aa-peer-eject-timeout-ms", "600000", "--aa-max-tombstone-bytes", "0"],
+        )
+        r2 = ValkeyNode(
+            deployment_id=1, cluster_enabled=True, load_crdt=True,
+            extra_args=["--aa-peer-eject-timeout-ms", "600000", "--aa-max-tombstone-bytes", "0"],
+        )
+        try:
+            r1.start()
+            r2.start()
+            with r1.client() as c1, r2.client() as c2:
+                c1.cmd("CLUSTER", "ADDSLOTSRANGE", "0", "16383")
+                c2.cmd("CLUSTER", "ADDSLOTSRANGE", "0", "16383")
+                wait_cluster_ok(c1)
+                wait_cluster_ok(c2)
+                c1.cmd("CLUSTER", "BUMPEPOCH")
+                assert int(c1.aa_info()["aa_failover_epoch"]) == 1
+                assert c1.cmd("INCRBY", "mb:pn", "11") == 11
+                c1.cmd("SAVE")
+                rid1 = c1.aa_info()["aa_origin_replid"]
+            r1.stop(cleanup_dir=False)
+
+            # Simulate crash strictly between clusterSaveConfigSync(2) and aaOnConfigEpochBump(1,2).
+            nc_path = d1 / "nodes.conf"
+            nc = nc_path.read_text(encoding="utf-8")
+            nc_bumped = re.sub(r"(myself,master - 0 0 )1( connected)", r"\g<1>2\g<2>", nc)
+            assert nc_bumped != nc, f"failed to bump epoch in nodes.conf:\n{nc}"
+            nc_bumped = re.sub(r"vars currentEpoch 1", "vars currentEpoch 2", nc_bumped)
+            nc_path.write_text(nc_bumped, encoding="utf-8")
+
+            r1 = ValkeyNode(
+                data_dir=d1, deployment_id=2, cluster_enabled=True, load_crdt=True,
+                extra_args=["--repl-diskless-sync-delay", "0", "--aa-peer-eject-timeout-ms", "600000", "--aa-max-tombstone-bytes", "0"],
+            )
+            r1.start()
+            rw = parse_lineage_conf_v3(r1.lineage_path())["retired_writers_parsed"]
+            assert any(reg == 2 and wep == 1 and owned == 1 for reg, wep, _t, _h, owned in rw), (
+                f"mid-bump crash boot did not stage self_owned=1 retired writer for (2,1): {rw}"
+            )
+            with ValkeyNode(
+                deployment_id=2, cluster_enabled=True, load_crdt=True,
+                extra_args=["--aa-peer-eject-timeout-ms", "600000", "--aa-max-tombstone-bytes", "0"],
+            ) as rep:
+                setup_cme_primary_replica(r1, rep, assign_slots=False)
+                with rep.client() as cr, r2.client() as c2:
+                    assert cr.cmd("CLUSTER", "FAILOVER", "FORCE") == "OK"
+                    wait_until(
+                        lambda: "master" in [ln for ln in cr.cmd_str("CLUSTER", "NODES").splitlines() if "myself" in ln][0],
+                        timeout=8.0,
+                        desc="R1->R2 failover complete",
+                    )
+                    rep_sid = cr.aa_info()["aa_shard_id"]
+                    r2_sid = c2.aa_info()["aa_shard_id"]
+                    assert cr.cmd("AA", "PEER", "ADD", "127.0.0.1", r2.port, r2_sid) == "OK"
+                    assert c2.cmd("AA", "PEER", "ADD", "127.0.0.1", rep.port, rep_sid) == "OK"
+                    wait_until(
+                        lambda: any("state=9 " in s for s in cr.cmd_str("AA", "PEER", "LIST"))
+                        and any("state=9 " in s for s in c2.cmd_str("AA", "PEER", "LIST")),
+                        timeout=6.0,
+                        desc="promoted R2 and region 1 peered ONLINE",
+                    )
+                    # Emit one post-failover write so promoted R2's own origin_stable_horizon advances past retired_hlc.
+                    assert cr.cmd("SET", make_key_for_slot("kick", 1), "1") == "OK"
+                    wait_until(
+                        lambda: int(cr.aa_info()["crdt_archived_slots_total"]) >= 1,
+                        timeout=10.0,
+                        desc="promoted R2 inherited self_owned=1 and folded (2,1,H(R1))",
+                    )
+                    assert cr.cmd_str("GET", "mb:pn") == "11" and c2.cmd_str("GET", "mb:pn") == "11"
+        finally:
+            r1.stop(cleanup_dir=False)
+            r2.stop(cleanup_dir=True)
+
+    # (b) Rogue 3rd 0-slot lower-epoch primary is NOT excluded by aa_failover_former_primary grace.
+    with tempfile.TemporaryDirectory(prefix="valkey_aa_case_") as td:
+        d_p = Path(td) / "p"
+        d_r = Path(td) / "r"
+        d_rogue = Path(td) / "rogue"
+        with (
+            ValkeyNode(data_dir=d_p, deployment_id=1, cluster_enabled=True, extra_args=["--repl-diskless-sync-delay", "0", "--cluster-node-timeout", "5000"]) as p,
+            ValkeyNode(data_dir=d_r, deployment_id=1, cluster_enabled=True, extra_args=["--cluster-node-timeout", "5000"]) as r,
+        ):
+            with p.client() as cp_init:
+                cp_init.cmd("CLUSTER", "SET-CONFIG-EPOCH", "1")
+            setup_cme_primary_replica(p, r)
+            with p.client() as cp, r.client() as cr:
+                sid = cp.aa_info()["aa_shard_id"]
+                wait_until(lambda: int(cr.aa_info()["aa_failover_epoch"]) == 1, timeout=8.0, desc="replica ep=1")
+            rogue_port = alloc_free_port()
+            rogue_node = ValkeyNode(data_dir=d_rogue, port=rogue_port, deployment_id=1, cluster_enabled=True, extra_args=["--cluster-node-timeout", "5000"])
+            rogue_node.start()
+            try:
+                old_rg_sid = rogue_node.fetch_shard_id()
+                rogue_node.stop(cleanup_dir=False)
+                _replace_shard_id_in_nodes_conf(d_rogue / "nodes.conf", old_rg_sid, sid)
+                rg_lin = (d_rogue / "aa-lineage.conf").read_text(encoding="utf-8")
+                rg_body = "".join(
+                    (f"shard_id {sid}\n" if ln.startswith("shard_id ") else ln)
+                    for ln in rg_lin.splitlines(keepends=True)
+                    if not ln.startswith("checksum ")
+                ).encode("utf-8")
+                (d_rogue / "aa-lineage.conf").write_bytes(rg_body + f"checksum {crc64_valkey(rg_body, 0):016x}\n".encode("ascii"))
+                rogue_node = ValkeyNode(data_dir=d_rogue, port=rogue_port, deployment_id=1, cluster_enabled=True, extra_args=["--cluster-node-timeout", "5000"])
+                rogue_node.start()
+                with r.client() as cr:
+                    assert cr.cmd("CLUSTER", "FAILOVER", "FORCE") == "OK"
+                    wait_until(
+                        lambda: "master" in [ln for ln in cr.cmd_str("CLUSTER", "NODES").splitlines() if "myself" in ln][0],
+                        timeout=6.0,
+                        desc="r promoted",
+                    )
+                    assert cr.aa_info()["aa_topology_fenced"] == "0"
+                    cr.cmd("CLUSTER", "MEET", "127.0.0.1", str(rogue_node.port), str(rogue_node.bus_port))
+                    wait_until(
+                        lambda: cr.aa_info()["aa_topology_fenced"] == "1",
+                        timeout=6.0,
+                        desc="rogue 3rd 0-slot lower-epoch primary triggered aa_topology_fenced",
+                    )
+            finally:
+                rogue_node.stop(cleanup_dir=False)
+
+    # (c) -AAOVERFLOW_CAP triggers jittered backoff with 0 fork storm.
+    times: list[float] = []
+
+    def ovcap_handler(conn, _idx: int) -> None:
+        buf = bytearray()
+        while True:
+            argv = read_resp_command_from_sock(conn, buf)
+            cmd = argv[0].decode("ascii", errors="replace").upper()
+            if cmd == "PING":
+                times.append(time.monotonic())
+                conn.sendall(b"+PONG\r\n")
+            elif cmd == "REPLCONF":
+                conn.sendall(b"+OK\r\n")
+            elif cmd == "PSYNC_AA":
+                conn.sendall(b"-AAOVERFLOW_CAP path exceeds 64 deployments >=65\r\n")
+                return
+            else:
+                conn.sendall(b"+OK\r\n")
+
+    with WirePeerServer(ovcap_handler) as wp, ValkeyNode(deployment_id=65) as n65:
+        with n65.client() as c:
+            assert c.cmd("AA", "PEER", "ADD", "127.0.0.1", wp.port, make_test_uuid(66)) == "OK"
+            wait_until(
+                lambda: any("last_error=overflow-cap" in s for s in c.cmd_str("AA", "PEER", "LIST"))
+                and len(times) >= 2,
+                timeout=8.0,
+                desc="-AAOVERFLOW_CAP recorded last_error=overflow-cap and backed off",
+            )
+            assert times[1] - times[0] >= 0.08, f"tight storm on -AAOVERFLOW_CAP: {(times[1] - times[0]) * 1000:.1f}ms"
+            assert int(c.aa_info()["aa_active_fullsyncs"]) == 0
+            assert n65.proc is not None and not defunct_child_pids(n65.proc.pid)
+
+    # (d) clusterSaveConfigSync() failure rolls back configEpoch; clusterReset() save failure aborts exit(1).
+    with tempfile.TemporaryDirectory(prefix="valkey_aa_case_") as td:
+        cfg_dir = Path(td) / "cfg"
+        cfg_dir.mkdir()
+        cfg_file = cfg_dir / "nodes.conf"
+        n_sv = ValkeyNode(
+            data_dir=Path(td) / "data",
+            deployment_id=1,
+            cluster_enabled=True,
+            extra_args=["--cluster-config-file", str(cfg_file)],
+        )
+        try:
+            n_sv.start()
+            with n_sv.client() as c:
+                c.cmd("CLUSTER", "ADDSLOTSRANGE", "0", "16383")
+                wait_cluster_ok(c)
+                c.cmd("CLUSTER", "BUMPEPOCH")
+                ep_before = int(c.aa_info()["aa_failover_epoch"])
+                assert ep_before == 1
+                assert c.cmd("SET", make_key_for_slot("sv", 1), "val") == "OK"
+                # Meet a higher-epoch peer so the second BUMPEPOCH genuinely enters clusterSaveConfigSync().
+                with ValkeyNode(deployment_id=1, cluster_enabled=True) as hi_peer:
+                    with hi_peer.client() as ch:
+                        ch.cmd("CLUSTER", "SET-CONFIG-EPOCH", str(ep_before + 1))
+                        c.cmd("CLUSTER", "MEET", "127.0.0.1", str(hi_peer.port), str(hi_peer.bus_port))
+                        wait_cluster_nodes(c, 2)
+                        wait_until(
+                            lambda: int(c.cmd_str("CLUSTER", "INFO").split("cluster_current_epoch:")[1].splitlines()[0]) >= ep_before + 1,
+                            timeout=6.0,
+                            desc="sv node learned currentEpoch >= ep_before + 1",
+                        )
+                        c.cmd("CLUSTER", "FORGET", ch.cmd_str("CLUSTER", "MYID"))
+                os.chmod(cfg_file, 0o444)
+                os.chmod(cfg_dir, 0o555)
+                try:
+                    c.cmd("CLUSTER", "BUMPEPOCH")
+                    assert "Failed to persist nodes.conf on configEpoch bump; rolling back" in n_sv.read_log(), (
+                        f"BUMPEPOCH did not trigger clusterSaveConfigSync() rollback path:\n{n_sv.read_log_tail(800)}"
+                    )
+                    assert int(c.aa_info()["aa_failover_epoch"]) == ep_before, (
+                        f"configEpoch not rolled back on clusterSaveConfigSync() failure: {ep_before} -> {c.aa_info()['aa_failover_epoch']}"
+                    )
+                    assert parse_lineage_conf_v3(n_sv.lineage_path())["retired_writers_parsed"] == []
+                    # Delete the key written for the BUMPEPOCH rollback check so Valkey allows CLUSTER RESET HARD.
+                    assert c.cmd("DEL", make_key_for_slot("sv", 1)) == 1
+                    # CLUSTER RESET HARD with unwritable nodes.conf must fail closed with exit(1).
+                    try:
+                        c.cmd("CLUSTER", "RESET", "HARD")
+                        raise AssertionError("CLUSTER RESET HARD returned OK despite unwritable nodes.conf!")
+                    except (ConnectionError, OSError):
+                        pass
+                    rc_rst = n_sv.wait_exit(timeout=5.0)
+                    assert rc_rst == 1, f"expected exit(1) on CLUSTER RESET save failure, got {rc_rst}"
+                finally:
+                    os.chmod(cfg_dir, 0o755)
+                    if cfg_file.exists():
+                        os.chmod(cfg_file, 0o644)
+        finally:
+            n_sv.stop(cleanup_dir=False)
+
+def test_deployment_id_compat_and_conflicts() -> None:
+    """Check the single identity setting separately from wire and storage compatibility."""
+    from aa_testlib import VALKEY_SERVER
+
+    def _parse_kv(raw: str) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for ln in raw.splitlines():
+            if ":" in ln:
+                k, v = ln.split(":", 1)
+                out[k] = v
+        return out
+
+    with tempfile.TemporaryDirectory(prefix="valkey_aa_depid_") as td:
+        base = Path(td)
+
+        # 1) Disabled mode unchanged (defaults to "0"; ignores conflicting ID flags).
+        with ValkeyNode(data_dir=base / "dis_def", aa_enabled=False) as ndef:
+            with ndef.client() as c:
+                assert c.cmd_str("CONFIG", "GET", "aa-enabled") == ["aa-enabled", "no"]
+                assert c.cmd_str("CONFIG", "GET", "aa-deployment-id") == ["aa-deployment-id", "0"]
+        with ValkeyNode(
+            data_dir=base / "dis",
+            aa_enabled=False,
+            extra_args=["--aa-deployment-id", "1", "--aa-deployment-id", "2"],
+        ) as ndis:
+            with ndis.client() as c:
+                assert c.cmd_str("CONFIG", "GET", "aa-enabled") == ["aa-enabled", "no"]
+                assert c.cmd_str("CONFIG", "GET", "aa-deployment-id") == ["aa-deployment-id", "2"]
+
+        # Only aa-deployment-id configures the writer. A wire token is not a startup option.
+        obsolete = ("aa-region-id", "aa-origin-id")
+        for name in obsolete:
+            conf = base / f"{name}.conf"
+            conf.write_text(f"aa-enabled yes\naa-deployment-id 7\n{name} 7\n", encoding="utf-8")
+            for args in ([str(conf)], ["--aa-enabled", "yes", f"--{name}", "7"]):
+                res = subprocess.run(
+                    [str(VALKEY_SERVER), *args, "--bind", "127.0.0.1", "--port", str(alloc_free_port()), "--dir", str(base)],
+                    capture_output=True, text=True, timeout=5,
+                )
+                error = res.stdout + res.stderr
+                assert res.returncode != 0 and name in error and "Bad directive" in error, error
+
+        # A rewritten config must still select the same deployment on restart.
+        rw_dir = base / "rewrite"
+        rw_dir.mkdir()
+        rw_conf = rw_dir / "valkey.conf"
+        rw_port = alloc_free_port()
+        rw_conf.write_text(
+            f'port {rw_port}\nbind 127.0.0.1\ndir {rw_dir}\nsave ""\nappendonly no\n'
+            'aa-enabled yes\naa-deployment-id 7\n', encoding="utf-8",
+        )
+        for attempt in range(2):
+            proc = subprocess.Popen([str(VALKEY_SERVER), str(rw_conf)], stdout=subprocess.DEVNULL)
+            try:
+                wait_until(lambda: _can_ping(rw_port), timeout=6.0, desc="deployment ID restart")
+                with RespClient("127.0.0.1", rw_port) as c:
+                    assert c.cmd_str("CONFIG", "GET", "aa-deployment-id") == ["aa-deployment-id", "7"]
+                    for name in obsolete:
+                        assert c.cmd_str("CONFIG", "GET", name) == []
+                    expect_resp_error(lambda: c.cmd("CONFIG", "SET", "aa-deployment-id", "6"), "immutable")
+                    if attempt == 0:
+                        assert c.cmd_str("CONFIG", "REWRITE") == "OK"
+            finally:
+                proc.terminate()
+                proc.wait(timeout=5)
+        directives = [line.split() for line in rw_conf.read_text(encoding="utf-8").splitlines() if line.strip()]
+        assert [row for row in directives if row[0] == "aa-deployment-id"] == [["aa-deployment-id", "7"]]
+        assert not any(row[0] in obsolete for row in directives)
+
+        # Repeated identical IDs are harmless. Conflicting IDs must not silently change ownership.
+        with ValkeyNode(deployment_id=9, extra_args=["--aa-deployment-id", "9"]) as node:
+            with node.client() as c:
+                assert c.cmd_str("CONFIG", "GET", "aa-deployment-id") == ["aa-deployment-id", "9"]
+        neg_args_list = [
+            ["--aa-deployment-id", "1", "--aa-deployment-id", "2"],
+            ["--aa-deployment-id", "0", "--aa-deployment-id", "2"],
+            ["--aa-deployment-id", "2", "--aa-deployment-id", "0"],
+        ]
+        for idx, extra in enumerate(neg_args_list):
+            d_n = base / f"neg_{idx}"
+            d_n.mkdir(parents=True, exist_ok=True)
+            res = subprocess.run(
+                [str(VALKEY_SERVER), "--port", str(alloc_free_port()), "--bind", "127.0.0.1",
+                 "--dir", str(d_n), "--save", "", "--aa-enabled", "yes"] + extra,
+                capture_output=True, text=True, timeout=5,
+            )
+            assert res.returncode != 0 and "Conflicting" in (res.stdout + res.stderr), (extra, res.returncode, res.stderr)
+
+        for bad, expect_msg in (
+            ("0", "Invalid aa-deployment-id=0"),
+            ("65535", "aa-deployment-id"),
+            ("-1", "aa-deployment-id"),
+            ("abc", "aa-deployment-id"),
+        ):
+            d_b = base / f"bad_{bad}"
+            d_b.mkdir(parents=True, exist_ok=True)
+            res = subprocess.run(
+                [str(VALKEY_SERVER), "--port", str(alloc_free_port()), "--bind", "127.0.0.1",
+                 "--dir", str(d_b), "--save", "", "--aa-enabled", "yes", "--aa-deployment-id", bad],
+                capture_output=True, text=True, timeout=5,
+            )
+            out_b = res.stdout + res.stderr
+            assert res.returncode != 0 and expect_msg in out_b, (bad, res.returncode, out_b)
+
+        # Conf-file repeated param + conf-vs-CLI override conflict.
+        dc = base / "dup_conf"
+        dc.mkdir(parents=True, exist_ok=True)
+        dcp = dc / "valkey.conf"
+        dcp.write_text(f'port {alloc_free_port()}\ndir {dc}\nsave ""\naa-enabled yes\naa-deployment-id 3\naa-deployment-id 4\n', encoding="utf-8")
+        r_dc = subprocess.run([str(VALKEY_SERVER), str(dcp)], capture_output=True, text=True, timeout=5)
+        assert r_dc.returncode != 0 and "Conflicting" in (r_dc.stdout + r_dc.stderr), r_dc.stderr
+        dcp.write_text(f'port {alloc_free_port()}\ndir {dc}\nsave ""\naa-enabled yes\naa-deployment-id 3\n', encoding="utf-8")
+        r_ov = subprocess.run([str(VALKEY_SERVER), str(dcp), "--aa-deployment-id", "4"], capture_output=True, text=True, timeout=5)
+        assert r_ov.returncode != 0 and "Conflicting" in (r_ov.stdout + r_ov.stderr), r_ov.stderr
+
+        # 5) NEG-05: CRC-valid unknown key `deployment_id 1` inside # AA-LINEAGE-V3 must fail closed.
+        uk_dir = base / "lin_uk"
+        with ValkeyNode(data_dir=uk_dir, deployment_id=1) as n_uk:
+            raw_lin = n_uk.lineage_path().read_bytes()
+        body_uk = raw_lin.rsplit(b"checksum ", 1)[0].replace(b"region_id 1\n", b"deployment_id 1\n")
+        (uk_dir / "aa-lineage.conf").write_bytes(body_uk + f"checksum {crc64_valkey(body_uk):016x}\n".encode("ascii"))
+        rc_uk, _ = run_server_expect_exit(uk_dir, deployment_id=1)
+        assert rc_uk == 1, f"expected rc=1 on unknown V3 key deployment_id, got {rc_uk}"
+
+        # 6) MV-03 (mTLS *11 and *13 with $13 deployment-id in both orders) + NEG-03/04 + OBS-01.
+        import ssl as _ssl
+        tls_dir = base / "tls"
+        tls_dir.mkdir(parents=True, exist_ok=True)
+        ca_key, ca_crt = tls_dir / "ca.key", tls_dir / "ca.crt"
+        srv_key, srv_csr, srv_crt = tls_dir / "server.key", tls_dir / "server.csr", tls_dir / "server.crt"
+        ext_cfg = tls_dir / "ext.cnf"
+        ext_cfg.write_text(
+            "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\n"
+            "extendedKeyUsage=serverAuth,clientAuth\nsubjectAltName=IP:127.0.0.1,DNS:localhost\n",
+            encoding="utf-8",
+        )
+        # Include CA:TRUE and keyCertSign/cRLSign so Python 3.13 strict X.509 verification passes.
+        subprocess.run(
+            ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(ca_key),
+             "-out", str(ca_crt), "-days", "1", "-subj", "/CN=ValkeyAA-TestCA",
+             "-addext", "basicConstraints=critical,CA:TRUE",
+             "-addext", "keyUsage=critical,keyCertSign,cRLSign"],
+            check=True, capture_output=True,
+        )
+        subprocess.run(
+            ["openssl", "req", "-newkey", "rsa:2048", "-nodes", "-keyout", str(srv_key),
+             "-out", str(srv_csr), "-subj", "/CN=127.0.0.1"],
+            check=True, capture_output=True,
+        )
+        subprocess.run(
+            ["openssl", "x509", "-req", "-in", str(srv_csr), "-CA", str(ca_crt), "-CAkey", str(ca_key),
+             "-CAcreateserial", "-out", str(srv_crt), "-days", "1", "-extfile", str(ext_cfg)],
+            check=True, capture_output=True,
+        )
+        ssl_ctx = _ssl.create_default_context(cafile=str(ca_crt))
+        ssl_ctx.load_cert_chain(certfile=str(srv_crt), keyfile=str(srv_key))
+        tp1 = alloc_free_port()
+        tls_args = [
+            "--tls-port", str(tp1), "--tls-replication", "yes",
+            "--tls-ca-cert-file", str(ca_crt), "--tls-cert-file", str(srv_crt),
+            "--tls-key-file", str(srv_key), "--tls-auth-clients", "yes",
+        ]
+        with ValkeyNode(
+            deployment_id=1, allow_insecure_plaintext=False, tls_port=tp1, tls_ssl_ctx=ssl_ctx, extra_args=tls_args
+        ) as nt:
+            self_sid = nt.fetch_shard_id()
+            p_sid = make_test_uuid(202)
+            p_repl = "b" * AA_REPLID_SIZE
+            # Raw *11 and *13 with $13\r\ndeployment-id\r\n, both aa-peer-first and deployment-id-first.
+            raw_cmds = [
+                (
+                    b"*11\r\n$8\r\nREPLCONF\r\n$8\r\naa-proto\r\n$1\r\n4\r\n"
+                    + f"$7\r\naa-peer\r\n${len(p_sid)}\r\n{p_sid}\r\n".encode()
+                    + b"$13\r\ndeployment-id\r\n$1\r\n2\r\n"
+                    + f"$6\r\nreplid\r\n$40\r\n{p_repl}\r\n$5\r\nepoch\r\n$1\r\n1\r\n".encode()
+                ),
+                (
+                    b"*13\r\n$8\r\nREPLCONF\r\n$8\r\naa-proto\r\n$1\r\n4\r\n"
+                    + b"$13\r\ndeployment-id\r\n$1\r\n2\r\n"
+                    + f"$7\r\naa-peer\r\n${len(p_sid)}\r\n{p_sid}\r\n".encode()
+                    + f"$6\r\nreplid\r\n$40\r\n{p_repl}\r\n$5\r\nepoch\r\n$1\r\n1\r\n".encode()
+                    + b"$8\r\naa-slots\r\n$5\r\n0-100\r\n"
+                ),
+            ]
+            for raw in raw_cmds:
+                with nt.client(use_tls=True) as ct:
+                    ct.send_raw(raw)
+                    rl = ct.read_line()
+                    assert rl == b"+OK", rl
+            # Plaintext still rejected.
+            with nt.client(use_tls=False) as cp:
+                expect_resp_error(lambda: cp.cmd("REPLCONF", "deployment-id", "2"), "TLS required", "plaintext deployment-id")
+            # NEG-03: same-cmd, split-cmd conflicts, and aa-peer collision both orders.
+            for seq in (
+                [("REPLCONF", "deployment-id", "2", "region-id", "3")],
+                [("REPLCONF", "region-id", "3", "deployment-id", "2")],
+                [("REPLCONF", "deployment-id", "2"), ("REPLCONF", "region-id", "3")],
+                [("REPLCONF", "deployment-id", "2"), ("REPLCONF", "deployment-id", "3")],
+            ):
+                with nt.client(use_tls=True) as ct:
+                    if len(seq) == 2:
+                        assert ct.cmd(*seq[0]) == "OK"
+                    expect_resp_error(lambda a=seq[-1]: ct.cmd(*a), "conflicting", f"REPLCONF conflict {seq}")
+            for dup_args in (
+                ("REPLCONF", "aa-peer", self_sid, "deployment-id", "9"),
+                ("REPLCONF", "deployment-id", "9", "aa-peer", self_sid),
+            ):
+                with nt.client(use_tls=True) as ct:
+                    expect_resp_error(lambda a=dup_args: ct.cmd(*a), "DUPLICATE_SHARD_ID", f"dup {dup_args}")
+            # NEG-04: bad $9 length framing for "deployment-id".
+            with nt.client(use_tls=True) as ct:
+                ct.send_raw(b"*3\r\n$8\r\nREPLCONF\r\n$9\r\ndeployment-id\r\n$1\r\n2\r\n")
+                assert ct.read_line().startswith(b"-")
+            # OBS-01: canonical == alias parity and field order across AA INFO & INFO replication_aa.
+            with nt.client() as ct:
+                ct.cmd("SET", "obs:k", "v")
+                ct.cmd("PEXPIRE", "obs:k", "60000")
+                aa_raw = ct.cmd_str("AA", "INFO")
+                info_raw = ct.cmd_str("INFO", "replication_aa")
+                aa_kv, info_kv = _parse_kv(aa_raw), _parse_kv(info_raw)
+                for canon, alias in (
+                    ("aa_deployment_id", "aa_region_id"),
+                    ("same_deployment_tie_total", "same_region_tie_total"),
+                    ("deployment_stable_horizon", "region_stable_horizon"),
+                ):
+                    assert aa_kv[canon] == aa_kv[alias] == info_kv[canon] == info_kv[alias], (canon, alias)
+                keys = [ln.split(":", 1)[0] for ln in aa_raw.splitlines() if ":" in ln]
+                tc = keys.index("type_clash_total")
+                assert keys[tc + 1] == "outbound_hold_bytes" and keys[tc + 2] == "aa_backlog_total_bytes"
+                meta = ct.cmd_str("AA", "META", "obs:k")
+                assert "deployment=1" in meta and "ttl_deployment=1" in meta, meta
+
+        # 7) MV-06: two independent standalone deployments (1, 2) on 127.0.0.1.
+        with ValkeyNode(deployment_id=1) as d1, ValkeyNode(deployment_id=2) as d2:
+            connect_mesh([d1, d2])
+            with d1.client() as c1, d2.client() as c2:
+                c1.cmd("SET", "mv06:k", "from1")
+                c2.cmd("SET", "mv06:k2", "from2")
+                wait_until(
+                    lambda: c2.cmd_str("GET", "mv06:k") == "from1" and c1.cmd_str("GET", "mv06:k2") == "from2",
+                    timeout=6.0,
+                    desc="mv06 bidirectional replicate",
+                )
+                plist = c1.cmd_str("AA", "PEER", "LIST")
+                assert any("deployment=" in ln for ln in plist), plist
+                slist = c1.cmd_str("AA", "STREAM", "LIST")
+                assert any("deployment=2" in ln for ln in slist), slist
+                info_rep = c1.cmd_str("INFO", "replication_aa")
+                assert "peer0:" in info_rep and "deployment=" in info_rep, info_rep
+                # Verify deterministic equal-HLC tie-break (deployment 2 beats deployment 1).
+                tie_hlc = hlc_pack(int(time.time() * 1000) + 1000, 7)
+                sid1 = d1.fetch_shard_id()
+                sid2 = d2.fetch_shard_id()
+                h1 = pack_aaframe_hdr_v4(AA_OP_LWW_BLIND, 1, 0, 0, tie_hlc, shard_id=sid1, origin_replid="1" * AA_REPLID_SIZE, origin_offset=1000)
+                h2 = pack_aaframe_hdr_v4(AA_OP_LWW_BLIND, 2, 0, 0, tie_hlc, shard_id=sid2, origin_replid="2" * AA_REPLID_SIZE, origin_offset=1000)
+                assert c1.cmd("AAFRAME", h1, "SET", "mv06:tie", "win1") == "OK"
+                assert c1.cmd("AAFRAME", h2, "SET", "mv06:tie", "win2") == "OK"
+                assert c1.cmd_str("GET", "mv06:tie") == "win2"
+
+
+def _can_ping(port: int) -> bool:
+    try:
+        with RespClient("127.0.0.1", port, timeout=0.5) as c:
+            return c.cmd_str("PING") == "PONG"
+    except Exception:
+        return False
+
+
 TESTS: List[Tuple[str, Callable[[], None]]] = [
     ("mesh-hop-v1", test_mesh_v2_hop_overflow_and_v1_gate),
     ("force-fullsync", test_persisted_force_fullsync_across_restart),
@@ -5512,9 +6271,12 @@ TESTS: List[Tuple[str, Callable[[], None]]] = [
     ("split-reconciled-pn-no-double-count", test_split_reconciled_pn_no_double_count),
     ("post-promo-orphan-crdt", test_post_promotion_pre_closure_orphan_crdt_delta_reemitted),
     ("zero-freeze-fullsync", test_zero_freeze_fullsync_latency_and_convergence),
+    ("cme-non-failover-bump-case1", test_cme_non_failover_epoch_bump_case1_psync),
+    ("cme-boot-empty-epoch-zero", test_cme_boot_empty_configepoch_zero),
+    ("cross-mode-cme-standalone", test_cross_mode_cme_and_standalone_peering),
+    ("v3-contract-edge-regressions", test_v3_contract_edge_regressions),
+    ("deployment-id-compat-conflicts", test_deployment_id_compat_and_conflicts),
 ]
-
-
 
 
 def main() -> int:
