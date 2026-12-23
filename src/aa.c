@@ -447,6 +447,7 @@ void aaInitServer(void) {
     server.aa_pfcount_suppressed_total = 0;
     server.aa_unsafe_fallback_total = 0;
     server.aa_frames_recv_total = 0;
+    server.aa_slot_filtered_total = 0;
     server.aa_frames_sent_total = 0;
     server.aa_overflow_drop_total = 0;
     server.aa_fork_detected_total = 0;
@@ -3686,6 +3687,7 @@ void aaCommand(client *c) {
                                 "streams_retired_count:%zu\r\n"
                                 "frames_sent_total:%llu\r\n"
                                 "frames_recv_total:%llu\r\n"
+                                "aa_slot_filtered_total:%llu\r\n"
                                 "fork_detected_total:%llu\r\n"
                                 "aa_peer_auth_failures_total:%llu\r\n"
                                 "aa_peer_tls_failures_total:%llu\r\n"
@@ -3726,6 +3728,7 @@ void aaCommand(client *c) {
                                 retired_cnt,
                                 (unsigned long long)server.aa_frames_sent_total,
                                 (unsigned long long)server.aa_frames_recv_total,
+                                (unsigned long long)server.aa_slot_filtered_total,
                                 (unsigned long long)server.aa_fork_detected_total,
                                 (unsigned long long)server.aa_peer_auth_failures_total,
                                 (unsigned long long)server.aa_peer_tls_failures_total,
