@@ -3837,6 +3837,10 @@ int rewriteModuleObject(rio *r, robj *key, robj *o, int dbid) {
     ValkeyModuleIO io;
     moduleValue *mv = objectGetVal(o);
     moduleType *mt = mv->type;
+    if (!mt->aof_rewrite) {
+        serverLog(LL_WARNING, "Module type '%s' has no aof_rewrite callback", mt->name);
+        return 0;
+    }
     moduleInitIOContext(&io, mt, r, key, dbid);
     mt->aof_rewrite(&io, key, mv->value);
     if (io.ctx) {
@@ -3934,38 +3938,75 @@ int rewriteObjectRio(rio *aof, robj *o, int db_num) {
 int rewriteSlotToAppendOnlyFileRio(rio *aof, int db_num, int hashslot, size_t *key_count) {
     long long updated_time = 0;
 
-    if (dbHasNoKeys(db_num)) return C_OK;
-
     serverDb *db = server.db[db_num];
-    if (kvstoreHashtableSize(db->keys, hashslot) == 0) return C_OK;
+    if (db == NULL) return C_OK;
+    if (kvstoreHashtableSize(db->keys, hashslot) == 0 && !aaDbHasSlotData(db, hashslot)) return C_OK;
 
     /* SELECT the DB */
     if (rewriteSelectDbRio(aof, db_num) == C_ERR) return C_ERR;
 
-    kvstoreHashtableIterator *iter = kvstoreGetHashtableIterator(db->keys, hashslot, HASHTABLE_ITER_SAFE | HASHTABLE_ITER_PREFETCH_VALUES);
-    void *next;
-    while (kvstoreHashtableIteratorNext(iter, &next)) {
-        robj *o = next;
+    if (kvstoreHashtableSize(db->keys, hashslot) > 0) {
+        kvstoreHashtableIterator *iter = kvstoreGetHashtableIterator(db->keys, hashslot, HASHTABLE_ITER_SAFE | HASHTABLE_ITER_PREFETCH_VALUES);
+        void *next;
+        while (kvstoreHashtableIteratorNext(iter, &next)) {
+            robj *o = next;
 
-        /* Update info every 1 second (approximately).
-         * in order to avoid calling mstime() on each iteration, we will
-         * check the diff every 1024 keys */
-        if (key_count && ((*key_count)++ & 1023) == 0) {
-            long long now = mstime();
-            if (now - updated_time >= 1000) {
-                sendChildInfo(CHILD_INFO_TYPE_CURRENT_INFO, *key_count, "Slot migration");
-                updated_time = now;
+            /* Update info every 1 second (approximately).
+             * in order to avoid calling mstime() on each iteration, we will
+             * check the diff every 1024 keys */
+            if (key_count && ((*key_count)++ & 1023) == 0) {
+                long long now = mstime();
+                if (now - updated_time >= 1000) {
+                    sendChildInfo(CHILD_INFO_TYPE_CURRENT_INFO, *key_count, "Slot migration");
+                    updated_time = now;
+                }
+            }
+
+            if (server.aa_enabled && o->type == OBJ_STRING) {
+                aaKeyMeta *km = aaGetKeyMeta(o);
+                if (km && km->hlc != 0) {
+                    sds ksds = objectGetKey(o);
+                    robj kobj;
+                    initStaticStringObject(kobj, ksds);
+                    long long exp = objectGetExpire(o);
+                    sds frame = NULL;
+                    if (exp != EXPIRY_NONE) {
+                        robj *pxat = createStringObjectFromLongLong(exp);
+                        robj *sub[5] = {shared.set, &kobj, o, shared.pxat, pxat};
+                        frame = aaBuildFrameResp(AA_OP_LWW_BLIND, (uint16_t)db_num, 0, km->hlc, km->deployment_id, NULL, 0, 0, 0, sub, 5);
+                        decrRefCount(pxat);
+                    } else {
+                        robj *sub[3] = {shared.set, &kobj, o};
+                        frame = aaBuildFrameResp(AA_OP_LWW_BLIND, (uint16_t)db_num, 0, km->hlc, km->deployment_id, NULL, 0, 0, 0, sub, 3);
+                    }
+                    int ok = rioWrite(aof, frame, sdslen(frame));
+                    sdsfree(frame);
+                    if (!ok) {
+                        kvstoreReleaseHashtableIterator(iter);
+                        return C_ERR;
+                    }
+                    continue;
+                }
+            }
+
+            if (rewriteObjectRio(aof, o, db_num) == C_ERR) {
+                kvstoreReleaseHashtableIterator(iter);
+                return C_ERR;
             }
         }
 
-        if (rewriteObjectRio(aof, o, db_num) == C_ERR) return C_ERR;
+        kvstoreReleaseHashtableIterator(iter);
     }
 
-    kvstoreReleaseHashtableIterator(iter);
+    if (server.aa_enabled && aaRewriteSlotExtrasRio(aof, db_num, hashslot, key_count) == C_ERR) return C_ERR;
     return C_OK;
 }
 
 int rewriteAppendOnlyFileRio(rio *aof) {
+    if (server.aa_enabled && !server.aof_use_rdb_preamble) {
+        serverLog(LL_WARNING, "AA: Refusing text-only AOF rewrite without aof-use-rdb-preamble yes.");
+        return C_ERR;
+    }
     int j;
     long key_count = 0;
     long long updated_time = 0;

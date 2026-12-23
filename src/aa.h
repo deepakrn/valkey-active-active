@@ -296,6 +296,8 @@ int aaEmitFrame(uint8_t op_type,
                 uint64_t val_hlc,
                 robj **sub_argv,
                 int sub_argc);
+int aaDbHasSlotData(struct serverDb *db, int hashslot);
+int aaRewriteSlotExtrasRio(rio *aof, int db_num, int hashslot, size_t *key_count);
 int aaEmitSlotFlushEpoch(struct serverDb *db, int slot, uint64_t hlc, uint16_t deployment_id, uint64_t epoch);
 /* Retired CRDT writer identity persisted until post-retirement GC sweep completes */
 typedef struct aaRetiredWriter {
