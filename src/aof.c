@@ -67,6 +67,9 @@ static int tryOffloadAofFlushToBio(void);
 /* Set when reply blocking turns on: the next flush is synchronous, see
  * aofSyncNextFlush(). */
 static int aof_sync_next_flush = 0;
+static uint64_t aof_bio_pending_batch_seq = 0;
+static uint64_t aof_last_written_batch_seq = 0;
+static uint64_t aof_pending_sync_batch_seq = 0;
 
 /* Build an AA_OP_ORIGIN_LINEAGE (0x07) frame for AOF durability and tail reconciliation. */
 static sds aaBuildOriginLineageFrame(void) {
@@ -1745,6 +1748,12 @@ static void processAofBioFlushResult(void) {
             server.aof_last_write_status = C_OK;
         }
         atomic_store_explicit(&server.aof_bio_flush_state, AOF_BIO_FLUSH_IDLE, memory_order_release);
+        uint64_t saved_seq = aof_bio_pending_batch_seq;
+        aof_bio_pending_batch_seq = 0;
+        if (saved_seq > server.aa_aof_batch_seq_committed) {
+            server.aa_aof_batch_seq_committed = saved_seq;
+        }
+        aaOnDurableCommit(saved_seq, 0);
         notifyReplyBlockingProgress();
         return;
     }
@@ -1754,6 +1763,9 @@ static void processAofBioFlushResult(void) {
         off_t partial = atomic_load_explicit(&server.aof_bio_flush_size, memory_order_relaxed);
         server.aof_last_write_errno = err;
         atomic_store_explicit(&server.aof_bio_flush_state, AOF_BIO_FLUSH_IDLE, memory_order_release);
+        uint64_t saved_seq = aof_bio_pending_batch_seq;
+        aof_bio_pending_batch_seq = 0;
+        aaOnDurableCommit(saved_seq, 1);
 
         /* Like the synchronous path: remove a partial command left by a short
          * write, so the AOF still loads with aof-load-truncated no. */
@@ -1802,6 +1814,7 @@ static int tryOffloadAofFlushToBio(void) {
     /* The buffer still uses memory until the write completes; like aof_buf,
      * it is not counted against maxmemory (freeMemoryGetNotCountedMemory()). */
     server.aof_bio_flush_buf_alloc = sdsAllocSize(server.aof_buf);
+    aof_bio_pending_batch_seq = server.aa_aof_batch_seq_next;
     bioCreateAofFsyncNotifyJob(server.aof_fd, server.aof_buf, server.primary_repl_offset);
     server.aof_buf = sdsempty();
     server.aof_flush_postponed_start = 0;
@@ -1877,9 +1890,19 @@ void flushAppendOnlyFile(int force) {
              * in which case primary_repl_offset will increase but fsynced_reploff_pending won't be updated
              * (because there's no reason, from the AOF POV, to call fsync) and then WAITAOF may wait on
              * the higher offset (which contains data that was only propagated to replicas, and not to AOF) */
-            if (!sync_in_progress && server.aof_fsync != AOF_FSYNC_NO)
+            if (!sync_in_progress && server.aof_fsync != AOF_FSYNC_NO) {
                 atomic_store_explicit(&server.fsynced_reploff_pending, server.primary_repl_offset,
                                       memory_order_relaxed);
+                if (server.aof_last_incr_fsync_offset == server.aof_last_incr_size && !aofFsyncInProgress()) {
+                    if (aof_last_written_batch_seq > aof_pending_sync_batch_seq) {
+                        aof_pending_sync_batch_seq = aof_last_written_batch_seq;
+                    }
+                    if (aof_pending_sync_batch_seq > server.aa_aof_batch_seq_committed) {
+                        server.aa_aof_batch_seq_committed = aof_pending_sync_batch_seq;
+                    }
+                }
+            }
+            aaOnDurableCommit(server.aa_aof_batch_seq_committed, 0);
             return;
         }
     }
@@ -1937,37 +1960,66 @@ void flushAppendOnlyFile(int force) {
         usleep(server.aof_flush_sleep);
     }
 
-    size_t expected_len = sdslen(server.aof_buf);
+    uint64_t batch_seq_flushed = server.aa_aof_batch_seq_next;
     uint64_t checksum = 0;
-    char hdr[128];
+    sds hdr_sds = NULL;
     int hdr_len = 0;
     struct iovec iov[2];
     int iovcnt = 0;
 
     if (server.aof_integrity_active) {
-        char *p = hdr;
-        memcpy(p, "#HDR:v1;len:", 12);
-        p += 12;
-        p += ull2string(p, sizeof(hdr) - (p - hdr), (unsigned long long)sdslen(server.aof_buf));
-        memcpy(p, ";checksum:", 10);
-        p += 10;
+        int emit_inline_lineage = 0;
+        sds vrepl_str = NULL;
+        sds vrepl2_str = NULL;
+        if (server.aa_enabled) {
+            vrepl_str = aaFormatVReplString(0);
+            vrepl2_str = aaFormatVRepl2String(0);
+            size_t est = 64 + (vrepl_str ? sdslen(vrepl_str) + 8 : 0) + (vrepl2_str ? sdslen(vrepl2_str) + 9 : 0);
+            if (est > AA_AOF_HDR_MAX_BYTES) {
+                emit_inline_lineage = 1;
+                sdsfree(vrepl2_str);
+                vrepl2_str = NULL;
+                if (vrepl_str && 64 + sdslen(vrepl_str) + 8 > AA_AOF_HDR_MAX_BYTES) {
+                    sdsfree(vrepl_str);
+                    vrepl_str = NULL;
+                }
+            }
+        }
+        if (emit_inline_lineage) {
+            sds lframe = aaBuildOriginLineageFrame();
+            if (lframe) {
+                server.aof_buf = sdscatlen(server.aof_buf, lframe, sdslen(lframe));
+                sdsfree(lframe);
+            }
+        }
+
+        hdr_sds = sdscatprintf(sdsempty(), "#HDR:v1;len:%llu", (unsigned long long)sdslen(server.aof_buf));
+        if (vrepl_str && sdslen(vrepl_str) > 0) {
+            hdr_sds = sdscatlen(hdr_sds, ";vrepl:", 7);
+            hdr_sds = sdscatlen(hdr_sds, vrepl_str, sdslen(vrepl_str));
+        }
+        if (vrepl2_str && sdslen(vrepl2_str) > 0) {
+            hdr_sds = sdscatlen(hdr_sds, ";vrepl2:", 8);
+            hdr_sds = sdscatlen(hdr_sds, vrepl2_str, sdslen(vrepl2_str));
+        }
+        sdsfree(vrepl_str);
+        sdsfree(vrepl2_str);
+        hdr_sds = sdscatlen(hdr_sds, ";checksum:", 10);
 
         /* The checksum covers the whole block except its own value. The running
          * checksum is only updated once the block is on disk, see below. */
-        checksum = crc64(server.aof_running_checksum, (unsigned char *)hdr, p - hdr);
+        checksum = crc64(server.aof_running_checksum, (unsigned char *)hdr_sds, sdslen(hdr_sds));
         checksum = crc64(checksum, (unsigned char *)";\r\n", 3);
         checksum = crc64(checksum, (unsigned char *)server.aof_buf, sdslen(server.aof_buf));
 
-        p += ull2string(p, sizeof(hdr) - (p - hdr), (unsigned long long)checksum);
-        memcpy(p, ";\r\n", 3);
-        p += 3;
-        hdr_len = p - hdr;
-        expected_len += hdr_len;
+        hdr_sds = sdscatprintf(hdr_sds, "%llu;\r\n", (unsigned long long)checksum);
+        hdr_len = (int)sdslen(hdr_sds);
 
-        iov[iovcnt].iov_base = hdr;
-        iov[iovcnt].iov_len = hdr_len;
+        iov[iovcnt].iov_base = hdr_sds;
+        iov[iovcnt].iov_len = (size_t)hdr_len;
         iovcnt++;
     }
+    size_t expected_len = sdslen(server.aof_buf) + (size_t)hdr_len;
     iov[iovcnt].iov_base = server.aof_buf;
     iov[iovcnt].iov_len = sdslen(server.aof_buf);
     iovcnt++;
@@ -2065,7 +2117,7 @@ void flushAppendOnlyFile(int force) {
                      * before anything else, and chain the next block from this one. */
                     if ((size_t)nwritten < (size_t)hdr_len) {
                         /* Failed during header write. Save remaining header and all data. */
-                        server.aof_retry_buf = sdscatlen(server.aof_retry_buf, hdr + nwritten, hdr_len - nwritten);
+                        server.aof_retry_buf = sdscatlen(server.aof_retry_buf, hdr_sds + nwritten, hdr_len - nwritten);
                         server.aof_retry_buf = sdscatlen(server.aof_retry_buf, server.aof_buf, sdslen(server.aof_buf));
                     } else {
                         /* Header fully written, failed during data write. */
@@ -2078,6 +2130,7 @@ void flushAppendOnlyFile(int force) {
                     sdsrange(server.aof_buf, nwritten, -1);
                 }
             }
+            sdsfree(hdr_sds);
             return; /* We'll try again on the next call... */
         }
     } else {
@@ -2088,7 +2141,9 @@ void flushAppendOnlyFile(int force) {
             server.aof_last_write_status = C_OK;
         }
         if (hdr_len) server.aof_running_checksum = checksum;
+        if (batch_seq_flushed > aof_last_written_batch_seq) aof_last_written_batch_seq = batch_seq_flushed;
     }
+    sdsfree(hdr_sds);
     server.aof_current_size += nwritten;
     server.aof_last_incr_size += nwritten;
 
@@ -2128,6 +2183,13 @@ try_fsync:
         server.aof_last_incr_fsync_offset = server.aof_last_incr_size;
         server.aof_last_fsync = server.mstime;
         atomic_store_explicit(&server.fsynced_reploff_pending, server.primary_repl_offset, memory_order_relaxed);
+        if (aof_last_written_batch_seq > aof_pending_sync_batch_seq) {
+            aof_pending_sync_batch_seq = aof_last_written_batch_seq;
+        }
+        if (aof_pending_sync_batch_seq > server.aa_aof_batch_seq_committed) {
+            server.aa_aof_batch_seq_committed = aof_pending_sync_batch_seq;
+        }
+        aaOnDurableCommit(server.aa_aof_batch_seq_committed, 0);
     } else if (server.aof_fsync == AOF_FSYNC_EVERYSEC && server.mstime - server.aof_last_fsync >= 1000) {
         if (!sync_in_progress) {
             aof_background_fsync(server.aof_fd);

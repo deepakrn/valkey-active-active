@@ -1968,6 +1968,18 @@ typedef struct aaLineageHistEntry {
     uint64_t end_offset;   /* exclusive canonical cutover */
 } aaLineageHistEntry;
 
+/* Sequenced outbound frame batch awaiting durable AOF commit */
+typedef struct aaHoldBatch {
+    uint64_t seq;           /* Monotonic AOF flush batch sequence (> 0) */
+    aaShardId shard_id;
+    uint16_t deployment_id;
+    uint64_t end_offset;
+    uint64_t hlc_watermark;
+    uint16_t *deployment_overflow;
+    size_t deployment_overflow_len;
+    sds frame;
+} aaHoldBatch;
+
 struct valkeyServer {
     /* General */
     pid_t pid;                                        /* Main process pid. */
@@ -2730,6 +2742,8 @@ struct valkeyServer {
     unsigned long long aa_ttl_inline_value_bytes;
     unsigned long long aa_origin_backlog_size;
     unsigned long long aa_max_total_backlog_bytes;
+    unsigned long long aa_max_outbound_hold_bytes;
+    int aa_sim_fsync_hold;
     unsigned long long aa_dedup_max_entries;
     aaLineageHistEntry aa_lineage_history[AA_LINEAGE_HISTORY_CAP];
     int aa_lineage_hist_head;
@@ -2743,6 +2757,10 @@ struct valkeyServer {
     list *aa_outbound_peers;
     uint64_t aa_applied_hlc_watermark;
     uint64_t aa_durable_hlc_watermark;
+    list *aa_outbound_hold_list;
+    size_t aa_outbound_hold_bytes;
+    uint64_t aa_aof_batch_seq_next;
+    uint64_t aa_aof_batch_seq_committed;
     uint64_t aa_backlog_oversize_reset_total;
     uint64_t aa_router_reroutes_total;
     long long aa_expire_grace_ms;
