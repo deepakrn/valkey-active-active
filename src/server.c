@@ -7319,6 +7319,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                             "tombstone_count:%zu\r\n"
                             "tombstone_mem_bytes:%zu\r\n"
                             "ttl_meta_count:%zu\r\n"
+                            "stable_horizon_hlc:%llu\r\n"
                             "applied_hlc_watermark:%llu\r\n"
                             "durable_hlc_watermark:%llu\r\n"
                             "outbound_hold_bytes:%zu\r\n"
@@ -7362,6 +7363,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                             tombs,
                             atomic_load_explicit(&server.aa_tombstone_mem, memory_order_relaxed),
                             ttl_metas,
+                            (unsigned long long)aaComputeStableHorizon(),
                             (unsigned long long)server.aa_applied_hlc_watermark,
                             (unsigned long long)server.aa_durable_hlc_watermark,
                             server.aa_outbound_hold_bytes,
@@ -7401,18 +7403,76 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                     }
                 }
             }
+            sds osh = sdsempty();
+            osh = sdscatprintf(osh, "%s=%llu",
+                               self_id_str, (unsigned long long)aaComputeOriginStableHorizon(&server.aa_shard_id));
+            sds rsh = sdsempty();
+            uint16_t seen_reg_stack[64];
+            uint16_t *seen_regs = seen_reg_stack;
+            size_t seen_reg_cnt = 0, seen_reg_cap = 64;
+            if (server.aa_deployment_id > 0) {
+                seen_regs[seen_reg_cnt++] = (uint16_t)server.aa_deployment_id;
+                rsh = sdscatprintf(rsh, "%d=%llu",
+                                   server.aa_deployment_id,
+                                   (unsigned long long)aaComputeDeploymentStableHorizon((uint16_t)server.aa_deployment_id));
+            }
+            if (server.aa_known_peers) {
+                listIter osh_li;
+                listNode *osh_ln;
+                listRewind(server.aa_known_peers, &osh_li);
+                while ((osh_ln = listNext(&osh_li)) != NULL) {
+                    aaKnownPeer *kp = osh_ln->value;
+                    if (!aaShardIdIsValid(&kp->shard_id)) continue;
+                    char kp_id[AA_SHARD_ID_STR_MAX + 1];
+                    aaShardIdToStr(&kp->shard_id, kp_id);
+                    if (!aaShardIdEq(&kp->shard_id, &server.aa_shard_id)) {
+                        osh = sdscatprintf(osh, ",%s=%llu",
+                                           kp_id, (unsigned long long)aaComputeOriginStableHorizon(&kp->shard_id));
+                    }
+                    if (kp->deployment_id > 0) {
+                        int found = 0;
+                        for (size_t ri = 0; ri < seen_reg_cnt; ri++) {
+                            if (seen_regs[ri] == kp->deployment_id) { found = 1; break; }
+                        }
+                        if (!found) {
+                            if (seen_reg_cnt == seen_reg_cap) {
+                                size_t ncap = seen_reg_cap * 2;
+                                uint16_t *nptr = zmalloc(ncap * sizeof(uint16_t));
+                                memcpy(nptr, seen_regs, seen_reg_cnt * sizeof(uint16_t));
+                                if (seen_regs != seen_reg_stack) zfree(seen_regs);
+                                seen_regs = nptr;
+                                seen_reg_cap = ncap;
+                            }
+                            seen_regs[seen_reg_cnt++] = kp->deployment_id;
+                            if (sdslen(rsh) > 0) rsh = sdscatlen(rsh, ",", 1);
+                            rsh = sdscatprintf(rsh, "%u=%llu",
+                                               (unsigned)kp->deployment_id,
+                                               (unsigned long long)aaComputeDeploymentStableHorizon(kp->deployment_id));
+                        }
+                    }
+                }
+            }
+            if (seen_regs != seen_reg_stack) zfree(seen_regs);
             sds vr = aaFormatVReplString(0);
             sds vrf = aaFormatVReplString(1);
             sds vr2 = aaFormatVRepl2String(0);
             info = sdscatprintf(info,
+                                "origin_stable_horizon:%s\r\n"
+                                "deployment_stable_horizon:%s\r\n"
+                                "region_stable_horizon:%s\r\n"
                                 "v_repl:%s\r\n"
                                 "v_repl_fsync:%s\r\n"
                                 "v_repl2:%s\r\n"
                                 "force_fullsync_peers:%s\r\n",
+                                osh,
+                                sdslen(rsh) ? rsh : "-",
+                                sdslen(rsh) ? rsh : "-",
                                 (vr && sdslen(vr)) ? vr : "-",
                                 (vrf && sdslen(vrf)) ? vrf : "-",
                                 (vr2 && sdslen(vr2)) ? vr2 : "-",
                                 ffs_first ? "-" : ffs);
+            sdsfree(osh);
+            sdsfree(rsh);
             sdsfree(ffs);
             sdsfree(vr);
             sdsfree(vrf);
