@@ -100,9 +100,42 @@ size_t pnCounterMemUsage(const aaPNCounter *c);
 size_t pnCounterSlotCount(const aaPNCounter *c);
 size_t pnCounterFoldedCount(const aaPNCounter *c);
 
+/* Parse existing OBJ_STRING into PN-Counter base; returns 1 on success, 0 on syntax/range err. */
+int pnCounterInitFromString(aaPNCounter *c,
+                            const char *s,
+                            size_t len,
+                            uint64_t base_hlc,
+                            uint16_t base_deployment,
+                            int as_float);
+
 /* Parse decimal integer or float string into scaled/unscaled 128-bit integer. */
 int pnParseInt64(const char *s, size_t len, int64_t *out);
 int pnParseFixed128(const char *s, size_t len, crdt_i128 *out_scaled);
+
+/* Format current counter value into buf (must hold >= 128 bytes). Returns formatted length. */
+size_t pnCounterFormatValue(const aaPNCounter *c, char *buf, size_t buf_sz);
+
+/* Apply local integer increment (delta can be negative). Returns 1 on success (delta_buf populated),
+ * 0 on overflow/not-an-int error (err_msg set). */
+int pnCounterApplyInt(aaPNCounter *c,
+                      int64_t delta,
+                      uint64_t hlc,
+                      uint16_t deployment_id,
+                      uint64_t writer_epoch,
+                      uint64_t replid_tag,
+                      crdtBuf *out_delta,
+                      const char **err_msg);
+
+/* Apply local float increment (string token). Returns 1 on success, 0 on parse/overflow error. */
+int pnCounterApplyFloatStr(aaPNCounter *c,
+                           const char *incr_str,
+                           size_t incr_len,
+                           uint64_t hlc,
+                           uint16_t deployment_id,
+                           uint64_t writer_epoch,
+                           uint64_t replid_tag,
+                           crdtBuf *out_delta,
+                           const char **err_msg);
 
 /* Returns 1 if counter has zero surviving slots/base/archived state (still logically "0" if existing key). */
 int pnCounterIsEmptyAfterReset(const aaPNCounter *c);
