@@ -34,6 +34,9 @@ int aaCheckNonEmptyDataDir(void);
 
 /* Atomic aa-lineage.conf v3 persistence (write-tmp -> fsync -> rename -> dirfsync). */
 int aaLineageConfSaveAtomic(void);
+int aaVerifyLoadedRdbIdentity(const char *context);
+void aaClearLoadedRdbIdentity(void);
+int aaStashLoadedIdentity(uint16_t deployment_id, const aaShardId *shard_id, uint8_t epoch_mode);
 
 /* RLE slot bitmap helpers (16384 slots; canonical grammar). */
 sds aaSlotBitmapEncodeRle(const uint8_t bmp[AA_SLOT_BITMAP_BYTES]);
