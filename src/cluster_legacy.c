@@ -1954,6 +1954,7 @@ void clusterReset(int hard) {
     bool new_shard = false;
 
     /* Close slots, reset manual failover state. */
+    if (server.aa_enabled) aaSetResetInProgress(1);
     clusterCloseAllSlots();
     resetManualFailover();
 
@@ -2023,6 +2024,17 @@ void clusterReset(int hard) {
     }
 
     /* Make sure to persist the new config and update the state. */
+    if (server.aa_enabled) {
+        if (clusterSaveConfigSync() != C_OK) {
+            serverLog(LL_WARNING, "Fatal: Failed to persist nodes.conf during CLUSTER RESET.");
+            exit(1);
+        }
+        if (aaOnClusterReset(hard) != C_OK) {
+            serverLog(LL_WARNING, "Fatal: Failed to persist aa-lineage.conf during CLUSTER RESET.");
+            exit(1);
+        }
+        aaSetResetInProgress(0);
+    }
     clusterDoBeforeSleep(CLUSTER_TODO_SAVE_CONFIG | CLUSTER_TODO_UPDATE_STATE | CLUSTER_TODO_FSYNC_CONFIG);
 }
 
@@ -2791,8 +2803,33 @@ int clusterBumpConfigEpochWithoutConsensus(void) {
         /* currentEpoch is now at least maxEpoch, so incrementing it and
          * adopting the result guarantees a configEpoch strictly greater
          * than every other node in a single bump. */
+        uint64_t prev_cur = server.cluster->currentEpoch;
+        uint64_t prev_my = myself->configEpoch;
         server.cluster->currentEpoch++;
         myself->configEpoch = server.cluster->currentEpoch;
+        if (server.aa_enabled && !aaIsTakeoverPending()) {
+            if (clusterSaveConfigSync() != C_OK) {
+                server.cluster->currentEpoch = prev_cur;
+                myself->configEpoch = prev_my;
+                serverLog(LL_WARNING, "AA: Failed to persist nodes.conf on configEpoch bump; rolling back");
+                return C_ERR;
+            }
+            if (aaOnConfigEpochBump(prev_my, myself->configEpoch) != C_OK) {
+                uint64_t failed_epoch = myself->configEpoch;
+                server.cluster->currentEpoch = prev_cur;
+                myself->configEpoch = prev_my;
+                if (clusterSaveConfigSync() != C_OK) {
+                    serverLog(LL_WARNING,
+                              "AA: Fatal: failed to roll back nodes.conf after aa-lineage.conf bump failure (%llu->%llu)",
+                              (unsigned long long)prev_my, (unsigned long long)failed_epoch);
+                    exit(1);
+                }
+                serverLog(LL_WARNING,
+                          "AA: Rolled back nodes.conf after aa-lineage.conf bump failure (%llu->%llu)",
+                          (unsigned long long)prev_my, (unsigned long long)failed_epoch);
+                return C_ERR;
+            }
+        }
         clusterDoBeforeSleep(CLUSTER_TODO_SAVE_CONFIG | CLUSTER_TODO_FSYNC_CONFIG | CLUSTER_TODO_BROADCAST_ALL);
         serverLog(LL_NOTICE, "New configEpoch set to %llu", (unsigned long long)myself->configEpoch);
         return C_OK;
@@ -2854,8 +2891,33 @@ void clusterHandleConfigEpochCollision(clusterNode *sender) {
     /* Don't act if the colliding node has a smaller Node ID. */
     if (memcmp(sender->name, myself->name, CLUSTER_NAMELEN) <= 0) return;
     /* Get the next ID available at the best of this node knowledge. */
+    uint64_t prev_cur = server.cluster->currentEpoch;
+    uint64_t prev_my = myself->configEpoch;
     server.cluster->currentEpoch++;
     myself->configEpoch = server.cluster->currentEpoch;
+    if (server.aa_enabled) {
+        if (clusterSaveConfigSync() != C_OK) {
+            server.cluster->currentEpoch = prev_cur;
+            myself->configEpoch = prev_my;
+            serverLog(LL_WARNING, "AA: Failed to persist nodes.conf on configEpoch collision; rolling back");
+            return;
+        }
+        if (aaOnConfigEpochBump(prev_my, myself->configEpoch) != C_OK) {
+            uint64_t failed_epoch = myself->configEpoch;
+            server.cluster->currentEpoch = prev_cur;
+            myself->configEpoch = prev_my;
+            if (clusterSaveConfigSync() != C_OK) {
+                serverLog(LL_WARNING,
+                          "AA: Fatal: failed to roll back nodes.conf after configEpoch collision lineage failure (%llu->%llu)",
+                          (unsigned long long)prev_my, (unsigned long long)failed_epoch);
+                exit(1);
+            }
+            serverLog(LL_WARNING,
+                      "AA: Rolled back nodes.conf after configEpoch collision lineage failure (%llu->%llu)",
+                      (unsigned long long)prev_my, (unsigned long long)failed_epoch);
+            return;
+        }
+    }
     clusterDoBeforeSleep(CLUSTER_TODO_SAVE_CONFIG | CLUSTER_TODO_FSYNC_CONFIG | CLUSTER_TODO_BROADCAST_ALL);
     serverLog(LL_NOTICE, "configEpoch collision with node %.40s (%s). configEpoch set to %llu", sender->name,
               humanNodename(sender), (unsigned long long)myself->configEpoch);
@@ -6522,7 +6584,17 @@ void clusterLogCantFailover(int reason) {
 void clusterFailoverReplaceYourPrimary(void) {
     clusterNode *old_primary = myself->replicaof;
 
-    if (clusterNodeIsPrimary(myself) || old_primary == NULL) return;
+    if (clusterNodeIsPrimary(myself) || old_primary == NULL) {
+        if (server.aa_enabled) aaSetTakeoverPending(0, 0);
+        return;
+    }
+
+    if (server.aa_enabled) {
+        memcpy(server.aa_failover_former_primary, old_primary->name, CLUSTER_NAMELEN);
+        mstime_t grace = server.cluster_node_timeout;
+        if (grace < 2000) grace = 2000;
+        server.aa_failover_grace_until = mstime() + grace;
+    }
 
     serverLog(LL_NOTICE, "Setting myself to primary in shard %.40s after failover; my old primary is %.40s (%s)",
               myself->shard_id, old_primary->name, humanNodename(old_primary));
@@ -6801,8 +6873,17 @@ void clusterHandleReplicaFailover(void) {
         serverLog(LL_NOTICE, "Failover election won: I'm the new primary.");
 
         /* Update my configEpoch to the epoch of the election. */
+        uint64_t prev_my_epoch = myself->configEpoch;
+        if (server.aa_enabled) aaSetTakeoverPending(1, nodeEpoch(myself));
         if (myself->configEpoch < server.cluster->failover_auth_epoch) {
             myself->configEpoch = server.cluster->failover_auth_epoch;
+            if (server.aa_enabled && clusterSaveConfigSync() != C_OK) {
+                myself->configEpoch = prev_my_epoch;
+                aaSetTakeoverPending(0, 0);
+                serverLog(LL_WARNING,
+                          "AA: Failed persisting nodes.conf after election epoch update; deferring failover");
+                return;
+            }
             clusterDoBeforeSleep(CLUSTER_TODO_SAVE_CONFIG | CLUSTER_TODO_FSYNC_CONFIG | CLUSTER_TODO_BROADCAST_ALL);
             serverLog(LL_NOTICE, "configEpoch set to %llu after successful failover",
                       (unsigned long long)myself->configEpoch);
@@ -6810,6 +6891,7 @@ void clusterHandleReplicaFailover(void) {
 
         /* Take responsibility for the cluster slots. */
         clusterFailoverReplaceYourPrimary();
+        if (server.aa_enabled) aaSetTakeoverPending(0, 0);
     } else {
         clusterLogCantFailover(CLUSTER_CANT_FAILOVER_WAITING_VOTES);
     }
@@ -6989,6 +7071,7 @@ void resetManualFailover(void) {
     server.cluster->mf_can_start = 0;
     server.cluster->mf_replica = NULL;
     server.cluster->mf_primary_offset = -1;
+    if (server.aa_enabled) aaSetTakeoverPending(0, 0);
 }
 
 /* If a manual failover timed out, abort it. */
@@ -9189,6 +9272,7 @@ int clusterCommandSpecial(client *c) {
             sds client = catClientInfoShortString(sdsempty(), c, server.hide_user_data_from_log);
             serverLog(LL_NOTICE, "Stop replication and turning myself into empty primary (request from '%s').", client);
             sdsfree(client);
+            if (server.aa_enabled) aaSetResetInProgress(1);
             clusterSetNodeAsPrimary(myself);
             flushAllDataAndResetRDB(server.repl_replica_lazy_flush ? EMPTYDB_ASYNC : EMPTYDB_NO_FLAGS);
             verifyClusterConfigWithData();
@@ -9201,6 +9285,17 @@ int clusterCommandSpecial(client *c) {
             updateShardId(myself, new_shard_id);
             serverLog(LL_NOTICE, "Moving myself to a new shard %.40s.", myself->shard_id);
 
+            if (server.aa_enabled) {
+                if (clusterSaveConfigSync() != C_OK) {
+                    serverLog(LL_WARNING, "Fatal: Failed to persist nodes.conf during CLUSTER REPLICATE NO ONE.");
+                    exit(1);
+                }
+                if (aaOnClusterReset(0) != C_OK) {
+                    serverLog(LL_WARNING, "Fatal: Failed to persist aa-lineage.conf during CLUSTER REPLICATE NO ONE.");
+                    exit(1);
+                }
+                aaSetResetInProgress(0);
+            }
             clusterDoBeforeSleep(CLUSTER_TODO_UPDATE_STATE | CLUSTER_TODO_SAVE_CONFIG | CLUSTER_TODO_BROADCAST_ALL);
             addReply(c, shared.ok);
             return 1;
@@ -9314,8 +9409,20 @@ int clusterCommandSpecial(client *c) {
              * consensus, claims the primary's slots, and broadcast the new
              * configuration. */
             serverLog(LL_NOTICE, "Taking over the primary (user request from '%s').", client);
-            clusterBumpConfigEpochWithoutConsensus();
+            uint64_t prev_cur = server.cluster->currentEpoch;
+            uint64_t prev_my = myself->configEpoch;
+            if (server.aa_enabled) aaSetTakeoverPending(1, nodeEpoch(myself));
+            int bumped = clusterBumpConfigEpochWithoutConsensus();
+            if (server.aa_enabled && bumped == C_OK && clusterSaveConfigSync() != C_OK) {
+                server.cluster->currentEpoch = prev_cur;
+                myself->configEpoch = prev_my;
+                aaSetTakeoverPending(0, 0);
+                sdsfree(client);
+                addReplyErrorFormat(c, "error saving the cluster node config: %s", strerror(errno));
+                return 1;
+            }
             clusterFailoverReplaceYourPrimary();
+            if (server.aa_enabled) aaSetTakeoverPending(0, 0);
         } else if (force) {
             /* If this is a forced failover, we don't need to talk with our
              * primary to agree about the offset. We just failover taking over
@@ -9355,11 +9462,34 @@ int clusterCommandSpecial(client *c) {
         } else if (myself->configEpoch != 0) {
             addReplyError(c, "Node config epoch is already non-zero");
         } else {
+            uint64_t prev_cur = server.cluster->currentEpoch;
+            uint64_t prev_my = myself->configEpoch;
             myself->configEpoch = epoch;
+            if (server.cluster->currentEpoch < (uint64_t)epoch) server.cluster->currentEpoch = epoch;
+            if (server.aa_enabled) {
+                if (clusterSaveConfigSync() != C_OK) {
+                    server.cluster->currentEpoch = prev_cur;
+                    myself->configEpoch = prev_my;
+                    addReplyErrorFormat(c, "error saving the cluster node config: %s", strerror(errno));
+                    return 1;
+                }
+                if (aaOnConfigEpochBump(prev_my, myself->configEpoch) != C_OK) {
+                    uint64_t failed_epoch = myself->configEpoch;
+                    server.cluster->currentEpoch = prev_cur;
+                    myself->configEpoch = prev_my;
+                    if (clusterSaveConfigSync() != C_OK) {
+                        serverLog(LL_WARNING,
+                                  "AA: Fatal: failed to roll back nodes.conf after SET-CONFIG-EPOCH lineage failure (%llu->%llu)",
+                                  (unsigned long long)prev_my, (unsigned long long)failed_epoch);
+                        exit(1);
+                    }
+                    addReplyError(c, "failed saving Active-Active lineage state for new config epoch");
+                    return 1;
+                }
+            }
             serverLog(LL_NOTICE, "configEpoch set to %llu via CLUSTER SET-CONFIG-EPOCH",
                       (unsigned long long)myself->configEpoch);
 
-            if (server.cluster->currentEpoch < (uint64_t)epoch) server.cluster->currentEpoch = epoch;
             /* No need to fsync the config here since in the unlucky event
              * of a failure to persist the config, the conflict resolution code
              * will assign a unique config to this node. */

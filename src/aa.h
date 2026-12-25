@@ -24,6 +24,11 @@ uint64_t aaCurrentEpoch(void);
 int aaIsTopologyFenced(void);
 void aaCheckClusterTopology(void);
 int aaOnSelfClusterShardIdChanged(const char *old_hex40, const char *new_hex40);
+int aaOnConfigEpochBump(uint64_t old_epoch, uint64_t new_epoch);
+int aaOnClusterReset(int hard);
+void aaSetTakeoverPending(int pending, uint64_t prev_epoch);
+int aaIsTakeoverPending(void);
+uint64_t aaGetTakeoverPrevEpoch(void);
 void aaSetResetInProgress(int in_progress);
 int aaIsResetInProgress(void);
 
