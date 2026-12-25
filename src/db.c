@@ -226,8 +226,14 @@ static void dbAddInternal(serverDb *db, robj *key, robj **valref, int update_if_
     }
 
     /* Not existing. Convert val to valkey object and insert. */
+    extern robj *objectSetKeyAndExpireWithDb(robj *o, const_sds key, long long expire, int dbid);
     robj *val = *valref;
-    val = objectSetKeyAndExpire(val, objectGetVal(key), -1);
+    val = objectSetKeyAndExpireWithDb(val, objectGetVal(key), -1, db->id);
+    if (!val) {
+        /* Fail closed like object.c for uncopyable shared non-string objects:
+         * returning void would silently drop the write while callers reply +OK. */
+        serverPanic("dbAddInternal failed to duplicate shared object for db %d", db->id);
+    }
     /* Track hash object if it has volatile fields (for active expiry).
      * For example, this is needed when a hash is moved to a new DB (e.g. MOVE). */
     dbTrackKeyWithVolatileItems(db, val);
@@ -302,8 +308,13 @@ int dbAddRDBLoad(serverDb *db, sds key, robj **valref) {
     if (!kvstoreHashtableFindPositionForInsert(db->keys, dict_index, key, &pos, NULL)) {
         return 0;
     }
+    extern robj *objectSetKeyAndExpireWithDb(robj *o, const_sds key, long long expire, int dbid);
     robj *val = *valref;
-    val = objectSetKeyAndExpire(val, key, -1);
+    val = objectSetKeyAndExpireWithDb(val, key, -1, db->id);
+    if (!val) {
+        serverLog(LL_WARNING, "dbAddRDBLoad failed to duplicate shared object for db %d", db->id);
+        return 0;
+    }
     kvstoreHashtableInsertAtPosition(db->keys, dict_index, val, &pos);
     initObjectLRUOrLFU(val);
 
@@ -382,7 +393,13 @@ static void dbSetValue(serverDb *db, robj *key, robj **valref, int overwrite, vo
         /* Replace the old value at its location in the key space. */
         objectSetLRU(val, objectGetLRU(old));
         long long expire = objectGetExpire(old);
-        new = objectSetKeyAndExpire(val, objectGetVal(key), expire);
+        extern robj *objectSetKeyAndExpireWithDb(robj *o, const_sds key, long long expire, int dbid);
+        new = objectSetKeyAndExpireWithDb(val, objectGetVal(key), expire, db->id);
+        if (!new) {
+            /* Fail closed rather than silently leaving the old value in place
+             * and letting callers report success on an uncopyable shared module. */
+            serverPanic("dbSetValue failed to duplicate shared object for db %d", db->id);
+        }
         objectCopyMetadata(new, old);
         bgIteration_updateDbEntryPtr(old, new);
         *oldref = new;
@@ -2000,7 +2017,7 @@ int removeExpire(serverDb *db, robj *key) {
     void *popped;
     if (kvstoreHashtablePop(db->expires, dict_index, objectGetVal(key), &popped)) {
         robj *val = popped;
-        robj *newval = objectSetExpire(val, -1);
+        robj *newval = objectSetExpireWithDb(val, -1, db->id);
         serverAssert(newval == val);
         debugServerAssert(getExpire(db, key) == -1);
         return 1;
@@ -2028,7 +2045,8 @@ robj *setExpire(client *c, serverDb *db, robj *key, long long when) {
     val = *valref;
     long long old_when = objectGetExpire(val);
 
-    robj *newval = objectSetExpire(val, when);
+    robj *newval = objectSetExpireWithDb(val, when, db->id);
+    serverAssertWithInfo(c, key, newval != NULL);
     if (objectGetType(newval) == OBJ_HASH && hashTypeHasVolatileFields(newval)) {
         /* Replace the pointer in the keys_with_volatile_items table without accessing the old pointer. */
         int dict_index = getKVStoreIndexUsingCachedSlot(objectGetKey(newval));
