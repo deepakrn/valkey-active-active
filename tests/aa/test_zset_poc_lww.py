@@ -55,16 +55,33 @@ def _uleb128(v: int) -> bytes:
             return bytes(out)
 
 
-def _pack_zset_delta(ops: list[tuple[int, int, int, bytes, float]]) -> bytes:
-    """Encode Draft A delta: (op 1=SET|2=REM, hlc, dep_id, member, score)."""
+def _pack_zset_delta(ops: list[tuple[int, int, int, bytes, float]],
+                     member_reset: tuple[int, int] = (0, 0)) -> bytes:
+    """Encode Draft B v2 delta: (op 1=SET|2=REM, hlc, dep_id, member, score)."""
+    scale = 10 ** 18
+    mr_hlc, mr_dep = member_reset
+    out = bytearray([2]) + _uleb128(len(ops))
+    for op, hlc, dep, member, score in ops:
+        if op == 1:
+            out += struct.pack("<BQHQH", op, hlc, dep, mr_hlc, mr_dep)
+            out += _uleb128(len(member)) + member
+            scaled = 0 if score == 0.0 else int(round(score * scale))
+            u128 = scaled & ((1 << 128) - 1)
+            out += struct.pack("<QQ", u128 & 0xFFFFFFFFFFFFFFFF, (u128 >> 64) & 0xFFFFFFFFFFFFFFFF)
+        else:
+            out += struct.pack("<BQH", op, hlc, dep)
+            out += _uleb128(len(member)) + member
+    return bytes(out)
+
+
+def _pack_zset_delta_v1(ops: list[tuple[int, int, int, bytes, float]]) -> bytes:
+    """Encode legacy Draft A v1 delta (must be rejected fail-closed by Draft B)."""
     out = bytearray([1]) + _uleb128(len(ops))
     for op, hlc, dep, member, score in ops:
         out += struct.pack("<BQH", op, hlc, dep)
         out += _uleb128(len(member)) + member
         if op == 1:
-            if score == 0.0:
-                score = 0.0
-            out += struct.pack("<d", score)
+            out += struct.pack("<d", 0.0 if score == 0.0 else score)
     return bytes(out)
 
 
@@ -436,17 +453,27 @@ def test_4_unsupported_peer_and_malformed_deltas() -> None:
         with ValkeyNode(deployment_id=1, load_crdt=True) as n1:
             with n1.client() as c:
                 assert c.cmd("ZADD", "safe", "1", "ok") == 1
+                bad_scaled = (10 ** 36) + 1
+                bad_set_overflow = (
+                    bytearray([2]) + _uleb128(1)
+                    + struct.pack("<BQHQH", 1, hlc, 9, 0, 0)
+                    + _uleb128(6) + b"badovf"
+                    + struct.pack("<QQ", bad_scaled & 0xFFFFFFFFFFFFFFFF, (bad_scaled >> 64) & 0xFFFFFFFFFFFFFFFF)
+                )
+                draft_a_v1_state = struct.pack("<BQHB", 1, 0, 0, 0)
                 bad_payloads = [
                     b"",
                     valid_d[:-1],
                     valid_d + b"\x00",
-                    b"\x02\x01",
-                    bytes([1, 0]),
-                    _pack_zset_delta([(1, hlc, 9, b"ghost", 2.0), (1, hlc + 1, 9, b"bad", float("nan"))]),
-                    _pack_zset_delta([(1, hlc, 9, b"badinf", float("inf"))]),
+                    b"\x03\x01",
+                    bytes([2, 0]),
+                    _pack_zset_delta([(1, hlc, 9, b"ghost", 2.0)]) + bytes([1]),
+                    bytes(bad_set_overflow),
+                    _pack_zset_delta_v1([(1, hlc, 9, b"legacy", 1.0)]),
                 ]
                 for i, bp in enumerate(bad_payloads):
                     _expect_err(lambda p=bp: _send_frame(c, AA_OP_CRDT_DELTA, 4, "safe", p, hlc, 9, p_sid, p_rep, 1), f"malformed #{i}")
+                _expect_err(lambda: _send_frame(c, AA_OP_CRDT_STATE, 4, "safe", draft_a_v1_state, hlc, 9, p_sid, p_rep, 1), "Draft A v1 state rejected")
                 vr = parse_v_repl2(c.aa_info()["v_repl2"])
                 assert p_sid not in vr or (vr[p_sid][3] == 0 and vr[p_sid][4] == 0), vr
                 assert c.cmd_str("ZRANGE", "safe", "0", "-1", "WITHSCORES") == ["ok", "1"]
@@ -522,7 +549,6 @@ def test_5_native_parity_and_fail_closed_ops() -> None:
                     ("ZRANGE", "kz", "0", "-1", "LIMIT", "0", "1"),
                 ]
                 bad_cmds = [
-                    ("ZINCRBY", "kz", "1", "a"),
                     ("ZPOPMIN", "kz"),
                     ("ZPOPMAX", "kz"),
                     ("BZPOPMIN", "kz", "1"),

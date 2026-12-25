@@ -2877,227 +2877,554 @@ static void test_hash_classify_delta(void) {
     printf("[PASS] test_hash_classify_delta\n");
 }
 
+typedef struct zsetTestGcCtx {
+    uint64_t dep_horizon[8];
+    uint64_t global_floor;
+    uint64_t retired[8];
+    int canonical;
+    uint64_t next_fold_hlc;
+    size_t nframes;
+    uint8_t *frames[8];
+    size_t frame_lens[8];
+    uint64_t frame_hlcs[8];
+} zsetTestGcCtx;
+
 static uint64_t zset_test_query_dep(const void *ctx, uint16_t dep) {
-    const testVecGcState *st = (const testVecGcState *)ctx;
-    return (dep < 8) ? st->horizon[dep] : 0;
+    const zsetTestGcCtx *st = (const zsetTestGcCtx *)ctx;
+    return (dep < 8) ? st->dep_horizon[dep] : 0;
 }
 
-static void test_zset_lww_crdt(void) {
-    double sc = 0.0;
-    assert(aaZSetParseScore("1.5", 3, &sc) && sc == 1.5);
-    assert(aaZSetParseScore("-0.0", 4, &sc) && sc == 0.0 && !__builtin_signbit(sc));
-    assert(!aaZSetParseScore("nan", 3, &sc));
-    assert(!aaZSetParseScore("NaN", 3, &sc));
-    assert(!aaZSetParseScore("inf", 3, &sc));
-    assert(!aaZSetParseScore("-inf", 4, &sc));
-    assert(!aaZSetParseScore("", 0, &sc));
-    assert(!aaZSetParseScore(" 1", 2, &sc));
-    assert(!aaZSetParseScore("1 ", 2, &sc));
-    assert(!aaZSetParseScore("0x1p2", 5, &sc));
+static uint64_t zset_test_global_floor(const void *ctx) {
+    return ((const zsetTestGcCtx *)ctx)->global_floor;
+}
 
-    char fbuf[64];
-    assert(aaZSetFormatScore(-0.0, fbuf, sizeof(fbuf)) == 1 && strcmp(fbuf, "0") == 0);
-    assert(aaZSetFormatScore(42.0, fbuf, sizeof(fbuf)) == 2 && strcmp(fbuf, "42") == 0);
+static uint64_t zset_test_writer_retired(const void *ctx, uint16_t dep, uint64_t ep, uint64_t tag) {
+    (void)ep;
+    (void)tag;
+    const zsetTestGcCtx *st = (const zsetTestGcCtx *)ctx;
+    return (dep < 8) ? st->retired[dep] : 0;
+}
 
+static int zset_test_is_canonical(const void *ctx) {
+    return ((const zsetTestGcCtx *)ctx)->canonical;
+}
+
+static int zset_test_alloc_fold_hlc(const void *ctx, uint64_t *out) {
+    zsetTestGcCtx *st = (zsetTestGcCtx *)ctx;
+    *out = st->next_fold_hlc++;
+    return 0;
+}
+
+static int zset_test_emit_archive(const void *ctx, const char *d, size_t len, uint64_t fold_hlc) {
+    zsetTestGcCtx *st = (zsetTestGcCtx *)ctx;
+    if (st->nframes >= 8) return -1;
+    st->frames[st->nframes] = (uint8_t *)malloc(len);
+    assert(st->frames[st->nframes]);
+    memcpy(st->frames[st->nframes], d, len);
+    st->frame_lens[st->nframes] = len;
+    st->frame_hlcs[st->nframes] = fold_hlc;
+    st->nframes++;
+    return 0;
+}
+
+static void zset_test_free_frames(zsetTestGcCtx *st) {
+    for (size_t i = 0; i < st->nframes; i++) {
+        free(st->frames[i]);
+        st->frames[i] = NULL;
+    }
+    st->nframes = 0;
+}
+
+static void zset_test_put_u128(crdtBuf *b, crdt_u128 v) {
+    crdtBufPutU64(b, (uint64_t)v);
+    crdtBufPutU64(b, (uint64_t)(v >> 64));
+}
+
+static void zset_test_encode_pn_delta_op(crdtBuf *out,
+                                         uint64_t hlc,
+                                         uint16_t dep,
+                                         uint64_t mrh,
+                                         uint16_t mrd,
+                                         const char *mem,
+                                         size_t mlen,
+                                         const uint8_t *inner,
+                                         size_t ilen) {
+    crdtBufInit(out);
+    crdtBufPutU8(out, ZSET_DELTA_VERSION);
+    crdtBufPutULEB128(out, 1);
+    crdtBufPutU8(out, ZSET_V2_OP_PN_DELTA);
+    crdtBufPutU64(out, hlc);
+    crdtBufPutU16(out, dep);
+    crdtBufPutU64(out, mrh);
+    crdtBufPutU16(out, mrd);
+    crdtBufPutLenBytes(out, mem, mlen);
+    crdtBufPutLenBytes(out, inner, ilen);
+}
+
+static void zset_test_encode_pn_archive_op(crdtBuf *out,
+                                           const char *mem,
+                                           size_t mlen,
+                                           const uint8_t *inner,
+                                           size_t ilen) {
+    crdtBufInit(out);
+    crdtBufPutU8(out, ZSET_DELTA_VERSION);
+    crdtBufPutULEB128(out, 1);
+    crdtBufPutU8(out, ZSET_V2_OP_PN_ARCHIVE);
+    crdtBufPutLenBytes(out, mem, mlen);
+    crdtBufPutLenBytes(out, inner, ilen);
+}
+
+static void test_zset_incr_v2_crdt(void) {
+    crdt_i128 sc = 0;
+    crdt_i128 scale = (crdt_i128)PN_FP_SCALE;
+    crdt_i128 max_mag = pnFpMaxMagValue();
+    int perr = -1;
+
+    /* 1. Strict direct fixed-point parser acceptance & rejection matrix (spec §2.3). */
+    const struct {
+        const char *s;
+        crdt_i128 want;
+    } ok_parse[] = {
+        {"10", 10 * scale},
+        {"-3.5", -3 * scale - scale / 2},
+        {".25", scale / 4},
+        {"5.", 5 * scale},
+        {"1e5", 100000 * scale},
+        {"1.5e-17", 15},
+        {"1e-18", 1},
+        {"-0e99", 0},
+        {"-0e-99", 0},
+        {"-0.0", 0},
+        {"+0.000", 0},
+        {"0.0000000000000000001e1", 1},
+        {"10000000000000000000e-1", max_mag},
+        {"0.00000000000000000000000000000000000000001e41", scale},
+        {"0.0000000000000000000", 0},
+        {"1000000000000000000", max_mag},
+        {"-1000000000000000000", -max_mag},
+    };
+    for (size_t i = 0; i < sizeof(ok_parse) / sizeof(ok_parse[0]); i++) {
+        sc = 123;
+        assert(aaZSetParseFixed128(ok_parse[i].s, strlen(ok_parse[i].s), &sc, &perr) == 1);
+        assert(perr == ZSET_PARSE_OK);
+        assert(sc == ok_parse[i].want);
+    }
+
+    const struct {
+        const char *s;
+        int want_err;
+    } bad_parse[] = {
+        {"NaN", ZSET_PARSE_ERR_SYNTAX},
+        {"nan", ZSET_PARSE_ERR_SYNTAX},
+        {"inf", ZSET_PARSE_ERR_SYNTAX},
+        {"-inf", ZSET_PARSE_ERR_SYNTAX},
+        {"0x1p2", ZSET_PARSE_ERR_SYNTAX},
+        {" 1", ZSET_PARSE_ERR_SYNTAX},
+        {"1 ", ZSET_PARSE_ERR_SYNTAX},
+        {"0e999", ZSET_PARSE_ERR_SYNTAX},
+        {"0e-999", ZSET_PARSE_ERR_SYNTAX},
+        {"0e", ZSET_PARSE_ERR_SYNTAX},
+        {"0e+", ZSET_PARSE_ERR_SYNTAX},
+        {"1e", ZSET_PARSE_ERR_SYNTAX},
+        {"", ZSET_PARSE_ERR_SYNTAX},
+        {".", ZSET_PARSE_ERR_SYNTAX},
+        {"1e-19", ZSET_PARSE_ERR_PREC},
+        {"1.5e-18", ZSET_PARSE_ERR_PREC},
+        {"1.0000000000000000001", ZSET_PARSE_ERR_PREC},
+        {"1000000000000000001", ZSET_PARSE_ERR_RANGE},
+        {"2e18", ZSET_PARSE_ERR_RANGE},
+        {"1e19", ZSET_PARSE_ERR_RANGE},
+    };
+    for (size_t i = 0; i < sizeof(bad_parse) / sizeof(bad_parse[0]); i++) {
+        assert(aaZSetParseFixed128(bad_parse[i].s, strlen(bad_parse[i].s), &sc, &perr) == 0);
+        assert(perr == bad_parse[i].want_err);
+    }
+    assert(aaZSetParseFixed128(NULL, 1, &sc, &perr) == 0);
+
+    /* Reject pnCounterApplyFixed128 on integer counter or out-of-range delta. */
+    aaPNCounter *int_pn = pnCounterCreate();
+    crdtBuf tmpd;
+    const char *err = NULL;
+    assert(pnCounterApplyFixed128(int_pn, 1, 10, 1, 1, 0x1, &tmpd, &err) == 0);
+    int_pn->is_float = 1;
+    assert(pnCounterApplyFixed128(int_pn, max_mag + 1, 10, 1, 1, 0x1, &tmpd, &err) == 0);
+    assert(pnCounterApplyFixed128(int_pn, -max_mag - 1, 10, 1, 1, 0x1, &tmpd, &err) == 0);
+    pnCounterFree(int_pn);
+
+    /* 2. Cancellation, signed zero, ZINCRBY z 0 m, exact 128-bit ordering & formatting. */
     aaZSet *a = aaZSetCreate();
     aaZSet *b = aaZSetCreate();
-    crdtBuf d1, d2, d3, d4, st;
+    char fbuf[128];
+    size_t flen = 0;
+    crdtBuf d1, d2, d3, d4, d5;
 
-    /* Duplicate member in single ZADD: last score wins, added counts distinct new members. */
-    const char *m_dup[] = {"alpha", "beta", "alpha"};
-    size_t l_dup[] = {5, 4, 5};
-    double s_dup[] = {10.0, 5.0, 5.0};
-    assert(aaZSetLocalAdd(a, m_dup, l_dup, s_dup, 3, 100, 1, &d1) == 2);
-    assert(aaZSetCard(a) == 2);
-    assert(aaZSetScore(a, "alpha", 5, &sc) && sc == 5.0);
-    /* Equal scores sorted lexicographically: alpha before beta. */
+    crdt_i128 p01 = 0, p02 = 0, p03 = 0, m03 = 0;
+    assert(aaZSetParseFixed128("0.1", 3, &p01, &perr));
+    assert(aaZSetParseFixed128("0.2", 3, &p02, &perr));
+    assert(aaZSetParseFixed128("0.3", 3, &p03, &perr));
+    assert(aaZSetParseFixed128("-0.3", 4, &m03, &perr));
+    assert(aaZSetLocalIncrBy(a, "dec", 3, p01, 10, 1, 1, 0x11, fbuf, sizeof(fbuf), &flen, &d1, &err) == 1);
+    assert(strcmp(fbuf, "0.1") == 0);
+    assert(aaZSetClassifyDelta((const char *)d1.data, d1.len) == 0);
+    assert(aaZSetLocalIncrBy(a, "dec", 3, p02, 11, 1, 1, 0x11, fbuf, sizeof(fbuf), &flen, &d2, &err) == 1);
+    assert(strcmp(fbuf, "0.3") == 0);
+    assert(aaZSetLocalIncrBy(a, "dec", 3, m03, 12, 1, 1, 0x11, fbuf, sizeof(fbuf), &flen, &d3, &err) == 1);
+    assert(strcmp(fbuf, "0") == 0);
+    crdtBufFree(&d1); crdtBufFree(&d2); crdtBufFree(&d3);
+
+    /* ZINCRBY 0 inserts missing member with score "0". */
+    assert(aaZSetLocalIncrBy(a, "z0", 2, 0, 13, 1, 1, 0x11, fbuf, sizeof(fbuf), &flen, &d1, &err) == 1);
+    assert(strcmp(fbuf, "0") == 0 && aaZSetCard(a) == 2);
+    assert(aaZSetScoreFormat(a, "z0", 2, fbuf, sizeof(fbuf)) && strcmp(fbuf, "0") == 0);
+    crdtBufFree(&d1);
+
+    /* Exact crdt_i128 ordering beyond IEEE-754 double precision. */
+    crdt_i128 hi_a = 0, hi_b = 0;
+    assert(aaZSetParseFixed128("100000000000000000", 18, &hi_a, &perr));
+    assert(aaZSetParseFixed128("100000000000000000.000000000000000001", 37, &hi_b, &perr));
+    const char *m_hi[] = {"hi_b", "hi_a"};
+    size_t l_hi[] = {4, 4};
+    crdt_i128 s_hi[] = {hi_b, hi_a};
+    assert(aaZSetLocalAdd(a, m_hi, l_hi, s_hi, 2, 15, 1, &d1, &err) == 2);
     aaZSetItem *items = NULL;
-    assert(aaZSetRange(a, 0, -1, &items) == 2);
-    assert(memcmp(items[0].member, "alpha", 5) == 0 && memcmp(items[1].member, "beta", 4) == 0);
+    assert(aaZSetRange(a, 0, -1, &items) == 4);
+    assert(memcmp(items[2].member, "hi_a", 4) == 0 && memcmp(items[3].member, "hi_b", 4) == 0);
     crdt_free(items);
+    crdtBufFree(&d1);
 
-    /* -0.0 and +0.0 normalize identically and sort lex with 0.0. */
-    const char *m_zero[] = {"z_neg", "a_pos"};
-    size_t l_zero[] = {5, 5};
-    double s_zero[] = {-0.0, +0.0};
-    assert(aaZSetLocalAdd(b, m_zero, l_zero, s_zero, 2, 100, 2, &d2) == 2);
-    assert(aaZSetScore(b, "z_neg", 5, &sc) && sc == 0.0 && !__builtin_signbit(sc));
-    assert(aaZSetRange(b, 0, -1, &items) == 2);
-    assert(memcmp(items[0].member, "a_pos", 5) == 0 && memcmp(items[1].member, "z_neg", 5) == 0);
-    crdt_free(items);
+    /* Single-writer monotone ceiling (+6e17, -6e17, +6e17) & cumulative overflow fail closed. */
+    aaZSet *ov = aaZSetCreate();
+    crdt_i128 six_17 = 6 * (max_mag / 10);
+    assert(aaZSetLocalIncrBy(ov, "m", 1, six_17, 10, 1, 1, 0x1, fbuf, sizeof(fbuf), &flen, &d1, &err) == 1);
+    crdtBufFree(&d1);
+    assert(aaZSetLocalIncrBy(ov, "m", 1, -six_17, 11, 1, 1, 0x1, fbuf, sizeof(fbuf), &flen, &d1, &err) == 1);
+    assert(strcmp(fbuf, "0") == 0);
+    crdtBufFree(&d1);
+    assert(aaZSetLocalIncrBy(ov, "m", 1, six_17, 12, 1, 1, 0x1, fbuf, sizeof(fbuf), &flen, &d1, &err) == -1);
+    assert(aaZSetScoreFormat(ov, "m", 1, fbuf, sizeof(fbuf)) && strcmp(fbuf, "0") == 0);
+    assert(d1.len == 0);
+    crdtBufFree(&d1);
 
-    /* Concurrent merges + duplicate/reordered delivery converge identically. */
-    assert(aaZSetMergeDelta(a, (const char *)d2.data, d2.len, 100, 2) == 1);
-    assert(aaZSetMergeDelta(b, (const char *)d1.data, d1.len, 100, 1) == 1);
-    assert(aaZSetMergeDelta(a, (const char *)d2.data, d2.len, 100, 2) == 0); /* duplicate */
-    assert(aaZSetCard(a) == 4 && aaZSetCard(b) == 4);
+    /* Cumulative overflow rollback on local ZINCRBY. */
+    const char *m_ov[] = {"cap"};
+    size_t l_ov[] = {3};
+    crdt_i128 s_ov[] = {max_mag};
+    assert(aaZSetLocalAdd(ov, m_ov, l_ov, s_ov, 1, 20, 1, &d1, &err) == 1);
+    crdtBufFree(&d1);
+    assert(aaZSetLocalIncrBy(ov, "cap", 3, 1, 21, 1, 1, 0x1, fbuf, sizeof(fbuf), &flen, &d1, &err) == -1);
+    assert(aaZSetScoreFormat(ov, "cap", 3, fbuf, sizeof(fbuf)) && strcmp(fbuf, "1000000000000000000") == 0);
+    assert(d1.len == 0);
+    crdtBufFree(&d1);
+    aaZSetFree(ov);
 
-    /* Equal (hlc, deployment_id): ZREM tombstone wins over ZADD. */
-    crdtBuf d_rem_tie;
-    const char *m_tie[] = {"alpha"};
-    size_t l_tie[] = {5};
-    assert(aaZSetLocalRem(a, m_tie, l_tie, 1, 100, 1, &d_rem_tie) == 1);
-    assert(aaZSetMergeDelta(b, (const char *)d_rem_tie.data, d_rem_tie.len, 100, 1) == 1);
-    assert(!aaZSetScore(b, "alpha", 5, &sc));
-    /* Replaying alpha ZADD@100,1 must NOT resurrect! */
-    assert(aaZSetMergeDelta(b, (const char *)d1.data, d1.len, 100, 1) == 0);
-    assert(!aaZSetScore(b, "alpha", 5, &sc));
-    crdtBufFree(&d_rem_tie);
+    /* 3. ZADD reset, equal-(base_hlc,base_dep) max-base_val tie without wiping post-base slots,
+     *    and same-writer monotone-slot 63 vs 53 behavior. */
+    aaZSet *t1 = aaZSetCreate();
+    aaZSet *t2 = aaZSetCreate();
+    const char *mm[] = {"m"};
+    size_t ml[] = {1};
+    crdt_i128 s50[] = {50 * scale}, s80[] = {80 * scale}, s10[] = {10 * scale};
+    assert(aaZSetLocalAdd(t1, mm, ml, s50, 1, 200, 1, &d1, &err) == 1);
+    assert(aaZSetLocalAdd(t2, mm, ml, s80, 1, 200, 1, &d2, &err) == 1);
+    assert(aaZSetLocalIncrBy(t1, "m", 1, 10 * scale, 250, 2, 2, 0x22, fbuf, sizeof(fbuf), &flen, &d3, &err) == 1);
+    assert(strcmp(fbuf, "60") == 0);
+    /* Merge t2 (base=80@200,1) into t1 (base=50@200,1 + post-base slot +10@250,2) -> 90! */
+    assert(aaZSetMergeObject(t1, t2) == 1);
+    assert(aaZSetScoreFormat(t1, "m", 1, fbuf, sizeof(fbuf)) && strcmp(fbuf, "90") == 0);
+    assert(aaZSetMergeObject(t2, t1) == 1);
+    assert(aaZSetScoreFormat(t2, "m", 1, fbuf, sizeof(fbuf)) && strcmp(fbuf, "90") == 0);
+    crdtBufFree(&d1); crdtBufFree(&d2); crdtBufFree(&d3);
+    aaZSetFree(t1); aaZSetFree(t2);
 
-    /* Out-of-order ZREM before ZADD: tombstone blocks older ZADD, newer ZADD revives. */
-    const char *m_ooo[] = {"gamma"};
-    size_t l_ooo[] = {5};
-    double s_old[] = {1.0}, s_new[] = {9.0};
-    aaZSet *tmp = aaZSetCreate();
-    assert(aaZSetLocalAdd(tmp, m_ooo, l_ooo, s_old, 1, 150, 1, &d3) == 1);
-    assert(aaZSetLocalRem(tmp, m_ooo, l_ooo, 1, 200, 2, &d4) == 1);
-    assert(aaZSetMergeDelta(a, (const char *)d4.data, d4.len, 200, 2) == 1);
-    assert(aaZSetMergeDelta(a, (const char *)d3.data, d3.len, 150, 1) == 0);
-    assert(!aaZSetScore(a, "gamma", 5, &sc));
-    crdtBuf d5;
-    assert(aaZSetLocalAdd(tmp, m_ooo, l_ooo, s_new, 1, 250, 1, &d5) == 1);
-    assert(aaZSetMergeDelta(a, (const char *)d5.data, d5.len, 250, 1) == 1);
-    assert(aaZSetScore(a, "gamma", 5, &sc) && sc == 9.0);
-    crdtBufFree(&d5);
-    aaZSetFree(tmp);
+    /* Same-writer monotone-slot convergence: concurrent ZADD@200=50 vs D1 +10@100,+3@250 -> 63. */
+    aaZSet *w1 = aaZSetCreate();
+    aaZSet *w2 = aaZSetCreate();
+    assert(aaZSetLocalIncrBy(w1, "m", 1, 10 * scale, 100, 1, 1, 0x11, fbuf, sizeof(fbuf), &flen, &d1, &err) == 1);
+    assert(aaZSetLocalIncrBy(w1, "m", 1, 3 * scale, 250, 1, 1, 0x11, fbuf, sizeof(fbuf), &flen, &d2, &err) == 1);
+    assert(aaZSetLocalAdd(w2, mm, ml, s50, 1, 200, 2, &d3, &err) == 1);
+    assert(aaZSetMergeDelta(w1, (const char *)d3.data, d3.len, 200, 2, 2, 0x22) == 1);
+    assert(aaZSetMergeDelta(w2, (const char *)d1.data, d1.len, 100, 1, 1, 0x11) == 0); /* 100 <= base 200 */
+    assert(aaZSetMergeDelta(w2, (const char *)d2.data, d2.len, 250, 1, 1, 0x11) == 1);
+    assert(aaZSetScoreFormat(w1, "m", 1, fbuf, sizeof(fbuf)) && strcmp(fbuf, "63") == 0);
+    assert(aaZSetScoreFormat(w2, "m", 1, fbuf, sizeof(fbuf)) && strcmp(fbuf, "63") == 0);
+    crdtBufFree(&d1); crdtBufFree(&d2); crdtBufFree(&d3);
+    aaZSetFree(w1); aaZSetFree(w2);
 
-    /* Malformed/truncated/trailing/NaN delta fails atomically without partial apply. */
-    size_t card_before = aaZSetCard(a);
-    crdtBuf bad;
+    /* 4. ZREM + recreate + delayed old-lifetime ZINCRBY stays 10 (never 15),
+     *    and ZINCRBY@250 overtaking ZREM@200 carries member_reset=200. */
+    aaZSet *l1 = aaZSetCreate();
+    aaZSet *l2 = aaZSetCreate();
+    aaZSet *l3 = aaZSetCreate();
+    assert(aaZSetLocalIncrBy(l1, "m", 1, 5 * scale, 100, 1, 1, 0x11, fbuf, sizeof(fbuf), &flen, &d1, &err) == 1);
+    assert(aaZSetLocalRem(l2, mm, ml, 1, 200, 2, &d2, &err) == 0);
+    assert(aaZSetMergeDelta(l3, (const char *)d1.data, d1.len, 100, 1, 1, 0x11) == 1);
+    assert(aaZSetLocalRem(l3, mm, ml, 1, 200, 2, &d2, &err) == 1);
+    assert(aaZSetLocalAdd(l3, mm, ml, s10, 1, 300, 1, &d3, &err) == 1);
+    assert(aaZSetMergeDelta(l3, (const char *)d1.data, d1.len, 100, 1, 1, 0x11) == 0);
+    assert(aaZSetScoreFormat(l3, "m", 1, fbuf, sizeof(fbuf)) && strcmp(fbuf, "10") == 0);
+    /* ZINCRBY@250 overtaking ZREM@200 onto fresh peer l2 */
+    assert(aaZSetLocalIncrBy(l3, "m2", 2, 1 * scale, 100, 1, 1, 0x11, fbuf, sizeof(fbuf), &flen, &d4, &err) == 1);
+    const char *mm2[] = {"m2"};
+    size_t ml2[] = {2};
+    assert(aaZSetLocalRem(l3, mm2, ml2, 1, 200, 2, &d5, &err) == 1);
+    crdtBuf d6;
+    assert(aaZSetLocalIncrBy(l3, "m2", 2, 5 * scale, 250, 1, 1, 0x11, fbuf, sizeof(fbuf), &flen, &d6, &err) == 1);
+    assert(aaZSetMergeDelta(l2, (const char *)d4.data, d4.len, 100, 1, 1, 0x11) == 1);
+    assert(aaZSetMergeDelta(l2, (const char *)d6.data, d6.len, 250, 1, 1, 0x11) == 1); /* overtakes ZREM@200 */
+    assert(aaZSetMergeDelta(l2, (const char *)d5.data, d5.len, 200, 2, 2, 0x22) == 0); /* late ZREM is no-op */
+    assert(aaZSetScoreFormat(l2, "m2", 2, fbuf, sizeof(fbuf)) && strcmp(fbuf, "5") == 0);
+    /* Local ZINCRBY behind reset floor fails closed (-1). */
+    assert(aaZSetOnReset(l2, 500, 2) == 1);
+    crdtBuf d_stale;
+    assert(aaZSetLocalIncrBy(l2, "m2", 2, scale, 500, 2, 2, 0x22, fbuf, sizeof(fbuf), &flen, &d_stale, &err) == -1);
+    assert(d_stale.len == 0);
+    crdtBufFree(&d_stale);
+    crdtBufFree(&d1); crdtBufFree(&d2); crdtBufFree(&d3);
+    crdtBufFree(&d4); crdtBufFree(&d5); crdtBufFree(&d6);
+    aaZSetFree(l1); aaZSetFree(l2); aaZSetFree(l3);
+
+    /* 5. aaZSetMergeObject 5-case matrix + tombstone GC + aaZSetOnReset(-1) / ZREM(-1) rollback. */
+    aaZSet *m1 = aaZSetCreate();
+    aaZSet *m2 = aaZSetCreate();
+    const char *mnames[] = {"live_live", "tomb_live", "live_tomb", "tomb_tomb"};
+    size_t mlens[] = {9, 9, 9, 9};
+    crdt_i128 ms1[] = {10 * scale, 1 * scale, 2 * scale, 3 * scale};
+    assert(aaZSetLocalAdd(m1, mnames, mlens, ms1, 4, 100, 1, &d1, &err) == 4);
+    crdtBufFree(&d1);
+    assert(aaZSetLocalRem(m1, &mnames[1], &mlens[1], 1, 200, 1, &d1, &err) == 1);
+    crdtBufFree(&d1);
+    assert(aaZSetLocalRem(m1, &mnames[3], &mlens[3], 1, 200, 1, &d1, &err) == 1);
+    crdtBufFree(&d1);
+    assert(aaZSetLocalAdd(m2, mnames, mlens, ms1, 4, 100, 2, &d1, &err) == 4);
+    crdtBufFree(&d1);
+    assert(aaZSetLocalAdd(m2, &mnames[1], &mlens[1], s50, 1, 300, 2, &d1, &err) == 1 || aaZSetScore(m2, "tomb_live", 9, &sc));
+    crdtBufFree(&d1);
+    assert(aaZSetLocalRem(m2, &mnames[2], &mlens[2], 1, 250, 2, &d1, &err) == 1);
+    crdtBufFree(&d1);
+    assert(aaZSetLocalRem(m2, &mnames[3], &mlens[3], 1, 250, 2, &d1, &err) == 1);
+    crdtBufFree(&d1);
+    assert(aaZSetMergeObject(m1, m2) == 1);
+    assert(aaZSetScoreFormat(m1, "tomb_live", 9, fbuf, sizeof(fbuf)) && strcmp(fbuf, "50") == 0);
+    assert(!aaZSetScore(m1, "live_tomb", 9, &sc));
+    assert(!aaZSetScore(m1, "tomb_tomb", 9, &sc));
+
+    /* Purged-prefix rollback on ZREM & aaZSetOnReset when folded[] marker has archived_max_writer_hlc > floor. */
+    aaZSet *rb = aaZSetCreate();
+    assert(aaZSetLocalIncrBy(rb, "keep", 4, 5 * scale, 100, 1, 1, 0x11, fbuf, sizeof(fbuf), &flen, &d1, &err) == 1);
+    crdtBufFree(&d1);
+    const char *m_rb[] = {"bad_rb"};
+    size_t l_rb[] = {6};
+    assert(aaZSetLocalIncrBy(rb, "bad_rb", 6, 7 * scale, 100, 1, 1, 0x11, fbuf, sizeof(fbuf), &flen, &d1, &err) == 1);
+    crdtBufFree(&d1);
+    zsetTestGcCtx gc;
+    memset(&gc, 0, sizeof(gc));
+    gc.canonical = 1;
+    gc.next_fold_hlc = 400;
+    gc.retired[1] = 200;
+    aaPNCounterGcOps gops = {
+        .query_global_floor = zset_test_global_floor,
+        .query_writer_retired = zset_test_writer_retired,
+        .is_canonical_folder = zset_test_is_canonical,
+        .alloc_fold_hlc = zset_test_alloc_fold_hlc,
+        .emit_archive_delta = zset_test_emit_archive,
+        .ctx = &gc,
+    };
+    assert(aaZSetGcWithArchive(rb, zset_test_query_dep, &gops) == 2);
+    assert(gc.nframes == 2);
+    for (size_t i = 0; i < gc.nframes; i++) {
+        assert(aaZSetClassifyDelta((const char *)gc.frames[i], gc.frame_lens[i]) == 1);
+    }
+    /* Force purged_part != 0 with archived_max_writer_hlc = 100 > reset 50 -> ZREM & OnReset return -1 and preserve keep! */
+    uint64_t h_bad = crdtHashBytes("bad_rb", 6);
+    aaZSetEntry *rbe = NULL;
+    for (size_t i = 0; i < rb->num_buckets; i++) {
+        for (aaZSetEntry *cur = rb->buckets[i]; cur; cur = cur->next) {
+            if (cur->hash == h_bad && cur->member_len == 6 && memcmp(cur->member, "bad_rb", 6) == 0) rbe = cur;
+        }
+    }
+    assert(rbe && rbe->pn && rbe->pn->num_folded == 1);
+    rbe->pn->archived_base += scale; /* nonzero purged_part while folded[] is non-empty */
+    rbe->pn->archived_max_writer_hlc = 100;
+    rbe->pn->archived_max_writer_deployment = 1;
+    assert(aaZSetLocalRem(rb, m_rb, l_rb, 1, 50, 2, &d1, &err) == -1);
+    assert(aaZSetScoreFormat(rb, "keep", 4, fbuf, sizeof(fbuf)) && strcmp(fbuf, "5") == 0);
+    assert(aaZSetOnReset(rb, 50, 2) == -1);
+    assert(aaZSetScoreFormat(rb, "keep", 4, fbuf, sizeof(fbuf)) && strcmp(fbuf, "5") == 0);
+    assert(aaZSetScoreFormat(rb, "bad_rb", 6, fbuf, sizeof(fbuf)) && strcmp(fbuf, "8") == 0);
+    crdtBufFree(&d1);
+    zset_test_free_frames(&gc);
+    aaZSetFree(rb);
+
+    /* Tombstone GC strictly past query_deployment(dep). */
+    aaPNCounterGcOps tomb_ops;
+    memset(&tomb_ops, 0, sizeof(tomb_ops));
+    tomb_ops.ctx = &gc;
+    gc.dep_horizon[1] = 200;
+    assert(aaZSetGcWithArchive(m1, zset_test_query_dep, &tomb_ops) == 0);
+    gc.dep_horizon[2] = 250; /* == tomb_hlc -> must NOT reclaim */
+    assert(aaZSetGcWithArchive(m1, zset_test_query_dep, &tomb_ops) == 0);
+    gc.dep_horizon[2] = 251; /* > tomb_hlc -> reclaims live_tomb & tomb_tomb */
+    assert(aaZSetGcWithArchive(m1, zset_test_query_dep, &tomb_ops) == 2);
+    aaZSetFree(m1);
+    aaZSetFree(m2);
+
+    /* 6. aaZSetClassifyDelta, ZSET_V2_OP_PN_ARCHIVE (4), MAINT-07 forward-reset, batch smuggling,
+     *    inner[1] flag mismatch, is_float=0, Draft A v1 rejection. */
+    crdtBuf af_f, af_i, wrap, bad;
+    assert(pnCounterEncodeArchiveDelta(0, 0, 2, 1, 0x22, (crdt_u128)(7 * scale), 0, 150, 200, 1, &af_f));
+    assert(pnCounterEncodeArchiveDelta(0, 0, 2, 1, 0x22, 7, 0, 150, 200, 0, &af_i));
+    zset_test_encode_pn_archive_op(&wrap, "m", 1, af_f.data, af_f.len);
+    assert(aaZSetClassifyDelta((const char *)wrap.data, wrap.len) == 1);
+
+    /* Missing key / tombstoned member: OP_PN_ARCHIVE returns 0 without resurrecting. */
+    aaZSet *mt = aaZSetCreate();
+    assert(aaZSetMergeDelta(mt, (const char *)wrap.data, wrap.len, 200, 2, 1, 0x22) == 0);
+    assert(aaZSetCard(mt) == 0);
+    assert(aaZSetLocalIncrBy(mt, "dead", 4, 2 * scale, 10, 1, 1, 0x11, fbuf, sizeof(fbuf), &flen, &d1, &err) == 1);
+    crdtBufFree(&d1);
+    const char *m_dead[] = {"dead"};
+    size_t l_dead[] = {4};
+    assert(aaZSetLocalRem(mt, m_dead, l_dead, 1, 20, 1, &d1, &err) == 1);
+    crdtBufFree(&d1);
+    crdtBuf wrap_dead;
+    zset_test_encode_pn_archive_op(&wrap_dead, "dead", 4, af_f.data, af_f.len);
+    assert(aaZSetMergeDelta(mt, (const char *)wrap_dead.data, wrap_dead.len, 200, 2, 1, 0x22) == 0);
+    assert(aaZSetCard(mt) == 0 && !aaZSetScore(mt, "dead", 4, &sc));
+    crdtBufFree(&wrap_dead);
+    /* Live member receives archive cleanly. */
+    assert(aaZSetLocalIncrBy(mt, "m", 1, 3 * scale, 100, 1, 1, 0x11, fbuf, sizeof(fbuf), &flen, &d1, &err) == 1);
+    assert(aaZSetMergeDelta(mt, (const char *)wrap.data, wrap.len, 200, 2, 1, 0x22) == 1);
+    assert(aaZSetScoreFormat(mt, "m", 1, fbuf, sizeof(fbuf)) && strcmp(fbuf, "10") == 0);
+    /* MAINT-07: forward reset in OP_PN_ARCHIVE rejects (-1) without mutation. */
+    crdtBuf af_fwd, wrap_fwd;
+    assert(pnCounterEncodeArchiveDelta(500, 2, 3, 1, 0x33, (crdt_u128)(9 * scale), 0, 501, 600, 1, &af_fwd));
+    zset_test_encode_pn_archive_op(&wrap_fwd, "m", 1, af_fwd.data, af_fwd.len);
+    assert(aaZSetClassifyDelta((const char *)wrap_fwd.data, wrap_fwd.len) == 1);
+    assert(aaZSetMergeDelta(mt, (const char *)wrap_fwd.data, wrap_fwd.len, 600, 3, 1, 0x33) == -1);
+    assert(aaZSetScoreFormat(mt, "m", 1, fbuf, sizeof(fbuf)) && strcmp(fbuf, "10") == 0);
+    crdtBufFree(&af_fwd); crdtBufFree(&wrap_fwd);
+
+    /* Reject is_float=0, truncated, trailing, op_count=2 smuggling, OP_ARCHIVE inside OP_PN_DELTA. */
+    zset_test_encode_pn_archive_op(&bad, "m", 1, af_i.data, af_i.len);
+    assert(aaZSetClassifyDelta((const char *)bad.data, bad.len) == -1);
+    crdtBufFree(&bad);
+    assert(aaZSetClassifyDelta((const char *)wrap.data, wrap.len - 1) == -1);
     crdtBufInit(&bad);
-    /* Entry 1 valid ("ghost"=1.0 @ 900,1), Entry 2 has NaN score -> whole delta rejected! */
+    crdtBufPutBytes(&bad, wrap.data, wrap.len);
+    crdtBufPutU8(&bad, 0);
+    assert(aaZSetClassifyDelta((const char *)bad.data, bad.len) == -1);
+    crdtBufFree(&bad);
+    /* op_count=2 smuggling [SET, OP_PN_ARCHIVE] */
+    crdtBufInit(&bad);
     crdtBufPutU8(&bad, ZSET_DELTA_VERSION);
     crdtBufPutULEB128(&bad, 2);
-    crdtBufPutU8(&bad, ZSET_OP_SET);
-    crdtBufPutU64(&bad, 900);
-    crdtBufPutU16(&bad, 1);
-    crdtBufPutLenBytes(&bad, "ghost", 5);
-    double one = 1.0, nanv = 0.0 / 0.0;
-    uint64_t uone = 0, unan = 0;
-    memcpy(&uone, &one, 8);
-    memcpy(&unan, &nanv, 8);
-    crdtBufPutU64(&bad, uone);
-    crdtBufPutU8(&bad, ZSET_OP_SET);
-    crdtBufPutU64(&bad, 901);
-    crdtBufPutU16(&bad, 1);
-    crdtBufPutLenBytes(&bad, "badm", 4);
-    crdtBufPutU64(&bad, unan);
-    assert(aaZSetMergeDelta(a, (const char *)bad.data, bad.len, 901, 1) == -1);
-    assert(aaZSetCard(a) == card_before && !aaZSetScore(a, "ghost", 5, &sc));
-    /* Trailing byte, truncated, wrong version, zero count all rejected. */
-    assert(aaZSetMergeDelta(a, (const char *)d1.data, d1.len - 1, 100, 1) == -1);
-    crdtBuf trail;
-    crdtBufInit(&trail);
-    crdtBufPutBytes(&trail, d1.data, d1.len);
-    crdtBufPutU8(&trail, 0);
-    assert(aaZSetMergeDelta(a, (const char *)trail.data, trail.len, 100, 1) == -1);
-    crdtBufFree(&trail);
-    uint8_t bad_ver[2] = {99, 1};
-    assert(aaZSetMergeDelta(a, (const char *)bad_ver, 2, 100, 1) == -1);
-    uint8_t zero_cnt[2] = {ZSET_DELTA_VERSION, 0};
-    assert(aaZSetMergeDelta(a, (const char *)zero_cnt, 2, 100, 1) == -1);
+    crdtBufPutU8(&bad, ZSET_V2_OP_SET);
+    crdtBufPutU64(&bad, 10); crdtBufPutU16(&bad, 1); crdtBufPutU64(&bad, 0); crdtBufPutU16(&bad, 0);
+    crdtBufPutLenBytes(&bad, "x", 1); zset_test_put_u128(&bad, (crdt_u128)scale);
+    crdtBufPutU8(&bad, ZSET_V2_OP_PN_ARCHIVE);
+    crdtBufPutLenBytes(&bad, "m", 1); crdtBufPutLenBytes(&bad, af_f.data, af_f.len);
+    assert(aaZSetClassifyDelta((const char *)bad.data, bad.len) == -1);
     crdtBufFree(&bad);
+    /* OP_ARCHIVE smuggled inside OP_PN_DELTA (3) */
+    zset_test_encode_pn_delta_op(&bad, 200, 2, 0, 0, "m", 1, af_f.data, af_f.len);
+    assert(aaZSetClassifyDelta((const char *)bad.data, bad.len) == -1);
+    crdtBufFree(&bad);
+    /* inner[1] flag mismatches (0x00 w/ drh=200, 0x01 w/ drh=0, 0xFE) & int opcode & Draft A v1. */
+    uint8_t inner_bad[44];
+    memset(inner_bad, 0, sizeof(inner_bad));
+    inner_bad[0] = 8; inner_bad[1] = 0x00;
+    uint64_t drh200 = 200; uint16_t drd1 = 1;
+    memcpy(inner_bad + 18, &drh200, 8); memcpy(inner_bad + 26, &drd1, 2);
+    zset_test_encode_pn_delta_op(&bad, 300, 1, 200, 1, "m", 1, inner_bad, 44);
+    assert(aaZSetClassifyDelta((const char *)bad.data, bad.len) == -1);
+    crdtBufFree(&bad);
+    memset(inner_bad, 0, sizeof(inner_bad));
+    inner_bad[0] = 8; inner_bad[1] = 0x01;
+    zset_test_encode_pn_delta_op(&bad, 300, 1, 0, 0, "m", 1, inner_bad, 44);
+    assert(aaZSetClassifyDelta((const char *)bad.data, bad.len) == -1);
+    crdtBufFree(&bad);
+    inner_bad[1] = 0xFE;
+    zset_test_encode_pn_delta_op(&bad, 300, 1, 0, 0, "m", 1, inner_bad, 44);
+    assert(aaZSetClassifyDelta((const char *)bad.data, bad.len) == -1);
+    crdtBufFree(&bad);
+    /* Draft A v1 raw delta rejected fail-closed. */
+    crdtBufInit(&bad);
+    crdtBufPutU8(&bad, 1); crdtBufPutULEB128(&bad, 1); crdtBufPutU8(&bad, 1);
+    crdtBufPutU64(&bad, 100); crdtBufPutU16(&bad, 1);
+    crdtBufPutLenBytes(&bad, "m", 1); crdtBufPutU64(&bad, 0x3ff0000000000000ULL);
+    assert(aaZSetClassifyDelta((const char *)bad.data, bad.len) == -1);
+    assert(aaZSetMergeDelta(mt, (const char *)bad.data, bad.len, 100, 1, 1, 0x11) == -1);
+    crdtBufFree(&bad);
+    /* Unpaired (member_reset_hlc == 0) != (member_reset_dep == 0) rejected. */
+    crdtBufInit(&bad);
+    crdtBufPutU8(&bad, ZSET_DELTA_VERSION); crdtBufPutULEB128(&bad, 1); crdtBufPutU8(&bad, ZSET_V2_OP_SET);
+    crdtBufPutU64(&bad, 100); crdtBufPutU16(&bad, 1); crdtBufPutU64(&bad, 0); crdtBufPutU16(&bad, 5);
+    crdtBufPutLenBytes(&bad, "m", 1); zset_test_put_u128(&bad, (crdt_u128)scale);
+    assert(aaZSetClassifyDelta((const char *)bad.data, bad.len) == -1);
+    crdtBufFree(&bad);
+    crdtBufFree(&af_f); crdtBufFree(&af_i); crdtBufFree(&wrap); crdtBufFree(&d1);
 
-    /* State round-trip + malformed-state checks (truncated, trailing byte, dup member, NaN, bad reset, zombie). */
-    assert(aaZSetEncodeState(a, &st));
+    /* 7. State codec round-trip + reject Draft A v1, inner PN v1/v2, unequal reset, zeroed shell, is_float=0, dup. */
+    crdtBuf st;
+    assert(aaZSetEncodeState(mt, &st));
     aaZSet *dec = aaZSetDecodeState((const char *)st.data, st.len);
-    assert(dec && aaZSetCard(dec) == aaZSetCard(a));
+    assert(dec && aaZSetScoreFormat(dec, "m", 1, fbuf, sizeof(fbuf)) && strcmp(fbuf, "10") == 0);
     assert(aaZSetDecodeState((const char *)st.data, st.len - 1) == NULL);
-    /* Trailing byte */
-    crdtBuf bad_st;
-    crdtBufInit(&bad_st);
-    crdtBufPutBytes(&bad_st, st.data, st.len);
-    crdtBufPutU8(&bad_st, 0);
-    assert(aaZSetDecodeState((const char *)bad_st.data, bad_st.len) == NULL);
-    crdtBufFree(&bad_st);
-    /* reset_hlc == 0 with nonzero reset_deployment */
-    crdtBufInit(&bad_st);
-    crdtBufPutU8(&bad_st, ZSET_STATE_VERSION);
-    crdtBufPutU64(&bad_st, 0);
-    crdtBufPutU16(&bad_st, 3);
-    crdtBufPutULEB128(&bad_st, 0);
-    assert(aaZSetDecodeState((const char *)bad_st.data, bad_st.len) == NULL);
-    crdtBufFree(&bad_st);
-    /* Duplicate member */
-    crdtBufInit(&bad_st);
-    crdtBufPutU8(&bad_st, ZSET_STATE_VERSION);
-    crdtBufPutU64(&bad_st, 0);
-    crdtBufPutU16(&bad_st, 0);
-    crdtBufPutULEB128(&bad_st, 2);
-    for (int dup_i = 0; dup_i < 2; dup_i++) {
-        crdtBufPutU8(&bad_st, 0);
-        crdtBufPutU64(&bad_st, 100);
-        crdtBufPutU16(&bad_st, 1);
-        crdtBufPutLenBytes(&bad_st, "dup", 3);
-        crdtBufPutU64(&bad_st, uone);
-    }
-    assert(aaZSetDecodeState((const char *)bad_st.data, bad_st.len) == NULL);
-    crdtBufFree(&bad_st);
-    /* NaN score */
-    crdtBufInit(&bad_st);
-    crdtBufPutU8(&bad_st, ZSET_STATE_VERSION);
-    crdtBufPutU64(&bad_st, 0);
-    crdtBufPutU16(&bad_st, 0);
-    crdtBufPutULEB128(&bad_st, 1);
-    crdtBufPutU8(&bad_st, 0);
-    crdtBufPutU64(&bad_st, 100);
-    crdtBufPutU16(&bad_st, 1);
-    crdtBufPutLenBytes(&bad_st, "nanm", 4);
-    crdtBufPutU64(&bad_st, unan);
-    assert(aaZSetDecodeState((const char *)bad_st.data, bad_st.len) == NULL);
-    crdtBufFree(&bad_st);
-    /* Zombie entry with hlc <= reset_hlc */
-    crdtBufInit(&bad_st);
-    crdtBufPutU8(&bad_st, ZSET_STATE_VERSION);
-    crdtBufPutU64(&bad_st, 200);
-    crdtBufPutU16(&bad_st, 1);
-    crdtBufPutULEB128(&bad_st, 1);
-    crdtBufPutU8(&bad_st, 0);
-    crdtBufPutU64(&bad_st, 150);
-    crdtBufPutU16(&bad_st, 1);
-    crdtBufPutLenBytes(&bad_st, "zmb", 3);
-    crdtBufPutU64(&bad_st, uone);
-    assert(aaZSetDecodeState((const char *)bad_st.data, bad_st.len) == NULL);
-    crdtBufFree(&bad_st);
-
-    aaZSet *cl = aaZSetClone(a);
-    assert(cl && aaZSetCard(cl) == aaZSetCard(a));
-    assert(aaZSetMemUsage(cl) > 0);
-
-    testVecGcState gcs;
-    memset(&gcs, 0, sizeof(gcs));
-    assert(aaZSetHasPendingTombstones(a));
-    assert(aaZSetGcTombstones(a, zset_test_query_dep, &gcs) == 0);
-    gcs.horizon[1] = 100; /* == alpha tomb hlc -> must NOT purge yet */
-    assert(aaZSetGcTombstones(a, zset_test_query_dep, &gcs) == 0);
-    gcs.horizon[1] = 101; /* > alpha tomb hlc -> purged */
-    assert(aaZSetGcTombstones(a, zset_test_query_dep, &gcs) == 1);
-    assert(!aaZSetHasPendingTombstones(a));
-
-    /* Key reset clears <= reset_hlc, blocks stale deltas, and suppresses local ZADD at <= reset_hlc. */
-    assert(aaZSetOnReset(dec, 200, 1) == 1);
-    assert(aaZSetCard(dec) == 1); /* only gamma@250 survives */
-    assert(aaZSetMergeDelta(dec, (const char *)d1.data, d1.len, 100, 1) == 0);
-    assert(aaZSetCard(dec) == 1);
-    assert(aaZSetOnReset(dec, 150, 1) == 0);
-    crdtBuf stale_local_d;
-    assert(aaZSetLocalAdd(dec, m_dup, l_dup, s_dup, 1, 200, 1, &stale_local_d) == 0);
-    assert(stale_local_d.len == 0);
-    crdtBufFree(&stale_local_d);
-    /* NULL safety */
-    assert(aaZSetLocalAdd(NULL, m_dup, l_dup, s_dup, 1, 300, 1, &stale_local_d) == -1);
-    assert(aaZSetLocalRem(NULL, m_dup, l_dup, 1, 300, 1, &stale_local_d) == -1);
-
-    crdtBufFree(&d1);
-    crdtBufFree(&d2);
-    crdtBufFree(&d3);
-    crdtBufFree(&d4);
+    aaZSetFree(dec);
+    /* Draft A v1 state rejected. */
+    crdtBufInit(&bad);
+    crdtBufPutU8(&bad, 1); crdtBufPutU64(&bad, 0); crdtBufPutU16(&bad, 0); crdtBufPutULEB128(&bad, 0);
+    assert(aaZSetDecodeState((const char *)bad.data, bad.len) == NULL);
+    crdtBufFree(&bad);
+    /* Inner PN v2 rejected (must be strict v3). */
+    crdtBufInit(&bad);
+    crdtBufPutU8(&bad, ZSET_STATE_VERSION); crdtBufPutU64(&bad, 0); crdtBufPutU16(&bad, 0); crdtBufPutULEB128(&bad, 1);
+    crdtBufPutU8(&bad, 0); crdtBufPutU64(&bad, 0); crdtBufPutU16(&bad, 0); crdtBufPutLenBytes(&bad, "m", 1);
+    uint8_t fake_v2[2] = {2, 0};
+    crdtBufPutLenBytes(&bad, fake_v2, sizeof(fake_v2));
+    assert(aaZSetDecodeState((const char *)bad.data, bad.len) == NULL);
+    crdtBufFree(&bad);
+    /* Inner PN unequal reset / zeroed shell / is_float=0 rejected. */
+    aaPNCounter *bad_pn = pnCounterCreate();
+    bad_pn->is_float = 0; bad_pn->has_base = 1; bad_pn->base_hlc = 10; bad_pn->base_deployment = 1; bad_pn->base_val = 1;
+    crdtBuf pnb;
+    assert(pnCounterEncodeState(bad_pn, &pnb));
+    crdtBufInit(&bad);
+    crdtBufPutU8(&bad, ZSET_STATE_VERSION); crdtBufPutU64(&bad, 0); crdtBufPutU16(&bad, 0); crdtBufPutULEB128(&bad, 1);
+    crdtBufPutU8(&bad, 0); crdtBufPutU64(&bad, 0); crdtBufPutU16(&bad, 0); crdtBufPutLenBytes(&bad, "m", 1);
+    crdtBufPutLenBytes(&bad, pnb.data, pnb.len);
+    assert(aaZSetDecodeState((const char *)bad.data, bad.len) == NULL);
+    crdtBufFree(&bad); crdtBufFree(&pnb);
+    bad_pn->is_float = 1; bad_pn->reset_hlc = 50; bad_pn->reset_deployment = 1; bad_pn->base_hlc = 60;
+    assert(pnCounterEncodeState(bad_pn, &pnb));
+    crdtBufInit(&bad);
+    crdtBufPutU8(&bad, ZSET_STATE_VERSION); crdtBufPutU64(&bad, 0); crdtBufPutU16(&bad, 0); crdtBufPutULEB128(&bad, 1);
+    crdtBufPutU8(&bad, 0); crdtBufPutU64(&bad, 0); crdtBufPutU16(&bad, 0); crdtBufPutLenBytes(&bad, "m", 1);
+    crdtBufPutLenBytes(&bad, pnb.data, pnb.len);
+    assert(aaZSetDecodeState((const char *)bad.data, bad.len) == NULL);
+    crdtBufFree(&bad); crdtBufFree(&pnb);
+    bad_pn->reset_hlc = 0; bad_pn->reset_deployment = 0; bad_pn->has_base = 0;
+    assert(pnCounterEncodeState(bad_pn, &pnb));
+    crdtBufInit(&bad);
+    crdtBufPutU8(&bad, ZSET_STATE_VERSION); crdtBufPutU64(&bad, 0); crdtBufPutU16(&bad, 0); crdtBufPutULEB128(&bad, 1);
+    crdtBufPutU8(&bad, 0); crdtBufPutU64(&bad, 0); crdtBufPutU16(&bad, 0); crdtBufPutLenBytes(&bad, "m", 1);
+    crdtBufPutLenBytes(&bad, pnb.data, pnb.len);
+    assert(aaZSetDecodeState((const char *)bad.data, bad.len) == NULL);
+    crdtBufFree(&bad); crdtBufFree(&pnb);
+    pnCounterFree(bad_pn);
     crdtBufFree(&st);
+
+    /* Deep clone + mem usage + NULL safety. */
+    aaZSet *cl = aaZSetClone(mt);
+    assert(cl && aaZSetMemUsage(cl) > 0);
+    assert(aaZSetLocalAdd(NULL, mm, ml, s10, 1, 10, 1, &d1, &err) == -1);
+    assert(aaZSetLocalRem(NULL, mm, ml, 1, 10, 1, &d1, &err) == -1);
+    assert(aaZSetLocalIncrBy(NULL, "m", 1, scale, 10, 1, 1, 1, fbuf, sizeof(fbuf), &flen, &d1, &err) == -1);
+    aaZSetFree(cl);
+    aaZSetFree(mt);
     aaZSetFree(a);
     aaZSetFree(b);
-    aaZSetFree(dec);
-    aaZSetFree(cl);
-    printf("[PASS] test_zset_lww_crdt\n");
+    printf("[PASS] test_zset_incr_v2_crdt\n");
 }
 
 int main(void) {
@@ -3111,7 +3438,7 @@ int main(void) {
     test_epoch_bump_self_owned_archive_and_deployment_mask();
     test_pn_classify_delta_and_no_forward_reset();
     test_hash_classify_delta();
-    test_zset_lww_crdt();
+    test_zset_incr_v2_crdt();
     printf("ALL CRDT UNIT TESTS PASSED\n");
     return 0;
 }

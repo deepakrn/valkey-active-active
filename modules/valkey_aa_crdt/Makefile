@@ -14,6 +14,9 @@ all: valkey_aa_crdt.so
 %.xo: %.c crdt_common.h ../../src/aa_contract.h
 	$(CC) $(CFLAGS) $(SHOBJ_CFLAGS) -c $< -o $@
 
+crdt_zset.xo: crdt_zset.c crdt_zset.h crdt_pncounter.h crdt_common.h ../../src/aa_contract.h
+	$(CC) $(CFLAGS) $(SHOBJ_CFLAGS) -c crdt_zset.c -o $@
+
 valkey_aa_crdt.xo: valkey_aa_crdt.c crdt_common.h crdt_pncounter.h crdt_orset.h crdt_hash.h crdt_zset.h ../../src/valkeymodule.h ../../src/aa_contract.h
 	$(CC) $(CFLAGS) $(SHOBJ_CFLAGS) -c $< -o $@
 
