@@ -13,6 +13,11 @@ extern "C" {
 #define AA_STATIC_ASSERT(cond, msg) _Static_assert((cond), msg)
 #endif
 
+/* Metadata Slot Registry IDs (composable per-object metadata) */
+#define AA_META_SLOT_KEY 0
+#define AA_META_SLOT_BGITER 1
+#define AA_META_SLOT_MAX 4
+
 /* HLC-64 layout: upper 48b = ms, lower 16b = logical */
 #define AA_HLC_LOGICAL_BITS 16
 #define AA_HLC_LOGICAL_MASK 0xFFFFULL

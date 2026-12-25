@@ -834,8 +834,9 @@ static dbEntry *tryCloneDbEntry(dbEntry *de) {
                                                                 sdslen(objectGetVal(de)),
                                                                 objectGetKey(de),
                                                                 objectGetExpire(de));
-            ((bgIterationEntryMetadata *)objectGetMetadata(clone))->iterator_epoch =
-                ((bgIterationEntryMetadata *)objectGetMetadata(de))->iterator_epoch;
+            objectCopyMetadata(clone, de);
+            ((bgIterationEntryMetadata *)objectGetMetadataSlot(clone, AA_META_SLOT_BGITER))->iterator_epoch =
+                ((bgIterationEntryMetadata *)objectGetMetadataSlot(de, AA_META_SLOT_BGITER))->iterator_epoch;
             return clone;
         }
     }
@@ -1049,7 +1050,8 @@ static void feedIterator(bgIterator *it, monotime end_time_us) {
 
             // Remove new/modified items during consistent iteration.
             if (it->iteration_flags & BGITERATOR_FLAG_CONSISTENT &&
-                ((bgIterationEntryMetadata *)objectGetMetadata(de))->iterator_epoch > it->consistent_modification_id) {
+                ((bgIterationEntryMetadata *)objectGetMetadataSlot(de, AA_META_SLOT_BGITER))->iterator_epoch >
+                    it->consistent_modification_id) {
                 continue;
             }
 
@@ -1155,7 +1157,7 @@ static bool expediteSingleKeyWithoutOptimization(bgIterator *it,
         /* A consistent iterator holds the dataset as of its creation.  Entries created or replaced
          * after that point are not part of the snapshot and must not be expedited into it. */
         bool inSnapshot = !(it->iteration_flags & BGITERATOR_FLAG_CONSISTENT) ||
-                          ((bgIterationEntryMetadata *)objectGetMetadata(de))->iterator_epoch <=
+                          ((bgIterationEntryMetadata *)objectGetMetadataSlot(de, AA_META_SLOT_BGITER))->iterator_epoch <=
                               it->consistent_modification_id;
         if (!iteratorHasPassedKey(it, dbid, key, de) && inSnapshot) {
             if (addEarlyIterationKey(it, de, dbid)) {
@@ -1299,7 +1301,8 @@ static bool expediteKeysForWrite(bgIterator *it,
             dbEntry *de = (server.db[dbid]) ? dbFind(server.db[dbid], key) : NULL;
             if (de == NULL) continue; // New key, no need to expedite
             if (!iteratorHasPassedKey(it, dbid, key, de) &&
-                ((bgIterationEntryMetadata *)objectGetMetadata(de))->iterator_epoch <= it->consistent_modification_id) {
+                ((bgIterationEntryMetadata *)objectGetMetadataSlot(de, AA_META_SLOT_BGITER))->iterator_epoch <=
+                    it->consistent_modification_id) {
                 if (addEarlyIterationKey(it, de, dbid)) {
                     mustBlock = true;
                     hashtableAdd(waitingOnKeys, oKey);
@@ -2321,7 +2324,8 @@ void bgIteration_keyDelete(int dbid, const_sds key) {
         if (it->completed || it->terminated || !it->keyset_iter->isKeyInScope(it->keyset_iter, key)) continue;
 
         if (it->iteration_flags & BGITERATOR_FLAG_CONSISTENT &&
-            ((bgIterationEntryMetadata *)objectGetMetadata(de))->iterator_epoch <= it->consistent_modification_id) {
+            ((bgIterationEntryMetadata *)objectGetMetadataSlot(de, AA_META_SLOT_BGITER))->iterator_epoch <=
+                it->consistent_modification_id) {
             if (!iteratorHasPassedKey(it, dbid, key, de)) {
                 addEarlyIterationKey(it, de, dbid); // (may also add to inUseEntries)
             }
@@ -2735,7 +2739,8 @@ bool bgIteration_isEntryInuse(dbEntry *de) {
 // PUBLIC API
 void bgIteration_dbEntryModified(dbEntry *de) {
     if (bgIteration_iterationActive()) {
-        bgIterationEntryMetadata *md = (bgIterationEntryMetadata *)objectGetMetadata(de);
+        bgIterationEntryMetadata *md =
+            (bgIterationEntryMetadata *)objectGetMetadataSlot(de, AA_META_SLOT_BGITER);
         if (md) md->iterator_epoch = bgIteration_epoch;
     }
 }

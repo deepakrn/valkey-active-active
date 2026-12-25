@@ -88,6 +88,7 @@
 #include "trace/trace.h"
 #include "entry.h"
 #include "lrulfu.h"
+#include "aa_contract.h"
 
 /*
  * Sanity check: we require large-file support. If include order caused
@@ -3513,9 +3514,11 @@ unsigned int objectGetRefcount(const robj *o);
 unsigned int objectGetLRU(const robj *o);
 void objectSetLRU(robj *o, unsigned int lru);
 /* Object metadata management */
+void objectRegisterMetadataSlot(int slot_id, size_t size);
 void objectSetMetadataSize(size_t size);
 size_t objectGetMetadataSize(const robj *o);
 void *objectGetMetadata(const robj *o);
+void *objectGetMetadataSlot(const robj *o, int slot_id);
 void objectCopyMetadata(robj *dst, const robj *src);
 
 /* Synchronous I/O with timeout */
