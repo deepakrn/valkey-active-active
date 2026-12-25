@@ -1207,6 +1207,7 @@ static uint64_t hashWrapQueryGlobalFloor(const void *ctx) {
     const hashPnArchiveWrapCtx *wc = (const hashPnArchiveWrapCtx *)ctx;
     return wc->outer->query_global_floor ? wc->outer->query_global_floor(wc->outer->ctx) : 0;
 }
+
 static uint64_t hashWrapQueryWriterRetired(const void *ctx,
                                            uint16_t deployment_id,
                                            uint64_t writer_epoch,
@@ -1216,10 +1217,12 @@ static uint64_t hashWrapQueryWriterRetired(const void *ctx,
                ? wc->outer->query_writer_retired(wc->outer->ctx, deployment_id, writer_epoch, replid_tag)
                : 0;
 }
+
 static int hashWrapIsCanonicalFolder(const void *ctx) {
     const hashPnArchiveWrapCtx *wc = (const hashPnArchiveWrapCtx *)ctx;
     return wc->outer->is_canonical_folder ? wc->outer->is_canonical_folder(wc->outer->ctx) : 0;
 }
+
 static int hashWrapIsCanonicalForWriter(const void *ctx,
                                         uint16_t deployment_id,
                                         uint64_t writer_epoch,
@@ -1229,14 +1232,17 @@ static int hashWrapIsCanonicalForWriter(const void *ctx,
                ? wc->outer->is_canonical_for_writer(wc->outer->ctx, deployment_id, writer_epoch, replid_tag)
                : 0;
 }
+
 static int hashWrapAllocFoldHlc(const void *ctx, uint64_t *out_fold_hlc) {
     const hashPnArchiveWrapCtx *wc = (const hashPnArchiveWrapCtx *)ctx;
     return wc->outer->alloc_fold_hlc ? wc->outer->alloc_fold_hlc(wc->outer->ctx, out_fold_hlc) : -1;
 }
+
 static void hashWrapMarkFoldIncomplete(const void *ctx) {
     const hashPnArchiveWrapCtx *wc = (const hashPnArchiveWrapCtx *)ctx;
     if (wc->outer->mark_fold_incomplete) wc->outer->mark_fold_incomplete(wc->outer->ctx);
 }
+
 static int hashWrapEmitArchiveDelta(const void *ctx,
                                     const char *delta,
                                     size_t delta_len,
@@ -1401,6 +1407,37 @@ static int hashParseDeltaValidate(const char *delta,
     *out_reset_orig = delta_reset_orig;
     *out_body = r;
     return 1;
+}
+
+int hashClassifyDelta(const char *delta, size_t delta_len) {
+    if (!delta || delta_len == 0) return -1;
+    crdtReader r;
+    uint8_t op = 0;
+    uint64_t delta_reset = 0;
+    uint16_t delta_reset_orig = 0;
+    if (!hashParseDeltaValidate(delta, delta_len, &op, &delta_reset, &delta_reset_orig, &r)) {
+        return -1;
+    }
+    /* Reject malformed outer reset tuple (N1 sanity: zero reset HLC cannot carry a deployment id). */
+    if (delta_reset == 0 && delta_reset_orig != 0) return -1;
+    if (op == HASH_DELTA_PN_DELTA) {
+        const char *pfld = NULL, *ppbuf = NULL;
+        size_t pflen = 0, pplen = 0;
+        if (!crdtReadLenBytes(&r, &pfld, &pflen) ||
+            !crdtReadLenBytes(&r, &ppbuf, &pplen) ||
+            r.p != r.end) {
+            return -1;
+        }
+        int inner = pnClassifyDelta(ppbuf, pplen);
+        if (inner == 1) {
+            /* Outer reset is bypassed on OP_ARCHIVE (aaHashMergeDelta handles OP_ARCHIVE
+             * before aaHashOnReset); require exact 78 B inner frame with zero trailing bytes. */
+            if (pplen != PN_DELTA_ARCHIVE_BYTES) return -1;
+            return 1;
+        }
+        return (inner == 0) ? 0 : -1;
+    }
+    return 0;
 }
 
 int aaHashMergeDelta(aaHash *h,

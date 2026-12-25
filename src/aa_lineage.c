@@ -5,13 +5,10 @@
 #include "cluster_legacy.h"
 #include "crc64.h"
 
-#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
-#include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -20,94 +17,6 @@
 #define AA_LINEAGE_MAGIC_V2 "# AA-LINEAGE-V2"
 #define AA_LINEAGE_MAGIC_V1 "# AA-LINEAGE-V1"
 #define AA_LINEAGE_MAX_FILE_BYTES (4 * 1024 * 1024)
-
-/* ---------- Little-endian encoding helpers ---------- */
-
-static inline void aaPutLE16(unsigned char *dst, uint16_t v) {
-    dst[0] = (unsigned char)(v & 0xFFU);
-    dst[1] = (unsigned char)((v >> 8) & 0xFFU);
-}
-
-static inline void aaPutLE32(unsigned char *dst, uint32_t v) {
-    dst[0] = (unsigned char)(v & 0xFFU);
-    dst[1] = (unsigned char)((v >> 8) & 0xFFU);
-    dst[2] = (unsigned char)((v >> 16) & 0xFFU);
-    dst[3] = (unsigned char)((v >> 24) & 0xFFU);
-}
-
-static inline void aaPutLE64(unsigned char *dst, uint64_t v) {
-    for (int i = 0; i < 8; i++) dst[i] = (unsigned char)((v >> (i * 8)) & 0xFFU);
-}
-
-static inline uint16_t aaGetLE16(const unsigned char *src) {
-    return (uint16_t)src[0] | ((uint16_t)src[1] << 8);
-}
-
-static inline uint32_t aaGetLE32(const unsigned char *src) {
-    return (uint32_t)src[0] | ((uint32_t)src[1] << 8) |
-           ((uint32_t)src[2] << 16) | ((uint32_t)src[3] << 24);
-}
-
-static inline uint64_t aaGetLE64(const unsigned char *src) {
-    uint64_t v = 0;
-    for (int i = 0; i < 8; i++) v |= ((uint64_t)src[i]) << (i * 8);
-    return v;
-}
-
-static inline void aaPutShardId(unsigned char *dst, const aaShardId *id) {
-    dst[0] = id->kind;
-    memcpy(dst + 1, id->raw, AA_SHARD_ID_RAW_BYTES);
-}
-
-static inline void aaGetShardId(const unsigned char *src, aaShardId *out) {
-    out->kind = src[0];
-    memcpy(out->raw, src + 1, AA_SHARD_ID_RAW_BYTES);
-}
-
-/* ---------- String / hex / path helpers ---------- */
-
-static int aaIsLowerHexChar(unsigned char c) {
-    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
-}
-
-static int aaIsValidHex40(const char *s, size_t len) {
-    if (!s || len != AA_REPLID_SIZE) return 0;
-    for (size_t i = 0; i < AA_REPLID_SIZE; i++) {
-        if (!aaIsLowerHexChar((unsigned char)s[i])) return 0;
-    }
-    return 1;
-}
-
-static int aaParseLowerHexU64Fixed16(const char *s, size_t len, uint64_t *out) {
-    if (!s || len != 16 || !out) return 0;
-    uint64_t v = 0;
-    for (size_t i = 0; i < 16; i++) {
-        unsigned char c = (unsigned char)s[i];
-        uint64_t nib;
-        if (c >= '0' && c <= '9') nib = (uint64_t)(c - '0');
-        else if (c >= 'a' && c <= 'f') nib = (uint64_t)(10 + c - 'a');
-        else return 0;
-        v = (v << 4) | nib;
-    }
-    *out = v;
-    return 1;
-}
-
-static int aaIsAllZeroHex40(const char *s) {
-    if (!s) return 1;
-    for (size_t i = 0; i < AA_REPLID_SIZE; i++) {
-        if (s[i] != '0') return 0;
-    }
-    return 1;
-}
-
-static void aaCopyReplId40(char out[AA_REPLID_SIZE], const char *in) {
-    if (in && aaIsValidHex40(in, strnlen(in, AA_REPLID_SIZE))) {
-        memcpy(out, in, AA_REPLID_SIZE);
-    } else {
-        memset(out, '0', AA_REPLID_SIZE);
-    }
-}
 
 static int aaParseStrictU64(const char *s, size_t len, uint64_t *out) {
     if (!s || len == 0 || !out) return 0;
@@ -131,25 +40,97 @@ static int aaParseStrictU16(const char *s, size_t len, uint16_t *out) {
     return 1;
 }
 
-typedef struct tmpShardIdRec {
-    aaShardId id;
-} tmpShardIdRec;
+static inline void aaPutLE16(unsigned char *dst, uint16_t v) {
+    dst[0] = (unsigned char)(v & 0xFFU);
+    dst[1] = (unsigned char)((v >> 8) & 0xFFU);
+}
 
-typedef struct tmpRetiredStreamRec {
-    aaShardId id;
-    uint16_t deployment_id;
-    uint64_t retired_hlc;
-} tmpRetiredStreamRec;
+static inline void aaPutLE32(unsigned char *dst, uint32_t v) {
+    dst[0] = (unsigned char)(v & 0xFFU);
+    dst[1] = (unsigned char)((v >> 8) & 0xFFU);
+    dst[2] = (unsigned char)((v >> 16) & 0xFFU);
+    dst[3] = (unsigned char)((v >> 24) & 0xFFU);
+}
 
-typedef struct tmpRetiredWriterRec {
-    uint16_t deployment_id;
-    uint64_t writer_epoch;
-    uint64_t replid_tag;
-    uint64_t retired_hlc;
-    uint8_t self_owned;
-} tmpRetiredWriterRec;
+static inline void aaPutLE64(unsigned char *dst, uint64_t v) {
+    for (int i = 0; i < 8; i++) dst[i] = (unsigned char)((v >> (i * 8)) & 0xFFU);
+}
 
-static int aaParsePeerShardIdCsv(const char *s, size_t len, tmpShardIdRec **out_ids, size_t *out_cnt) {
+
+static inline uint16_t aaGetLE16(const unsigned char *src) {
+    return (uint16_t)src[0] | ((uint16_t)src[1] << 8);
+}
+
+static inline uint32_t aaGetLE32(const unsigned char *src) {
+    return (uint32_t)src[0] | ((uint32_t)src[1] << 8) |
+           ((uint32_t)src[2] << 16) | ((uint32_t)src[3] << 24);
+}
+
+static inline uint64_t aaGetLE64(const unsigned char *src) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; i++) v |= ((uint64_t)src[i]) << (i * 8);
+    return v;
+}
+
+
+static inline void aaGetShardId(const unsigned char *src, aaShardId *out) {
+    out->kind = src[0];
+    memcpy(out->raw, src + 1, AA_SHARD_ID_RAW_BYTES);
+}
+
+
+static inline void aaPutShardId(unsigned char *dst, const aaShardId *id) {
+    dst[0] = id->kind;
+    memcpy(dst + 1, id->raw, AA_SHARD_ID_RAW_BYTES);
+}
+
+
+/* ---------- String / hex / CSV / data-dir helpers ---------- */
+
+static int aaIsLowerHexChar(unsigned char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+}
+
+int aaIsValidHex40(const char *s, size_t len) {
+    if (!s || len != AA_REPLID_SIZE) return 0;
+    for (size_t i = 0; i < AA_REPLID_SIZE; i++) {
+        if (!aaIsLowerHexChar((unsigned char)s[i])) return 0;
+    }
+    return 1;
+}
+
+int aaParseLowerHexU64Fixed16(const char *s, size_t len, uint64_t *out) {
+    if (!s || len != 16 || !out) return 0;
+    uint64_t v = 0;
+    for (size_t i = 0; i < 16; i++) {
+        unsigned char c = (unsigned char)s[i];
+        uint64_t nib;
+        if (c >= '0' && c <= '9') nib = (uint64_t)(c - '0');
+        else if (c >= 'a' && c <= 'f') nib = (uint64_t)(10 + c - 'a');
+        else return 0;
+        v = (v << 4) | nib;
+    }
+    *out = v;
+    return 1;
+}
+
+void aaCopyReplId40(char out[AA_REPLID_SIZE], const char *in) {
+    if (in && aaIsValidHex40(in, strnlen(in, AA_REPLID_SIZE))) {
+        memcpy(out, in, AA_REPLID_SIZE);
+    } else {
+        memset(out, '0', AA_REPLID_SIZE);
+    }
+}
+
+static int aaIsAllZeroHex40(const char *s) {
+    if (!s) return 1;
+    for (size_t i = 0; i < AA_REPLID_SIZE; i++) {
+        if (s[i] != '0') return 0;
+    }
+    return 1;
+}
+
+int aaParsePeerShardIdCsv(const char *s, size_t len, tmpShardIdRec **out_ids, size_t *out_cnt) {
     *out_ids = NULL;
     *out_cnt = 0;
     if (len == 1 && s[0] == '-') return C_OK;
@@ -196,7 +177,7 @@ static int aaParsePeerShardIdCsv(const char *s, size_t len, tmpShardIdRec **out_
     return C_OK;
 }
 
-static int aaParseRetiredStreamsCsv(const char *s, size_t len, tmpRetiredStreamRec **out_arr, size_t *out_cnt) {
+int aaParseRetiredStreamsCsv(const char *s, size_t len, tmpRetiredStreamRec **out_arr, size_t *out_cnt) {
     *out_arr = NULL;
     *out_cnt = 0;
     if (len == 1 && s[0] == '-') return C_OK;
@@ -261,7 +242,7 @@ static int aaParseRetiredStreamsCsv(const char *s, size_t len, tmpRetiredStreamR
     return C_OK;
 }
 
-static int aaParseRetiredWritersCsv(const char *s, size_t len, tmpRetiredWriterRec **out_arr, size_t *out_cnt) {
+int aaParseRetiredWritersCsv(const char *s, size_t len, tmpRetiredWriterRec **out_arr, size_t *out_cnt) {
     *out_arr = NULL;
     *out_cnt = 0;
     if (len == 1 && s[0] == '-') return C_OK;
@@ -332,46 +313,6 @@ static int aaParseRetiredWritersCsv(const char *s, size_t len, tmpRetiredWriterR
     *out_arr = arr;
     *out_cnt = cnt;
     return C_OK;
-}
-
-static sds aaLineageConfPath(void) {
-    if (server.aa_lineage_filename && server.aa_lineage_filename[0] != '\0') {
-        return sdsnew(server.aa_lineage_filename);
-    }
-    return sdsnew("aa-lineage.conf");
-}
-
-static sds aaDirnameFromPath(const char *path) {
-    const char *slash = strrchr(path, '/');
-    if (!slash) return sdsnew(".");
-    if (slash == path) return sdsnew("/");
-    return sdsnewlen(path, (size_t)(slash - path));
-}
-
-static int aaWriteAllFd(int fd, const char *buf, size_t len) {
-    size_t off = 0;
-    while (off < len) {
-        ssize_t n = write(fd, buf + off, len - off);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            return C_ERR;
-        }
-        off += (size_t)n;
-    }
-    return C_OK;
-}
-
-static int aaFsyncDir(const char *dir_path) {
-    int dfd = open(dir_path, O_RDONLY);
-    if (dfd == -1) return C_ERR;
-    int rc = C_OK;
-    while (fsync(dfd) == -1) {
-        if (errno == EINTR) continue;
-        rc = C_ERR;
-        break;
-    }
-    if (close(dfd) == -1) rc = C_ERR;
-    return rc;
 }
 
 static int aaEndsWith(const char *s, size_t slen, const char *suffix) {
@@ -482,8 +423,6 @@ int aaVerifyLoadedRdbIdentity(const char *context) {
     return C_OK;
 }
 
-/* ---------- History ring helpers ---------- */
-
 static void aaMirrorSelfLineageToBacklog(void) {
     aaOriginBacklog *bl = aaFindOriginBacklog(&server.aa_shard_id);
     if (!bl) return;
@@ -526,7 +465,35 @@ static void aaAppendHistoryEntry(const char *replid, uint64_t epoch, uint64_t st
     e->end_offset = end_off;
 }
 
+
 /* ---------- Atomic aa-lineage.conf v3 persistence ---------- */
+
+static sds aaLineageConfPath(void) {
+    if (server.aa_lineage_filename && server.aa_lineage_filename[0] != '\0') {
+        return sdsnew(server.aa_lineage_filename);
+    }
+    return sdsnew("aa-lineage.conf");
+}
+
+static sds aaDirnameFromPath(const char *path) {
+    const char *slash = strrchr(path, '/');
+    if (!slash) return sdsnew(".");
+    if (slash == path) return sdsnew("/");
+    return sdsnewlen(path, (size_t)(slash - path));
+}
+
+static int aaFsyncDir(const char *dir_path) {
+    int dfd = open(dir_path, O_RDONLY);
+    if (dfd == -1) return C_ERR;
+    int rc = C_OK;
+    while (fsync(dfd) == -1) {
+        if (errno == EINTR) continue;
+        rc = C_ERR;
+        break;
+    }
+    if (close(dfd) == -1) rc = C_ERR;
+    return rc;
+}
 
 static sds aaFormatPeerShardIdFlagList(int force_fullsync_mode) {
     sds out = sdsempty();
@@ -1311,6 +1278,7 @@ fail:
     return rc;
 }
 
+
 int aaLineageSetPeerForceFullsync(const aaShardId *shard_id, uint16_t deployment_id, int force) {
     if (!aaShardIdIsValid(shard_id)) return C_ERR;
     int want = force ? 1 : 0;
@@ -1459,6 +1427,9 @@ int aaOnNonSyncReloadLineageRotate(const char *reason) {
               server.replid);
     return rc;
 }
+
+
+/* ---------- RDB opcode 236 v3 (RDB_OPCODE_AA_ORIGIN_LINEAGE) ---------- */
 
 /* ---------- Deferred standby shard_id adoption ---------- */
 
@@ -1699,6 +1670,7 @@ int aaRdbSaveOriginLineage(rio *rdb, const uint8_t *slot_filter_bmp) {
     if (rdbSaveLen(rdb, 0) == -1) return C_ERR;
     return C_OK;
 }
+
 
 int aaRdbLoadOriginLineage(rio *rdb, int rdbflags) {
     unsigned char hdr[AA_LINEAGE_RDB_HDR_BYTES];
@@ -2120,7 +2092,6 @@ int aaRdbLoadOriginLineage(rio *rdb, int rdbflags) {
         const aaShardId *effective_self_id = aa_pending_standby_adopt.pending
                                                  ? &aa_pending_standby_adopt.new_id
                                                  : &server.aa_shard_id;
-
         int lineage_advanced = 0;
         if (!server.cluster_enabled && failover_epoch > server.aa_failover_epoch) {
             server.aa_failover_epoch = failover_epoch;
@@ -2215,6 +2186,7 @@ cleanup:
     zfree(peers);
     return rc;
 }
+
 
 /* ---------- RLE slot bitmap helpers (16384 slots) ---------- */
 

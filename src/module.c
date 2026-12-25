@@ -15853,17 +15853,47 @@ int VM_ACLCheckKeyPrefixPermissions(ValkeyModuleUser *user, const char *key, siz
  * ## Active-Active CRDT Hook ABI
  * -------------------------------------------------------------------------- */
 
-#define AA_CRDT_MAX_TYPES 32
+#define AA_CRDT_MAX_TYPES 256
 
 typedef struct aaCrdtEntry {
     int active;
     ValkeyModule *module;
     moduleType *mt;
-    ValkeyModuleAACRDTMethodsV2 methods;
+    ValkeyModuleAACRDTMethodsV3 methods;
 } aaCrdtEntry;
 
 static aaCrdtEntry aa_crdt_registry[AA_CRDT_MAX_TYPES];
 static int aa_crdt_count = 0;
+
+static int aaCrdtOnClassifyDelta(uint8_t crdt_type_id, const char *payload, size_t payload_len) {
+    if (crdt_type_id == 0 || crdt_type_id >= AA_CRDT_MAX_TYPES || !aa_crdt_registry[crdt_type_id].active) {
+        return AA_DELTA_CLASS_UNKNOWN_TYPE;
+    }
+    if (!payload || payload_len == 0) {
+        return AA_DELTA_CLASS_INVALID;
+    }
+    aaCrdtEntry *e = &aa_crdt_registry[crdt_type_id];
+    if (!e->methods.classify_delta) {
+        return AA_DELTA_CLASS_MUTATION;
+    }
+    int rc = e->methods.classify_delta(payload, payload_len);
+    if (rc == VALKEYMODULE_AACRDT_DELTA_INVALID ||
+        rc == VALKEYMODULE_AACRDT_DELTA_MUTATION ||
+        rc == VALKEYMODULE_AACRDT_DELTA_MAINTENANCE) {
+        return rc;
+    }
+    return AA_DELTA_CLASS_INVALID;
+}
+
+static int aaCrdtHasCapability(uint64_t cap_bit) {
+    if (cap_bit == 0 || aa_crdt_count == 0) return 0;
+    for (int i = 1; i < AA_CRDT_MAX_TYPES; i++) {
+        if (aa_crdt_registry[i].active && (aa_crdt_registry[i].methods.capabilities & cap_bit) == cap_bit) {
+            return 1;
+        }
+    }
+    return 0;
+}
 
 static aaCrdtEntry *aaCrdtFindByMt(moduleType *mt) {
     if (!mt || aa_crdt_count == 0) return NULL;
@@ -15926,14 +15956,14 @@ int aaCrdtExecuteCommand(client *c, uint8_t crdt_type_id) {
         return AA_INTERCEPT_PASSTHROUGH;
     }
 
-    int had_str = (is_write && mk && mk->value && objectGetType(mk->value) == OBJ_STRING);
+    int had_diff_type = (is_write && mk && mk->value && aaCrdtFindByObj(mk->value) != e);
     ValkeyModuleString *delta_frame = NULL;
     int rc = e->methods.intercept_cmd(&ctx, mk, (ValkeyModuleString **)c->argv, c->argc, hlc,
                                       (uint16_t)server.aa_deployment_id, aaCurrentEpoch(),
                                       server.replid, &delta_frame);
 
-    if (had_str && (rc == AA_INTERCEPT_EMIT_DELTA || rc == AA_INTERCEPT_EMIT_STATE) &&
-        mk->value && objectGetType(mk->value) == OBJ_MODULE) {
+    if (had_diff_type && (rc == AA_INTERCEPT_EMIT_DELTA || rc == AA_INTERCEPT_EMIT_STATE) &&
+        mk->value && aaCrdtFindByObj(mk->value) == e) {
         server.aa_type_clash_total++;
     }
 
@@ -16052,54 +16082,21 @@ sds aaCrdtEncodeObjStateForAA(robj *val, uint8_t *out_crdt_type_id) {
     return out;
 }
 
-static int aaIsPnArchivePayload(uint8_t crdt_id, const char *pptr, size_t plen) {
-    if (!pptr || plen == 0) return 0;
-    if (crdt_id == 1) return (uint8_t)pptr[0] == 7;
-    if (crdt_id == 3) {
-        /* Hash delta layout: [u8 op (0x03 or 0x13)][u64 reset_hlc][opt u16 reset_deployment]
-         * [ULEB128 field_len][field][ULEB128 inner_len][inner_pn_delta...]. */
-        uint8_t raw_op = (uint8_t)pptr[0];
-        if (raw_op != 0x13U && raw_op != 0x03U) return 0;
-        size_t pos = (raw_op & 0x10U) ? 11 : 9;
-        if (pos >= plen) return 0;
-        uint64_t flen = 0;
-        unsigned shift = 0;
-        while (pos < plen && shift < 64) {
-            uint8_t b = (uint8_t)pptr[pos++];
-            if (shift == 63 && b > 1) return 0;
-            flen |= (uint64_t)(b & 0x7FU) << shift;
-            if ((b & 0x80U) == 0) break;
-            shift += 7;
-            if (pos >= plen || shift >= 64) return 0;
-        }
-        if (flen > (uint64_t)(plen - pos)) return 0;
-        pos += (size_t)flen;
-        if (pos >= plen) return 0;
-        uint64_t in_len = 0;
-        shift = 0;
-        while (pos < plen && shift < 64) {
-            uint8_t b = (uint8_t)pptr[pos++];
-            if (shift == 63 && b > 1) return 0;
-            in_len |= (uint64_t)(b & 0x7FU) << shift;
-            if ((b & 0x80U) == 0) break;
-            shift += 7;
-            if (pos >= plen || shift >= 64) return 0;
-        }
-        if (in_len < 1 || in_len > (uint64_t)(plen - pos)) return 0;
-        return (uint8_t)pptr[pos] == 7;
-    }
-    return 0;
-}
-
 static int aaCrdtOnRemoteApply(client *icr_c,
                                const aaFrameHdrV4 *hdr,
                                robj **sub_argv,
                                int sub_argc,
                                uint64_t prev_hlc,
-                               uint64_t val_hlc) {
+                               uint64_t val_hlc,
+                               int is_maintenance) {
     UNUSED(prev_hlc);
     UNUSED(val_hlc);
     if (!hdr || !sub_argv || sub_argc < 2) return C_ERR;
+    if (is_maintenance && hdr->op_type != AA_OP_CRDT_DELTA) return C_ERR;
+    if ((hdr->op_type == AA_OP_CRDT_DELTA && sub_argc != 2) ||
+        (hdr->op_type == AA_OP_CRDT_STATE && sub_argc != 2 && sub_argc != 4)) {
+        return C_ERR;
+    }
     uint8_t crdt_id = (uint8_t)AA_FRAME_GET_CRDT_TYPE(hdr->flags);
     if (crdt_id == 0 || crdt_id >= AA_CRDT_MAX_TYPES || !aa_crdt_registry[crdt_id].active) return C_ERR;
     aaCrdtEntry *e = &aa_crdt_registry[crdt_id];
@@ -16128,13 +16125,16 @@ static int aaCrdtOnRemoteApply(client *icr_c,
     aaCrdtInitTempCtx(&ctx, e->module, db);
 
     robj *before = dbFind(db, objectGetVal(key_obj));
+    int before_exists = (before != NULL);
+    int before_type = before ? objectGetType(before) : -1;
     aaKeyMeta before_meta = {0};
     if (before && aaGetKeyMeta(before)) before_meta = *aaGetKeyMeta(before);
+    long long before_expire = before ? objectGetExpire(before) : EXPIRY_NONE;
     aaCrdtEntry *before_e = aaCrdtFindByObj(before);
+    moduleType *before_mt = before_e ? before_e->mt : NULL;
     int before_diff_type = (before != NULL && before_e != e);
     int before_diff_crdt = (before != NULL && before_e != NULL && before_e != e);
     int is_state = (hdr->op_type == AA_OP_CRDT_STATE);
-    int is_pn_archive = (!is_state && aaIsPnArchivePayload(crdt_id, pptr, plen));
 
     aaShardId hdr_sid;
     hdr_sid.kind = hdr->shard_id_kind;
@@ -16164,7 +16164,7 @@ static int aaCrdtOnRemoteApply(client *icr_c,
                                                  : VALKEYMODULE_ERR);
     int became_crdt = (mk->value != NULL && aaCrdtFindByObj(mk->value) == e);
     int cmp = before ? aaHlcCompare(hdr->hlc, hdr->deployment_id, before_meta.hlc, before_meta.deployment_id) : 1;
-    if (mrc == VALKEYMODULE_OK && has_pxat && mk->value != NULL && aaGetKeyMeta(mk->value) != NULL) {
+    if (!is_maintenance && mrc == VALKEYMODULE_OK && has_pxat && mk->value != NULL && aaGetKeyMeta(mk->value) != NULL) {
         long long cur_exp = objectGetExpire(mk->value);
         if (cur_exp == EXPIRY_NONE || cmp > 0 || (cmp == 0 && before_diff_type && became_crdt)) {
             mk->value = setExpire(NULL, db, key_obj, pxat_ms);
@@ -16177,7 +16177,31 @@ static int aaCrdtOnRemoteApply(client *icr_c,
         decrRefCount(payload_dec);
         return C_ERR;
     }
-    if (!is_pn_archive && ((before_diff_type && became_crdt) || before_diff_crdt)) {
+    if (is_maintenance) {
+        robj *after = dbFind(db, objectGetVal(key_obj));
+        int after_exists = (after != NULL);
+        aaCrdtEntry *after_e = aaCrdtFindByObj(after);
+        moduleType *after_mt = after_e ? after_e->mt : NULL;
+        aaKeyMeta *after_meta = after ? aaGetKeyMeta(after) : NULL;
+        long long after_expire = after ? objectGetExpire(after) : EXPIRY_NONE;
+        int ok = (after_exists == before_exists);
+        if (ok && before_exists) {
+            ok = (objectGetType(after) == before_type) &&
+                 (after_mt == before_mt) &&
+                 (after_meta != NULL) &&
+                 (after_meta->hlc == before_meta.hlc) &&
+                 (after_meta->deployment_id == before_meta.deployment_id) &&
+                 (after_meta->flags == before_meta.flags) &&
+                 (after_expire == before_expire);
+        }
+        if (!ok) {
+            serverLog(LL_WARNING,
+                      "AA: CRDT maintenance post-condition violated for type id=%u key='%s'; rejecting fail-closed",
+                      (unsigned)crdt_id, (const char *)objectGetVal(key_obj));
+            decrRefCount(payload_dec);
+            return C_ERR;
+        }
+    } else if ((before_diff_type && became_crdt) || before_diff_crdt) {
         server.aa_type_clash_total++;
     }
     /* AAFRAME propagation already covers local HA replicas and AOF; avoid duplicate AACRDT.REPLAY. */
@@ -16338,8 +16362,8 @@ static int aaCrdtOnTombstoneApply(serverDb *db,
 int aaCrdtTryGetReply(client *c, robj *o, robj *key_obj) {
     if (!c || !o || !key_obj) return C_ERR;
     aaCrdtEntry *e = aaCrdtFindByObj(o);
-    if (!e || !e->methods.type_name || !e->methods.intercept_cmd ||
-        strcmp(e->methods.type_name, "string") != 0) {
+    if (!e || !e->methods.intercept_cmd ||
+        !(e->methods.capabilities & VALKEYMODULE_AACRDT_CAP_LAZY_GET_REPLY)) {
         return C_ERR;
     }
 
@@ -16528,18 +16552,6 @@ int aaCrdtCronGc(const aaGcHorizon *horizon) {
     return completed_full_sweep;
 }
 
-int aaCrdtHasPNCounter(void) {
-    for (int i = 1; i < AA_CRDT_MAX_TYPES; i++) {
-        if (!aa_crdt_registry[i].active || !aa_crdt_registry[i].methods.type_name) continue;
-        const char *tn = aa_crdt_registry[i].methods.type_name;
-        if (!strcasecmp(tn, "string") || !strcasecmp(tn, "hash") ||
-            !strcasecmp(tn, "pncounter") || !strcasecmp(tn, "counter")) {
-            return 1;
-        }
-    }
-    return 0;
-}
-
 typedef struct aaModuleTypeLiveCtx {
     ValkeyModule *module;
     int found;
@@ -16614,6 +16626,8 @@ static void aaCrdtUnregisterForModule(ValkeyModule *mod) {
         /* Preserve core AA command gate; only clear module-registered callbacks. */
         aa_hooks.on_command_gate = aaCommandGate;
         aa_hooks.on_local_mutation = NULL;
+        aa_hooks.on_classify_delta = NULL;
+        aa_hooks.has_capability = NULL;
         aa_hooks.on_remote_apply = NULL;
         aa_hooks.on_fullsync_merge = NULL;
         aa_hooks.on_tombstone_apply = NULL;
@@ -16622,13 +16636,32 @@ static void aaCrdtUnregisterForModule(ValkeyModule *mod) {
 
 int VM_RegisterAACRDTType(ValkeyModuleCtx *ctx,
                           moduleType *mt,
-                          const ValkeyModuleAACRDTMethodsV2 *methods,
+                          const ValkeyModuleAACRDTMethodsV3 *methods,
                           const char *const *write_cmds,
                           size_t num_write_cmds,
                           const char *const *read_cmds,
                           size_t num_read_cmds) {
-    if (!ctx || !mt || !methods || methods->version != VALKEYMODULE_AACRDT_VERSION) return VALKEYMODULE_ERR;
+    if (!ctx || !mt || !methods) return VALKEYMODULE_ERR;
+    if (methods->version != VALKEYMODULE_AACRDT_VERSION) {
+        serverLog(LL_WARNING,
+                  "AA: incompatible CRDT module ABI version %llu (expected %d); upgrade module together with server",
+                  (unsigned long long)methods->version, VALKEYMODULE_AACRDT_VERSION);
+        return VALKEYMODULE_ERR;
+    }
     if (methods->crdt_type_id == 0 || methods->crdt_type_id >= AA_CRDT_MAX_TYPES) return VALKEYMODULE_ERR;
+    if ((methods->capabilities & ~VALKEYMODULE_AACRDT_CAP_ALL_KNOWN) != 0) {
+        serverLog(LL_WARNING,
+                  "AA: rejecting CRDT type id=%u with unknown capability bits 0x%llx",
+                  (unsigned)methods->crdt_type_id, (unsigned long long)methods->capabilities);
+        return VALKEYMODULE_ERR;
+    }
+    if (server.aa_enabled && server.aa_fenced_rejoin_policy == AA_REJOIN_MERGE_POST_GC &&
+        (methods->capabilities & VALKEYMODULE_AACRDT_CAP_REQUIRES_DESTRUCTIVE_REJOIN)) {
+        serverLog(LL_WARNING,
+                  "AA: merge-post-gc rejoin policy is unsupported with loaded CRDT capabilities (type id=%u); registration rejected",
+                  (unsigned)methods->crdt_type_id);
+        return VALKEYMODULE_ERR;
+    }
     if (!methods->intercept_cmd || !methods->merge_delta ||
         !methods->merge_state || !methods->encode_state) {
         return VALKEYMODULE_ERR;
@@ -16665,6 +16698,8 @@ int VM_RegisterAACRDTType(ValkeyModuleCtx *ctx,
 
     aa_hooks.on_command_gate = aaCrdtCommandGate;
     aa_hooks.on_local_mutation = NULL;
+    aa_hooks.on_classify_delta = aaCrdtOnClassifyDelta;
+    aa_hooks.has_capability = aaCrdtHasCapability;
     aa_hooks.on_remote_apply = aaCrdtOnRemoteApply;
     aa_hooks.on_fullsync_merge = aaCrdtOnFullsyncMerge;
     aa_hooks.on_tombstone_apply = aaCrdtOnTombstoneApply;

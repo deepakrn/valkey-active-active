@@ -32,6 +32,7 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 #include "server.h"
+#include "aa_lineage.h"
 #include "hotkeys.h"
 #include "ordered_index.h"
 #include "connection.h"
@@ -58,8 +59,6 @@
 #include "throttle_repl.h"
 #include "util.h"
 #include "forkless.h"
-#include "aa_lineage.h"
-#include <dirent.h>
 
 #include "eval.h"
 #include "bgiteration.h"
@@ -3863,7 +3862,7 @@ int isReplicatedClient(client *c) {
     return c->flag.primary || (c->slot_migration_job && isImportSlotMigrationJob(c->slot_migration_job));
 }
 
-/* Commands arriving from the primary client, AOF client, or ICR peer should bypass client redirects/RO checks. */
+/* Commands arriving from the primary client or AOF client, should never be rejected. */
 int mustObeyClient(client *c) {
     return c->id == CLIENT_ID_AOF || isReplicatedClient(c) || c->flag.icr_peer;
 }
@@ -4573,7 +4572,8 @@ void call(client *c, int flags) {
                     c->id != CLIENT_ID_AOF &&
                     c->cmd->proc != aaframeCommand && c->cmd->proc != psyncAACommand &&
                     c->cmd->proc != fullsyncAACommand && c->cmd->proc != aaCommand &&
-                    c->cmd->proc != aaFetchMissingCommand && c->cmd->proc != clusterCommand &&
+                    c->cmd->proc != aaFetchMissingCommand &&
+                    c->cmd->proc != clusterCommand &&
                     c->cmd->proc != publishCommand && c->cmd->proc != spublishCommand &&
                     c->cmd->proc != replconfCommand && c->cmd->proc != syncCommand &&
                     c->cmd->proc != replicaofCommand &&
@@ -5300,13 +5300,11 @@ int processCommand(client *c) {
             static const char dup_err[] = "-DUPLICATE_SHARD_ID intra-deployment multi-primary\r\n";
             addReplyProto(c, dup_err, sizeof(dup_err) - 1);
         }
-        c->duration = 0;
         c->cmd->rejected_calls++;
+        c->duration = 0;
         return C_OK;
     }
 
-    /* Enforce durable outbound hold cap and HLC borrow budget atomically at EXEC / write entry.
-     * Exempt replication/control commands (AAFRAME uses hlcReceive, not hlcTickLocal). */
     if (server.aa_enabled && !c->flag.icr_peer && !c->flag.primary && !c->slot_migration_job &&
         c->id != CLIENT_ID_AOF &&
         c->cmd->proc != aaframeCommand && c->cmd->proc != psyncAACommand &&
@@ -5350,8 +5348,7 @@ int processCommand(client *c) {
     if (c->flag.multi && c->cmd->proc != execCommand && c->cmd->proc != discardCommand &&
         c->cmd->proc != quitCommand &&
         c->cmd->proc != resetCommand) {
-        if (server.aa_enabled && !c->flag.icr_peer && !c->flag.primary && !c->slot_migration_job &&
-            c->id != CLIENT_ID_AOF) {
+        if (server.aa_enabled && !c->flag.icr_peer && !c->flag.primary && !c->slot_migration_job && c->id != CLIENT_ID_AOF) {
             uint8_t aa_crdt_id = 0;
             aaCmdGateAction aa_act =
                 aa_hooks.on_command_gate ? aa_hooks.on_command_gate(c, true, &aa_crdt_id) : AA_GATE_PASS_LOCAL_NO_AA;
@@ -7409,6 +7406,24 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                             (unsigned long long)server.aa_streams_retired_gc_total,
                             (unsigned long long)server.aa_crdt_archived_slots_total);
         {
+            sds ffs = sdsempty();
+            int ffs_first = 1;
+            if (server.aa_known_peers) {
+                listIter ffs_li;
+                listNode *ffs_ln;
+                listRewind(server.aa_known_peers, &ffs_li);
+                while ((ffs_ln = listNext(&ffs_li)) != NULL) {
+                    aaKnownPeer *kp = ffs_ln->value;
+                    if (!aaShardIdIsValid(&kp->shard_id)) continue;
+                    if (kp->force_fullsync_persisted) {
+                        char kp_id[AA_SHARD_ID_STR_MAX + 1];
+                        aaShardIdToStr(&kp->shard_id, kp_id);
+                        if (!ffs_first) ffs = sdscatlen(ffs, ",", 1);
+                        ffs = sdscat(ffs, kp_id);
+                        ffs_first = 0;
+                    }
+                }
+            }
             sds osh = sdsempty();
             osh = sdscatprintf(osh, "%s=%llu",
                                self_id_str, (unsigned long long)aaComputeOriginStableHorizon(&server.aa_shard_id));
@@ -7422,8 +7437,6 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                                    server.aa_deployment_id,
                                    (unsigned long long)aaComputeDeploymentStableHorizon((uint16_t)server.aa_deployment_id));
             }
-            sds ffs = sdsempty();
-            int ffs_first = 1;
             if (server.aa_known_peers) {
                 listIter osh_li;
                 listNode *osh_ln;
@@ -7436,11 +7449,6 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                     if (!aaShardIdEq(&kp->shard_id, &server.aa_shard_id)) {
                         osh = sdscatprintf(osh, ",%s=%llu",
                                            kp_id, (unsigned long long)aaComputeOriginStableHorizon(&kp->shard_id));
-                    }
-                    if (kp->force_fullsync_persisted) {
-                        if (!ffs_first) ffs = sdscatlen(ffs, ",", 1);
-                        ffs = sdscat(ffs, kp_id);
-                        ffs_first = 0;
                     }
                     if (kp->deployment_id > 0) {
                         int found = 0;

@@ -159,6 +159,10 @@ size_t pnCounterGcArchive(aaPNCounter *c, const aaPNCounterGcOps *ops);
 int pnCounterEncodeState(const aaPNCounter *c, crdtBuf *out);
 aaPNCounter *pnCounterDecodeState(const char *buf, size_t len);
 
+/* Pure stateless delta classification matching VALKEYMODULE_AACRDT_DELTA_* codes:
+ * returns -1 (INVALID), 0 (MUTATION), or 1 (MAINTENANCE). */
+int pnClassifyDelta(const char *delta, size_t delta_len);
+
 /* Merge incoming OP_CRDT_DELTA or OP_CRDT_STATE; returns 1 if state changed, 0 if no-op/stale, -1 on corrupt. */
 int pnCounterMergeDelta(aaPNCounter *c,
                         const char *delta,

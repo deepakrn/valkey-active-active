@@ -1438,7 +1438,7 @@ typedef struct ValkeyModuleReplyHandlersV1 {
 #define ValkeyModuleReplyHandlers ValkeyModuleReplyHandlersV1
 
 #ifndef VALKEYMODULE_AACRDT_VERSION
-#define VALKEYMODULE_AACRDT_VERSION 3
+#define VALKEYMODULE_AACRDT_VERSION 4
 
 #ifndef AA_INTERCEPT_PASSTHROUGH
 #define AA_INTERCEPT_PASSTHROUGH (-1)
@@ -1446,6 +1446,27 @@ typedef struct ValkeyModuleReplyHandlersV1 {
 #define AA_INTERCEPT_EMIT_DELTA 1
 #define AA_INTERCEPT_EMIT_STATE 2
 #endif
+
+/* Declarative CRDT type capabilities (unknown bits rejected fail-closed at registration). */
+#define VALKEYMODULE_AACRDT_CAP_NONE                      0ULL
+/* Type uses non-idempotent post-GC history (e.g., additive writer-retirement
+ * compaction) so aa-fenced-rejoin-policy merge-post-gc is disallowed. */
+#define VALKEYMODULE_AACRDT_CAP_REQUIRES_DESTRUCTIVE_REJOIN (1ULL << 0)
+/* Type serves lazy GET/MGET reads on OBJ_MODULE keys via intercept_cmd("GET", key)
+ * without registering GET/MGET in read_cmds (zero overhead on native strings). */
+#define VALKEYMODULE_AACRDT_CAP_LAZY_GET_REPLY            (1ULL << 1)
+#define VALKEYMODULE_AACRDT_CAP_ALL_KNOWN \
+    (VALKEYMODULE_AACRDT_CAP_REQUIRES_DESTRUCTIVE_REJOIN | \
+     VALKEYMODULE_AACRDT_CAP_LAZY_GET_REPLY)
+
+/* Return codes for ValkeyModuleAACRDTMethodsV3.classify_delta.
+ * Pure, stateless structural check on payload bytes only (no DB/key/HLC/epoch access;
+ * causal, epoch, and reset checks belong inside merge_delta against live state).
+ * Out-of-range return values outside {-1, 0, 1} are coerced to INVALID fail-closed.
+ * delta_len == 0 is always INVALID even when classify_delta == NULL. */
+#define VALKEYMODULE_AACRDT_DELTA_INVALID     (-1)
+#define VALKEYMODULE_AACRDT_DELTA_MUTATION    0
+#define VALKEYMODULE_AACRDT_DELTA_MAINTENANCE 1
 
 typedef struct ValkeyModuleAAGcHorizon {
     uint64_t version; /* 1 */
@@ -1483,10 +1504,11 @@ typedef struct ValkeyModuleAAGcHorizon {
     const void *ctx;
 } ValkeyModuleAAGcHorizon;
 
-typedef struct ValkeyModuleAACRDTMethodsV2 {
-    uint64_t version;        /* Must equal VALKEYMODULE_AACRDT_VERSION (3) */
+typedef struct ValkeyModuleAACRDTMethodsV3 {
+    uint64_t version;        /* Must equal VALKEYMODULE_AACRDT_VERSION (4) */
     uint8_t crdt_type_id;    /* 1..255 matching aaKeyMeta.flags[7:0] */
-    const char *type_name;
+    uint64_t capabilities;   /* Bitwise OR of VALKEYMODULE_AACRDT_CAP_* */
+    const char *type_name;   /* External TYPE reply only; core never branches on this string */
     int (*intercept_cmd)(ValkeyModuleCtx *ctx,
                          ValkeyModuleKey *key,
                          ValkeyModuleString **argv,
@@ -1512,6 +1534,9 @@ typedef struct ValkeyModuleAACRDTMethodsV2 {
                        uint16_t remote_deployment,
                        uint64_t failover_epoch,
                        const char *origin_replid);
+    /* Optional (NULL => non-empty deltas classify as MUTATION, never MAINTENANCE;
+     * zero-length deltas are still rejected as INVALID by the core bridge). */
+    int (*classify_delta)(const char *delta, size_t delta_len);
     size_t (*gc_tombstones)(void *crdt_val, const ValkeyModuleAAGcHorizon *horizon);
     void (*slot_export_meta)(ValkeyModuleIO *io, void *crdt_val);
     int (*on_tombstone_reset)(ValkeyModuleCtx *ctx,
@@ -1523,7 +1548,7 @@ typedef struct ValkeyModuleAACRDTMethodsV2 {
     int (*encode_state)(ValkeyModuleCtx *ctx,
                         ValkeyModuleKey *key,
                         ValkeyModuleString **out_state);
-} ValkeyModuleAACRDTMethodsV2;
+} ValkeyModuleAACRDTMethodsV3;
 #endif /* VALKEYMODULE_AACRDT_VERSION */
 
 /* ------------------------- End of common defines ------------------------ */

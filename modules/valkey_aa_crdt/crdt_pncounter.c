@@ -29,6 +29,7 @@
 #define CRDT_I128_MIN (-CRDT_I128_MAX - 1)
 
 /* Max safe scaled magnitude ~ 10^18 * 10^18 = 10^36 (< INT128_MAX ~ 1.701e38) */
+
 static crdt_i128 pnFpMaxMag(void) {
     return ((crdt_i128)1000000000000000000ULL) * ((crdt_i128)1000000000000000000ULL);
 }
@@ -1359,41 +1360,103 @@ err:
     return NULL;
 }
 
+typedef struct pnArchiveFields {
+    uint64_t delta_reset_hlc;
+    uint16_t delta_reset_deployment;
+    uint16_t writer_deployment_id;
+    uint64_t writer_epoch;
+    uint64_t replid_tag;
+    crdt_u128 frame_p;
+    crdt_u128 frame_n;
+    uint64_t max_writer_hlc;
+    uint64_t fold_hlc;
+    uint8_t frame_is_float;
+} pnArchiveFields;
+
+static int pnParseArchiveFields(crdtReader *r, pnArchiveFields *out) {
+    if (!crdtReadU64(r, &out->delta_reset_hlc) ||
+        !crdtReadU16(r, &out->delta_reset_deployment) ||
+        !crdtReadU16(r, &out->writer_deployment_id) ||
+        !crdtReadU64(r, &out->writer_epoch) ||
+        !crdtReadU64(r, &out->replid_tag) ||
+        !pnReadU128(r, &out->frame_p) ||
+        !pnReadU128(r, &out->frame_n) ||
+        !crdtReadU64(r, &out->max_writer_hlc) ||
+        !crdtReadU64(r, &out->fold_hlc) ||
+        !crdtReadU8(r, &out->frame_is_float)) {
+        return 0;
+    }
+    if (r->p != r->end) return 0;
+    if (out->delta_reset_hlc == 0 && out->delta_reset_deployment != 0) return 0;
+    if (out->writer_deployment_id == 0 || out->fold_hlc == 0 || out->frame_is_float > 1) return 0;
+    crdt_u128 frame_ulim = out->frame_is_float ? (crdt_u128)pnFpMaxMag() : (crdt_u128)CRDT_I128_MAX;
+    if (out->frame_p > frame_ulim || out->frame_n > frame_ulim) return 0;
+    return 1;
+}
+
+int pnClassifyDelta(const char *delta, size_t delta_len) {
+    if (!delta || delta_len == 0) return -1;
+    crdtReader r;
+    crdtReaderInit(&r, delta, delta_len);
+    uint8_t op = 0;
+    if (!crdtReadU8(&r, &op)) return -1;
+    if (op == PN_DELTA_OP_ARCHIVE) {
+        if (delta_len != PN_DELTA_ARCHIVE_BYTES) return -1;
+        pnArchiveFields af;
+        memset(&af, 0, sizeof(af));
+        return pnParseArchiveFields(&r, &af) ? 1 : -1;
+    }
+    uint8_t flags = 0;
+    if (!crdtReadU8(&r, &flags)) return -1;
+    uint64_t v64 = 0, drh = 0, e = 0, tag = 0;
+    uint16_t drd = 0;
+    crdt_u128 v128 = 0;
+    int incoming_float = 0;
+    if (op == PN_DELTA_OP_P_INT || op == PN_DELTA_OP_N_INT) {
+        if (!crdtReadU64(&r, &v64) || !crdtReadU64(&r, &drh)) return -1;
+        v128 = v64;
+    } else if (op == PN_DELTA_OP_P_FP128 || op == PN_DELTA_OP_N_FP128) {
+        if (!pnReadU128(&r, &v128) || !crdtReadU64(&r, &drh)) return -1;
+        incoming_float = 1;
+    } else if (op == PN_DELTA_OP_P_INT128 || op == PN_DELTA_OP_N_INT128) {
+        if (!pnReadU128(&r, &v128) || !crdtReadU64(&r, &drh) ||
+            !crdtReadU16(&r, &drd) || !crdtReadU64(&r, &e) || !crdtReadU64(&r, &tag)) {
+            return -1;
+        }
+    } else if (op == PN_DELTA_OP_P_FP128_V2 || op == PN_DELTA_OP_N_FP128_V2) {
+        if (!pnReadU128(&r, &v128) || !crdtReadU64(&r, &drh) ||
+            !crdtReadU16(&r, &drd) || !crdtReadU64(&r, &e) || !crdtReadU64(&r, &tag)) {
+            return -1;
+        }
+        incoming_float = 1;
+    } else {
+        return -1;
+    }
+    if (r.p != r.end) return -1;
+    if (v128 > (incoming_float ? (crdt_u128)pnFpMaxMag() : (crdt_u128)CRDT_I128_MAX)) return -1;
+    return 0;
+}
+
 static int pnMergeArchiveDelta(aaPNCounter *c,
                                crdtReader *r,
                                uint64_t remote_hlc,
                                uint16_t remote_deployment) {
     (void)remote_hlc;
     (void)remote_deployment;
-    uint64_t delta_reset_hlc = 0;
-    uint16_t delta_reset_deployment = 0;
-    uint16_t writer_deployment_id = 0;
-    uint64_t writer_epoch = 0;
-    uint64_t replid_tag = 0;
-    crdt_u128 frame_p = 0, frame_n = 0;
-    uint64_t max_writer_hlc = 0;
-    uint64_t fold_hlc = 0;
-    uint8_t frame_is_float = 0;
+    pnArchiveFields af;
+    memset(&af, 0, sizeof(af));
+    if (!pnParseArchiveFields(r, &af)) return -1;
+    uint64_t delta_reset_hlc = af.delta_reset_hlc;
+    uint16_t delta_reset_deployment = af.delta_reset_deployment;
+    uint16_t writer_deployment_id = af.writer_deployment_id;
+    uint64_t writer_epoch = af.writer_epoch;
+    uint64_t replid_tag = af.replid_tag;
+    crdt_u128 frame_p = af.frame_p;
+    crdt_u128 frame_n = af.frame_n;
+    uint64_t max_writer_hlc = af.max_writer_hlc;
+    uint64_t fold_hlc = af.fold_hlc;
+    uint8_t frame_is_float = af.frame_is_float;
 
-    if (!crdtReadU64(r, &delta_reset_hlc) ||
-        !crdtReadU16(r, &delta_reset_deployment) ||
-        !crdtReadU16(r, &writer_deployment_id) ||
-        !crdtReadU64(r, &writer_epoch) ||
-        !crdtReadU64(r, &replid_tag) ||
-        !pnReadU128(r, &frame_p) ||
-        !pnReadU128(r, &frame_n) ||
-        !crdtReadU64(r, &max_writer_hlc) ||
-        !crdtReadU64(r, &fold_hlc) ||
-        !crdtReadU8(r, &frame_is_float)) {
-        return -1;
-    }
-    if (r->p != r->end) return -1;
-    if (writer_deployment_id == 0 || fold_hlc == 0 || frame_is_float > 1) return -1;
-
-    /* Validate frame magnitudes against frame_is_float before converting units so an int
-     * frame arriving at a float counter (or vice versa) fails closed instead of mis-scaling. */
-    crdt_u128 frame_ulim = frame_is_float ? (crdt_u128)pnFpMaxMag() : (crdt_u128)CRDT_I128_MAX;
-    if (frame_p > frame_ulim || frame_n > frame_ulim) return -1;
     if (frame_is_float && !c->is_float && !pnCanUpgradeToFloat(c, NULL, NULL)) return -1;
     if (!frame_is_float && c->is_float) {
         crdt_u128 max_unscaled = (crdt_u128)pnFpMaxMag() / PN_FP_SCALE;
@@ -1406,14 +1469,12 @@ static int pnMergeArchiveDelta(aaPNCounter *c,
     if (!pnSnapshotAlloc(c, &hdr_bak, &slots_bak, &folded_bak)) return -1;
 
     int changed = 0;
+    /* Disallow forward whole-counter reset via MAINTENANCE OP_ARCHIVE frames (MAINT-07).
+     * If an archive overtakes a causal DEL tombstone, stream retries once DEL arrives. */
     if (delta_reset_hlc > 0 &&
         aaHlcCompare(delta_reset_hlc, delta_reset_deployment, c->reset_hlc, c->reset_deployment) > 0) {
-        int rrc = pnCounterOnReset(c, delta_reset_hlc, delta_reset_deployment);
-        if (rrc < 0) {
-            pnSnapshotRestore(c, &hdr_bak, slots_bak, folded_bak);
-            return -1;
-        }
-        changed |= rrc;
+        pnSnapshotRestore(c, &hdr_bak, slots_bak, folded_bak);
+        return -1;
     }
 
     /* Floor guard: compare max_writer_hlc (NOT fold_hlc) against max(reset, base).

@@ -5,33 +5,11 @@
 #include "hlc.h"
 #include "sds.h"
 #include "kvstore.h"
-#include "adlist.h"
-#include "rio.h"
 
 struct client;
 struct serverDb;
 struct serverObject;
 typedef struct serverObject robj;
-struct rdbIncrLoadState;
-struct aaPeerLink;
-struct aaFullSyncSender;
-
-/* Heap-allocated per-client Active-Active state (NULL when AA disabled/inactive) */
-typedef struct aaClientState {
-    aaShardId peer_shard_id;
-    uint16_t peer_deployment_id;
-    int has_peer_uuid;
-    long long prev_expire;
-    struct aaPeerLink *peer_link;
-    char peer_replid[AA_REPLID_SIZE + 1];
-    uint64_t peer_epoch;
-    uint8_t peer_slots[AA_SLOT_BITMAP_BYTES];
-    int peer_has_slots;
-    uint64_t peer_proto_ver;
-    struct aaFullSyncSender *fullsync_sender;
-    uint8_t *del_exists_bmp;
-    size_t del_exists_count;
-} aaClientState;
 
 /* Embedded-key tombstone in db->tombstones (12 B header + inline sds key) */
 typedef struct aaTombstone {
@@ -51,17 +29,178 @@ typedef struct aaTtlMeta {
     char key_data[];
 } aaTtlMeta;
 
-/* Retired CRDT writer identity persisted until post-retirement GC sweep completes */
-typedef struct aaRetiredWriter {
-    uint16_t deployment_id;
-    uint64_t writer_epoch;
-    uint64_t replid_tag;
-    uint64_t retired_hlc;
-    uint64_t sweep_gen; /* 0 while awaiting a full CRDT GC sweep generation */
-    uint8_t self_owned; /* 1 when locally retired; owning primary may fold without global canonicality */
-} aaRetiredWriter;
+extern hashtableType aaTombstoneKVStoreType;
+extern hashtableType aaTtlMetaKVStoreType;
 
-/* Per-shard-stream ring buffer storing canonical AAFRAME v4 commands */
+/* Heap-allocated per-client Active-Active state (NULL when AA disabled/inactive) */
+struct aaFullSyncSender;
+struct rdbIncrLoadState;
+
+typedef struct aaClientState {
+    aaShardId peer_shard_id;
+    uint16_t peer_deployment_id;
+    int has_peer_uuid;
+    long long prev_expire;
+    struct aaPeerLink *peer_link;
+    char peer_replid[AA_REPLID_SIZE + 1];
+    uint64_t peer_epoch;
+    uint8_t peer_slots[AA_SLOT_BITMAP_BYTES];
+    int peer_has_slots;
+    uint64_t peer_proto_ver;
+    struct aaFullSyncSender *fullsync_sender;
+    uint8_t *del_exists_bmp;
+    size_t del_exists_count;
+} aaClientState;
+
+/* Global hooks table (defined in aa.c; CRDT modules bind callbacks here) */
+extern valkey_aa_hooks aa_hooks;
+
+/* UUIDv4 & unified aaShardId helpers */
+void aaUuidGenerateV4(uint8_t out[AA_UUID_BYTES]);
+void aaUuidToStr(const uint8_t uuid[AA_UUID_BYTES], char out[AA_UUID_STR_LEN + 1]);
+int aaUuidFromStr(const char *s, size_t len, uint8_t out[AA_UUID_BYTES]);
+int aaUuidIsV4Str(const char *s, size_t len);
+uint64_t aaUuidHash64(const uint8_t uuid[AA_UUID_BYTES]);
+void aaShardIdToStr(const aaShardId *id, char out[AA_SHARD_ID_STR_MAX + 1]);
+int aaShardIdFromStr(const char *s, size_t len, aaShardId *out);
+
+/* Server lifecycle, identity, epoch, and startup validation */
+void aaInitServer(void);
+void aaFreeServerState(void);
+void aaInitDb(struct serverDb *db);
+void aaFreeDb(struct serverDb *db);
+void aaResetDbState(struct serverDb *db, int clear_kvstores, int async);
+void aaCheckPreClusterStartupConfig(void);
+void aaCheckStartupConfig(void);
+uint64_t aaCurrentEpoch(void);
+typedef struct aaGcHorizon {
+    uint64_t global_floor_hlc;
+    uint64_t (*query_deployment)(const void *ctx, uint16_t deployment_id);
+    uint64_t (*query_global_floor)(const void *ctx);
+    uint64_t (*query_writer_retired)(const void *ctx,
+                                     uint16_t deployment_id,
+                                     uint64_t writer_epoch,
+                                     uint64_t replid_tag);
+    int (*alloc_fold_hlc)(const void *ctx, uint64_t *out_fold_hlc);
+    int (*emit_archive_delta)(const void *ctx,
+                              int dbid,
+                              const char *key,
+                              size_t key_len,
+                              uint8_t crdt_type_id,
+                              const char *delta,
+                              size_t delta_len,
+                              uint64_t fold_hlc);
+    int (*is_canonical_folder)(const void *ctx);
+    int (*is_canonical_for_writer)(const void *ctx,
+                                   uint16_t deployment_id,
+                                   uint64_t writer_epoch,
+                                   uint64_t replid_tag);
+    int is_canonical;
+    void (*mark_fold_incomplete)(void);
+    const void *ctx;
+} aaGcHorizon;
+
+int aaIsNodeFenced(void);
+void aaMarkPeerForceFullsyncDirty(void);
+int aaIsTopologyFenced(void);
+void aaCheckFencedClients(void);
+int aaIsFencedCommandBlocked(struct client *c);
+void aaCheckClusterTopology(void);
+int aaOnSelfClusterShardIdChanged(const char *old_hex40, const char *new_hex40);
+int aaOnConfigEpochBump(uint64_t old_epoch, uint64_t new_epoch);
+int aaOnClusterReset(int hard);
+void aaSetTakeoverPending(int pending, uint64_t prev_epoch);
+int aaIsTakeoverPending(void);
+uint64_t aaGetTakeoverPrevEpoch(void);
+void aaSetResetInProgress(int in_progress);
+int aaIsResetInProgress(void);
+aaClientState *aaEnsureClientState(struct client *c);
+void aaFreeClientState(struct client *c);
+aaCmdGateAction aaCommandGateCore(struct client *c, bool is_multi_queue, uint8_t *out_crdt_type_id);
+aaCmdGateAction aaCommandGate(struct client *c, bool is_multi_queue, uint8_t *out_crdt_type_id);
+void aaBeforeCommandCall(struct client *c);
+void aaAfterCommandCall(struct client *c, long long dirty_delta, int propagate_flags);
+void aaPropagateLocalOnly(struct serverDb *db, robj **argv, int argc);
+int aaIsInboundTlsAllowed(struct client *c);
+void aaframeCommand(struct client *c);
+void aaHandleExpiredKey(struct serverDb *db, robj *keyobj, const aaKeyMeta *meta, uint64_t ttl_hlc);
+
+/* Key metadata and HLC wrappers */
+aaKeyMeta *aaGetKeyMeta(const robj *o);
+void aaStampKeyMeta(robj *o, uint64_t hlc, uint16_t deployment_id, uint16_t flags);
+uint64_t aaNextLocalHlc(int *out_stalled);
+int aaAdvanceLocalHlcPast(uint64_t max_hlc);
+int aaHlcBorrowExhausted(void);
+int aaGetSlotFlushMeta(struct serverDb *db, int slot, aaSlotFlushMeta *out);
+void aaSetSlotFlushMeta(struct serverDb *db, int slot, uint64_t hlc, uint16_t deployment_id, uint64_t epoch);
+void aaMaxFlushMetaForKey(struct serverDb *db, sds key, uint64_t *out_hlc, uint16_t *out_deployment);
+
+/* Tombstone & TTL-meta APIs */
+void aaTombstoneRecord(struct serverDb *db, const char *key, size_t key_len, uint64_t delete_hlc, uint16_t deployment_id, uint8_t flags);
+int aaTombstoneFind(struct serverDb *db, const char *key, size_t key_len, uint64_t *out_hlc, uint16_t *out_deployment_id, uint8_t *out_flags);
+void aaTombstoneRemove(struct serverDb *db, const char *key, size_t key_len);
+void aaTtlMetaSet(struct serverDb *db, const char *key, size_t key_len, uint64_t ttl_hlc, uint16_t deployment_id, uint8_t persisted);
+int aaTtlMetaFind(struct serverDb *db, const char *key, size_t key_len, uint64_t *out_ttl_hlc, uint16_t *out_deployment_id, uint8_t *out_persisted);
+void aaTtlMetaDelete(struct serverDb *db, const char *key, size_t key_len);
+
+/* Same-deployment equal-(hlc, deployment_id) tie-break helpers */
+void aaObjBytesForTie(robj *o, char sbuf[LONG_STR_SIZE], const char **out_ptr, size_t *out_len);
+int aaCompareLivePayloadForTie(int type_a,
+                               const char *ptr_a,
+                               size_t len_a,
+                               long long exp_a,
+                               int type_b,
+                               const char *ptr_b,
+                               size_t len_b,
+                               long long exp_b);
+void aaLogSameDeploymentTie(const char *kind,
+                        const aaShardId *shard_uuid,
+                        uint16_t deployment_id,
+                        uint64_t epoch,
+                        const char *replid,
+                        uint64_t hlc,
+                        const char *key);
+
+/* Wire header codec & AAFRAME v4 RESP builders */
+void aaEncodeFrameHdrV4(const aaFrameHdrV4 *hdr, uint8_t out[sizeof(aaFrameHdrV4)]);
+void aaDecodeFrameHdrV4(const uint8_t in[sizeof(aaFrameHdrV4)], aaFrameHdrV4 *hdr);
+sds aaBuildFrameRespV4(const aaFrameHdrV4 *hdr,
+                       uint64_t prev_hlc,
+                       uint64_t val_hlc,
+                       const uint16_t *deployment_overflow,
+                       size_t deployment_overflow_len,
+                       robj **sub_argv,
+                       int sub_argc);
+sds aaBuildFrameResp(uint8_t op_type,
+                     uint16_t dbid,
+                     uint16_t flags,
+                     uint64_t hlc,
+                     uint16_t deployment_id,
+                     const aaShardId *shard_id,
+                     uint64_t seen_mask,
+                     uint64_t prev_hlc,
+                     uint64_t val_hlc,
+                     robj **sub_argv,
+                     int sub_argc);
+
+/* Wire-only seen-region overflow helpers (regions >= 65) */
+int aaDeploymentOverflowContains(const uint16_t *ov, size_t count, uint16_t target);
+int aaDeploymentOverflowMerge(const uint16_t *a,
+                          size_t a_len,
+                          const uint16_t *b,
+                          size_t b_len,
+                          uint16_t extra_reg,
+                          uint16_t out[AA_MAX_DEPLOYMENT_OVERFLOW],
+                          size_t *out_len);
+int aaExtractHdrFromRawFrame(const char *buf, size_t len, size_t *out_hdr_off, aaFrameHdrV4 *out_hdr);
+int aaAppendDeploymentOverflowToFrame(const char *canon,
+                                  size_t len,
+                                  const uint16_t *in_overflow,
+                                  size_t in_count,
+                                  uint16_t extra_reg,
+                                  sds *out_wire);
+
+/* Rolling canonical frame backlog per origin shard stream */
 typedef struct aaOriginBacklog {
     aaShardId shard_id;
     uint16_t deployment_id;
@@ -82,6 +221,21 @@ typedef struct aaOriginBacklog {
     size_t bound_count;
     size_t bound_cap;
 } aaOriginBacklog;
+
+aaOriginBacklog *aaFindOriginBacklog(const aaShardId *shard_uuid);
+aaOriginBacklog *aaGetOrCreateOriginBacklog(const aaShardId *shard_uuid, uint16_t deployment_id);
+int aaBacklogMatchesLineage(const aaOriginBacklog *b, const char *replid, uint64_t epoch, uint64_t off);
+int aaBacklogHasBoundary(const aaOriginBacklog *b, uint64_t off);
+void aaBacklogAppendEx(const aaShardId *shard_uuid,
+                       uint16_t deployment_id,
+                       const char *data,
+                       size_t len,
+                       uint64_t hlc,
+                       const uint16_t *overflow,
+                       size_t overflow_len);
+void aaBacklogAppend(const aaShardId *shard_uuid, uint16_t deployment_id, const char *data, size_t len, uint64_t hlc);
+void aaBacklogCopyBytes(const aaOriginBacklog *b, uint64_t off, char *dst, size_t len);
+int aaWriteAllFd(int fd, const char *buf, size_t len);
 
 /* Bounded out-of-order frame dedup entry keyed by (origin_replid, origin_offset, is_split_reconciled) */
 typedef struct aaDedupEntry {
@@ -107,6 +261,81 @@ typedef struct aaOriginOffset {
     size_t seen_cap;
     size_t seen_count;
 } aaOriginOffset;
+
+aaOriginOffset *aaFindVRepl(const aaShardId *shard_uuid);
+aaOriginOffset *aaFindVReplByDeployment(uint16_t deployment_id);
+aaOriginOffset *aaGetOrCreateVRepl(const aaShardId *shard_uuid, uint16_t deployment_id);
+void aaDropStreamState(const aaShardId *shard_uuid);
+int aaDedupContains(const aaOriginOffset *v, const char *replid, uint64_t offset, uint8_t is_split);
+int aaDedupInsert(aaOriginOffset *v, const char *replid, uint64_t offset, uint8_t is_split);
+void aaDedupReset(aaOriginOffset *v);
+void aaAdvanceVReplEx(const aaShardId *shard_uuid,
+                      uint16_t deployment_id,
+                      const char *origin_replid,
+                      uint64_t epoch,
+                      uint64_t hdr_origin_offset,
+                      uint64_t canon_len,
+                      uint64_t hlc,
+                      int advance_offset);
+void aaSetVReplDurable(const aaShardId *shard_uuid, uint16_t deployment_id, uint64_t durable_offset);
+uint64_t aaComputeStableHorizon(void);
+uint64_t aaComputeOriginStableHorizon(const aaShardId *shard_id);
+uint64_t aaComputeDeploymentStableHorizon(uint16_t deployment_id);
+uint64_t aaComputeGlobalCausalFloor(void);
+void aaBuildGcHorizon(aaGcHorizon *out);
+void aaRecordPeerAck(const aaShardId *shard_id,
+                     uint16_t deployment_id,
+                     uint64_t acked_hlc,
+                     const char *v_repl_str,
+                     const char *ack_replid,
+                     uint64_t ack_epoch,
+                     uint64_t sync_gen);
+void aaWritePeerProto(client *c, const char *buf, size_t len);
+void aaPeerOnDisconnect(client *c);
+
+/* Outbound relay, backlog replay, and canonical frame emission */
+void aaSendSingleFrameToPeers(const char *frame,
+                              size_t len,
+                              uint64_t hdr_seen_mask,
+                              const uint16_t *in_overflow,
+                              size_t in_overflow_len);
+struct aaKnownPeer;
+int aaReplayFrameWithOverflow(const aaOriginBacklog *b,
+                              size_t slot_idx,
+                              const char *raw,
+                              size_t flen,
+                              client *c,
+                              struct aaKnownPeer *kp,
+                              int is_self,
+                              uint16_t peer_reg);
+int aaBacklogReplayOtherUnseen(const aaOriginBacklog *b,
+                               client *c,
+                               struct aaKnownPeer *kp,
+                               uint16_t peer_reg,
+                               uint64_t max_end_off);
+int aaEmitFrame(uint8_t op_type,
+                uint16_t dbid,
+                uint16_t flags,
+                uint64_t hlc,
+                uint16_t deployment_id,
+                const aaShardId *shard_id,
+                uint64_t seen_mask,
+                uint64_t prev_hlc,
+                uint64_t val_hlc,
+                robj **sub_argv,
+                int sub_argc);
+int aaDbHasSlotData(struct serverDb *db, int hashslot);
+int aaRewriteSlotExtrasRio(rio *aof, int db_num, int hashslot, size_t *key_count);
+int aaEmitSlotFlushEpoch(struct serverDb *db, int slot, uint64_t hlc, uint16_t deployment_id, uint64_t epoch);
+/* Retired CRDT writer identity persisted until post-retirement GC sweep completes */
+typedef struct aaRetiredWriter {
+    uint16_t deployment_id;
+    uint64_t writer_epoch;
+    uint64_t replid_tag;
+    uint64_t retired_hlc;
+    uint64_t sweep_gen; /* 0 while awaiting a full CRDT GC sweep generation */
+    uint8_t self_owned; /* 1 when locally retired; owning primary may fold without global canonicality */
+} aaRetiredWriter;
 
 /* Per-stream acknowledged watermark received from a specific peer */
 typedef struct aaPeerOriginAck {
@@ -137,34 +366,6 @@ typedef struct aaKnownPeer {
     size_t acked_origin_count;
     size_t acked_origin_cap;
 } aaKnownPeer;
-
-/* Per-deployment and global causal stability GC horizon passed into CRDT GC & compaction */
-typedef struct aaGcHorizon {
-    uint64_t global_floor_hlc;
-    uint64_t (*query_deployment)(const void *ctx, uint16_t deployment_id);
-    uint64_t (*query_global_floor)(const void *ctx);
-    uint64_t (*query_writer_retired)(const void *ctx,
-                                     uint16_t deployment_id,
-                                     uint64_t writer_epoch,
-                                     uint64_t replid_tag);
-    int (*alloc_fold_hlc)(const void *ctx, uint64_t *out_fold_hlc);
-    int (*emit_archive_delta)(const void *ctx,
-                              int dbid,
-                              const char *key,
-                              size_t key_len,
-                              uint8_t crdt_type_id,
-                              const char *delta,
-                              size_t delta_len,
-                              uint64_t fold_hlc);
-    int (*is_canonical_folder)(const void *ctx);
-    int (*is_canonical_for_writer)(const void *ctx,
-                                   uint16_t deployment_id,
-                                   uint64_t writer_epoch,
-                                   uint64_t replid_tag);
-    int is_canonical;
-    void (*mark_fold_incomplete)(void);
-    const void *ctx;
-} aaGcHorizon;
 
 /* Outbound-initiated TCP connection to pull from a remote AA primary */
 typedef enum aaPeerConnState {
@@ -226,7 +427,53 @@ typedef struct aaPeerLink {
     size_t pending_sync_count;
 } aaPeerLink;
 
-/* Fork-time per-stream snapshot cursor captured for async FULLSYNC_AA replay */
+/* Retired writer registry */
+aaRetiredWriter *aaFindRetiredWriter(uint16_t deployment_id, uint64_t writer_epoch, uint64_t replid_tag);
+int aaRegisterRetiredWriter(uint16_t deployment_id,
+                            uint64_t writer_epoch,
+                            uint64_t replid_tag,
+                            uint64_t retired_hlc,
+                            int check_cap,
+                            uint8_t self_owned);
+int aaIsShardIdRetired(const aaShardId *shard_id);
+
+/* Known peer & outbound peer-link lifecycle */
+aaKnownPeer *aaFindKnownPeer(const aaShardId *shard_uuid);
+aaKnownPeer *aaGetOrCreateKnownPeer(const aaShardId *shard_uuid, uint16_t deployment_id, int activate_in_quorum);
+void aaRegisterPeerMeta(const aaShardId *shard_id, uint16_t deployment_id);
+void aaFreeKnownPeer(aaKnownPeer *p);
+void aaFreePendingSync(aaPeerLink *link);
+void aaPeerLinkResetConn(aaPeerLink *link);
+void aaFreePeerLink(aaPeerLink *link);
+void aaSeedClusterPeersConfig(void);
+void aaSetLinkError(aaPeerLink *link, aaKnownPeer *kp, const char *msg);
+long long aaNextJitteredBackoff(long long *cur_ms);
+ssize_t aaRespNextMultibulkLen(const char *buf, size_t len);
+int aaPeerDrainOnlineRecvBuf(aaPeerLink *link);
+void aaParseStreamStartHeader(aaPeerLink *link, const char *line_after_uuid, int is_fullsync);
+void aaPeerTriggerOverflowCapBackoff(aaPeerLink *link, const char *detail);
+void aaConnectPeerLink(aaPeerLink *link);
+void aaCron(void);
+
+int aaMergeRdbEntry(struct serverDb *db,
+                    sds key,
+                    robj **valref,
+                    long long expiretime,
+                    const aaKeyMeta *meta,
+                    int has_meta,
+                    const aaTtlMeta *ttl_meta,
+                    int has_ttl_meta);
+int aaRdbSaveDbExtras(rio *rdb, struct serverDb *db, int rdbver, const uint8_t *slot_filter_bmp);
+int aaRdbSaveReplVector(rio *rdb);
+int aaRdbLoadTombstone(rio *rdb, struct serverDb *db, int rdbflags);
+int aaRdbLoadDbEpoch(rio *rdb, struct serverDb *db, int rdbflags, int is_v2);
+int aaRdbLoadReplVector(rio *rdb, int rdbflags);
+
+sds aaFormatVReplString(int durable_only);
+sds aaFormatVRepl2String(int durable_only);
+void aaApplyAofLineageHeader(const char *vrepl, size_t vrepl_len, const char *vrepl2, size_t vrepl2_len);
+void aaOnDurableCommit(uint64_t committed_seq, int partial_err);
+
 typedef struct aaFullSyncForkOrigin {
     aaShardId shard_id;
     uint16_t deployment_id;
@@ -235,7 +482,6 @@ typedef struct aaFullSyncForkOrigin {
     char active_replid[AA_REPLID_SIZE + 1];
 } aaFullSyncForkOrigin;
 
-/* Async forked FULLSYNC_AA sender (temp file + status pipe + AE_WRITABLE chunks) */
 typedef struct aaFullSyncSender {
     struct client *peer;
     pid_t child_pid;
@@ -260,7 +506,10 @@ typedef struct aaFullSyncSender {
     int aborted;
 } aaFullSyncSender;
 
-/* Cooperative time-sliced incremental RDB merge-loader state */
+void aaAbortActiveFullSyncSenders(void);
+int aaTryReapFullSyncChild(pid_t pid, int exitcode, int bysignal);
+void fullsyncAACommand(struct client *c);
+
 typedef struct aaIncrRdbLoadState {
     aaPeerLink *link;
     aaShardId peer_shard_id;
@@ -272,195 +521,17 @@ typedef struct aaIncrRdbLoadState {
     int aborted;
 } aaIncrRdbLoadState;
 
-/* Global hooks table (defined in aa.c; CRDT modules bind callbacks here) */
-extern valkey_aa_hooks aa_hooks;
-
-/* UUIDv4 & unified aaShardId helpers */
-void aaUuidGenerateV4(uint8_t out[AA_UUID_BYTES]);
-void aaUuidToStr(const uint8_t uuid[AA_UUID_BYTES], char out[AA_UUID_STR_LEN + 1]);
-int aaUuidFromStr(const char *s, size_t len, uint8_t out[AA_UUID_BYTES]);
-int aaUuidIsV4Str(const char *s, size_t len);
-uint64_t aaUuidHash64(const uint8_t uuid[AA_UUID_BYTES]);
-void aaShardIdToStr(const aaShardId *id, char out[AA_SHARD_ID_STR_MAX + 1]);
-int aaShardIdFromStr(const char *s, size_t len, aaShardId *out);
-
-/* Retired writer registry */
-aaRetiredWriter *aaFindRetiredWriter(uint16_t deployment_id, uint64_t writer_epoch, uint64_t replid_tag);
-int aaRegisterRetiredWriter(uint16_t deployment_id,
-                            uint64_t writer_epoch,
-                            uint64_t replid_tag,
-                            uint64_t retired_hlc,
-                            int check_cap,
-                            uint8_t self_owned);
-int aaIsShardIdRetired(const aaShardId *shard_id);
-
-/* Server/DB/client lifecycle & cluster coordination */
-void aaInitServer(void);
-void aaFreeServerState(void);
-void aaInitDb(struct serverDb *db);
-void aaFreeDb(struct serverDb *db);
-void aaResetDbState(struct serverDb *db, int clear_kvstores, int async);
-void aaCheckPreClusterStartupConfig(void);
-void aaCheckStartupConfig(void);
-void aaCron(void);
-aaClientState *aaEnsureClientState(struct client *c);
-void aaFreeClientState(struct client *c);
-uint64_t aaCurrentEpoch(void);
-int aaIsNodeFenced(void);
-int aaIsTopologyFenced(void);
-void aaCheckClusterTopology(void);
-int aaOnConfigEpochBump(uint64_t old_epoch, uint64_t new_epoch);
-int aaOnClusterReset(int hard);
-int aaOnSelfClusterShardIdChanged(const char *old_hex40, const char *new_hex40);
-void aaSetTakeoverPending(int pending, uint64_t prev_epoch);
-int aaIsTakeoverPending(void);
-uint64_t aaGetTakeoverPrevEpoch(void);
-void aaSetResetInProgress(int in_progress);
-int aaIsResetInProgress(void);
-void aaMarkPeerForceFullsyncDirty(void);
 void aaCancelIncrRdbLoad(void);
-void aaAbortActiveFullSyncSenders(void);
-int aaTryReapFullSyncChild(pid_t pid, int exitcode, int bysignal);
-
-/* Key metadata & HLC helpers */
-aaKeyMeta *aaGetKeyMeta(const robj *o);
-void aaStampKeyMeta(robj *o, uint64_t hlc, uint16_t deployment_id, uint16_t flags);
-uint64_t aaNextLocalHlc(int *out_stalled);
-int aaAdvanceLocalHlcPast(uint64_t max_hlc);
-int aaHlcBorrowExhausted(void);
-int aaGetSlotFlushMeta(struct serverDb *db, int slot, aaSlotFlushMeta *out);
-void aaSetSlotFlushMeta(struct serverDb *db, int slot, uint64_t hlc, uint16_t deployment_id, uint64_t epoch);
-void aaMaxFlushMetaForKey(struct serverDb *db, sds key, uint64_t *out_hlc, uint16_t *out_deployment);
-
-/* Tombstone & TTL-meta APIs */
-void aaTombstoneRecord(struct serverDb *db, const char *key, size_t key_len, uint64_t delete_hlc, uint16_t deployment_id, uint8_t flags);
-int aaTombstoneFind(struct serverDb *db, const char *key, size_t key_len, uint64_t *out_hlc, uint16_t *out_deployment_id, uint8_t *out_flags);
-void aaTombstoneRemove(struct serverDb *db, const char *key, size_t key_len);
-
-void aaTtlMetaSet(struct serverDb *db, const char *key, size_t key_len, uint64_t ttl_hlc, uint16_t deployment_id, uint8_t persisted);
-int aaTtlMetaFind(struct serverDb *db, const char *key, size_t key_len, uint64_t *out_ttl_hlc, uint16_t *out_deployment_id, uint8_t *out_persisted);
-void aaTtlMetaDelete(struct serverDb *db, const char *key, size_t key_len);
-
-/* Backlogs, replication vectors, and peer mesh */
-aaOriginBacklog *aaFindOriginBacklog(const aaShardId *shard_id);
-aaOriginBacklog *aaGetOrCreateOriginBacklog(const aaShardId *shard_id, uint16_t deployment_id);
-void aaBacklogAppend(const aaShardId *shard_id, uint16_t deployment_id, const char *data, size_t len, uint64_t hlc);
-void aaBacklogAppendEx(const aaShardId *shard_id,
-                       uint16_t deployment_id,
-                       const char *data,
-                       size_t len,
-                       uint64_t hlc,
-                       const uint16_t *overflow,
-                       size_t overflow_len);
-aaOriginOffset *aaFindVRepl(const aaShardId *shard_id);
-aaOriginOffset *aaFindVReplByDeployment(uint16_t deployment_id);
-aaOriginOffset *aaGetOrCreateVRepl(const aaShardId *shard_id, uint16_t deployment_id);
-aaKnownPeer *aaFindKnownPeer(const aaShardId *shard_id);
-aaKnownPeer *aaGetOrCreateKnownPeer(const aaShardId *shard_id, uint16_t deployment_id, int activate_in_quorum);
-void aaDropStreamState(const aaShardId *shard_id);
-void aaSetVReplDurable(const aaShardId *shard_id, uint16_t deployment_id, uint64_t durable_offset);
-uint64_t aaComputeStableHorizon(void);
-uint64_t aaComputeOriginStableHorizon(const aaShardId *shard_id);
-uint64_t aaComputeDeploymentStableHorizon(uint16_t deployment_id);
-uint64_t aaComputeGlobalCausalFloor(void);
-void aaBuildGcHorizon(aaGcHorizon *out);
-void aaRecordPeerAck(const aaShardId *shard_id,
-                     uint16_t deployment_id,
-                     uint64_t acked_hlc,
-                     const char *v_repl_str,
-                     const char *replid,
-                     uint64_t epoch,
-                     uint64_t sync_gen);
-
-/* Frame emission & durable hold */
-sds aaBuildFrameResp(uint8_t op_type,
-                     uint16_t dbid,
-                     uint16_t flags,
-                     uint64_t hlc,
-                     uint16_t deployment_id,
-                     const aaShardId *shard_id,
-                     uint64_t seen_mask,
-                     uint64_t prev_hlc,
-                     uint64_t val_hlc,
-                     robj **sub_argv,
-                     int sub_argc);
-sds aaBuildFrameRespV4(const aaFrameHdrV4 *hdr,
-                       uint64_t prev_hlc,
-                       uint64_t val_hlc,
-                       const uint16_t *deployment_overflow,
-                       size_t deployment_overflow_len,
-                       robj **sub_argv,
-                       int sub_argc);
-int aaEmitFrame(uint8_t op_type,
-                uint16_t dbid,
-                uint16_t flags,
-                uint64_t hlc,
-                uint16_t deployment_id,
-                const aaShardId *shard_id,
-                uint64_t seen_mask,
-                uint64_t prev_hlc,
-                uint64_t val_hlc,
-                robj **sub_argv,
-                int sub_argc);
-int aaEmitSlotFlushEpoch(struct serverDb *db, int slot, uint64_t hlc, uint16_t deployment_id, uint64_t epoch);
-void aaWritePeerProto(struct client *c, const char *buf, size_t len);
-void aaOnDurableCommit(uint64_t committed_seq, int partial_err);
-void aaCheckFencedClients(void);
-void aaPeerOnDisconnect(struct client *c);
-sds aaFormatVReplString(int durable_only);
-sds aaFormatVRepl2String(int durable_only);
-void aaParseVReplHeaderField(const char *val, size_t len);
-void aaApplyAofLineageHeader(const char *vrepl, size_t vrepl_len, const char *vrepl2, size_t vrepl2_len);
-int aaHasRegisteredPNCounter(void);
-int aaIsFencedCommandBlocked(struct client *c);
-int aaIsInboundTlsAllowed(struct client *c);
-
-/* Deterministic expiration & RDB merge hooks */
-void aaHandleExpiredKey(struct serverDb *db, robj *keyobj, const aaKeyMeta *meta, uint64_t ttl_hlc);
-int aaMergeRdbEntry(struct serverDb *db,
-                    sds key,
-                    robj **valref,
-                    long long expiretime,
-                    const aaKeyMeta *meta,
-                    int has_meta,
-                    const aaTtlMeta *ttl_meta,
-                    int has_ttl_meta);
-int aaRdbSaveDbExtras(rio *rdb, struct serverDb *db, int rdbver, const uint8_t *slot_filter_bmp);
-int aaRdbSaveReplVector(rio *rdb);
-int aaRdbLoadTombstone(rio *rdb, struct serverDb *db, int rdbflags);
-int aaRdbLoadDbEpoch(rio *rdb, struct serverDb *db, int rdbflags, int is_v2);
-int aaRdbLoadReplVector(rio *rdb, int rdbflags);
-
-/* Slot migration (SYNCSLOTS) AA helpers */
-int aaRewriteSlotExtrasRio(rio *aof, int db_num, int hashslot, size_t *key_count);
-int aaDbHasSlotData(struct serverDb *db, int hashslot);
-
-/* Command gating & replication handlers */
-void aaRegisterPeerMeta(const aaShardId *shard_id, uint16_t deployment_id);
-aaCmdGateAction aaCommandGateCore(struct client *c, bool is_multi_queue, uint8_t *out_crdt_type_id);
-aaCmdGateAction aaCommandGate(struct client *c, bool is_multi_queue, uint8_t *out_crdt_type_id);
-void aaBeforeCommandCall(struct client *c);
-void aaAfterCommandCall(struct client *c, long long dirty_delta, int propagate_flags);
-void aaPropagateLocalOnly(struct serverDb *db, robj **argv, int argc);
-void aaframeCommand(struct client *c);
-void psyncAACommand(struct client *c);
-void fullsyncAACommand(struct client *c);
-void aaCommand(struct client *c);
+void aaCommand(client *c);
 void aaFetchMissingCommand(struct client *c);
-
-/* Active-Active CRDT Module ABI hooks (implemented in module.c) */
 int aaCrdtExecuteCommand(struct client *c, uint8_t crdt_type_id);
 int aaCrdtTryGetReply(struct client *c, robj *o, robj *key_obj);
 const char *aaCrdtGetTypeName(const robj *o);
 uint8_t aaCrdtCheckNonAaModuleRead(struct client *c);
+sds aaCrdtEncodeObjStateForAA(robj *val, uint8_t *out_crdt_type_id);
 int aaCrdtCronGc(const aaGcHorizon *horizon);
 int aaCrdtBuildSlotMigrateFrame(robj *o, int db_num, sds *out_frame);
-sds aaCrdtEncodeObjStateForAA(robj *val, uint8_t *out_crdt_type_id);
 void aaCrdtPropagateLocalState(struct serverDb *db, robj *key_obj, robj *crdt_val);
-int aaCrdtHasPNCounter(void);
-
-/* Unit / test kvstore types */
-extern hashtableType aaTombstoneKVStoreType;
-extern hashtableType aaTtlMetaKVStoreType;
+void psyncAACommand(client *c);
 
 #endif /* VALKEY_AA_H */

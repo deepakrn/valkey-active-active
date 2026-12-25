@@ -259,12 +259,14 @@ int rdbLoadBinaryDoubleValue(rio *rdb, double *val);
 int rdbSaveBinaryFloatValue(rio *rdb, float val);
 int rdbLoadBinaryFloatValue(rio *rdb, float *val);
 int rdbLoadRio(rio *rdb, int rdbflags, rdbSaveInfo *rsi, const char *filename);
-int rdbLoadRioWithLoadingCtx(rio *rdb,
-                             int rdbflags,
-                             rdbSaveInfo *rsi,
-                             rdbLoadingCtx *rdb_loading_ctx,
-                             const char *filename);
-
+int rdbPeekPreambleAA(rio *rdb,
+                      int *out_has_236,
+                      int *out_dup_shard_id,
+                      uint16_t *out_src_deployment,
+                      aaShardId *out_src_id,
+                      uint64_t *out_failover_epoch,
+                      int *out_has_slot_filter,
+                      uint8_t out_filter_bmp[AA_SLOT_BITMAP_BYTES]);
 /* Incremental cooperative Active-Active RDB merge-loader API. */
 #define RDB_INCR_MORE 0
 #define RDB_INCR_EOF 1
@@ -329,6 +331,11 @@ int rdbLoadSingleEntryAA(rdbIncrLoadState *s, int *out_was_key);
 /* Verifies the EOF CRC64 trailer. Returns C_OK on success, C_ERR on failure. */
 int rdbFinishIncrLoadAA(rdbIncrLoadState *s, char *errbuf, size_t errbuf_len);
 void rdbFreeIncrLoadAA(rdbIncrLoadState *s);
+int rdbLoadRioWithLoadingCtx(rio *rdb,
+                             int rdbflags,
+                             rdbSaveInfo *rsi,
+                             rdbLoadingCtx *rdb_loading_ctx,
+                             const char *filename);
 bool rdbRioHasCorruptCompressedInput(rio *rdb);
 bool rdbRioHasInternalStreamReaderError(rio *rdb);
 void rdbReportCorruptCompressedStream(const char *source);

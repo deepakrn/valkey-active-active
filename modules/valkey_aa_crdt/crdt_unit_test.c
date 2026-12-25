@@ -2704,6 +2704,178 @@ static void test_epoch_bump_self_owned_archive_and_deployment_mask(void) {
     printf("[PASS] test_epoch_bump_self_owned_archive_and_deployment_mask\n");
 }
 
+static void test_pn_classify_delta_and_no_forward_reset(void) {
+    /* Empty, null, unknown opcode, and spoofed archive frames classify INVALID (-1). */
+    assert(pnClassifyDelta(NULL, 0) == -1);
+    assert(pnClassifyDelta("", 0) == -1);
+    assert(pnClassifyDelta("\x07garbage", 8) == -1);
+    assert(pnClassifyDelta("\x7f\x00", 2) == -1);
+
+    /* Valid 78 B OP_ARCHIVE classifies MAINTENANCE (1). */
+    crdtBuf af;
+    assert(pnCounterEncodeArchiveDelta(100, 1, 2, 3, 0xaaULL, 10, 4, 50, 200, 0, &af));
+    assert(af.len == PN_DELTA_ARCHIVE_BYTES);
+    assert(pnClassifyDelta((const char *)af.data, af.len) == 1);
+    /* Truncated 77 B and trailing-byte 79 B reject. */
+    assert(pnClassifyDelta((const char *)af.data, af.len - 1) == -1);
+    uint8_t extra[80];
+    memcpy(extra, af.data, af.len);
+    extra[af.len] = 0;
+    assert(pnClassifyDelta((const char *)extra, af.len + 1) == -1);
+    /* N1 symmetry: delta_reset_hlc=0 with nonzero delta_reset_deployment rejects. */
+    crdtBuf bad_rst;
+    assert(pnCounterEncodeArchiveDelta(0, 9, 2, 3, 0xaaULL, 10, 4, 50, 200, 0, &bad_rst));
+    assert(pnClassifyDelta((const char *)bad_rst.data, bad_rst.len) == -1);
+    crdtBufFree(&bad_rst);
+    /* is_float=2, writer_deployment_id=0, fold_hlc=0, p>ulim all reject. */
+    uint8_t bad[78];
+    memcpy(bad, af.data, 78);
+    bad[77] = 2;
+    assert(pnClassifyDelta((const char *)bad, 78) == -1);
+    memcpy(bad, af.data, 78);
+    bad[11] = 0; bad[12] = 0; /* writer_deployment_id=0 */
+    assert(pnClassifyDelta((const char *)bad, 78) == -1);
+    memcpy(bad, af.data, 78);
+    memset(bad + 69, 0, 8); /* fold_hlc=0 */
+    assert(pnClassifyDelta((const char *)bad, 78) == -1);
+    memcpy(bad, af.data, 78);
+    bad[29 + 15] = 0x80; /* frame_p > CRDT_I128_MAX */
+    assert(pnClassifyDelta((const char *)bad, 78) == -1);
+    crdtBufFree(&af);
+
+    /* Valid ordinary mutation classifies MUTATION (0); truncated rejects (-1). */
+    aaPNCounter *c = pnCounterCreate();
+    crdtBuf md;
+    const char *err = NULL;
+    assert(pnCounterApplyInt(c, 5, 100, 1, 1, 0x11ULL, &md, &err));
+    assert(pnClassifyDelta((const char *)md.data, md.len) == 0);
+    assert(pnClassifyDelta((const char *)md.data, md.len - 1) == -1);
+    crdtBufFree(&md);
+
+    /* MAINT-07: forward reset via OP_ARCHIVE (delta_reset_hlc > c->reset_hlc) rejected
+     * without mutating live slots or reset watermark; once reset arrives, archive succeeds. */
+    assert(pnCounterEncodeArchiveDelta(500, 2, 3, 4, 0x33ULL, 9, 0, 600, 700, 0, &af));
+    assert(pnCounterMergeDelta(c, (const char *)af.data, af.len, 700, 3, 4, 0x33ULL) == -1);
+    assert(c->reset_hlc == 0 && c->num_slots == 1 && c->num_folded == 0);
+    char buf[64];
+    pnCounterFormatValue(c, buf, sizeof(buf));
+    assert(strcmp(buf, "5") == 0);
+    /* Once DEL tombstone advances reset_hlc to (500, 2), the same OP_ARCHIVE applies cleanly. */
+    assert(pnCounterOnReset(c, 500, 2) == 1);
+    assert(pnCounterMergeDelta(c, (const char *)af.data, af.len, 700, 3, 4, 0x33ULL) == 1);
+    pnCounterFormatValue(c, buf, sizeof(buf));
+    assert(strcmp(buf, "9") == 0);
+    crdtBufFree(&af);
+    pnCounterFree(c);
+    printf("[PASS] test_pn_classify_delta_and_no_forward_reset\n");
+}
+
+static void test_hash_classify_delta(void) {
+    assert(hashClassifyDelta(NULL, 0) == -1);
+    assert(hashClassifyDelta("", 0) == -1);
+
+    /* Build valid 78 B inner OP_ARCHIVE and wrap in v1 (0x03) and v2 (0x13). */
+    crdtBuf af;
+    assert(pnCounterEncodeArchiveDelta(10, 1, 2, 3, 0xaaULL, 7, 1, 50, 90, 0, &af));
+    assert(af.len == PN_DELTA_ARCHIVE_BYTES);
+
+    crdtBuf w1, w2, bad;
+    crdtBufInit(&w1);
+    crdtBufPutU8(&w1, 0x03U);
+    crdtBufPutU64(&w1, 0);
+    crdtBufPutLenBytes(&w1, "cnt", 3);
+    crdtBufPutLenBytes(&w1, (const char *)af.data, af.len);
+    assert(hashClassifyDelta((const char *)w1.data, w1.len) == 1);
+
+    crdtBufInit(&w2);
+    crdtBufPutU8(&w2, 0x13U);
+    crdtBufPutU64(&w2, 50);
+    crdtBufPutU16(&w2, 1);
+    crdtBufPutLenBytes(&w2, "cnt", 3);
+    crdtBufPutLenBytes(&w2, (const char *)af.data, af.len);
+    assert(hashClassifyDelta((const char *)w2.data, w2.len) == 1);
+
+    /* BAD-03: trailing byte after inner OP_ARCHIVE rejected. */
+    crdtBufInit(&bad);
+    crdtBufPutBytes(&bad, w2.data, w2.len);
+    crdtBufPutU8(&bad, 0);
+    assert(hashClassifyDelta((const char *)bad.data, bad.len) == -1);
+    crdtBufFree(&bad);
+
+    /* BAD-03: N1 outer delta_reset==0 with delta_reset_orig!=0 rejected. */
+    crdtBufInit(&bad);
+    crdtBufPutU8(&bad, 0x13U);
+    crdtBufPutU64(&bad, 0);
+    crdtBufPutU16(&bad, 9);
+    crdtBufPutLenBytes(&bad, "cnt", 3);
+    crdtBufPutLenBytes(&bad, (const char *)af.data, af.len);
+    assert(hashClassifyDelta((const char *)bad.data, bad.len) == -1);
+    crdtBufFree(&bad);
+
+    /* BAD-03: invalid outer flags 0x23, truncated 77 B inner, is_float=2, ULEB128 overflow. */
+    crdtBufInit(&bad);
+    crdtBufPutBytes(&bad, w2.data, w2.len);
+    bad.data[0] = 0x23U;
+    assert(hashClassifyDelta((const char *)bad.data, bad.len) == -1);
+    crdtBufFree(&bad);
+
+    crdtBufInit(&bad);
+    crdtBufPutU8(&bad, 0x13U);
+    crdtBufPutU64(&bad, 0);
+    crdtBufPutU16(&bad, 0);
+    crdtBufPutLenBytes(&bad, "cnt", 3);
+    crdtBufPutLenBytes(&bad, (const char *)af.data, af.len - 1);
+    assert(hashClassifyDelta((const char *)bad.data, bad.len) == -1);
+    crdtBufFree(&bad);
+
+    uint8_t af_bad[78];
+    memcpy(af_bad, af.data, 78);
+    af_bad[77] = 2;
+    crdtBufInit(&bad);
+    crdtBufPutU8(&bad, 0x13U);
+    crdtBufPutU64(&bad, 0);
+    crdtBufPutU16(&bad, 0);
+    crdtBufPutLenBytes(&bad, "cnt", 3);
+    crdtBufPutLenBytes(&bad, (const char *)af_bad, 78);
+    assert(hashClassifyDelta((const char *)bad.data, bad.len) == -1);
+    crdtBufFree(&bad);
+
+    /* BAD-03: nested 0x13 inside 0x13 rejected. */
+    crdtBufInit(&bad);
+    crdtBufPutU8(&bad, 0x13U);
+    crdtBufPutU64(&bad, 0);
+    crdtBufPutU16(&bad, 0);
+    crdtBufPutLenBytes(&bad, "cnt", 3);
+    crdtBufPutLenBytes(&bad, (const char *)w2.data, w2.len);
+    assert(hashClassifyDelta((const char *)bad.data, bad.len) == -1);
+    crdtBufFree(&bad);
+
+    /* BAD-03: ULEB128 overflow in field length rejected. */
+    crdtBufInit(&bad);
+    crdtBufPutU8(&bad, 0x13U);
+    crdtBufPutU64(&bad, 0);
+    crdtBufPutU16(&bad, 0);
+    for (int i = 0; i < 11; i++) crdtBufPutU8(&bad, 0xFFU);
+    assert(hashClassifyDelta((const char *)bad.data, bad.len) == -1);
+    crdtBufFree(&bad);
+
+    /* Ordinary HSET delta classifies MUTATION (0). */
+    crdtBufInit(&bad);
+    crdtBufPutU8(&bad, 0x11U);
+    crdtBufPutU64(&bad, 0);
+    crdtBufPutU16(&bad, 0);
+    crdtBufPutULEB128(&bad, 1);
+    crdtBufPutLenBytes(&bad, "f", 1);
+    crdtBufPutLenBytes(&bad, "v", 1);
+    assert(hashClassifyDelta((const char *)bad.data, bad.len) == 0);
+    crdtBufFree(&bad);
+
+    crdtBufFree(&w1);
+    crdtBufFree(&w2);
+    crdtBufFree(&af);
+    printf("[PASS] test_hash_classify_delta\n");
+}
+
 int main(void) {
     test_pncounter_reset_and_float();
     test_orset_intset_and_add_wins();
@@ -2713,6 +2885,8 @@ int main(void) {
     test_archived_base_compaction_and_tiebreak();
     test_crdt_edge_regressions();
     test_epoch_bump_self_owned_archive_and_deployment_mask();
+    test_pn_classify_delta_and_no_forward_reset();
+    test_hash_classify_delta();
     printf("ALL CRDT UNIT TESTS PASSED\n");
     return 0;
 }

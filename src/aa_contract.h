@@ -37,6 +37,34 @@ typedef struct aaShardId {
 
 AA_STATIC_ASSERT(sizeof(aaShardId) == AA_SHARD_ID_WIRE_BYTES, "aaShardId must be 21 bytes");
 
+/* RDB 82 format version for Active-Active snapshots (preserves 242 RDB_OPCODE_UPDATE) */
+#define RDB_VERSION_AA 82
+#define RDB_OPCODE_AA_DB_EPOCH_V2 235    /* Versioned LE slot-scoped flush epoch */
+#define RDB_OPCODE_AA_ORIGIN_LINEAGE 236 /* Preamble written before DBs */
+#define RDB_OPCODE_AA_TTL_META 237       /* Frozen v1 layout in this release */
+#define RDB_OPCODE_AA_DB_EPOCH 238       /* Legacy unversioned read-only compat */
+#define RDB_OPCODE_AA_REPL_VECTOR 239    /* Legacy read-only compat (skipped when aa-proto-version>=3) */
+#define RDB_OPCODE_AA_TOMBSTONE 240
+#define RDB_OPCODE_AA_KEY_META 241       /* Frozen ver=1 layout in this release */
+#define AA_MAX_KEY_META_LEN 4096U
+#define AA_AOF_HDR_MAX_BYTES 65536U
+#define AA_MAX_RDB_VECTOR_ENTRIES 65536U
+#define AA_MAX_RDB_LINEAGE_SKIP_LEN (64ULL * 1024ULL * 1024ULL)
+
+/* Shared RDB 236 v3 constants (used by aa_lineage.c, rdb.c, and valkey-check-rdb.c) */
+#define AA_LINEAGE_RDB_VER 3
+#define AA_LINEAGE_RDB_HDR_BYTES 138           /* 1+2+21+1+8+8+40+40+8+8+1 */
+#define AA_LINEAGE_RDB_HIST_BYTES 64           /* 40+8+8+8 */
+#define AA_LINEAGE_RDB_PEER_BYTES 50           /* 21+2+8+1+1+1+8+8 */
+#define AA_LINEAGE_RDB_VREPL_BYTES 87          /* 21+2+40+8+8+8 */
+#define AA_LINEAGE_RDB_RETIRED_WRITER_BYTES 27 /* 2+8+8+8+1 */
+
+AA_STATIC_ASSERT(AA_LINEAGE_RDB_HDR_BYTES == 1 + 2 + AA_SHARD_ID_WIRE_BYTES + 1 + 8 + 8 + 40 + 40 + 8 + 8 + 1, "hdr 138 B");
+AA_STATIC_ASSERT(AA_LINEAGE_RDB_HIST_BYTES == 40 + 8 + 8 + 8, "hist 64 B");
+AA_STATIC_ASSERT(AA_LINEAGE_RDB_PEER_BYTES == AA_SHARD_ID_WIRE_BYTES + 2 + 8 + 1 + 1 + 1 + 8 + 8, "peer 50 B");
+AA_STATIC_ASSERT(AA_LINEAGE_RDB_VREPL_BYTES == AA_SHARD_ID_WIRE_BYTES + 2 + 40 + 8 + 8 + 8, "vrepl 87 B");
+AA_STATIC_ASSERT(AA_LINEAGE_RDB_RETIRED_WRITER_BYTES == 2 + 8 + 8 + 8 + 1, "retired_writer 27 B");
+
 /* Metadata Slot Registry IDs (composable per-object metadata) */
 #define AA_META_SLOT_KEY 0
 #define AA_META_SLOT_BGITER 1
@@ -51,36 +79,26 @@ AA_STATIC_ASSERT(sizeof(aaShardId) == AA_SHARD_ID_WIRE_BYTES, "aaShardId must be
 
 /* Default safety limits */
 #define AA_MAX_BORROW_MS_DEFAULT 500LL
-#define AA_MAX_SKEW_MS_DEFAULT 5000LL
 #define AA_PEER_EJECT_TIMEOUT_MS_DEFAULT 3600000LL
+#define AA_EJECT_COOLDOWN_MS_DEFAULT 5000LL
+#define AA_EMERGENCY_EJECT_MIN_SILENCE_MS_DEFAULT 10000LL
+#define AA_MAX_SKEW_MS_DEFAULT 5000LL
 #define AA_TTL_INLINE_VALUE_BYTES_DEFAULT 10240ULL
-#define AA_EMBED_THRESHOLD_DEFAULT 128U
 #define AA_ORIGIN_BACKLOG_SIZE_DEFAULT (16ULL * 1024 * 1024)
 #define AA_MAX_TOTAL_BACKLOG_BYTES_DEFAULT (256ULL * 1024 * 1024)
 #define AA_MAX_OUTBOUND_HOLD_BYTES_DEFAULT (64ULL * 1024 * 1024)
-#define AA_DEDUP_MAX_ENTRIES_DEFAULT 65536U
-#define AA_EJECT_COOLDOWN_MS_DEFAULT 5000LL
-#define AA_EMERGENCY_EJECT_MIN_SILENCE_MS_DEFAULT 10000LL
 #define AA_MAX_CONCURRENT_FULLSYNCS_DEFAULT 2
 #define AA_MAX_FULLSYNC_RDB_BYTES_DEFAULT (4ULL * 1024 * 1024 * 1024)
 #define AA_FULLSYNC_LOAD_BUDGET_US_DEFAULT 2000ULL
 #define AA_FULLSYNC_LOAD_MAX_KEYS_DEFAULT 256U
-#define AA_MAX_RDB_VECTOR_ENTRIES 65536U
+#define AA_DEDUP_MAX_ENTRIES_DEFAULT 65536U
 #define AA_MAX_RETIRED_WRITERS 4096U
-#define AA_MAX_KEY_META_LEN 4096U
-#define AA_AOF_HDR_MAX_BYTES 65536U
-#define AA_MAX_RDB_LINEAGE_SKIP_LEN (64ULL * 1024ULL * 1024ULL)
-
-/* Shared RDB 236 v3 constants (used by aa_lineage.c, rdb.c, and valkey-check-rdb.c) */
-#define AA_LINEAGE_RDB_VER 3
-#define AA_LINEAGE_RDB_HDR_BYTES 138           /* 1+2+21+1+8+8+40+40+8+8+1 */
-#define AA_LINEAGE_RDB_HIST_BYTES 64           /* 40+8+8+8 */
-#define AA_LINEAGE_RDB_PEER_BYTES 50           /* 21+2+8+1+1+1+8+8 */
-#define AA_LINEAGE_RDB_VREPL_BYTES 87          /* 21+2+40+8+8+8 */
-#define AA_LINEAGE_RDB_RETIRED_WRITER_BYTES 27 /* 2+8+8+8+1 */
+#define AA_EMBED_THRESHOLD_DEFAULT 128U
 
 #define AA_EPOCH_MODE_STANDALONE 1
 #define AA_EPOCH_MODE_CLUSTER    2
+
+#define AA_REPLID_SIZE 40
 
 /* Same-deployment equal-(hlc, deployment_id) canonical kind ranks.
  * Using a zero-RAM total order (kind rank + payload bytes + ABSTTL) guarantees
@@ -90,34 +108,6 @@ AA_STATIC_ASSERT(sizeof(aaShardId) == AA_SHARD_ID_WIRE_BYTES, "aaShardId must be
 #define AA_TIE_RANK_CRDT 2
 #define AA_TIE_RANK_TOMBSTONE 3
 #define AA_TIE_RANK_FLUSH 4
-
-/* RDB 82 & Opcodes (all <= 241, preserving 242 RDB_OPCODE_UPDATE) */
-#define RDB_VERSION_AA 82
-#define RDB_OPCODE_AA_DB_EPOCH_V2 235    /* Versioned LE slot-scoped flush epoch */
-#define RDB_OPCODE_AA_ORIGIN_LINEAGE 236 /* Preamble written before DBs */
-#define RDB_OPCODE_AA_TTL_META 237       /* Frozen v1 layout in this release */
-#define RDB_OPCODE_AA_DB_EPOCH 238       /* Legacy unversioned read-only compat */
-#define RDB_OPCODE_AA_REPL_VECTOR 239    /* Legacy read-only compat (skipped when aa-proto-version>=3) */
-#define RDB_OPCODE_AA_TOMBSTONE 240
-#define RDB_OPCODE_AA_KEY_META 241       /* Frozen ver=1 layout in this release */
-
-/* aaKeyMeta.flags bitfields */
-#define AA_KEY_CRDT_TYPE_MASK 0x00FFU
-#define AA_KEY_FLAG_IS_CRDT (1U << 8)
-#define AA_KEY_FLAG_HAS_TTL_META (1U << 9)
-
-/* 12-byte live-key metadata in Slot 0 (packed; 12 B + 4 B BgIter = 16 B aligned).
- * Per-key metadata stores uint16_t deployment_id rather than a 21-byte aaShardId
- * to keep RAM overhead at 12 B/key instead of 33 B/key while streams, backlogs,
- * and zombie fences use tagged aaShardId values so unbounded shard scale-up,
- * scale-down, and failover cycles never exhaust numeric IDs. */
-typedef struct __attribute__((packed)) aaKeyMeta {
-    uint64_t hlc;       /* 8 B: HLC-64 (48b ms + 16b logical) */
-    uint16_t deployment_id; /* 2 B: logical deployment authorship ID (1..65534, 0=uninitialized) */
-    uint16_t flags;     /* 2 B: [7:0]=crdt_type_id, [8]=is_crdt, [9]=has_ttl_meta, [15:10]=reserved */
-} aaKeyMeta;
-
-AA_STATIC_ASSERT(sizeof(aaKeyMeta) == 12, "aaKeyMeta must be exactly 12 bytes");
 
 /* Frame versions, limits */
 #define AA_FRAME_HDR_VERSION_V1 1 /* Reject-only under v4 */
@@ -130,7 +120,6 @@ AA_STATIC_ASSERT(sizeof(aaKeyMeta) == 12, "aaKeyMeta must be exactly 12 bytes");
 #define AA_MAX_DEPLOYMENT_OVERFLOW      64U /* 64 * 2 B = 128 B max wire-only trailer */
 #define AA_LINEAGE_HISTORY_CAP 8
 #define AA_SLOT_BITMAP_BYTES 2048 /* 16384 bits */
-#define AA_REPLID_SIZE 40
 
 /* aaFrameHdrV4 op_type values */
 typedef enum aaFrameOpType {
@@ -222,11 +211,24 @@ typedef struct __attribute__((packed)) aaFrameHdrV4 {
 } aaFrameHdrV4;
 
 AA_STATIC_ASSERT(sizeof(aaFrameHdrV4) == 104, "aaFrameHdrV4 must be 104 bytes");
-AA_STATIC_ASSERT(AA_LINEAGE_RDB_HDR_BYTES == 1 + 2 + AA_SHARD_ID_WIRE_BYTES + 1 + 8 + 8 + AA_REPLID_SIZE + AA_REPLID_SIZE + 8 + 8 + 1, "hdr 138 B");
-AA_STATIC_ASSERT(AA_LINEAGE_RDB_HIST_BYTES == AA_REPLID_SIZE + 8 + 8 + 8, "hist 64 B");
-AA_STATIC_ASSERT(AA_LINEAGE_RDB_PEER_BYTES == AA_SHARD_ID_WIRE_BYTES + 2 + 8 + 1 + 1 + 1 + 8 + 8, "peer 50 B");
-AA_STATIC_ASSERT(AA_LINEAGE_RDB_VREPL_BYTES == AA_SHARD_ID_WIRE_BYTES + 2 + AA_REPLID_SIZE + 8 + 8 + 8, "vrepl 87 B");
-AA_STATIC_ASSERT(AA_LINEAGE_RDB_RETIRED_WRITER_BYTES == 2 + 8 + 8 + 8 + 1, "retired_writer 27 B");
+
+/* aaKeyMeta.flags bitfields */
+#define AA_KEY_CRDT_TYPE_MASK 0x00FFU
+#define AA_KEY_FLAG_IS_CRDT (1U << 8)
+#define AA_KEY_FLAG_HAS_TTL_META (1U << 9)
+
+/* 12-byte live-key metadata in Slot 0 (packed; 12 B + 4 B BgIter = 16 B aligned).
+ * Per-key metadata stores uint16_t deployment_id rather than a 21-byte aaShardId
+ * to keep RAM overhead at 12 B/key instead of 33 B/key while streams, backlogs,
+ * and zombie fences use tagged aaShardId values so unbounded shard scale-up,
+ * scale-down, and failover cycles never exhaust numeric IDs. */
+typedef struct __attribute__((packed)) aaKeyMeta {
+    uint64_t hlc;       /* 8 B: HLC-64 (48b ms + 16b logical) */
+    uint16_t deployment_id; /* 2 B: logical deployment authorship ID (1..65534, 0=uninitialized) */
+    uint16_t flags;     /* 2 B: [7:0]=crdt_type_id, [8]=is_crdt, [9]=has_ttl_meta, [15:10]=reserved */
+} aaKeyMeta;
+
+AA_STATIC_ASSERT(sizeof(aaKeyMeta) == 12, "aaKeyMeta must be exactly 12 bytes");
 
 static inline int aaShardIdIsValid(const aaShardId *id) {
     if (!id) return 0;
@@ -319,11 +321,17 @@ typedef enum aaCmdGateAction {
     AA_GATE_REJECT_FAIL_CLOSED = 4 /* Reject with -ERR / -EXECABORT */
 } aaCmdGateAction;
 
-/* Return codes for ValkeyModuleAACRDTMethodsV2.intercept_cmd */
+/* Return codes for ValkeyModuleAACRDTMethodsV3.intercept_cmd */
 #define AA_INTERCEPT_PASSTHROUGH (-1)
 #define AA_INTERCEPT_HANDLED_NO_SYNC 0
 #define AA_INTERCEPT_EMIT_DELTA 1
 #define AA_INTERCEPT_EMIT_STATE 2
+
+/* Return codes for valkey_aa_hooks.on_classify_delta */
+#define AA_DELTA_CLASS_UNKNOWN_TYPE (-2) /* Unregistered/0/inactive crdt_type_id */
+#define AA_DELTA_CLASS_INVALID      (-1) /* Malformed, empty, out-of-range, or invalid payload */
+#define AA_DELTA_CLASS_MUTATION      0   /* Ordinary state mutation */
+#define AA_DELTA_CLASS_MAINTENANCE   1   /* Validated pure maintenance/compaction */
 
 /* Forward declarations for core hooks (zero core header coupling in shared contract) */
 struct client;
@@ -334,12 +342,18 @@ struct serverObject;
 typedef struct valkey_aa_hooks {
     aaCmdGateAction (*on_command_gate)(struct client *c, bool is_multi_queue, uint8_t *out_crdt_type_id);
     int (*on_local_mutation)(struct client *c, int dbid, struct serverObject **argv, int argc, int slot, uint64_t hlc);
+    /* Single pre-validated classification entry point (no collection-specific parsing in core). */
+    int (*on_classify_delta)(uint8_t crdt_type_id, const char *payload, size_t payload_len);
+    /* Returns 1 iff any active registered CRDT type advertises cap_bit. */
+    int (*has_capability)(uint64_t cap_bit);
+    /* is_maintenance: 1 iff on_classify_delta returned AA_DELTA_CLASS_MAINTENANCE. */
     int (*on_remote_apply)(struct client *icr_c,
                            const aaFrameHdrV4 *hdr,
                            struct serverObject **argv,
                            int argc,
                            uint64_t prev_hlc,
-                           uint64_t val_hlc);
+                           uint64_t val_hlc,
+                           int is_maintenance);
     int (*on_fullsync_merge)(struct serverDb *db,
                              const char *key,
                              size_t key_len,

@@ -1651,13 +1651,7 @@ werr:
  * When the function returns C_ERR and if 'error' is not NULL, the
  * integer pointed by 'error' is set to the value of errno just after the I/O
  * error. */
-static int rdbSaveRioInternal(int req,
-                              int rdbver,
-                              rio *rdb,
-                              int *error,
-                              int rdbflags,
-                              rdbSaveInfo *rsi,
-                              const uint8_t *slot_filter_bmp) {
+static int rdbSaveRioInternal(int req, int rdbver, rio *rdb, int *error, int rdbflags, rdbSaveInfo *rsi, const uint8_t *slot_filter_bmp) {
     long key_counter = 0;
 
     if (rdbWriteHeader(rdb, req, rdbver, rdbflags, rsi) == C_ERR) goto werr;
@@ -1675,7 +1669,6 @@ static int rdbSaveRioInternal(int req,
         forEachCreatedDb(db) {
             if (rdbSaveDb(rdb, db->id, rdbflags, rdbver, &key_counter, slot_filter_bmp) == -1) goto werr;
         }
-        /* Legacy opcode 239 is never emitted under AA v4. */
     }
 
     if (rdbWriteFooter(rdb, req) == C_ERR) goto werr;
@@ -1773,14 +1766,11 @@ static void rdbCompressionFree(rio *rdb, streamWriter *writer) {
  * recursively. The CRC64 trailer is zero whenever the stream is compressed or
  * rdbchecksum is disabled; the codec checksum is written only when rdbchecksum
  * is enabled. */
-int rdbSaveRioWithSlotFilter(compressionAlgo compression_algo,
-                              int req,
-                              int rdbver,
-                              rio *rdb,
-                              int *error,
-                              int rdbflags,
-                              rdbSaveInfo *rsi,
-                              const uint8_t *slot_filter_bmp) {
+int rdbSaveRio(compressionAlgo compression_algo, int req, int rdbver, rio *rdb, int *error, int rdbflags, rdbSaveInfo *rsi) {
+    return rdbSaveRioWithSlotFilter(compression_algo, req, rdbver, rdb, error, rdbflags, rsi, NULL);
+}
+
+int rdbSaveRioWithSlotFilter(compressionAlgo compression_algo, int req, int rdbver, rio *rdb, int *error, int rdbflags, rdbSaveInfo *rsi, const uint8_t *slot_filter_bmp) {
     streamWriter compression_writer;
     bool use_streaming_compression = compression_algo != ALGO_NONE && compression_algo != ALGO_LZF;
 
@@ -1808,10 +1798,6 @@ int rdbSaveRioWithSlotFilter(compressionAlgo compression_algo,
 
     if (use_streaming_compression) rdbCompressionFree(rdb, &compression_writer);
     return retval;
-}
-
-int rdbSaveRio(compressionAlgo compression_algo, int req, int rdbver, rio *rdb, int *error, int rdbflags, rdbSaveInfo *rsi) {
-    return rdbSaveRioWithSlotFilter(compression_algo, req, rdbver, rdb, error, rdbflags, rsi, NULL);
 }
 
 static int rdbSaveInternal(int req, const char *filename, rdbSaveInfo *rsi, int rdbflags) {
@@ -3875,8 +3861,7 @@ static inline uint16_t rdbAaGetLE16(const unsigned char *src) {
 }
 
 static inline uint32_t rdbAaGetLE32(const unsigned char *src) {
-    return (uint32_t)src[0] | ((uint32_t)src[1] << 8) |
-           ((uint32_t)src[2] << 16) | ((uint32_t)src[3] << 24);
+    return (uint32_t)src[0] | ((uint32_t)src[1] << 8) | ((uint32_t)src[2] << 16) | ((uint32_t)src[3] << 24);
 }
 
 static inline uint64_t rdbAaGetLE64(const unsigned char *src) {
@@ -3885,9 +3870,8 @@ static inline uint64_t rdbAaGetLE64(const unsigned char *src) {
     return v;
 }
 
-/* Shared per-entry/opcode loader used by both synchronous rdbLoadRioInternal()
- * and cooperative incremental rdbLoadSingleEntryAA(). Returns RDB_INCR_MORE,
- * RDB_INCR_EOF, or RDB_INCR_ERR. */
+/* Shared per-entry/opcode loader extracted from rdbLoadRioInternal().
+ * Returns RDB_INCR_MORE, RDB_INCR_EOF, or RDB_INCR_ERR. */
 static int rdbLoadOneItem(rio *rdb,
                           rdbIncrLoadState *s,
                           rdbSaveInfo *rsi,
@@ -3896,6 +3880,7 @@ static int rdbLoadOneItem(rio *rdb,
                           int *out_was_key,
                           int *out_err_kind) {
     int type, error = 0;
+    if (out_was_key) *out_was_key = 0;
     sds key;
     robj *val;
     int rdbver = s->rdbver;
@@ -3903,8 +3888,8 @@ static int rdbLoadOneItem(rio *rdb,
     bool is_redis_magic = s->is_redis_magic;
     rdbLoadingCtx *rdb_loading_ctx = &s->loading_ctx;
 
-    if (out_was_key) *out_was_key = 0;
     if (out_err_kind) *out_err_kind = RDB_ITEM_ERR_NONE;
+
 
     /* Read type. */
     if ((type = rdbLoadType(rdb)) == -1) goto eoferr;
@@ -3916,7 +3901,11 @@ static int rdbLoadOneItem(rio *rdb,
         goto loaderr;
     }
 
-    /* Inline replication commands run on load. Rejected under RDBFLAGS_AA_MERGE. */
+    /* Inline replication commands run on load. The opcode is honored on any
+     * RDB 81 or newer load, but loadCommandFromArgv only runs the embedded command if it is
+     * a write command or one that may replicate (e.g. PUBLISH, EVAL). This
+     * prevents a crafted RDB from invoking arbitrary commands through the
+     * fake client, which bypasses ACL checks. */
     if (type == RDB_OPCODE_UPDATE) {
         if (rdbflags & RDBFLAGS_AA_MERGE) {
             serverLog(LL_WARNING, "AA: Rejecting RDB_OPCODE_UPDATE inside AA merge snapshot");
@@ -3943,6 +3932,9 @@ static int rdbLoadOneItem(rio *rdb,
             return RDB_INCR_ERR;
         }
 
+        /* Create the fake client the first time we see an inline command,
+         * then reuse it. Most loads have no inline commands, so we avoid
+         * making one until it is actually needed. */
         if (rdb_loading_ctx->update_client == NULL) {
             rdb_loading_ctx->update_client = createAOFClient();
         }
@@ -3953,44 +3945,57 @@ static int rdbLoadOneItem(rio *rdb,
         int load_cmd_ret = loadCommandFromArgv(fakeClient, argv, argc, LOAD_CMD_SOURCE_INLINE_REPL, &err);
         /* FUNCTION FLUSH and FUNCTION RESTORE FLUSH replace the current ctx. */
         rdb_loading_ctx->functions_lib_ctx = functionsLibCtxGetCurrent();
+        /* On an unknown or invalid command, stop the load. Skipping it
+         * would leave this replica with different data than the primary. */
         if (load_cmd_ret != LOAD_CMD_OK) {
             serverLog(LL_WARNING, "Error applying inline command from RDB stream: %s", err);
             sdsfree(err);
+            /* loadCommandFromArgv already freed argv via the fake client. */
             goto loaderr;
         }
         fakeClient->cmd = NULL;
+        /* argv was freed by loadCommandFromArgv (through the fake client). */
         s->opcodes_processed++;
         return RDB_INCR_MORE;
     }
 
     /* Handle special types. */
     if (type == RDB_OPCODE_EXPIRETIME) {
+        /* EXPIRETIME: load an expire associated with the next key
+         * to load. Note that after loading an expire we need to
+         * load the actual type, and continue. */
         s->expiretime = rdbLoadTime(rdb);
         s->expiretime *= 1000;
         if (rioGetReadError(rdb)) goto eoferr;
         s->opcodes_processed++;
-        return RDB_INCR_MORE;
+        return RDB_INCR_MORE; /* Read next opcode. */
     } else if (type == RDB_OPCODE_EXPIRETIME_MS) {
+        /* EXPIRETIME_MS: milliseconds precision expire times introduced
+         * with RDB v3. Like EXPIRETIME but no with more precision. */
         s->expiretime = rdbLoadMillisecondTime(rdb, rdbver);
         if (rioGetReadError(rdb)) goto eoferr;
         s->opcodes_processed++;
-        return RDB_INCR_MORE;
+        return RDB_INCR_MORE; /* Read next opcode. */
     } else if (type == RDB_OPCODE_FREQ) {
+        /* FREQ: LFU frequency. */
         uint8_t byte;
         if (rioRead(rdb, &byte, 1) == 0) goto eoferr;
         s->lfu_freq = byte;
         s->opcodes_processed++;
-        return RDB_INCR_MORE;
+        return RDB_INCR_MORE; /* Read next opcode. */
     } else if (type == RDB_OPCODE_IDLE) {
+        /* IDLE: LRU idle time. */
         uint64_t qword;
         if ((qword = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto eoferr;
         s->lru_idle = qword;
         s->opcodes_processed++;
-        return RDB_INCR_MORE;
+        return RDB_INCR_MORE; /* Read next opcode. */
     } else if (type == RDB_OPCODE_EOF) {
+        /* EOF: End of file, exit the main loop. */
         s->eof_reached = 1;
         return RDB_INCR_EOF;
     } else if (type == RDB_OPCODE_SELECTDB) {
+        /* SELECTDB: Select the specified database. */
         if ((s->dbid = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto eoferr;
         if (s->dbid >= (unsigned)server.dbnum) {
             serverLog(LL_WARNING,
@@ -4004,14 +4009,18 @@ static int rdbLoadOneItem(rio *rdb,
         }
         s->db = createDatabaseInArrayIfNeeded(rdb_loading_ctx->dbarray, s->dbid);
         s->opcodes_processed++;
-        return RDB_INCR_MORE;
+        return RDB_INCR_MORE; /* Read next opcode. */
     } else if (type == RDB_OPCODE_RESIZEDB) {
+        /* RESIZEDB: Hint about the size of the keys in the currently
+         * selected data base, in order to avoid useless rehashing. */
         if ((s->db_size = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto eoferr;
         if ((s->expires_size = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto eoferr;
         s->should_expand_db = 1;
         s->opcodes_processed++;
-        return RDB_INCR_MORE;
+        return RDB_INCR_MORE; /* Read next opcode. */
     } else if (type == RDB_OPCODE_SLOT_INFO) {
+        /* RDB slot info size annotations used in pre-8.0 and foreign RDB.
+         * See the aux field "slot-info". */
         uint64_t slot_id, slot_size, expires_slot_size;
         if ((slot_id = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto eoferr;
         if ((slot_size = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto eoferr;
@@ -4022,7 +4031,7 @@ static int rdbLoadOneItem(rio *rdb,
             s->should_expand_db = 0;
         }
         s->opcodes_processed++;
-        return RDB_INCR_MORE;
+        return RDB_INCR_MORE; /* Read next opcode. */
     } else if (type == RDB_OPCODE_AA_KEY_META) {
         uint8_t ver = 0;
         uint64_t mlen = 0;
@@ -4090,8 +4099,13 @@ static int rdbLoadOneItem(rio *rdb,
     } else if (type == RDB_OPCODE_SLOT_IMPORT) {
         if (clusterRDBLoadSlotImport(rdb, rdb_loading_ctx->dbarray) == C_ERR) goto eoferr;
         s->opcodes_processed++;
-        return RDB_INCR_MORE;
+        return RDB_INCR_MORE; /* Read next opcode. */
     } else if (type == RDB_OPCODE_AUX) {
+        /* AUX: generic string-string fields. Use to add state to RDB
+         * which is backward compatible. Implementations of RDB loading
+         * are required to skip AUX fields they don't understand.
+         *
+         * An AUX field is composed of two strings: key and value. */
         robj *auxkey, *auxval;
         if ((auxkey = rdbLoadStringObject(rdb)) == NULL) goto eoferr;
         if ((auxval = rdbLoadStringObject(rdb)) == NULL) {
@@ -4100,6 +4114,9 @@ static int rdbLoadOneItem(rio *rdb,
         }
 
         if (((char *)objectGetVal(auxkey))[0] == '%') {
+            /* All the fields with a name staring with '%' are considered
+             * information fields and are logged at startup with a log
+             * level of NOTICE. */
             serverLog(LL_NOTICE, "RDB '%s': %s", (char *)objectGetVal(auxkey), (char *)objectGetVal(auxval));
         } else if (!strcasecmp(objectGetVal(auxkey), "repl-stream-db")) {
             if (rsi) rsi->repl_stream_db = atoi(objectGetVal(auxval));
@@ -4135,6 +4152,14 @@ static int rdbLoadOneItem(rio *rdb,
         } else if (!strcasecmp(objectGetVal(auxkey), "slot-info")) {
             int slot_id;
             unsigned long slot_size = 0, expires_slot_size = 0, keys_with_volatile_items_slot_size = 0;
+            /* Try to parse the slot information. In case the number of parsed arguments is smaller than expected
+             * we'll fail the RDB load. The use of sscanf was originally introduced in 8.0 to allow extending
+             * the optional saved slot information in future versions without having to bump the rdb version.
+             * This implementation should work in both upgrade and downgrade scenarios.
+             * In case of upgrade, missing data will just be ignored an untouched by sscanf.
+             * In case of relaxed rdb downgrade, trailing unknown data will simply be ignored.
+             * The verification only verifies we read the fields known to exist when we first introduced the slot-info AUX field,
+             * which are the slot number, number of keys in slot and the number of volatile keys. */
             if (sscanf(objectGetVal(auxval), "%i,%lu,%lu,%lu",
                        &slot_id, &slot_size, &expires_slot_size,
                        &keys_with_volatile_items_slot_size) < 3) {
@@ -4144,6 +4169,8 @@ static int rdbLoadOneItem(rio *rdb,
             }
 
             if (server.cluster_enabled && slot_id >= 0 && slot_id < CLUSTER_SLOTS) {
+                /* In cluster mode we resize individual slot specific dictionaries based on the number of keys that
+                 * slot holds. */
                 if (slot_size) kvstoreHashtableExpand(s->db->keys, slot_id, slot_size);
                 if (expires_slot_size) kvstoreHashtableExpand(s->db->expires, slot_id, expires_slot_size);
                 if (keys_with_volatile_items_slot_size) {
@@ -4154,6 +4181,7 @@ static int rdbLoadOneItem(rio *rdb,
                 s->should_expand_db = 0;
             }
         } else {
+            /* Check if this is a dynamic aux field */
             int handled = 0;
             if (rdbAuxFields != NULL) {
                 dictEntry *de = dictFind(rdbAuxFields, objectGetVal(auxkey));
@@ -4167,7 +4195,10 @@ static int rdbLoadOneItem(rio *rdb,
                     }
                 }
             }
+
             if (!handled) {
+                /* We ignore fields we don't understand, as by AUX field
+                 * contract. */
                 serverLog(LL_DEBUG, "Unrecognized RDB AUX field: '%s'", (char *)objectGetVal(auxkey));
             }
         }
@@ -4175,8 +4206,11 @@ static int rdbLoadOneItem(rio *rdb,
         decrRefCount(auxkey);
         decrRefCount(auxval);
         s->opcodes_processed++;
-        return RDB_INCR_MORE;
+        return RDB_INCR_MORE; /* Read type again. */
     } else if (type == RDB_OPCODE_MODULE_AUX) {
+        /* Load module data that is not related to the server key space.
+         * Such data can be potentially be stored both before and after the
+         * RDB keys-values section. */
         uint64_t moduleid = rdbLoadLen(rdb, NULL);
         int when_opcode = rdbLoadLen(rdb, NULL);
         int when = rdbLoadLen(rdb, NULL);
@@ -4190,12 +4224,14 @@ static int rdbLoadOneItem(rio *rdb,
         moduleTypeNameByID(name, moduleid);
 
         if (!rdbCheckMode && mt == NULL) {
+            /* Unknown module. */
             serverLog(LL_WARNING, "The RDB file contains AUX module data I can't load: no matching module '%s'",
                       name);
             if (allow_exit) exit(1);
             goto loaderr;
         } else if (!rdbCheckMode && mt != NULL) {
             if (!mt->aux_load) {
+                /* Module doesn't support AUX. */
                 serverLog(LL_WARNING,
                           "The RDB file contains module AUX data, but the module '%s' doesn't seem to support it.",
                           name);
@@ -4205,6 +4241,8 @@ static int rdbLoadOneItem(rio *rdb,
 
             ValkeyModuleIO io;
             moduleInitIOContext(&io, mt, rdb, NULL, -1);
+            /* Call the rdb_load method of the module providing the 10 bit
+             * encoding version in the lower 10 bits of the module ID. */
             int rc = mt->aux_load(&io, moduleid & 1023, when);
             if (io.ctx) {
                 moduleFreeContext(io.ctx);
@@ -4229,10 +4267,11 @@ static int rdbLoadOneItem(rio *rdb,
             s->opcodes_processed++;
             return RDB_INCR_MORE;
         } else {
+            /* RDB check mode. */
             robj *aux = rdbLoadCheckModuleValue(rdb, name);
             decrRefCount(aux);
             s->opcodes_processed++;
-            return RDB_INCR_MORE;
+            return RDB_INCR_MORE; /* Read next opcode. */
         }
     } else if (type == RDB_OPCODE_FUNCTION_PRE_GA) {
         if (allow_exit) {
@@ -4252,6 +4291,8 @@ static int rdbLoadOneItem(rio *rdb,
         return RDB_INCR_MORE;
     }
 
+    /* If there is no slot info, it means that it's either not cluster mode or we are trying to load legacy RDB
+     * file. In this case we want to estimate number of keys per slot and resize accordingly. */
     if (s->should_expand_db) {
         dbExpand(s->db, s->db_size, 0);
         dbExpandExpires(s->db, s->expires_size, 0);
@@ -4263,7 +4304,19 @@ static int rdbLoadOneItem(rio *rdb,
     /* Read value */
     val = rdbLoadObject(type, rdb, key, s->db->id, &error, rdbflags, now);
 
+    /* Check if the key already expired. This function is used when loading
+     * an RDB file from disk, either at startup, or when an RDB was
+     * received from the primary. In the latter case, the primary is
+     * responsible for key expiry. If we would expire keys here, the
+     * snapshot taken by the primary may not be reflected on the replica.
+     * Similarly, if the base AOF is RDB format, we want to load all
+     * the keys they are, since the log of operations in the incr AOF
+     * is assumed to work in the exact keyspace state. */
     if (val == NULL) {
+        /* Since we used to have bug that could lead to empty keys
+         * (See #8453), we rather not fail when empty key is encountered
+         * in an RDB file, instead we will silently discard it and
+         * continue loading. */
         if (error == RDB_LOAD_ERR_EMPTY_KEY) {
             if (s->empty_keys_skipped++ < 10) {
                 if (server.hide_user_data_from_log) {
@@ -4285,9 +4338,13 @@ static int rdbLoadOneItem(rio *rdb,
             goto eoferr;
         }
     } else if (s->expiretime < -1 ||
-               (iAmPrimary() && !(rdbflags & (RDBFLAGS_AOF_PREAMBLE | RDBFLAGS_AA_MERGE)) && s->expiretime != -1 &&
-                s->expiretime < now)) {
+               (iAmPrimary() && !(rdbflags & (RDBFLAGS_AOF_PREAMBLE | RDBFLAGS_AA_MERGE)) && s->expiretime != -1 && s->expiretime < now)) {
+        /* A negative expire is dropped on every node, not just a primary,
+         * since active expire asserts that expire times are non-negative. */
         if (rdbflags & RDBFLAGS_FEED_REPL) {
+            /* Caller should have created replication backlog,
+             * and now this path only works when rebooting,
+             * so we don't have replicas yet. */
             serverAssert(server.repl_backlog != NULL && listLength(server.replicas) == 0);
             robj keyobj;
             initStaticStringObject(keyobj, key);
@@ -4314,10 +4371,14 @@ static int rdbLoadOneItem(rio *rdb,
         robj keyobj;
         initStaticStringObject(keyobj, key);
 
+        /* Add the new object in the hash table */
         int added = dbAddRDBLoad(s->db, key, &val);
         server.rdb_last_load_keys_loaded++;
         if (!added) {
             if (rdbflags & RDBFLAGS_ALLOW_DUP) {
+                /* This flag is useful for DEBUG RELOAD special modes.
+                 * When it's set we allow new keys to replace the current
+                 * keys with the same name. */
                 dbSyncDelete(s->db, &keyobj);
                 added = dbAddRDBLoad(s->db, key, &val);
                 serverAssert(added);
@@ -4334,6 +4395,7 @@ static int rdbLoadOneItem(rio *rdb,
             }
         }
 
+        /* Set the expire time if needed */
         if (s->expiretime != -1) {
             val = setExpire(NULL, s->db, &keyobj, s->expiretime);
         }
@@ -4346,13 +4408,22 @@ static int rdbLoadOneItem(rio *rdb,
             }
         }
 
+        /* Set usage information (for eviction). */
         objectSetLRUOrLFU(val, s->lfu_freq, s->lru_idle);
+
+        /* call key space notification on key loaded for modules only */
         moduleNotifyKeyspaceEvent(NOTIFY_LOADED, "loaded", &keyobj, s->db->id);
+
+        /* Release key (sds), dictEntry stores a copy of it in embedded data */
         sdsfree(key);
     }
 
+    /* Loading the database more slowly is useful in order to test
+     * certain edge cases. */
     if (server.key_load_delay) debugDelay(server.key_load_delay);
 
+    /* Reset the state that is key-specified and is populated by
+     * opcodes before the key, so that we start from scratch again. */
     s->expiretime = -1;
     s->lfu_freq = -1;
     s->lru_idle = -1;
@@ -4375,14 +4446,6 @@ eoferr:
     return RDB_INCR_ERR;
 }
 
-/* Advance a pending destructive filtered-slot clear across db->keys,
- * db->expires (via dbAsyncDelete), db->tombstones, db->ttl_meta, and
- * db->aa_slot_flush_meta within budget_us/max_ops.
- *
- * Opens a fresh HASHTABLE_ITER_SAFE per slice rather than retaining an
- * iterator across event-loop yields (where concurrent client writes/rehashes
- * would invalidate it), and defers the post-header fseeko()/CRC64 rewind until
- * clear_pending finishes so scanning 16,384 slots cannot stall Slice 0. */
 int rdbClearStepAA(rdbIncrLoadState *s, long long budget_us, int max_ops, int *out_ops) {
     if (out_ops) *out_ops = 0;
     if (!s || !s->fp) return RDB_INCR_ERR;
@@ -4591,7 +4654,7 @@ static inline void rdbAaGetShardId(const unsigned char *src, aaShardId *out) {
 
 /* Non-mutating peek over leading AUX / MODULE_AUX / FUNCTION2 / opcode 236 so destructive
  * FULLSYNC_AA can validate DUPLICATE_SHARD_ID, zombie fence, and has_slot_filter BEFORE clearing DB state. */
-static int rdbPeekPreambleAA(rio *rdb,
+int rdbPeekPreambleAA(rio *rdb,
                              int *out_has_236,
                              int *out_dup_shard_id,
                              uint16_t *out_src_deployment,

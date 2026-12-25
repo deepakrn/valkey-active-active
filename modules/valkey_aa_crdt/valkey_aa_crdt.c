@@ -16,7 +16,7 @@
 /* Core Active-Active CRDT ABI functions registered in src/module.c */
 static int (*AA_RegisterAACRDTType)(ValkeyModuleCtx *ctx,
                                     ValkeyModuleType *mt,
-                                    const ValkeyModuleAACRDTMethodsV2 *methods,
+                                    const ValkeyModuleAACRDTMethodsV3 *methods,
                                     const char *const *write_cmds,
                                     size_t num_write_cmds,
                                     const char *const *read_cmds,
@@ -1410,39 +1410,6 @@ static int hashInterceptCmd(ValkeyModuleCtx *ctx,
     return AA_INTERCEPT_PASSTHROUGH;
 }
 
-static int hashPayloadIsPnArchive(const char *pptr, size_t plen) {
-    if (!pptr || plen == 0) return 0;
-    uint8_t raw_op = (uint8_t)pptr[0];
-    if (raw_op != 0x13U && raw_op != 0x03U) return 0;
-    size_t pos = (raw_op & 0x10U) ? 11 : 9;
-    if (pos >= plen) return 0;
-    uint64_t flen = 0;
-    unsigned shift = 0;
-    while (pos < plen && shift < 64) {
-        uint8_t b = (uint8_t)pptr[pos++];
-        if (shift == 63 && b > 1) return 0;
-        flen |= (uint64_t)(b & 0x7FU) << shift;
-        if ((b & 0x80U) == 0) break;
-        shift += 7;
-        if (pos >= plen || shift >= 64) return 0;
-    }
-    if (flen > (uint64_t)(plen - pos)) return 0;
-    pos += (size_t)flen;
-    if (pos >= plen) return 0;
-    uint64_t in_len = 0;
-    shift = 0;
-    while (pos < plen && shift < 64) {
-        uint8_t b = (uint8_t)pptr[pos++];
-        if (shift == 63 && b > 1) return 0;
-        in_len |= (uint64_t)(b & 0x7FU) << shift;
-        if ((b & 0x80U) == 0) break;
-        shift += 7;
-        if (pos >= plen || shift >= 64) return 0;
-    }
-    if (in_len < 1 || in_len > (uint64_t)(plen - pos)) return 0;
-    return (uint8_t)pptr[pos] == PN_DELTA_OP_ARCHIVE;
-}
-
 static int hashMergeImpl(ValkeyModuleCtx *ctx,
                          ValkeyModuleKey *key,
                          const char *payload,
@@ -1461,7 +1428,7 @@ static int hashMergeImpl(ValkeyModuleCtx *ctx,
         AA_GetKeyAAMeta(ctx, key_name, &cur_meta, &tomb_hlc, &tomb_orig);
     }
 
-    if (!is_state && hashPayloadIsPnArchive(payload, payload_len)) {
+    if (!is_state && hashClassifyDelta(payload, payload_len) == VALKEYMODULE_AACRDT_DELTA_MAINTENANCE) {
         /* OP_ARCHIVE only compacts an existing live Hash HF_PN field; never resurrect
          * missing/tombstoned keys, never promote listpack, and never bump key meta HLC. */
         if (ktype != VALKEYMODULE_KEYTYPE_MODULE || ValkeyModule_ModuleTypeGetType(key) != HashType) {
@@ -1712,13 +1679,16 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
     (void)ValkeyModule_GetApi("ValkeyModule_GetKeyAAMetaDb", (void **)&AA_GetKeyAAMetaDb);
 
     static const char *pn_writes[] = {"INCR", "DECR", "INCRBY", "DECRBY", "INCRBYFLOAT"};
-    ValkeyModuleAACRDTMethodsV2 pn_m = {
+    ValkeyModuleAACRDTMethodsV3 pn_m = {
         .version = VALKEYMODULE_AACRDT_VERSION,
         .crdt_type_id = CRDT_TYPE_PNCOUNTER,
+        .capabilities = VALKEYMODULE_AACRDT_CAP_REQUIRES_DESTRUCTIVE_REJOIN |
+                        VALKEYMODULE_AACRDT_CAP_LAZY_GET_REPLY,
         .type_name = "string",
         .intercept_cmd = pnInterceptCmd,
         .merge_delta = pnMergeDelta,
         .merge_state = pnMergeState,
+        .classify_delta = pnClassifyDelta,
         .gc_tombstones = pnGcCB,
         .slot_export_meta = pnSlotExportMeta,
         .on_tombstone_reset = pnOnTombstoneReset,
@@ -1729,13 +1699,15 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
 
     static const char *set_writes[] = {"SADD", "SREM", "SPOP"};
     static const char *set_reads[] = {"SMEMBERS", "SCARD", "SISMEMBER", "SMISMEMBER", "SRANDMEMBER"};
-    ValkeyModuleAACRDTMethodsV2 set_m = {
+    ValkeyModuleAACRDTMethodsV3 set_m = {
         .version = VALKEYMODULE_AACRDT_VERSION,
         .crdt_type_id = CRDT_TYPE_ORSET,
+        .capabilities = VALKEYMODULE_AACRDT_CAP_NONE,
         .type_name = "set",
         .intercept_cmd = orSetInterceptCmd,
         .merge_delta = orSetMergeDeltaCB,
         .merge_state = orSetMergeStateCB,
+        .classify_delta = NULL,
         .gc_tombstones = orSetGcCB,
         .slot_export_meta = orSetSlotExportMeta,
         .on_tombstone_reset = orSetOnTombstoneReset,
@@ -1753,13 +1725,15 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
     static const char *hash_reads[] = {
         "HGET", "HMGET", "HGETALL", "HKEYS", "HVALS", "HLEN", "HEXISTS", "HTTL", "HPTTL"
     };
-    ValkeyModuleAACRDTMethodsV2 hash_m = {
+    ValkeyModuleAACRDTMethodsV3 hash_m = {
         .version = VALKEYMODULE_AACRDT_VERSION,
         .crdt_type_id = CRDT_TYPE_HASH,
+        .capabilities = VALKEYMODULE_AACRDT_CAP_REQUIRES_DESTRUCTIVE_REJOIN,
         .type_name = "hash",
         .intercept_cmd = hashInterceptCmd,
         .merge_delta = hashMergeDeltaCB,
         .merge_state = hashMergeStateCB,
+        .classify_delta = hashClassifyDelta,
         .gc_tombstones = hashGcCB,
         .slot_export_meta = hashSlotExportMeta,
         .on_tombstone_reset = hashOnTombstoneReset,

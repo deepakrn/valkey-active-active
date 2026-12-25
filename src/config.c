@@ -2919,12 +2919,6 @@ int updateAppendFsync(const char **err) {
     return 1;
 }
 
-static int updateBioAofOffloadEnabled(const char **err) {
-    UNUSED(err);
-    replyBlockingReset();
-    return 1;
-}
-
 static int isValidAppendOnly(int val, const char **err) {
     if (val && server.aa_enabled && !server.aof_use_rdb_preamble) {
         if (err) *err = "Active-Active with AOF requires aof-use-rdb-preamble yes";
@@ -2941,17 +2935,11 @@ static int isValidAofUseRdbPreamble(int val, const char **err) {
     return 1;
 }
 
-static int isValidAaAllowV1Compat(int val, const char **err) {
-    if (val && server.aa_enabled) {
-        if (err) *err = "aa-allow-v1-compat yes is rejected when aa-enabled yes";
-        return 0;
-    }
-    return 1;
-}
-
 static int isValidAaFencedRejoinPolicy(int val, const char **err) {
-    if (val == AA_REJOIN_MERGE_POST_GC && server.aa_enabled && aaHasRegisteredPNCounter()) {
-        if (err) *err = "merge-post-gc rejoin policy is unsupported with PN-Counter CRDT loaded";
+    if (val == AA_REJOIN_MERGE_POST_GC && server.aa_enabled &&
+        aa_hooks.has_capability &&
+        aa_hooks.has_capability(VALKEYMODULE_AACRDT_CAP_REQUIRES_DESTRUCTIVE_REJOIN)) {
+        if (err) *err = "merge-post-gc rejoin policy is unsupported with loaded CRDT capabilities";
         return 0;
     }
     return 1;
@@ -2979,6 +2967,20 @@ static int updateAaSimFsyncHold(const char **err) {
                            : server.aa_aof_batch_seq_committed;
         aaOnDurableCommit(seq, 0);
     }
+    return 1;
+}
+
+static int isValidAaAllowV1Compat(int val, const char **err) {
+    if (val && server.aa_enabled) {
+        if (err) *err = "aa-allow-v1-compat yes is rejected when aa-enabled yes";
+        return 0;
+    }
+    return 1;
+}
+
+static int updateBioAofOffloadEnabled(const char **err) {
+    UNUSED(err);
+    replyBlockingReset();
     return 1;
 }
 
@@ -3688,10 +3690,10 @@ standardConfig static_configs[] = {
 #endif
     createStringConfig("locale-collate", NULL, MODIFIABLE_CONFIG, ALLOW_EMPTY_STRING, server.locale_collate, "", NULL, updateLocaleCollate),
     createStringConfig("debug-context", NULL, MODIFIABLE_CONFIG | DEBUG_CONFIG | HIDDEN_CONFIG, ALLOW_EMPTY_STRING, server.debug_context, "", NULL, NULL),
-    createStringConfig("aa-lineage-filename", NULL, IMMUTABLE_CONFIG, ALLOW_EMPTY_STRING, server.aa_lineage_filename, "aa-lineage.conf", NULL, NULL),
     createStringConfig("aa-shard-uuid", NULL, IMMUTABLE_CONFIG, ALLOW_EMPTY_STRING, server.aa_shard_uuid_cfg, "", NULL, NULL),
-    createStringConfig("aa-cluster-peers", NULL, IMMUTABLE_CONFIG, ALLOW_EMPTY_STRING, server.aa_cluster_peers, "", NULL, NULL),
+    createStringConfig("aa-lineage-filename", NULL, IMMUTABLE_CONFIG, ALLOW_EMPTY_STRING, server.aa_lineage_filename, "aa-lineage.conf", NULL, NULL),
     createStringConfig("aa-fenced-rejoin-dump-path", NULL, MODIFIABLE_CONFIG, ALLOW_EMPTY_STRING, server.aa_fenced_rejoin_dump_path, "", NULL, NULL),
+    createStringConfig("aa-cluster-peers", NULL, IMMUTABLE_CONFIG, ALLOW_EMPTY_STRING, server.aa_cluster_peers, "", NULL, NULL),
 
     /* SDS Configs */
     createSDSConfig("primaryauth", "masterauth", MODIFIABLE_CONFIG | SENSITIVE_CONFIG, EMPTY_STRING_IS_NULL, server.primary_auth, NULL, NULL, NULL),
@@ -3723,7 +3725,6 @@ standardConfig static_configs[] = {
     createEnumConfig("cluster-replica-no-failover", "cluster-slave-no-failover", MODIFIABLE_CONFIG, cluster_replica_no_failover_enum, server.cluster_replica_no_failover, CLUSTER_REPLICA_NO_FAILOVER_NO, NULL, updateClusterFlags), /* Failover by default. */
     createEnumConfig("repl-compression", NULL, MODIFIABLE_CONFIG, repl_compression_enum, server.repl_compression, REPL_COMPRESSION_NO, isValidReplCompression, NULL),
     createEnumConfig("forkless-policy", NULL, MODIFIABLE_CONFIG, forkless_policy_enum, server.forkless_policy, FORKLESS_POLICY_REQUIRE_FORK, isValidForklessPolicy, updateForklessPolicy),
-    createEnumConfig("aa-fenced-rejoin-policy", NULL, MODIFIABLE_CONFIG, aa_fenced_rejoin_policy_enum, server.aa_fenced_rejoin_policy, AA_REJOIN_DESTRUCTIVE, isValidAaFencedRejoinPolicy, NULL),
 
     /* Integer configs */
     createIntConfig("databases", NULL, IMMUTABLE_CONFIG, 1, INT_MAX, server.config_databases, 16, INTEGER_CONFIG, NULL, NULL),
@@ -3780,11 +3781,15 @@ standardConfig static_configs[] = {
     createIntConfig("hotkeys-sampling-percentage", NULL, MODIFIABLE_CONFIG, 1, 100, server.hotkeys_sampling_percentage, 1, INTEGER_CONFIG, NULL, hotkeysSamplingCallback),
     createIntConfig("hotkeys-top-k", NULL, MODIFIABLE_CONFIG, 0, 1000, server.hotkeys_top_k, 0, INTEGER_CONFIG, NULL, hotkeysTopKCallback),
     createIntConfig("hotkeys-window-seconds", NULL, MODIFIABLE_CONFIG, 1, 300, server.hotkeys_window_seconds, 1, INTEGER_CONFIG, NULL, hotkeysWindowCallback),
+    createIntConfig("aa-fullsync-load-max-keys", NULL, MODIFIABLE_CONFIG, 1, 1000000, server.aa_fullsync_load_max_keys, AA_FULLSYNC_LOAD_MAX_KEYS_DEFAULT, INTEGER_CONFIG, NULL, NULL),
+    createIntConfig("aa-max-concurrent-fullsyncs", NULL, MODIFIABLE_CONFIG, 1, 1024, server.aa_max_concurrent_fullsyncs, AA_MAX_CONCURRENT_FULLSYNCS_DEFAULT, INTEGER_CONFIG, NULL, NULL),
+    createEnumConfig("aa-fenced-rejoin-policy", NULL, MODIFIABLE_CONFIG, aa_fenced_rejoin_policy_enum, server.aa_fenced_rejoin_policy, AA_REJOIN_DESTRUCTIVE, isValidAaFencedRejoinPolicy, NULL),
+    createLongLongConfig("aa-peer-eject-timeout-ms", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.aa_peer_eject_timeout_ms, AA_PEER_EJECT_TIMEOUT_MS_DEFAULT, INTEGER_CONFIG, NULL, NULL),
+    createLongLongConfig("aa-eject-cooldown-ms", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.aa_eject_cooldown_ms, AA_EJECT_COOLDOWN_MS_DEFAULT, INTEGER_CONFIG, NULL, NULL),
+    createLongLongConfig("aa-emergency-eject-min-silence-ms", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.aa_emergency_eject_min_silence_ms, AA_EMERGENCY_EJECT_MIN_SILENCE_MS_DEFAULT, INTEGER_CONFIG, NULL, NULL),
     createIntConfig("aa-proto-version", NULL, IMMUTABLE_CONFIG, 4, 4, server.aa_proto_version, 4, INTEGER_CONFIG, NULL, NULL),
     createIntConfig("aa-deployment-id", NULL, IMMUTABLE_CONFIG, 0, 65534, server.aa_deployment_id, 0, INTEGER_CONFIG, aaDeploymentIdIsValid, NULL),
     createIntConfig("aa-embed-threshold-bytes", NULL, IMMUTABLE_CONFIG, 128, 144, server.aa_embed_threshold_bytes, 128, INTEGER_CONFIG, NULL, NULL),
-    createIntConfig("aa-max-concurrent-fullsyncs", NULL, MODIFIABLE_CONFIG, 1, 1024, server.aa_max_concurrent_fullsyncs, AA_MAX_CONCURRENT_FULLSYNCS_DEFAULT, INTEGER_CONFIG, NULL, NULL),
-    createIntConfig("aa-fullsync-load-max-keys", NULL, MODIFIABLE_CONFIG, 1, 1000000, server.aa_fullsync_load_max_keys, AA_FULLSYNC_LOAD_MAX_KEYS_DEFAULT, INTEGER_CONFIG, NULL, NULL),
 
     /* Unsigned int configs */
     createUIntConfig("maxclients", NULL, MODIFIABLE_CONFIG, 1, UINT_MAX, server.maxclients, 10000, INTEGER_CONFIG, NULL, updateMaxclients),
@@ -3820,13 +3825,10 @@ standardConfig static_configs[] = {
     createLongLongConfig("stream-node-max-entries", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.stream_node_max_entries, 100, INTEGER_CONFIG, NULL, NULL),
     createLongLongConfig("repl-backlog-size", NULL, MODIFIABLE_CONFIG, 1, LLONG_MAX, server.repl_backlog_size, 10 * 1024 * 1024, MEMORY_CONFIG, NULL, updateReplBacklogSize), /* Default: 10mb */
     createLongLongConfig("cluster-manual-failover-timeout", NULL, MODIFIABLE_CONFIG, 1, INT_MAX, server.cluster_mf_timeout, 5000, INTEGER_CONFIG, NULL, NULL),
+    createLongLongConfig("aa-fullsync-load-budget-us", NULL, MODIFIABLE_CONFIG, 100, LLONG_MAX, server.aa_fullsync_load_budget_us, AA_FULLSYNC_LOAD_BUDGET_US_DEFAULT, INTEGER_CONFIG, NULL, NULL),
     createLongLongConfig("aa-max-hlc-borrow-ms", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.aa_max_hlc_borrow_ms, AA_MAX_BORROW_MS_DEFAULT, INTEGER_CONFIG, NULL, NULL),
     createLongLongConfig("aa-max-clock-skew-ms", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.aa_max_clock_skew_ms, AA_MAX_SKEW_MS_DEFAULT, INTEGER_CONFIG, NULL, NULL),
-    createLongLongConfig("aa-peer-eject-timeout-ms", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.aa_peer_eject_timeout_ms, AA_PEER_EJECT_TIMEOUT_MS_DEFAULT, INTEGER_CONFIG, NULL, NULL),
-    createLongLongConfig("aa-eject-cooldown-ms", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.aa_eject_cooldown_ms, AA_EJECT_COOLDOWN_MS_DEFAULT, INTEGER_CONFIG, NULL, NULL),
-    createLongLongConfig("aa-emergency-eject-min-silence-ms", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.aa_emergency_eject_min_silence_ms, AA_EMERGENCY_EJECT_MIN_SILENCE_MS_DEFAULT, INTEGER_CONFIG, NULL, NULL),
     createLongLongConfig("aa-expire-grace-ms", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.aa_expire_grace_ms, 10000, INTEGER_CONFIG, NULL, NULL),
-    createLongLongConfig("aa-fullsync-load-budget-us", NULL, MODIFIABLE_CONFIG, 100, LLONG_MAX, server.aa_fullsync_load_budget_us, AA_FULLSYNC_LOAD_BUDGET_US_DEFAULT, INTEGER_CONFIG, NULL, NULL),
 
     /* Unsigned Long Long configs */
     createULongLongConfig("maxmemory", NULL, MODIFIABLE_CONFIG, 0, ULLONG_MAX, server.maxmemory, 0, MEMORY_CONFIG, NULL, updateMaxmemory),
@@ -3834,10 +3836,10 @@ standardConfig static_configs[] = {
     createULongLongConfig("aa-max-tombstone-bytes", NULL, MODIFIABLE_CONFIG, 0, ULLONG_MAX, server.aa_max_tombstone_bytes, 268435456ULL, MEMORY_CONFIG, NULL, NULL),
     createULongLongConfig("aa-origin-backlog-size", NULL, MODIFIABLE_CONFIG, 1024, ULLONG_MAX, server.aa_origin_backlog_size, AA_ORIGIN_BACKLOG_SIZE_DEFAULT, MEMORY_CONFIG, NULL, NULL),
     createULongLongConfig("aa-max-total-backlog-bytes", NULL, MODIFIABLE_CONFIG, 1024, ULLONG_MAX, server.aa_max_total_backlog_bytes, AA_MAX_TOTAL_BACKLOG_BYTES_DEFAULT, MEMORY_CONFIG, NULL, NULL),
+    createULongLongConfig("aa-max-fullsync-rdb-bytes", NULL, MODIFIABLE_CONFIG, 1, ULLONG_MAX, server.aa_max_fullsync_rdb_bytes, AA_MAX_FULLSYNC_RDB_BYTES_DEFAULT, MEMORY_CONFIG, NULL, NULL),
     createULongLongConfig("aa-max-outbound-hold-bytes", NULL, MODIFIABLE_CONFIG, 0, ULLONG_MAX, server.aa_max_outbound_hold_bytes, AA_MAX_OUTBOUND_HOLD_BYTES_DEFAULT, MEMORY_CONFIG, NULL, NULL),
     createULongLongConfig("aa-dedup-max-entries", NULL, MODIFIABLE_CONFIG, 1024, ULLONG_MAX, server.aa_dedup_max_entries, AA_DEDUP_MAX_ENTRIES_DEFAULT, INTEGER_CONFIG, NULL, NULL),
     createULongLongConfig("aa-ttl-inline-value-bytes", NULL, MODIFIABLE_CONFIG, 0, ULLONG_MAX, server.aa_ttl_inline_value_bytes, AA_TTL_INLINE_VALUE_BYTES_DEFAULT, MEMORY_CONFIG, NULL, NULL),
-    createULongLongConfig("aa-max-fullsync-rdb-bytes", NULL, MODIFIABLE_CONFIG, 1, ULLONG_MAX, server.aa_max_fullsync_rdb_bytes, AA_MAX_FULLSYNC_RDB_BYTES_DEFAULT, MEMORY_CONFIG, NULL, NULL),
 
     /* Size_t configs */
     createSizeTConfig("hash-max-listpack-entries", "hash-max-ziplist-entries", MODIFIABLE_CONFIG, 0, LONG_MAX, server.hash_max_listpack_entries, 512, INTEGER_CONFIG, NULL, NULL),

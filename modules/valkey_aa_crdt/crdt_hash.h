@@ -157,6 +157,10 @@ int aaHashLocalExpire(aaHash *h,
                       int *out_results,
                       crdtBuf *out_delta);
 
+/* Pure stateless delta classification matching VALKEYMODULE_AACRDT_DELTA_* codes:
+ * returns -1 (INVALID), 0 (MUTATION), or 1 (MAINTENANCE). */
+int hashClassifyDelta(const char *delta, size_t delta_len);
+
 /* Binary state codec (RDB & OP_CRDT_STATE); always writes v2, decodes v1 & v2 */
 int aaHashEncodeState(const aaHash *h, crdtBuf *out);
 aaHash *aaHashDecodeState(const char *buf, size_t len);

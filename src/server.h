@@ -1022,30 +1022,6 @@ typedef struct aaSlotFlushMeta {
     uint64_t flush_epoch;
 } aaSlotFlushMeta;
 
-/* Bounded lineage history entry for clean failover continuity */
-typedef struct aaLineageHistEntry {
-    char replid[CONFIG_RUN_ID_SIZE + 1]; /* NUL-terminated 40-char lowercase hex */
-    uint64_t failover_epoch;
-    uint64_t start_offset; /* inclusive canonical offset */
-    uint64_t end_offset;   /* exclusive canonical cutover */
-} aaLineageHistEntry;
-
-/* Sequenced outbound frame batch awaiting durable AOF commit */
-typedef struct aaHoldBatch {
-    uint64_t seq;           /* Monotonic AOF flush batch sequence (> 0) */
-    aaShardId shard_id;
-    uint16_t deployment_id;
-    uint64_t end_offset;
-    uint64_t hlc_watermark;
-    uint16_t *deployment_overflow;
-    size_t deployment_overflow_len;
-    sds frame;
-} aaHoldBatch;
-
-/* Active-Active fenced rejoin policy values */
-#define AA_REJOIN_DESTRUCTIVE 0
-#define AA_REJOIN_MERGE_POST_GC 1
-
 /* Database representation. There are multiple databases identified
  * by integers from 0 (the default database) up to the max configured
  * database. The database number is the 'id' field in the structure. */
@@ -1623,9 +1599,8 @@ typedef struct client {
 #ifdef LOG_REQ_RES
     clientReqResInfo reqres;
 #endif
-    struct clientReplyBlockingState reply_blocking_state;
-    /* Active-Active ICR_PEER state (heap-allocated only when AA active) */
     struct aaClientState *aa;
+    struct clientReplyBlockingState reply_blocking_state;
 } client;
 
 /* Forward declaration */
@@ -1984,6 +1959,29 @@ typedef enum childInfoType {
     CHILD_INFO_TYPE_SLOT_MIGRATION_COW_SIZE,
     CHILD_INFO_TYPE_REPL_OUTPUT_BYTES
 } childInfoType;
+
+/* Bounded lineage history entry for clean failover continuity */
+typedef struct aaLineageHistEntry {
+    char replid[CONFIG_RUN_ID_SIZE + 1]; /* NUL-terminated 40-char lowercase hex */
+    uint64_t failover_epoch;
+    uint64_t start_offset; /* inclusive canonical offset */
+    uint64_t end_offset;   /* exclusive canonical cutover */
+} aaLineageHistEntry;
+
+/* Sequenced outbound frame batch awaiting durable AOF commit */
+typedef struct aaHoldBatch {
+    uint64_t seq;           /* Monotonic AOF flush batch sequence (> 0) */
+    aaShardId shard_id;
+    uint16_t deployment_id;
+    uint64_t end_offset;
+    uint64_t hlc_watermark;
+    uint16_t *deployment_overflow;
+    size_t deployment_overflow_len;
+    sds frame;
+} aaHoldBatch;
+
+#define AA_REJOIN_DESTRUCTIVE 0
+#define AA_REJOIN_MERGE_POST_GC 1
 
 struct valkeyServer {
     /* General */
@@ -2716,84 +2714,28 @@ struct valkeyServer {
     bool aa_deployment_id_set; /* Distinguish an explicit zero from the default. */
     bool aa_deployment_id_conflict;
     char *aa_shard_uuid_cfg;
+    char *aa_cluster_peers;
     aaShardId aa_shard_id;
     char *aa_lineage_filename;
-    char *aa_cluster_peers;
-    unsigned long long aa_origin_backlog_size;
-    unsigned long long aa_max_total_backlog_bytes;
-    unsigned long long aa_max_outbound_hold_bytes;
-    unsigned long long aa_dedup_max_entries;
-    int aa_max_concurrent_fullsyncs;
-    long long aa_max_hlc_borrow_ms;
-    long long aa_max_clock_skew_ms;
-    long long aa_peer_eject_timeout_ms;
-    long long aa_eject_cooldown_ms;
-    long long aa_emergency_eject_min_silence_ms;
-    int aa_fenced_rejoin_policy;
-    char *aa_fenced_rejoin_dump_path;
-    int aa_self_fence_on_quorum_loss;
-    unsigned long long aa_max_tombstone_bytes;
-    unsigned long long aa_ttl_inline_value_bytes;
-    long long aa_expire_grace_ms;
-    int aa_embed_threshold_bytes;
-    int aa_lww_fallback_on_collections;
-    int aa_unsafe_nx_predicates;
-    int aa_zombie_write_fenced;
     int aa_debug_sim_fenced;
+    int aa_zombie_write_fenced;
     int aa_zombie_fenced;
     int aa_topology_fenced;
-    long long aa_failover_grace_until;
+    mstime_t aa_failover_grace_until;
     char aa_failover_former_primary[AA_CLUSTER_SHARD_HEX]; /* Matches CLUSTER_NAMELEN */
     uint64_t aa_last_emitted_epoch;
     int aa_emitted_at_epoch;
-    int aa_sim_fsync_hold;
-    int aa_self_fenced_quorum_loss;
-    long long aa_quorum_loss_since_mstime;
-    int aa_gc_drain_in_progress;
-    long long aa_last_eject_mstime;
-    int aa_active_fullsyncs;
-    unsigned long long aa_max_fullsync_rdb_bytes;
-    long long aa_fullsync_load_budget_us;
-    int aa_fullsync_load_max_keys;
-    int aa_allow_insecure_plaintext;
-    list *aa_fullsync_senders;
-    struct aaIncrRdbLoadState *aa_incr_load;
-    uint64_t aa_slot_fence_seq;
-    uint64_t aa_aof_hdr_max_epoch;
-    /* Self-origin failover lineage & bounded history */
-    uint64_t aa_failover_epoch;
-    uint64_t aa_prev_failover_epoch;
-    char aa_origin_replid2[CONFIG_RUN_ID_SIZE + 1];
-    uint64_t aa_second_replid_offset;
-    aaLineageHistEntry aa_lineage_history[AA_LINEAGE_HISTORY_CAP];
-    int aa_lineage_hist_head;
-    int aa_lineage_hist_count;
-    uint64_t aa_gc_floor_hlc;
-    hlcClock aa_clock;
-    list *aa_origin_backlogs;
-    size_t aa_backlog_total_bytes;
-    list *aa_v_repl;
-    list *aa_known_peers;
-    list *aa_retired_writers;
-    uint64_t aa_crdt_gc_sweep_gen;
-    list *aa_peer_links;
-    list *aa_outbound_peers;
-    _Atomic(size_t) aa_tombstone_mem;
-    list *aa_outbound_hold_list;
-    size_t aa_outbound_hold_bytes;
-    uint64_t aa_aof_batch_seq_next;
-    uint64_t aa_aof_batch_seq_committed;
-    uint64_t aa_applied_hlc_watermark;
-    uint64_t aa_durable_hlc_watermark;
-    uint64_t aa_lww_remote_won_total;
-    uint64_t aa_lww_remote_lost_total;
-    uint64_t aa_frames_sent_total;
-    uint64_t aa_frames_recv_total;
-    uint64_t aa_fenced_drops_total;
-    uint64_t aa_unsafe_fallback_total;
-    uint64_t aa_pfcount_suppressed_total;
-    uint64_t aa_type_clash_total;
+    uint64_t aa_duplicate_shard_id_total;
     uint64_t aa_same_deployment_tie_total;
+    uint64_t aa_pfcount_suppressed_total;
+    uint64_t aa_unsafe_fallback_total;
+    int aa_lww_fallback_on_collections;
+    int aa_unsafe_nx_predicates;
+    int aa_allow_insecure_plaintext;
+    uint64_t aa_frames_recv_total;
+    uint64_t aa_frames_sent_total;
+    uint64_t aa_overflow_drop_total;
+    uint64_t aa_crdt_gc_sweep_gen;
     uint64_t aa_streams_retired_gc_total;
     uint64_t aa_crdt_archived_slots_total;
     uint64_t aa_fork_detected_total;
@@ -2802,11 +2744,66 @@ struct valkeyServer {
     uint64_t aa_v1_downgrade_frames_total;
     uint64_t aa_peer_auth_failures_total;
     uint64_t aa_peer_tls_failures_total;
+    uint64_t aa_lww_remote_won_total;
+    uint64_t aa_lww_remote_lost_total;
+    uint64_t aa_type_clash_total;
+    unsigned long long aa_max_tombstone_bytes;
+    _Atomic size_t aa_tombstone_mem;
+    unsigned long long aa_ttl_inline_value_bytes;
+    unsigned long long aa_origin_backlog_size;
+    unsigned long long aa_max_total_backlog_bytes;
+    unsigned long long aa_max_outbound_hold_bytes;
+    int aa_max_concurrent_fullsyncs;
+    unsigned long long aa_max_fullsync_rdb_bytes;
+    long long aa_fullsync_load_budget_us;
+    int aa_fullsync_load_max_keys;
+    long long aa_peer_eject_timeout_ms;
+    long long aa_eject_cooldown_ms;
+    long long aa_emergency_eject_min_silence_ms;
+    int aa_self_fence_on_quorum_loss;
+    int aa_self_fenced_quorum_loss;
+    long long aa_quorum_loss_since_mstime;
+    int aa_gc_drain_in_progress;
+    long long aa_last_eject_mstime;
+    uint64_t aa_slot_fence_seq;
+    int aa_fenced_rejoin_policy;
+    char *aa_fenced_rejoin_dump_path;
+    struct aaIncrRdbLoadState *aa_incr_load;
+    uint64_t aa_fenced_drops_total;
+    int aa_active_fullsyncs;
+    list *aa_fullsync_senders;
+    int aa_sim_fsync_hold;
+    unsigned long long aa_dedup_max_entries;
+    aaLineageHistEntry aa_lineage_history[AA_LINEAGE_HISTORY_CAP];
+    int aa_lineage_hist_head;
+    int aa_lineage_hist_count;
+    list *aa_origin_backlogs;
+    size_t aa_backlog_total_bytes;
+    list *aa_v_repl;
+    list *aa_known_peers;
+    list *aa_retired_writers;
+    list *aa_peer_links;
+    list *aa_outbound_peers;
+    uint64_t aa_applied_hlc_watermark;
+    uint64_t aa_durable_hlc_watermark;
+    list *aa_outbound_hold_list;
+    size_t aa_outbound_hold_bytes;
+    uint64_t aa_aof_batch_seq_next;
+    uint64_t aa_aof_batch_seq_committed;
     uint64_t aa_backlog_oversize_reset_total;
     uint64_t aa_router_reroutes_total;
-    uint64_t aa_duplicate_shard_id_total;
-    uint64_t aa_overflow_drop_total;
-} ;
+    long long aa_expire_grace_ms;
+    long long aa_max_hlc_borrow_ms;
+    long long aa_max_clock_skew_ms;
+    int aa_embed_threshold_bytes;
+    uint64_t aa_failover_epoch;
+    uint64_t aa_prev_failover_epoch;
+    char aa_origin_replid2[CONFIG_RUN_ID_SIZE + 1];
+    uint64_t aa_second_replid_offset;
+    uint64_t aa_gc_floor_hlc;
+    uint64_t aa_aof_hdr_max_epoch;
+    hlcClock aa_clock;
+};
 
 #define MAX_KEYS_BUFFER 256
 
@@ -3177,9 +3174,9 @@ struct serverCommand {
                                     * (not the fullname), and the value is the serverCommand structure pointer. */
     struct serverCommand *parent;
     struct ValkeyModuleCommand *module_cmd; /* A pointer to the module command data (NULL if native command) */
-    sds info_cache[RESP_CACHE_INDEX_MAX];   /* Cached COMMAND INFO response: [0]=RESP2, [1]=RESP3 */
     uint8_t aa_crdt_write_id;               /* Registered AA CRDT writer type ID (0 = native/non-CRDT) */
     uint8_t aa_crdt_read_id;                /* Registered AA CRDT reader type ID (0 = native/non-CRDT) */
+    sds info_cache[RESP_CACHE_INDEX_MAX];   /* Cached COMMAND INFO response: [0]=RESP2, [1]=RESP3 */
 };
 
 struct serverError {
@@ -3319,8 +3316,6 @@ void detectWriteFirstkeyOnlyCommand(struct serverCommand *c);
 mstime_t commandTimeSnapshot(void);
 uint64_t crc64(uint64_t crc, const unsigned char *s, uint64_t l);
 void exitFromChild(int retcode);
-void setupChildSignalHandlers(void);
-void closeChildUnusedResourceAfterFork(void);
 long long serverPopcount(void *s, long count);
 int serverSetProcTitle(char *title);
 int validateProcTitleTemplate(const char *templ);
@@ -3669,8 +3664,8 @@ void trimStringObjectIfNeeded(robj *o, int trim_small_values);
 
 /* Objects with val and/or key embedded */
 robj *objectSetKeyAndExpire(robj *o, const_sds key, long long expire);
-robj *objectSetExpire(robj *o, long long expire);
 robj *objectSetExpireWithDb(robj *o, long long expire, int dbid);
+robj *objectSetExpire(robj *o, long long expire);
 void objectSetVal(robj *o, void *val);
 void objectUnembedVal(robj *o);
 void *objectGetVal(const robj *o);
@@ -3831,6 +3826,8 @@ void sendChildInfo(childInfoType info_type, size_t keys, char *pname);
 void receiveChildInfo(void);
 
 /* Fork helpers */
+void setupChildSignalHandlers(void);
+void closeChildUnusedResourceAfterFork(void);
 int serverFork(int purpose);
 int hasActiveChildProcess(void);
 int isSaveInProgress(void);
@@ -4727,9 +4724,9 @@ void migrateCommand(client *c);
 void askingCommand(client *c);
 void readonlyCommand(client *c);
 void readwriteCommand(client *c);
-void createDumpPayload(rio *payload, robj *o, robj *key, int dbid);
 int verifyDumpPayload(unsigned char *p, size_t len, uint16_t *rdbver_ptr);
 void dumpCommand(client *c);
+void createDumpPayload(rio *payload, robj *o, robj *keyobj, int dbid);
 void objectCommand(client *c);
 void memoryCommand(client *c);
 void clientCommand(client *c);
