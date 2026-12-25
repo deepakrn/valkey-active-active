@@ -113,6 +113,12 @@ int pnCounterInitFromString(aaPNCounter *c,
 int pnParseInt64(const char *s, size_t len, int64_t *out);
 int pnParseFixed128(const char *s, size_t len, crdt_i128 *out_scaled);
 
+/* Return 10^36 (maximum scaled magnitude for is_float==1 counters). */
+crdt_i128 pnFpMaxMagValue(void);
+
+/* Evaluate current counter value (raw int when !is_float; 10^18-scaled when is_float). */
+int pnCounterEvalRawChecked(const aaPNCounter *c, crdt_i128 *out);
+
 /* Format current counter value into buf (must hold >= 128 bytes). Returns formatted length. */
 size_t pnCounterFormatValue(const aaPNCounter *c, char *buf, size_t buf_sz);
 
@@ -131,6 +137,19 @@ int pnCounterApplyInt(aaPNCounter *c,
 int pnCounterApplyFloatStr(aaPNCounter *c,
                            const char *incr_str,
                            size_t incr_len,
+                           uint64_t hlc,
+                           uint16_t deployment_id,
+                           uint64_t writer_epoch,
+                           uint64_t replid_tag,
+                           crdtBuf *out_delta,
+                           const char **err_msg);
+
+/* Apply an already-parsed 10^18-scaled delta to an is_float==1 counter.
+ * Rejects !c || !c->is_float || |scaled_delta| > pnFpMaxMagValue() cleanly.
+ * Returns 1 on success (out_delta populated with 44 B v2 FP128 delta),
+ * 0 on overflow/OOM (err_msg set, c unchanged). */
+int pnCounterApplyFixed128(aaPNCounter *c,
+                           crdt_i128 scaled_delta,
                            uint64_t hlc,
                            uint16_t deployment_id,
                            uint64_t writer_epoch,

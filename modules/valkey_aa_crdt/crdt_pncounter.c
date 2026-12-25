@@ -34,6 +34,10 @@ static crdt_i128 pnFpMaxMag(void) {
     return ((crdt_i128)1000000000000000000ULL) * ((crdt_i128)1000000000000000000ULL);
 }
 
+crdt_i128 pnFpMaxMagValue(void) {
+    return pnFpMaxMag();
+}
+
 static int pnU128ToI128(crdt_u128 u, crdt_i128 *out) {
     if (u > (crdt_u128)CRDT_I128_MAX) return 0;
     *out = (crdt_i128)u;
@@ -938,20 +942,18 @@ int pnCounterApplyInt(aaPNCounter *c,
     return 1;
 }
 
-int pnCounterApplyFloatStr(aaPNCounter *c,
-                           const char *incr_str,
-                           size_t incr_len,
-                           uint64_t hlc,
-                           uint16_t deployment_id,
-                           uint64_t writer_epoch,
-                           uint64_t replid_tag,
-                           crdtBuf *out_delta,
-                           const char **err_msg) {
-    crdt_i128 delta = 0;
-    if (!pnParseFixed128(incr_str, incr_len, &delta)) {
-        if (err_msg) *err_msg = "value is not a valid float";
-        return 0;
-    }
+int pnCounterEvalRawChecked(const aaPNCounter *c, crdt_i128 *out) {
+    return pnEvalRawChecked(c, out);
+}
+
+static int pnApplyScaledDelta(aaPNCounter *c,
+                              crdt_i128 delta,
+                              uint64_t hlc,
+                              uint16_t deployment_id,
+                              uint64_t writer_epoch,
+                              uint64_t replid_tag,
+                              crdtBuf *out_delta,
+                              const char **err_msg) {
     if (!pnCanUpgradeToFloat(c, NULL, NULL)) {
         if (err_msg) *err_msg = "increment would overflow";
         return 0;
@@ -1002,6 +1004,39 @@ int pnCounterApplyFloatStr(aaPNCounter *c,
     }
     if (out_delta) pnEncodeDelta(c, slot, is_neg, out_delta);
     return 1;
+}
+
+int pnCounterApplyFloatStr(aaPNCounter *c,
+                           const char *incr_str,
+                           size_t incr_len,
+                           uint64_t hlc,
+                           uint16_t deployment_id,
+                           uint64_t writer_epoch,
+                           uint64_t replid_tag,
+                           crdtBuf *out_delta,
+                           const char **err_msg) {
+    crdt_i128 delta = 0;
+    if (!pnParseFixed128(incr_str, incr_len, &delta)) {
+        if (err_msg) *err_msg = "value is not a valid float";
+        return 0;
+    }
+    return pnApplyScaledDelta(c, delta, hlc, deployment_id, writer_epoch, replid_tag, out_delta, err_msg);
+}
+
+int pnCounterApplyFixed128(aaPNCounter *c,
+                           crdt_i128 scaled_delta,
+                           uint64_t hlc,
+                           uint16_t deployment_id,
+                           uint64_t writer_epoch,
+                           uint64_t replid_tag,
+                           crdtBuf *out_delta,
+                           const char **err_msg) {
+    crdt_i128 max_mag = pnFpMaxMag();
+    if (!c || !c->is_float || scaled_delta < -max_mag || scaled_delta > max_mag) {
+        if (err_msg) *err_msg = "increment would overflow";
+        return 0;
+    }
+    return pnApplyScaledDelta(c, scaled_delta, hlc, deployment_id, writer_epoch, replid_tag, out_delta, err_msg);
 }
 
 int pnCounterOnReset(aaPNCounter *c, uint64_t reset_hlc, uint16_t reset_deployment) {
