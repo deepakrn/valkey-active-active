@@ -6654,6 +6654,11 @@ void aaframeCommand(client *c) {
         if (!(sdslen(v2) == 1 && v2[0] == '-')) {
             aaApplyAofLineageHeader(NULL, 0, v2, sdslen(v2));
         }
+        /* Restore the persisted HLC high-water mark so writes after AOF compaction
+         * and a backward clock step across restart stay strictly monotonic. */
+        if (hdr.hlc > 0) {
+            hlcReceive(&server.aa_clock, hdr.hlc, mstime(), -1, NULL);
+        }
         goto done;
     }
 

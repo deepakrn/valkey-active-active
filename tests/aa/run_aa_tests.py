@@ -479,14 +479,19 @@ def test_aof_preamble_enforcement_and_bgrewrite_tombstones() -> None:
             assert lin_frames, f"structurally parsed AA_OP_ORIGIN_LINEAGE (0x07) frame missing: {parsed_frames!r}"
             lin_hdr, lin_sub = lin_frames[-1]
             assert lin_hdr["ver"] == 4 and lin_sub[0] == b"LINEAGE", f"unexpected 0x07 frame: {lin_hdr} {lin_sub}"
+            assert lin_hdr["hlc"] >= int(info1_pre["last_hlc"]), (
+                f"0x07 hlc {lin_hdr['hlc']} behind pre-rewrite last_hlc {info1_pre['last_hlc']}"
+            )
             assert int(lin_sub[1]) == epoch_bumped, f"0x07 epoch mismatch: {lin_sub!r} != {epoch_bumped}"
             assert f"{c1_uuid}@1={replid1}:{epoch_bumped}:".encode("ascii") in lin_sub[2], (
                 f"0x07 v_repl2 missing shard {c1_uuid}@1 tuple: {lin_sub[2]!r}"
             )
 
-            # Append a #HDR-protected 0x07 v3 frame carrying a HIGHER epoch & shard-2 v_repl2 NOT present in
-            # base.aof or aa-lineage.conf, AND downgrade aa-lineage.conf failover_epoch to 0 with valid CRC64.
+            # Append a #HDR-protected 0x07 v3 frame carrying a HIGHER epoch, a shard-2 v_repl2 NOT present in
+            # base.aof or aa-lineage.conf, AND a higher HLC simulating a backward wall-clock step across restart;
+            # downgrade aa-lineage.conf failover_epoch to 0 with valid CRC64.
             probe_epoch = epoch_bumped + 7
+            probe_hlc = hlc_pack(max(int(lin_hdr["hlc"] >> 16), int(time.time() * 1000)) + 60000, 42)
             probe_uuid2 = make_test_uuid(202)
             probe_replid2 = "2" * AA_REPLID_SIZE
             probe_v2 = f"{probe_uuid2}@2={probe_replid2}:9:777:555"
@@ -497,7 +502,7 @@ def test_aof_preamble_enforcement_and_bgrewrite_tombstones() -> None:
                 deployment_id=1,
                 dbid=0,
                 flags=0,
-                hlc=lin_hdr["hlc"],
+                hlc=probe_hlc,
                 shard_id=c1_uuid,
                 failover_epoch=probe_epoch,
                 origin_offset=lin_hdr["origin_offset"],
@@ -546,8 +551,17 @@ def test_aof_preamble_enforcement_and_bgrewrite_tombstones() -> None:
                 assert int(info_after["aa_failover_epoch"]) == probe_epoch, (
                     f"0x07 did not restore failover_epoch={probe_epoch} over stale aa-lineage.conf: {info_after}"
                 )
+                assert int(info_after["last_hlc"]) > probe_hlc, (
+                    f"0x07 did not advance last_hlc past high-water mark {probe_hlc}: {info_after}"
+                )
                 assert probe_v2.rsplit(":", 1)[0] + ":" in info_after.get("v_repl2", ""), (
                     f"0x07 did not restore {probe_v2!r} (epoch/replid/offset) into v_repl2: {info_after.get('v_repl2')!r}"
+                )
+                assert c.cmd("SET", "aof:post_hlc", "ok") == "OK"
+                post_meta = c.cmd_str("AA", "META", "aof:post_hlc")
+                post_hlc_m = re.search(r"hlc=(\d+)", post_meta)
+                assert post_hlc_m and int(post_hlc_m.group(1)) > probe_hlc, (
+                    f"post-restart write HLC regressed behind 0x07 high-water mark {probe_hlc}: {post_meta!r}"
                 )
                 assert c.cmd("SELECT", "1") == "OK"
                 assert c.cmd_str("GET", "db1:pn") == "42"
