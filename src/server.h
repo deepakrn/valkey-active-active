@@ -385,10 +385,37 @@ typedef enum blocking_type {
 #define CLIENT_TYPE_PRIMARY 3     /* Primary. */
 #define CLIENT_TYPE_SLOT_IMPORT 4 /* Slot import. */
 #define CLIENT_TYPE_SLOT_EXPORT 5 /* Slot export. */
-#define CLIENT_TYPE_COUNT 6       /* Total number of client types. */
-#define CLIENT_TYPE_OBUF_COUNT 3  /* Number of clients to expose to output \
-                                     buffer configuration. Just the first  \
-                                     three: normal, replica, pubsub. */
+#define CLIENT_TYPE_AA_PEER 6     /* Outbound Active-Active peer stream. */
+#define CLIENT_TYPE_COUNT 7       /* Total number of client types. */
+
+#define CLIENT_OBUF_NORMAL 0      /* Output-buffer limit class: normal */
+#define CLIENT_OBUF_REPLICA 1     /* Output-buffer limit class: replica */
+#define CLIENT_OBUF_PUBSUB 2      /* Output-buffer limit class: pubsub */
+#define CLIENT_OBUF_AA_PEER 3     /* Output-buffer limit class: aa-peer */
+#define CLIENT_TYPE_OBUF_COUNT 4  /* Number of output-buffer limit classes. */
+
+static inline int getClientObufClass(int client_class) {
+    switch (client_class) {
+    case CLIENT_TYPE_NORMAL:
+    case CLIENT_TYPE_PRIMARY:
+    case CLIENT_TYPE_SLOT_IMPORT: return CLIENT_OBUF_NORMAL;
+    case CLIENT_TYPE_REPLICA:
+    case CLIENT_TYPE_SLOT_EXPORT: return CLIENT_OBUF_REPLICA;
+    case CLIENT_TYPE_PUBSUB:      return CLIENT_OBUF_PUBSUB;
+    case CLIENT_TYPE_AA_PEER:     return CLIENT_OBUF_AA_PEER;
+    default:                      return -1;
+    }
+}
+
+static inline int obufClassToClientType(int obuf_class) {
+    switch (obuf_class) {
+    case CLIENT_OBUF_NORMAL:  return CLIENT_TYPE_NORMAL;
+    case CLIENT_OBUF_REPLICA: return CLIENT_TYPE_REPLICA;
+    case CLIENT_OBUF_PUBSUB:  return CLIENT_TYPE_PUBSUB;
+    case CLIENT_OBUF_AA_PEER: return CLIENT_TYPE_AA_PEER;
+    default:                  return -1;
+    }
+}
 
 /* Type of commandlog */
 typedef enum {
@@ -1327,6 +1354,7 @@ typedef struct ClientFlags {
     uint64_t forkless_managed : 1;         /* Client is owned by forkless save. Written only on the
                                             * main thread. The save thread only reads it */
     uint64_t icr_peer : 1;                 /* Active-Active inter-cluster replication peer link */
+    uint64_t aa_outbound_peer : 1;         /* Active-Active outbound peer stream */
 } ClientFlags;
 /* Ensure ClientFlags never silently grows beyond two uint64_t words.
  * If this fires, move a flag to a separate field or widen the limit. */
@@ -1596,6 +1624,7 @@ static inline int clientConnPostponeMaskFromIOState(client *c) {
  */
 static inline int getClientType(client *c) {
     if (unlikely(c->flag.primary)) return CLIENT_TYPE_PRIMARY;
+    if (unlikely(c->flag.aa_outbound_peer)) return CLIENT_TYPE_AA_PEER;
     /* Even though MONITOR clients are marked as replicas, we
      * want the expose them as normal clients. */
     if (unlikely(c->flag.replica) && !c->flag.monitor) return CLIENT_TYPE_REPLICA;
@@ -2663,6 +2692,7 @@ struct valkeyServer {
     /* Active-Active (AA) configuration and state */
     int aa_enabled;
     int aa_proto_version;
+    int aa_allow_v1_compat;
     int aa_deployment_id;
     bool aa_deployment_id_set; /* Distinguish an explicit zero from the default. */
     bool aa_deployment_id_conflict;
@@ -2696,9 +2726,11 @@ struct valkeyServer {
     list *aa_origin_backlogs;
     size_t aa_backlog_total_bytes;
     list *aa_v_repl;
+    list *aa_outbound_peers;
     uint64_t aa_applied_hlc_watermark;
     uint64_t aa_durable_hlc_watermark;
     uint64_t aa_backlog_oversize_reset_total;
+    uint64_t aa_router_reroutes_total;
     long long aa_expire_grace_ms;
     long long aa_max_hlc_borrow_ms;
     long long aa_max_clock_skew_ms;
