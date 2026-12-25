@@ -3607,7 +3607,7 @@ def test_pipelined_fullsync_dup_guard_and_wait_replconf_backoff() -> None:
 
 
 def test_uuid_lifecycle_and_v1_lineage_refusal() -> None:
-    """UUIDv4 auto-gen, persistence, conflict refusal, deprecated --aa-origin-id, and V1 lineage refusal."""
+    """UUIDv4 auto-gen, persistence, conflict refusal, and legacy lineage refusal."""
     with tempfile.TemporaryDirectory(prefix="valkey_aa_case_") as td:
         d = Path(td) / "node"
         # 1) Empty boot auto-generates valid lowercase RFC 4122 UUIDv4.
@@ -3633,30 +3633,17 @@ def test_uuid_lifecycle_and_v1_lineage_refusal() -> None:
         finally:
             n.stop(cleanup_dir=False)
 
-        # 3) Conflicting --aa-shard-uuid and --aa-region-id refuse startup cleanly.
+        # 3) Conflicting --aa-shard-uuid and --aa-deployment-id refuse startup cleanly.
         wrong_uuid = make_test_uuid(999)
         assert wrong_uuid != gen_uuid
         rc_u, log_u = run_server_expect_exit(d, deployment_id=1, shard_uuid=wrong_uuid)
         assert rc_u == 1, f"expected rc=1 on conflicting --aa-shard-uuid, got {rc_u}: {log_u[-400:]}"
         rc_r, log_r = run_server_expect_exit(d, deployment_id=2)
-        assert rc_r == 1, f"expected rc=1 on conflicting --aa-region-id, got {rc_r}: {log_r[-400:]}"
+        assert rc_r == 1, f"expected rc=1 on conflicting --aa-deployment-id, got {rc_r}: {log_r[-400:]}"
         rc_inv, log_inv = run_server_expect_exit(Path(td) / "inv", deployment_id=1, shard_uuid="NOT-A-UUID")
         assert rc_inv == 1, f"expected rc=1 on invalid --aa-shard-uuid, got {rc_inv}: {log_inv[-400:]}"
 
-        # 4) Deprecated --aa-origin-id maps to aa-deployment-id with warning.
-        dep_dir = Path(td) / "dep"
-        nd = ValkeyNode(data_dir=dep_dir, deployment_id=7, use_deprecated_origin_id=True)
-        try:
-            nd.start()
-            with nd.client() as cd:
-                dep_info = cd.aa_info()
-                assert dep_info["aa_deployment_id"] == "7"
-                assert dep_info["aa_region_id"] == "7"
-            assert "deprecated" in nd.read_log().lower() or "aa-origin-id" in nd.read_log().lower()
-        finally:
-            nd.stop(cleanup_dir=False)
-
-        # 5) Legacy # AA-LINEAGE-V1 and # AA-LINEAGE-V2 files refuse startup cleanly.
+        # 4) Legacy # AA-LINEAGE-V1 and # AA-LINEAGE-V2 files refuse startup cleanly.
         for magic in (
             b"# AA-LINEAGE-V1\norigin_id 1\nfailover_epoch 0\n",
             b"# AA-LINEAGE-V2\nversion 2\nregion_id 1\nshard_uuid " + make_test_uuid(1).encode() + b"\nfailover_epoch 0\n",
@@ -5995,8 +5982,7 @@ def test_post_promotion_pre_closure_orphan_crdt_delta_reemitted() -> None:
 
 
 def test_deployment_id_compat_and_conflicts() -> None:
-    """Verify CFG-01/02, NEG-01..05, MV-03 mTLS $13, MV-06 same-host IDs, and OBS-01 parity."""
-    import itertools
+    """Check the single identity setting separately from wire and storage compatibility."""
     from aa_testlib import VALKEY_SERVER
 
     def _parse_kv(raw: str) -> dict[str, str]:
@@ -6015,8 +6001,6 @@ def test_deployment_id_compat_and_conflicts() -> None:
             with ndef.client() as c:
                 assert c.cmd_str("CONFIG", "GET", "aa-enabled") == ["aa-enabled", "no"]
                 assert c.cmd_str("CONFIG", "GET", "aa-deployment-id") == ["aa-deployment-id", "0"]
-                assert c.cmd_str("CONFIG", "GET", "aa-region-id") == ["aa-region-id", "0"]
-                assert c.cmd_str("CONFIG", "GET", "aa-origin-id") == ["aa-origin-id", "0"]
         with ValkeyNode(
             data_dir=base / "dis",
             aa_enabled=False,
@@ -6025,94 +6009,55 @@ def test_deployment_id_compat_and_conflicts() -> None:
             with ndis.client() as c:
                 assert c.cmd_str("CONFIG", "GET", "aa-enabled") == ["aa-enabled", "no"]
                 assert c.cmd_str("CONFIG", "GET", "aa-deployment-id") == ["aa-deployment-id", "2"]
-                assert c.cmd_str("CONFIG", "GET", "aa-region-id") == ["aa-region-id", "0"]
-                assert c.cmd_str("CONFIG", "GET", "aa-origin-id") == ["aa-origin-id", "0"]
 
-        # 2) Valid aliases & all 6 permutations of matching 3-flag startup.
-        for kw, flag_name in (
-            ({"use_deprecated_region_id": True}, "aa-region-id"),
-            ({"use_deprecated_origin_id": True}, "aa-origin-id"),
-        ):
-            with ValkeyNode(data_dir=base / f"leg_{flag_name}", deployment_id=5, **kw) as nleg:
-                with nleg.client() as c:
-                    assert c.cmd_str("CONFIG", "GET", "aa-deployment-id") == ["aa-deployment-id", "5"]
-                    assert c.cmd_str("CONFIG", "GET", flag_name) == [flag_name, "5"]
-                    expect_resp_error(
-                        lambda: c.cmd("CONFIG", "SET", "aa-deployment-id", "6"),
-                        "immutable",
-                        "CONFIG SET aa-deployment-id immutable",
-                    )
-                assert "deprecated" in nleg.read_log().lower()
+        # Only aa-deployment-id configures the writer. A wire token is not a startup option.
+        obsolete = ("aa-region-id", "aa-origin-id")
+        for name in obsolete:
+            conf = base / f"{name}.conf"
+            conf.write_text(f"aa-enabled yes\naa-deployment-id 7\n{name} 7\n", encoding="utf-8")
+            for args in ([str(conf)], ["--aa-enabled", "yes", f"--{name}", "7"]):
+                res = subprocess.run(
+                    [str(VALKEY_SERVER), *args, "--bind", "127.0.0.1", "--port", str(alloc_free_port()), "--dir", str(base)],
+                    capture_output=True, text=True, timeout=5,
+                )
+                error = res.stdout + res.stderr
+                assert res.returncode != 0 and name in error and "Bad directive" in error, error
 
-        three = [("--aa-deployment-id", "9"), ("--aa-region-id", "9"), ("--aa-origin-id", "9")]
-        for idx, perm in enumerate(itertools.permutations(three)):
-            flat = [x for pair in perm for x in pair]
-            d_p = base / f"perm_{idx}"
-            d_p.mkdir(parents=True, exist_ok=True)
-            p = alloc_free_port()
-            proc = subprocess.Popen(
-                [str(VALKEY_SERVER), "--port", str(p), "--bind", "127.0.0.1", "--dir", str(d_p),
-                 "--save", "", "--appendonly", "no", "--daemonize", "no", "--protected-mode", "no",
-                 "--aa-enabled", "yes", "--aa-allow-insecure-plaintext", "yes"] + flat,
-                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-            )
+        # A rewritten config must still select the same deployment on restart.
+        rw_dir = base / "rewrite"
+        rw_dir.mkdir()
+        rw_conf = rw_dir / "valkey.conf"
+        rw_port = alloc_free_port()
+        rw_conf.write_text(
+            f'port {rw_port}\nbind 127.0.0.1\ndir {rw_dir}\nsave ""\nappendonly no\n'
+            'aa-enabled yes\naa-deployment-id 7\n', encoding="utf-8",
+        )
+        for attempt in range(2):
+            proc = subprocess.Popen([str(VALKEY_SERVER), str(rw_conf)], stdout=subprocess.DEVNULL)
             try:
-                wait_until(lambda: _can_ping(p), timeout=6.0, desc=f"perm {idx}")
-                with RespClient("127.0.0.1", p) as c:
-                    assert c.cmd_str("CONFIG", "GET", "aa-deployment-id") == ["aa-deployment-id", "9"]
+                wait_until(lambda: _can_ping(rw_port), timeout=6.0, desc="deployment ID restart")
+                with RespClient("127.0.0.1", rw_port) as c:
+                    assert c.cmd_str("CONFIG", "GET", "aa-deployment-id") == ["aa-deployment-id", "7"]
+                    for name in obsolete:
+                        assert c.cmd_str("CONFIG", "GET", name) == []
+                    expect_resp_error(lambda: c.cmd("CONFIG", "SET", "aa-deployment-id", "6"), "immutable")
+                    if attempt == 0:
+                        assert c.cmd_str("CONFIG", "REWRITE") == "OK"
             finally:
                 proc.terminate()
                 proc.wait(timeout=5)
+        directives = [line.split() for line in rw_conf.read_text(encoding="utf-8").splitlines() if line.strip()]
+        assert [row for row in directives if row[0] == "aa-deployment-id"] == [["aa-deployment-id", "7"]]
+        assert not any(row[0] in obsolete for row in directives)
 
-        # 3) Legacy-only startup + CONFIG REWRITE suppresses deprecated lines + clean restart.
-        for legacy_opt in ("aa-region-id", "aa-origin-id"):
-            rw_dir = base / f"rw_{legacy_opt}"
-            rw_dir.mkdir(parents=True, exist_ok=True)
-            rw_conf = rw_dir / "valkey.conf"
-            rw_port = alloc_free_port()
-            rw_conf.write_text(
-                f'port {rw_port}\nbind 127.0.0.1\ndir {rw_dir}\nsave ""\nappendonly no\n'
-                f'protected-mode no\naa-enabled yes\n{legacy_opt} 7\n'
-                f'aa-allow-insecure-plaintext yes\n',
-                encoding="utf-8",
-            )
-            proc = subprocess.Popen([str(VALKEY_SERVER), str(rw_conf)], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-            try:
-                wait_until(lambda: _can_ping(rw_port), timeout=6.0, desc=f"boot {legacy_opt}")
-                with RespClient("127.0.0.1", rw_port) as c:
-                    assert c.cmd_str("CONFIG", "GET", "aa-deployment-id") == ["aa-deployment-id", "7"]
-                    assert c.cmd_str("CONFIG", "REWRITE") == "OK"
-            finally:
-                proc.terminate()
-                proc.wait(timeout=5)
-            rewritten = rw_conf.read_text(encoding="utf-8")
-            rw_keys = [ln.split()[0].lower() for ln in rewritten.splitlines() if ln.strip() and not ln.strip().startswith("#")]
-            assert "aa-deployment-id 7" in rewritten, rewritten
-            assert "aa-region-id" not in rw_keys and "aa-origin-id" not in rw_keys, rewritten
-            proc2 = subprocess.Popen([str(VALKEY_SERVER), str(rw_conf)], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-            try:
-                wait_until(lambda: _can_ping(rw_port), timeout=6.0, desc=f"restart rewritten {legacy_opt}")
-                with RespClient("127.0.0.1", rw_port) as c:
-                    assert c.cmd_str("CONFIG", "GET", "aa-deployment-id") == ["aa-deployment-id", "7"]
-            finally:
-                proc2.terminate()
-                proc2.wait(timeout=5)
-
-        # 4) NEG-01/02: cross-alias conflicts, explicit-0 conflicts, repeated identical param conflicts, and bounds.
+        # Repeated identical IDs are harmless. Conflicting IDs must not silently change ownership.
+        with ValkeyNode(deployment_id=9, extra_args=["--aa-deployment-id", "9"]) as node:
+            with node.client() as c:
+                assert c.cmd_str("CONFIG", "GET", "aa-deployment-id") == ["aa-deployment-id", "9"]
         neg_args_list = [
-            ["--aa-deployment-id", "1", "--aa-region-id", "2"],
-            ["--aa-region-id", "2", "--aa-deployment-id", "1"],
-            ["--aa-deployment-id", "1", "--aa-origin-id", "2"],
-            ["--aa-origin-id", "2", "--aa-deployment-id", "1"],
-            ["--aa-region-id", "1", "--aa-origin-id", "2"],
-            ["--aa-deployment-id", "0", "--aa-region-id", "2"],
-            ["--aa-region-id", "0", "--aa-deployment-id", "2"],
-            ["--aa-deployment-id", "0", "--aa-origin-id", "2"],
-            ["--aa-origin-id", "0", "--aa-deployment-id", "2"],
             ["--aa-deployment-id", "1", "--aa-deployment-id", "2"],
             ["--aa-deployment-id", "0", "--aa-deployment-id", "2"],
-            ["--aa-region-id", "1", "--aa-region-id", "2"],
-            ["--aa-origin-id", "1", "--aa-origin-id", "2"],
+            ["--aa-deployment-id", "2", "--aa-deployment-id", "0"],
         ]
         for idx, extra in enumerate(neg_args_list):
             d_n = base / f"neg_{idx}"

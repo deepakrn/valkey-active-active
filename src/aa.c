@@ -923,45 +923,10 @@ static void aaSeedClusterPeersConfig(void) {
 
 void aaCheckPreClusterStartupConfig(void) {
     if (!server.aa_enabled) return;
-    if (server.aa_id_dup_conflict_name) {
-        serverLog(LL_WARNING, "AA: Conflicting %s=%d and %s=%d; aborting",
-                  server.aa_id_dup_conflict_name, server.aa_id_dup_val_a,
-                  server.aa_id_dup_conflict_name, server.aa_id_dup_val_b);
+    if (server.aa_deployment_id_conflict) {
+        serverLog(LL_WARNING, "AA: Conflicting aa-deployment-id values; aborting");
         exit(1);
     }
-    /* Resolve canonical aa-deployment-id alongside deprecated aa-region-id and
-     * aa-origin-id compatibility inputs. Explicit-presence bits ensure an
-     * explicit 0 conflicts with any non-zero value in every option order. */
-    struct {
-        const char *name;
-        int set;
-        int val;
-    } ids[3] = {
-        {"aa-deployment-id", (server.aa_id_explicit_mask & 0x01) != 0 || server.aa_deployment_id != 0, server.aa_deployment_id},
-        {"aa-region-id",     (server.aa_id_explicit_mask & 0x02) != 0 || server.aa_region_id_cfg != 0, server.aa_region_id_cfg},
-        {"aa-origin-id",     (server.aa_id_explicit_mask & 0x04) != 0 || server.aa_origin_id != 0,     server.aa_origin_id},
-    };
-    int resolved = server.aa_deployment_id;
-    for (int i = 0; i < 3; i++) {
-        if (!ids[i].set) continue;
-        for (int j = i + 1; j < 3; j++) {
-            if (!ids[j].set) continue;
-            if (ids[i].val != ids[j].val) {
-                serverLog(LL_WARNING, "AA: Conflicting %s=%d and %s=%d; aborting",
-                          ids[i].name, ids[i].val, ids[j].name, ids[j].val);
-                exit(1);
-            }
-        }
-        if (i > 0 && server.aa_deployment_id == 0 && ids[i].val != 0) {
-            serverLog(LL_WARNING, "AA: Config %s is deprecated; mapping to aa-deployment-id=%d",
-                      ids[i].name, ids[i].val);
-            resolved = ids[i].val;
-        } else if (i > 0 && (server.aa_id_explicit_mask & (1U << i)) != 0 && server.aa_deployment_id != 0) {
-            serverLog(LL_WARNING, "AA: Config %s is deprecated; mapping to aa-deployment-id=%d",
-                      ids[i].name, server.aa_deployment_id);
-        }
-    }
-    server.aa_deployment_id = resolved;
     if (server.aa_deployment_id <= 0 || server.aa_deployment_id > 65534) {
         serverLog(LL_WARNING, "AA: Invalid aa-deployment-id=%d (must be 1..65534); aborting", server.aa_deployment_id);
         exit(1);

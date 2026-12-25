@@ -655,12 +655,8 @@ class ValkeyNode:
         *,
         data_dir: Optional[Path] = None,
         port: Optional[int] = None,
-        deployment_id: Optional[int] = None,
-        region_id: Optional[int] = None,
-        origin_id: int = 1,
+        deployment_id: int = 1,
         shard_uuid: Optional[str] = None,
-        use_deprecated_region_id: bool = False,
-        use_deprecated_origin_id: bool = False,
         aa_enabled: bool = True,
         load_crdt: bool = False,
         cluster_enabled: bool = False,
@@ -681,17 +677,8 @@ class ValkeyNode:
             self.data_dir.mkdir(parents=True, exist_ok=True)
         self.port = port if port is not None else alloc_free_port()
         self.bus_port = alloc_free_port() if cluster_enabled else None
-        resolved_id = (
-            deployment_id
-            if deployment_id is not None
-            else (region_id if region_id is not None else origin_id)
-        )
-        self.deployment_id = resolved_id
-        self.region_id = resolved_id
-        self.origin_id = resolved_id
+        self.deployment_id = deployment_id
         self.shard_uuid_cfg = shard_uuid
-        self.use_deprecated_region_id = use_deprecated_region_id
-        self.use_deprecated_origin_id = use_deprecated_origin_id
         self.aa_enabled = aa_enabled
         self.load_crdt = load_crdt
         self.cluster_enabled = cluster_enabled
@@ -721,15 +708,9 @@ class ValkeyNode:
             "--enable-debug-command", "yes",
         ]
         if self.aa_enabled:
-            if self.use_deprecated_origin_id:
-                id_flag = "--aa-origin-id"
-            elif self.use_deprecated_region_id:
-                id_flag = "--aa-region-id"
-            else:
-                id_flag = "--aa-deployment-id"
             cmd += [
                 "--aa-enabled", "yes",
-                id_flag, str(self.deployment_id),
+                "--aa-deployment-id", str(self.deployment_id),
             ]
             if self.shard_uuid_cfg is not None:
                 cmd += ["--aa-shard-uuid", self.shard_uuid_cfg]
@@ -874,12 +855,8 @@ class ValkeyNode:
 def run_server_expect_exit(
     data_dir: Path,
     *,
-    deployment_id: Optional[int] = None,
-    region_id: Optional[int] = None,
-    origin_id: int = 1,
+    deployment_id: int = 1,
     shard_uuid: Optional[str] = None,
-    use_deprecated_region_id: bool = False,
-    use_deprecated_origin_id: bool = False,
     aa_enabled: bool = True,
     cluster_enabled: bool = False,
     load_crdt: bool = False,
@@ -891,11 +868,7 @@ def run_server_expect_exit(
     node = ValkeyNode(
         data_dir=data_dir,
         deployment_id=deployment_id,
-        region_id=region_id,
-        origin_id=origin_id,
         shard_uuid=shard_uuid,
-        use_deprecated_region_id=use_deprecated_region_id,
-        use_deprecated_origin_id=use_deprecated_origin_id,
         aa_enabled=aa_enabled,
         cluster_enabled=cluster_enabled,
         load_crdt=load_crdt,

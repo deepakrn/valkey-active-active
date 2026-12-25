@@ -10,7 +10,7 @@ These are measurements of a prototype on **one Linux machine**. We ran separate
 Valkey processes as independently writable **deployments** (labeled as simulated
 regions in the recorded archive) and added network delay between them. Each
 deployment is identified by a numeric `deployment_id` (`--aa-deployment-id`,
-`1..65534`; legacy `--aa-region-id` remains accepted for compatibility). Two
+`1..65534`). Two
 independent clusters in the same zone need distinct IDs; one cluster spanning
 three zones uses one ID. We did not deploy servers in different countries or
 test a complete application. The raw numbers and labels in `results.json` are

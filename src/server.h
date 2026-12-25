@@ -2713,12 +2713,8 @@ struct valkeyServer {
     int aa_proto_version;
     int aa_allow_v1_compat;
     int aa_deployment_id;
-    int aa_region_id_cfg; /* Deprecated config alias for aa-deployment-id; never read in engine logic */
-    int aa_origin_id;     /* Deprecated config alias for aa-deployment-id; never read in engine logic */
-    uint8_t aa_id_explicit_mask; /* Bitmask: 1=deployment-id, 2=region-id, 4=origin-id explicitly set */
-    const char *aa_id_dup_conflict_name; /* Sticky repeated-directive conflict (checked only if aa-enabled yes) */
-    int aa_id_dup_val_a;
-    int aa_id_dup_val_b;
+    bool aa_deployment_id_set; /* Distinguish an explicit zero from the default. */
+    bool aa_deployment_id_conflict;
     char *aa_shard_uuid_cfg;
     aaShardId aa_shard_id;
     char *aa_lineage_filename;

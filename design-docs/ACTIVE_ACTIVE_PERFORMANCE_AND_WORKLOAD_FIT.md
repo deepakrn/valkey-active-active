@@ -1,10 +1,9 @@
 # Is Valkey Active-Active a good fit for your application?
 
-**Use Active-Active when two independently writable deployments need to accept
-writes independently and the application can reconcile those writes later.** A
-**deployment** (configured with `aa-deployment-id`, `1..65534`; legacy
-`aa-region-id` remains accepted for compatibility) is one standalone primary with
-its local replicas, or one Valkey Cluster including all of its shards. Physical
+**Use Active-Active when two deployments need to accept writes independently and
+the application can reconcile them later.** A deployment is a standalone primary with
+its local replicas, or one Valkey Cluster including all of its shards. Set a
+unique `aa-deployment-id` between 1 and 65,534 for each deployment. Physical
 geography does not define a deployment: two independent clusters in the same
 zone need distinct IDs, while one cluster spanning three zones uses one ID.
 
