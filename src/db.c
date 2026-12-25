@@ -238,6 +238,7 @@ static void dbAddInternal(serverDb *db, robj *key, robj **valref, int update_if_
      * For example, this is needed when a hash is moved to a new DB (e.g. MOVE). */
     dbTrackKeyWithVolatileItems(db, val);
     initObjectLRUOrLFU(val);
+    if (server.aa_enabled) debugServerAssertWithInfo(NULL, key, val->hasembkey);
     kvstoreHashtableAdd(db->keys, dict_index, val);
     signalKeyAsReady(db, key, val->type);
     notifyKeyspaceEvent(NOTIFY_NEW, "new", key, db->id);
@@ -315,6 +316,7 @@ int dbAddRDBLoad(serverDb *db, sds key, robj **valref) {
         serverLog(LL_WARNING, "dbAddRDBLoad failed to duplicate shared object for db %d", db->id);
         return 0;
     }
+    if (server.aa_enabled) debugServerAssertWithInfo(NULL, NULL, val->hasembkey);
     kvstoreHashtableInsertAtPosition(db->keys, dict_index, val, &pos);
     initObjectLRUOrLFU(val);
 

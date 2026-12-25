@@ -1,0 +1,26 @@
+{
+    "AAFRAME": {
+        "summary": "Internal Active-Active replication frame command.",
+        "group": "server",
+        "since": "10.0.0",
+        "arity": -3,
+        "function": "aaframeCommand",
+        "doc_flags": [
+            "SYSCMD"
+        ],
+        "command_flags": [
+            "WRITE",
+            "ADMIN",
+            "LOADING",
+            "STALE",
+            "NOSCRIPT",
+            "FAST"
+        ],
+        "acl_categories": [
+            "ADMIN",
+            "DANGEROUS",
+            "WRITE",
+            "FAST"
+        ]
+    }
+}
