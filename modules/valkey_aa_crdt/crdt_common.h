@@ -13,6 +13,7 @@
 #define CRDT_TYPE_PNCOUNTER 1
 #define CRDT_TYPE_ORSET     2
 #define CRDT_TYPE_HASH      3
+#define CRDT_TYPE_ZSET      4
 
 /* Pluggable allocator hooks so CRDT engines use ValkeyModule_Alloc in .so
  * and libc malloc in standalone ASan unit tests without multi-TU globals. */

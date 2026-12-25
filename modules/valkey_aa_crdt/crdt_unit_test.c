@@ -2,6 +2,7 @@
 #include "crdt_pncounter.h"
 #include "crdt_orset.h"
 #include "crdt_hash.h"
+#include "crdt_zset.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -2876,6 +2877,229 @@ static void test_hash_classify_delta(void) {
     printf("[PASS] test_hash_classify_delta\n");
 }
 
+static uint64_t zset_test_query_dep(const void *ctx, uint16_t dep) {
+    const testVecGcState *st = (const testVecGcState *)ctx;
+    return (dep < 8) ? st->horizon[dep] : 0;
+}
+
+static void test_zset_lww_crdt(void) {
+    double sc = 0.0;
+    assert(aaZSetParseScore("1.5", 3, &sc) && sc == 1.5);
+    assert(aaZSetParseScore("-0.0", 4, &sc) && sc == 0.0 && !__builtin_signbit(sc));
+    assert(!aaZSetParseScore("nan", 3, &sc));
+    assert(!aaZSetParseScore("NaN", 3, &sc));
+    assert(!aaZSetParseScore("inf", 3, &sc));
+    assert(!aaZSetParseScore("-inf", 4, &sc));
+    assert(!aaZSetParseScore("", 0, &sc));
+    assert(!aaZSetParseScore(" 1", 2, &sc));
+    assert(!aaZSetParseScore("1 ", 2, &sc));
+    assert(!aaZSetParseScore("0x1p2", 5, &sc));
+
+    char fbuf[64];
+    assert(aaZSetFormatScore(-0.0, fbuf, sizeof(fbuf)) == 1 && strcmp(fbuf, "0") == 0);
+    assert(aaZSetFormatScore(42.0, fbuf, sizeof(fbuf)) == 2 && strcmp(fbuf, "42") == 0);
+
+    aaZSet *a = aaZSetCreate();
+    aaZSet *b = aaZSetCreate();
+    crdtBuf d1, d2, d3, d4, st;
+
+    /* Duplicate member in single ZADD: last score wins, added counts distinct new members. */
+    const char *m_dup[] = {"alpha", "beta", "alpha"};
+    size_t l_dup[] = {5, 4, 5};
+    double s_dup[] = {10.0, 5.0, 5.0};
+    assert(aaZSetLocalAdd(a, m_dup, l_dup, s_dup, 3, 100, 1, &d1) == 2);
+    assert(aaZSetCard(a) == 2);
+    assert(aaZSetScore(a, "alpha", 5, &sc) && sc == 5.0);
+    /* Equal scores sorted lexicographically: alpha before beta. */
+    aaZSetItem *items = NULL;
+    assert(aaZSetRange(a, 0, -1, &items) == 2);
+    assert(memcmp(items[0].member, "alpha", 5) == 0 && memcmp(items[1].member, "beta", 4) == 0);
+    crdt_free(items);
+
+    /* -0.0 and +0.0 normalize identically and sort lex with 0.0. */
+    const char *m_zero[] = {"z_neg", "a_pos"};
+    size_t l_zero[] = {5, 5};
+    double s_zero[] = {-0.0, +0.0};
+    assert(aaZSetLocalAdd(b, m_zero, l_zero, s_zero, 2, 100, 2, &d2) == 2);
+    assert(aaZSetScore(b, "z_neg", 5, &sc) && sc == 0.0 && !__builtin_signbit(sc));
+    assert(aaZSetRange(b, 0, -1, &items) == 2);
+    assert(memcmp(items[0].member, "a_pos", 5) == 0 && memcmp(items[1].member, "z_neg", 5) == 0);
+    crdt_free(items);
+
+    /* Concurrent merges + duplicate/reordered delivery converge identically. */
+    assert(aaZSetMergeDelta(a, (const char *)d2.data, d2.len, 100, 2) == 1);
+    assert(aaZSetMergeDelta(b, (const char *)d1.data, d1.len, 100, 1) == 1);
+    assert(aaZSetMergeDelta(a, (const char *)d2.data, d2.len, 100, 2) == 0); /* duplicate */
+    assert(aaZSetCard(a) == 4 && aaZSetCard(b) == 4);
+
+    /* Equal (hlc, deployment_id): ZREM tombstone wins over ZADD. */
+    crdtBuf d_rem_tie;
+    const char *m_tie[] = {"alpha"};
+    size_t l_tie[] = {5};
+    assert(aaZSetLocalRem(a, m_tie, l_tie, 1, 100, 1, &d_rem_tie) == 1);
+    assert(aaZSetMergeDelta(b, (const char *)d_rem_tie.data, d_rem_tie.len, 100, 1) == 1);
+    assert(!aaZSetScore(b, "alpha", 5, &sc));
+    /* Replaying alpha ZADD@100,1 must NOT resurrect! */
+    assert(aaZSetMergeDelta(b, (const char *)d1.data, d1.len, 100, 1) == 0);
+    assert(!aaZSetScore(b, "alpha", 5, &sc));
+    crdtBufFree(&d_rem_tie);
+
+    /* Out-of-order ZREM before ZADD: tombstone blocks older ZADD, newer ZADD revives. */
+    const char *m_ooo[] = {"gamma"};
+    size_t l_ooo[] = {5};
+    double s_old[] = {1.0}, s_new[] = {9.0};
+    aaZSet *tmp = aaZSetCreate();
+    assert(aaZSetLocalAdd(tmp, m_ooo, l_ooo, s_old, 1, 150, 1, &d3) == 1);
+    assert(aaZSetLocalRem(tmp, m_ooo, l_ooo, 1, 200, 2, &d4) == 1);
+    assert(aaZSetMergeDelta(a, (const char *)d4.data, d4.len, 200, 2) == 1);
+    assert(aaZSetMergeDelta(a, (const char *)d3.data, d3.len, 150, 1) == 0);
+    assert(!aaZSetScore(a, "gamma", 5, &sc));
+    crdtBuf d5;
+    assert(aaZSetLocalAdd(tmp, m_ooo, l_ooo, s_new, 1, 250, 1, &d5) == 1);
+    assert(aaZSetMergeDelta(a, (const char *)d5.data, d5.len, 250, 1) == 1);
+    assert(aaZSetScore(a, "gamma", 5, &sc) && sc == 9.0);
+    crdtBufFree(&d5);
+    aaZSetFree(tmp);
+
+    /* Malformed/truncated/trailing/NaN delta fails atomically without partial apply. */
+    size_t card_before = aaZSetCard(a);
+    crdtBuf bad;
+    crdtBufInit(&bad);
+    /* Entry 1 valid ("ghost"=1.0 @ 900,1), Entry 2 has NaN score -> whole delta rejected! */
+    crdtBufPutU8(&bad, ZSET_DELTA_VERSION);
+    crdtBufPutULEB128(&bad, 2);
+    crdtBufPutU8(&bad, ZSET_OP_SET);
+    crdtBufPutU64(&bad, 900);
+    crdtBufPutU16(&bad, 1);
+    crdtBufPutLenBytes(&bad, "ghost", 5);
+    double one = 1.0, nanv = 0.0 / 0.0;
+    uint64_t uone = 0, unan = 0;
+    memcpy(&uone, &one, 8);
+    memcpy(&unan, &nanv, 8);
+    crdtBufPutU64(&bad, uone);
+    crdtBufPutU8(&bad, ZSET_OP_SET);
+    crdtBufPutU64(&bad, 901);
+    crdtBufPutU16(&bad, 1);
+    crdtBufPutLenBytes(&bad, "badm", 4);
+    crdtBufPutU64(&bad, unan);
+    assert(aaZSetMergeDelta(a, (const char *)bad.data, bad.len, 901, 1) == -1);
+    assert(aaZSetCard(a) == card_before && !aaZSetScore(a, "ghost", 5, &sc));
+    /* Trailing byte, truncated, wrong version, zero count all rejected. */
+    assert(aaZSetMergeDelta(a, (const char *)d1.data, d1.len - 1, 100, 1) == -1);
+    crdtBuf trail;
+    crdtBufInit(&trail);
+    crdtBufPutBytes(&trail, d1.data, d1.len);
+    crdtBufPutU8(&trail, 0);
+    assert(aaZSetMergeDelta(a, (const char *)trail.data, trail.len, 100, 1) == -1);
+    crdtBufFree(&trail);
+    uint8_t bad_ver[2] = {99, 1};
+    assert(aaZSetMergeDelta(a, (const char *)bad_ver, 2, 100, 1) == -1);
+    uint8_t zero_cnt[2] = {ZSET_DELTA_VERSION, 0};
+    assert(aaZSetMergeDelta(a, (const char *)zero_cnt, 2, 100, 1) == -1);
+    crdtBufFree(&bad);
+
+    /* State round-trip + malformed-state checks (truncated, trailing byte, dup member, NaN, bad reset, zombie). */
+    assert(aaZSetEncodeState(a, &st));
+    aaZSet *dec = aaZSetDecodeState((const char *)st.data, st.len);
+    assert(dec && aaZSetCard(dec) == aaZSetCard(a));
+    assert(aaZSetDecodeState((const char *)st.data, st.len - 1) == NULL);
+    /* Trailing byte */
+    crdtBuf bad_st;
+    crdtBufInit(&bad_st);
+    crdtBufPutBytes(&bad_st, st.data, st.len);
+    crdtBufPutU8(&bad_st, 0);
+    assert(aaZSetDecodeState((const char *)bad_st.data, bad_st.len) == NULL);
+    crdtBufFree(&bad_st);
+    /* reset_hlc == 0 with nonzero reset_deployment */
+    crdtBufInit(&bad_st);
+    crdtBufPutU8(&bad_st, ZSET_STATE_VERSION);
+    crdtBufPutU64(&bad_st, 0);
+    crdtBufPutU16(&bad_st, 3);
+    crdtBufPutULEB128(&bad_st, 0);
+    assert(aaZSetDecodeState((const char *)bad_st.data, bad_st.len) == NULL);
+    crdtBufFree(&bad_st);
+    /* Duplicate member */
+    crdtBufInit(&bad_st);
+    crdtBufPutU8(&bad_st, ZSET_STATE_VERSION);
+    crdtBufPutU64(&bad_st, 0);
+    crdtBufPutU16(&bad_st, 0);
+    crdtBufPutULEB128(&bad_st, 2);
+    for (int dup_i = 0; dup_i < 2; dup_i++) {
+        crdtBufPutU8(&bad_st, 0);
+        crdtBufPutU64(&bad_st, 100);
+        crdtBufPutU16(&bad_st, 1);
+        crdtBufPutLenBytes(&bad_st, "dup", 3);
+        crdtBufPutU64(&bad_st, uone);
+    }
+    assert(aaZSetDecodeState((const char *)bad_st.data, bad_st.len) == NULL);
+    crdtBufFree(&bad_st);
+    /* NaN score */
+    crdtBufInit(&bad_st);
+    crdtBufPutU8(&bad_st, ZSET_STATE_VERSION);
+    crdtBufPutU64(&bad_st, 0);
+    crdtBufPutU16(&bad_st, 0);
+    crdtBufPutULEB128(&bad_st, 1);
+    crdtBufPutU8(&bad_st, 0);
+    crdtBufPutU64(&bad_st, 100);
+    crdtBufPutU16(&bad_st, 1);
+    crdtBufPutLenBytes(&bad_st, "nanm", 4);
+    crdtBufPutU64(&bad_st, unan);
+    assert(aaZSetDecodeState((const char *)bad_st.data, bad_st.len) == NULL);
+    crdtBufFree(&bad_st);
+    /* Zombie entry with hlc <= reset_hlc */
+    crdtBufInit(&bad_st);
+    crdtBufPutU8(&bad_st, ZSET_STATE_VERSION);
+    crdtBufPutU64(&bad_st, 200);
+    crdtBufPutU16(&bad_st, 1);
+    crdtBufPutULEB128(&bad_st, 1);
+    crdtBufPutU8(&bad_st, 0);
+    crdtBufPutU64(&bad_st, 150);
+    crdtBufPutU16(&bad_st, 1);
+    crdtBufPutLenBytes(&bad_st, "zmb", 3);
+    crdtBufPutU64(&bad_st, uone);
+    assert(aaZSetDecodeState((const char *)bad_st.data, bad_st.len) == NULL);
+    crdtBufFree(&bad_st);
+
+    aaZSet *cl = aaZSetClone(a);
+    assert(cl && aaZSetCard(cl) == aaZSetCard(a));
+    assert(aaZSetMemUsage(cl) > 0);
+
+    testVecGcState gcs;
+    memset(&gcs, 0, sizeof(gcs));
+    assert(aaZSetHasPendingTombstones(a));
+    assert(aaZSetGcTombstones(a, zset_test_query_dep, &gcs) == 0);
+    gcs.horizon[1] = 100; /* == alpha tomb hlc -> must NOT purge yet */
+    assert(aaZSetGcTombstones(a, zset_test_query_dep, &gcs) == 0);
+    gcs.horizon[1] = 101; /* > alpha tomb hlc -> purged */
+    assert(aaZSetGcTombstones(a, zset_test_query_dep, &gcs) == 1);
+    assert(!aaZSetHasPendingTombstones(a));
+
+    /* Key reset clears <= reset_hlc, blocks stale deltas, and suppresses local ZADD at <= reset_hlc. */
+    assert(aaZSetOnReset(dec, 200, 1) == 1);
+    assert(aaZSetCard(dec) == 1); /* only gamma@250 survives */
+    assert(aaZSetMergeDelta(dec, (const char *)d1.data, d1.len, 100, 1) == 0);
+    assert(aaZSetCard(dec) == 1);
+    assert(aaZSetOnReset(dec, 150, 1) == 0);
+    crdtBuf stale_local_d;
+    assert(aaZSetLocalAdd(dec, m_dup, l_dup, s_dup, 1, 200, 1, &stale_local_d) == 0);
+    assert(stale_local_d.len == 0);
+    crdtBufFree(&stale_local_d);
+    /* NULL safety */
+    assert(aaZSetLocalAdd(NULL, m_dup, l_dup, s_dup, 1, 300, 1, &stale_local_d) == -1);
+    assert(aaZSetLocalRem(NULL, m_dup, l_dup, 1, 300, 1, &stale_local_d) == -1);
+
+    crdtBufFree(&d1);
+    crdtBufFree(&d2);
+    crdtBufFree(&d3);
+    crdtBufFree(&d4);
+    crdtBufFree(&st);
+    aaZSetFree(a);
+    aaZSetFree(b);
+    aaZSetFree(dec);
+    aaZSetFree(cl);
+    printf("[PASS] test_zset_lww_crdt\n");
+}
+
 int main(void) {
     test_pncounter_reset_and_float();
     test_orset_intset_and_add_wins();
@@ -2887,6 +3111,7 @@ int main(void) {
     test_epoch_bump_self_owned_archive_and_deployment_mask();
     test_pn_classify_delta_and_no_forward_reset();
     test_hash_classify_delta();
+    test_zset_lww_crdt();
     printf("ALL CRDT UNIT TESTS PASSED\n");
     return 0;
 }
