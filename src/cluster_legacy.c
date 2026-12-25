@@ -42,6 +42,7 @@
 #include "cluster_legacy.h"
 #include "cluster_slot_stats.h"
 #include "cluster_migrateslots.h"
+#include "aa.h"
 #include "endianconv.h"
 #include "connection.h"
 #include "connhelpers.h"
@@ -1109,6 +1110,23 @@ int clusterLoadConfig(char *filename) {
     if (maxEpoch > server.cluster->currentEpoch) {
         server.cluster->currentEpoch = maxEpoch;
     }
+    /* Fail closed at boot if nodes.conf assigns two live primaries to the same shard_id. */
+    if (server.aa_enabled && server.cluster->shards) {
+        dictIterator *sdi = dictGetSafeIterator(server.cluster->shards);
+        dictEntry *sde;
+        while ((sde = dictNext(sdi)) != NULL) {
+            sds sid = dictGetKey(sde);
+            char p1[CLUSTER_NAMELEN + 1], p2[CLUSTER_NAMELEN + 1];
+            if (clusterShardHasDuplicatePrimary(sid, 0, 0, p1, p2)) {
+                serverLog(LL_WARNING,
+                          "Fatal: Active-Active refusing to boot with duplicate primary shard_id=%.40s (%s, %s)",
+                          sid, p1, p2);
+                dictReleaseIterator(sdi);
+                exit(1);
+            }
+        }
+        dictReleaseIterator(sdi);
+    }
     return C_OK;
 
 fmterr:
@@ -1289,6 +1307,58 @@ void clusterSaveConfigOrDie(bool fsync) {
 static void clusterSaveConfigBackground(bool do_fsync) {
     int res = clusterSaveConfig(true, do_fsync);
     serverAssert(res == C_OK);
+}
+
+int clusterSaveConfigSync(void) {
+    bioDrainWorker(BIO_CLUSTER_SAVE);
+    return clusterSaveConfig(false, true);
+}
+
+uint64_t clusterGetMyShardEpoch(void) {
+    if (!server.cluster || !myself) return 0;
+    return myself->replicaof ? myself->replicaof->configEpoch : myself->configEpoch;
+}
+
+int clusterShardHasDuplicatePrimary(const char *shard_id,
+                                    int include_failed_empty,
+                                    int apply_failover_grace,
+                                    char out_p1[CLUSTER_NAMELEN + 1],
+                                    char out_p2[CLUSTER_NAMELEN + 1]) {
+    if (!server.cluster || !server.cluster->shards || !shard_id) return 0;
+    sds key = sdsnewlen(shard_id, CLUSTER_NAMELEN);
+    dictEntry *de = dictFind(server.cluster->shards, key);
+    sdsfree(key);
+    if (!de) return 0;
+    list *members = dictGetVal(de);
+    if (!members || listLength(members) < 2) return 0;
+
+    mstime_t now = apply_failover_grace ? mstime() : 0;
+    int grace_active = (apply_failover_grace && myself && now < server.aa_failover_grace_until &&
+                        server.aa_failover_former_primary[0] != '\0');
+    int count = 0;
+    listIter li;
+    listNode *ln;
+    listRewind(members, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        clusterNode *n = ln->value;
+        if (!n || !nodeIsPrimary(n)) continue;
+        if (n->flags & (CLUSTER_NODE_HANDSHAKE | CLUSTER_NODE_MEET)) continue;
+        if (!include_failed_empty && nodeFailed(n) && n->numslots == 0) continue;
+        if (grace_active && n->numslots == 0 && n->configEpoch < myself->configEpoch &&
+            memcmp(n->name, server.aa_failover_former_primary, CLUSTER_NAMELEN) == 0) {
+            continue;
+        }
+        if (count == 0 && out_p1) {
+            memcpy(out_p1, n->name, CLUSTER_NAMELEN);
+            out_p1[CLUSTER_NAMELEN] = '\0';
+        } else if (count == 1 && out_p2) {
+            memcpy(out_p2, n->name, CLUSTER_NAMELEN);
+            out_p2[CLUSTER_NAMELEN] = '\0';
+        }
+        count++;
+        if (count >= 2) return 1;
+    }
+    return 0;
 }
 
 /* Lock the cluster config using flock(), and retain the file descriptor used to
@@ -1527,19 +1597,56 @@ static void updateShardId(clusterNode *node, const char *shard_id) {
     }
 
     if (shard_id && memcmp(node->shard_id, shard_id, CLUSTER_NAMELEN) != 0) {
+        char old_sid[CLUSTER_NAMELEN];
+        memcpy(old_sid, node->shard_id, CLUSTER_NAMELEN);
         clusterRemoveNodeFromShard(node);
         memcpy(node->shard_id, shard_id, CLUSTER_NAMELEN);
         clusterAddNodeToShard(shard_id, node);
-        clusterDoBeforeSleep(CLUSTER_TODO_SAVE_CONFIG);
+        if (node == myself && server.aa_enabled && !aaIsResetInProgress()) {
+            /* Persist nodes.conf before aa-lineage.conf so a crash never leaves
+             * lineage referencing a shard_id absent from nodes.conf. */
+            int saved = (clusterSaveConfigSync() == C_OK);
+            if (!saved || aaOnSelfClusterShardIdChanged(old_sid, shard_id) != C_OK) {
+                serverLog(LL_WARNING, "AA: Failed persisting self shard_id update; rolling back");
+                clusterRemoveNodeFromShard(node);
+                memcpy(node->shard_id, old_sid, CLUSTER_NAMELEN);
+                clusterAddNodeToShard(old_sid, node);
+                if (saved && clusterSaveConfigSync() != C_OK) {
+                    serverLog(LL_WARNING, "AA: Failed rolling back nodes.conf after self shard_id lineage failure");
+                }
+                return;
+            }
+            aaCheckClusterTopology();
+        } else {
+            clusterDoBeforeSleep(CLUSTER_TODO_SAVE_CONFIG);
+        }
     }
     if (shard_id && myself != node && myself->replicaof == node) {
         if (memcmp(myself->shard_id, shard_id, CLUSTER_NAMELEN) != 0) {
             /* shard-id can diverge right after a rolling upgrade
              * from pre-7.2 releases */
+            char old_sid[CLUSTER_NAMELEN];
+            memcpy(old_sid, myself->shard_id, CLUSTER_NAMELEN);
             clusterRemoveNodeFromShard(myself);
             memcpy(myself->shard_id, shard_id, CLUSTER_NAMELEN);
             clusterAddNodeToShard(shard_id, myself);
-            clusterDoBeforeSleep(CLUSTER_TODO_SAVE_CONFIG | CLUSTER_TODO_FSYNC_CONFIG);
+            if (server.aa_enabled && !aaIsResetInProgress()) {
+                int saved = (clusterSaveConfigSync() == C_OK);
+                if (!saved || aaOnSelfClusterShardIdChanged(old_sid, shard_id) != C_OK) {
+                    serverLog(LL_WARNING, "AA: Failed persisting replica shard_id update; rolling back");
+                    clusterRemoveNodeFromShard(myself);
+                    memcpy(myself->shard_id, old_sid, CLUSTER_NAMELEN);
+                    clusterAddNodeToShard(old_sid, myself);
+                    if (saved && clusterSaveConfigSync() != C_OK) {
+                        serverLog(LL_WARNING,
+                                  "AA: Failed rolling back nodes.conf after replica shard_id lineage failure");
+                    }
+                    return;
+                }
+                aaCheckClusterTopology();
+            } else {
+                clusterDoBeforeSleep(CLUSTER_TODO_SAVE_CONFIG | CLUSTER_TODO_FSYNC_CONFIG);
+            }
         }
     }
 }
@@ -7630,6 +7737,7 @@ void clusterUpdateState(void) {
     }
 
     if (new_state == CLUSTER_OK) server.cluster->fail_reason = CLUSTER_FAIL_NONE;
+    if (server.aa_enabled) aaCheckClusterTopology();
 }
 
 /* This function is called after the node startup in order to verify that data

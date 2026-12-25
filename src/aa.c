@@ -1,5 +1,8 @@
 #include "server.h"
+#include "cluster.h"
 #include <stdlib.h>
+
+static int aa_reset_in_progress = 0;
 
 /* ---------- UUIDv4 & Unified Shard ID Helpers ---------- */
 
@@ -116,17 +119,83 @@ int aaShardIdFromStr(const char *s, size_t len, aaShardId *out) {
     return C_ERR;
 }
 
+/* ---------- Cluster Epoch, Topology Fence & Shard Identity ---------- */
+
+uint64_t aaCurrentEpoch(void) {
+    return server.cluster_enabled ? clusterGetMyShardEpoch() : server.aa_failover_epoch;
+}
+
+int aaIsTopologyFenced(void) {
+    return server.aa_topology_fenced;
+}
+
+void aaSetResetInProgress(int in_progress) {
+    aa_reset_in_progress = in_progress ? 1 : 0;
+}
+
+int aaIsResetInProgress(void) {
+    return aa_reset_in_progress;
+}
+
+void aaCheckClusterTopology(void) {
+    if (!server.aa_enabled || !server.cluster_enabled || !server.cluster) return;
+    clusterNode *me = getMyClusterNode();
+    if (!me) return;
+    char *my_sid = clusterNodeGetShardId(me);
+    if (!my_sid) return;
+    char p1[CLUSTER_NAMELEN + 1], p2[CLUSTER_NAMELEN + 1];
+    int dup = clusterShardHasDuplicatePrimary(my_sid, 0, 1, p1, p2);
+    if (dup && !server.aa_topology_fenced) {
+        server.aa_topology_fenced = 1;
+        server.aa_duplicate_shard_id_total++;
+        serverLog(LL_WARNING,
+                  "AA: Intra-deployment multi-primary detected for shard_id=%.40s (%s, %s); setting topology fence",
+                  my_sid, p1, p2);
+    } else if (!dup && server.aa_topology_fenced) {
+        server.aa_topology_fenced = 0;
+        serverLog(LL_NOTICE,
+                  "AA: Intra-deployment multi-primary resolved for shard_id=%.40s; clearing topology fence",
+                  my_sid);
+    }
+}
+
+int aaOnSelfClusterShardIdChanged(const char *old_hex40, const char *new_hex40) {
+    if (!server.aa_enabled) return C_OK;
+    if (!new_hex40) return C_ERR;
+    aaShardId new_id;
+    if (aaShardIdFromStr(new_hex40, CLUSTER_NAMELEN, &new_id) != C_OK) {
+        serverLog(LL_WARNING, "AA: Invalid cluster shard_id in updateShardId hook");
+        return C_ERR;
+    }
+    if (aaShardIdEq(&server.aa_shard_id, &new_id)) return C_OK;
+    server.aa_shard_id = new_id;
+    server.aa_emitted_at_epoch = 0;
+    server.aa_last_emitted_epoch = 0;
+    serverLog(LL_NOTICE, "AA: Adopted cluster shard_id change %.40s -> %.40s",
+              old_hex40 ? old_hex40 : "-", new_hex40);
+    return C_OK;
+}
+
 /* ---------- Lifecycle & Startup Validation ---------- */
 
 void aaInitServer(void) {
     hlcInit(&server.aa_clock, mstime());
+    if (server.aa_proto_version == 0) server.aa_proto_version = 4;
+    memset(&server.aa_shard_id, 0, sizeof(server.aa_shard_id));
+    server.aa_topology_fenced = 0;
+    server.aa_failover_grace_until = 0;
+    memset(server.aa_failover_former_primary, 0, sizeof(server.aa_failover_former_primary));
+    server.aa_last_emitted_epoch = 0;
+    server.aa_emitted_at_epoch = 0;
+    server.aa_failover_epoch = 0;
+    server.aa_duplicate_shard_id_total = 0;
     if (server.aa_enabled) {
         /* Slot 0 MUST register before Slot 1 (BgIteration) so aaKeyMeta stays at offset 0. */
         objectRegisterMetadataSlot(AA_META_SLOT_KEY, sizeof(aaKeyMeta));
     }
 }
 
-void aaCheckStartupConfig(void) {
+void aaCheckPreClusterStartupConfig(void) {
     if (!server.aa_enabled) return;
     if (server.aa_deployment_id_conflict) {
         serverLog(LL_WARNING, "AA: Conflicting aa-deployment-id values; aborting");
@@ -136,6 +205,29 @@ void aaCheckStartupConfig(void) {
         serverLog(LL_WARNING, "AA: Invalid aa-deployment-id=%d (must be 1..65534); aborting", server.aa_deployment_id);
         exit(1);
     }
+    if (server.cluster_enabled && server.aa_shard_uuid_cfg && server.aa_shard_uuid_cfg[0] != '\0') {
+        serverLog(LL_WARNING,
+                  "AA: aa-shard-uuid is forbidden when cluster-enabled yes (uses native cluster shard_id); aborting");
+        exit(1);
+    }
+    if (!server.cluster_enabled && server.aa_shard_uuid_cfg && server.aa_shard_uuid_cfg[0] != '\0') {
+        if (!aaUuidIsV4Str(server.aa_shard_uuid_cfg, strlen(server.aa_shard_uuid_cfg))) {
+            serverLog(LL_WARNING, "AA: Invalid aa-shard-uuid '%s' (must be lowercase non-zero UUIDv4); aborting",
+                      server.aa_shard_uuid_cfg);
+            exit(1);
+        }
+    }
+    if (server.aa_proto_version != 4) {
+        serverLog(LL_WARNING,
+                  "AA: Unsupported aa-proto-version=%d (only 4 is supported); aborting",
+                  server.aa_proto_version);
+        exit(1);
+    }
+}
+
+void aaCheckStartupConfig(void) {
+    if (!server.aa_enabled) return;
+    aaCheckPreClusterStartupConfig();
 }
 
 /* ---------- Key Metadata & HLC ---------- */

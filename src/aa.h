@@ -16,9 +16,16 @@ uint64_t aaUuidHash64(const uint8_t uuid[AA_UUID_BYTES]);
 void aaShardIdToStr(const aaShardId *id, char out[AA_SHARD_ID_STR_MAX + 1]);
 int aaShardIdFromStr(const char *s, size_t len, aaShardId *out);
 
-/* Server lifecycle and startup validation */
+/* Server lifecycle, identity, epoch, and startup validation */
 void aaInitServer(void);
+void aaCheckPreClusterStartupConfig(void);
 void aaCheckStartupConfig(void);
+uint64_t aaCurrentEpoch(void);
+int aaIsTopologyFenced(void);
+void aaCheckClusterTopology(void);
+int aaOnSelfClusterShardIdChanged(const char *old_hex40, const char *new_hex40);
+void aaSetResetInProgress(int in_progress);
+int aaIsResetInProgress(void);
 
 /* Key metadata and HLC wrappers */
 aaKeyMeta *aaGetKeyMeta(const robj *o);
