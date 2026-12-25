@@ -80,7 +80,7 @@ static sds aaBuildOriginLineageFrame(void) {
     memset(&hdr, 0, sizeof(hdr));
     hdr.ver = AA_FRAME_HDR_VERSION_V4;
     hdr.op_type = AA_OP_ORIGIN_LINEAGE;
-    hdr.region_id = (uint16_t)server.aa_region_id;
+    hdr.deployment_id = (uint16_t)server.aa_deployment_id;
     hdr.dbid = 0;
     hdr.flags = 0;
     hdr.hlc = server.aa_clock.last_hlc;
@@ -3973,11 +3973,11 @@ int rewriteSlotToAppendOnlyFileRio(rio *aof, int db_num, int hashslot, size_t *k
                     if (exp != EXPIRY_NONE) {
                         robj *pxat = createStringObjectFromLongLong(exp);
                         robj *sub[5] = {shared.set, &kobj, o, shared.pxat, pxat};
-                        frame = aaBuildFrameResp(AA_OP_LWW_BLIND, (uint16_t)db_num, 0, km->hlc, km->region_id, NULL, 0, 0, 0, sub, 5);
+                        frame = aaBuildFrameResp(AA_OP_LWW_BLIND, (uint16_t)db_num, 0, km->hlc, km->deployment_id, NULL, 0, 0, 0, sub, 5);
                         decrRefCount(pxat);
                     } else {
                         robj *sub[3] = {shared.set, &kobj, o};
-                        frame = aaBuildFrameResp(AA_OP_LWW_BLIND, (uint16_t)db_num, 0, km->hlc, km->region_id, NULL, 0, 0, 0, sub, 3);
+                        frame = aaBuildFrameResp(AA_OP_LWW_BLIND, (uint16_t)db_num, 0, km->hlc, km->deployment_id, NULL, 0, 0, 0, sub, 3);
                     }
                     int ok = rioWrite(aof, frame, sdslen(frame));
                     sdsfree(frame);

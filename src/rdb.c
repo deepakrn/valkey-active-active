@@ -1324,8 +1324,8 @@ int rdbSaveKeyValuePair(rio *rdb, robj *key, robj *val, long long expiretime, in
             uint8_t ver = 1;
             unsigned char km_buf[12];
             for (int i = 0; i < 8; i++) km_buf[i] = (unsigned char)((aam->hlc >> (i * 8)) & 0xFFU);
-            km_buf[8] = (unsigned char)(aam->region_id & 0xFFU);
-            km_buf[9] = (unsigned char)((aam->region_id >> 8) & 0xFFU);
+            km_buf[8] = (unsigned char)(aam->deployment_id & 0xFFU);
+            km_buf[9] = (unsigned char)((aam->deployment_id >> 8) & 0xFFU);
             km_buf[10] = (unsigned char)(aam->flags & 0xFFU);
             km_buf[11] = (unsigned char)((aam->flags >> 8) & 0xFFU);
             if (rdbSaveType(rdb, RDB_OPCODE_AA_KEY_META) == -1) return -1;
@@ -4032,7 +4032,7 @@ static int rdbLoadOneItem(rio *rdb,
         if (ver != 1 || mlen < sizeof(km_buf) || mlen > AA_MAX_KEY_META_LEN) goto loaderr;
         if (rioRead(rdb, km_buf, sizeof(km_buf)) == 0) goto eoferr;
         s->pending_aa_meta.hlc = rdbAaGetLE64(km_buf);
-        s->pending_aa_meta.region_id = rdbAaGetLE16(km_buf + 8);
+        s->pending_aa_meta.deployment_id = rdbAaGetLE16(km_buf + 8);
         s->pending_aa_meta.flags = rdbAaGetLE16(km_buf + 10);
         if (mlen > sizeof(km_buf)) {
             size_t skip = (size_t)(mlen - sizeof(km_buf));
@@ -4050,7 +4050,7 @@ static int rdbLoadOneItem(rio *rdb,
         unsigned char tm_buf[11];
         if (rioRead(rdb, tm_buf, sizeof(tm_buf)) == 0) goto eoferr;
         s->pending_ttl_hlc = rdbAaGetLE64(tm_buf);
-        s->pending_ttl_region_id = rdbAaGetLE16(tm_buf + 8);
+        s->pending_ttl_deployment_id = rdbAaGetLE16(tm_buf + 8);
         s->pending_ttl_persisted = tm_buf[10];
         s->has_aa_ttl = 1;
         s->opcodes_processed++;
@@ -4303,7 +4303,7 @@ static int rdbLoadOneItem(rio *rdb,
         aaTtlMeta ttl_tmp;
         memset(&ttl_tmp, 0, sizeof(ttl_tmp));
         ttl_tmp.ttl_hlc = s->pending_ttl_hlc;
-        ttl_tmp.region_id = s->pending_ttl_region_id;
+        ttl_tmp.deployment_id = s->pending_ttl_deployment_id;
         ttl_tmp.persisted = s->pending_ttl_persisted;
         if (aaMergeRdbEntry(s->db, key, &val, s->expiretime, &s->pending_aa_meta, s->has_aa_meta, &ttl_tmp, s->has_aa_ttl) < 0) {
             sdsfree(key);
@@ -4339,9 +4339,9 @@ static int rdbLoadOneItem(rio *rdb,
         }
 
         if (server.aa_enabled && s->has_aa_meta) {
-            aaStampKeyMeta(val, s->pending_aa_meta.hlc, s->pending_aa_meta.region_id, s->pending_aa_meta.flags);
+            aaStampKeyMeta(val, s->pending_aa_meta.hlc, s->pending_aa_meta.deployment_id, s->pending_aa_meta.flags);
             if (s->has_aa_ttl) {
-                aaTtlMetaSet(s->db, key, sdslen(key), s->pending_ttl_hlc, s->pending_ttl_region_id,
+                aaTtlMetaSet(s->db, key, sdslen(key), s->pending_ttl_hlc, s->pending_ttl_deployment_id,
                              s->pending_ttl_persisted);
             }
         }
@@ -4360,7 +4360,7 @@ static int rdbLoadOneItem(rio *rdb,
     s->has_aa_ttl = 0;
     memset(&s->pending_aa_meta, 0, sizeof(s->pending_aa_meta));
     s->pending_ttl_hlc = 0;
-    s->pending_ttl_region_id = 0;
+    s->pending_ttl_deployment_id = 0;
     s->pending_ttl_persisted = 0;
     s->keys_processed++;
     if (out_was_key) *out_was_key = 1;
@@ -4594,14 +4594,14 @@ static inline void rdbAaGetShardId(const unsigned char *src, aaShardId *out) {
 static int rdbPeekPreambleAA(rio *rdb,
                              int *out_has_236,
                              int *out_dup_shard_id,
-                             uint16_t *out_src_region,
+                             uint16_t *out_src_deployment,
                              aaShardId *out_src_id,
                              uint64_t *out_failover_epoch,
                              int *out_has_slot_filter,
                              uint8_t out_filter_bmp[AA_SLOT_BITMAP_BYTES]) {
     *out_has_236 = 0;
     *out_dup_shard_id = 0;
-    *out_src_region = 0;
+    *out_src_deployment = 0;
     memset(out_src_id, 0, sizeof(*out_src_id));
     *out_failover_epoch = 0;
     *out_has_slot_filter = 0;
@@ -4638,11 +4638,11 @@ static int rdbPeekPreambleAA(rio *rdb,
             unsigned char hdr[AA_LINEAGE_RDB_HDR_BYTES];
             if (rioRead(rdb, hdr, sizeof(hdr)) == 0) return C_ERR;
             if (hdr[0] != AA_LINEAGE_RDB_VER) return C_ERR;
-            uint16_t src_region = rdbAaGetLE16(hdr + 1);
+            uint16_t src_deployment = rdbAaGetLE16(hdr + 1);
             aaShardId src_id;
             rdbAaGetShardId(hdr + 3, &src_id);
             uint8_t epoch_mode = hdr[3 + AA_SHARD_ID_WIRE_BYTES];
-            if (src_region == 0 || src_region > 65534 ||
+            if (src_deployment == 0 || src_deployment > 65534 ||
                 !aaShardIdIsValid(&src_id) ||
                 (epoch_mode != AA_EPOCH_MODE_STANDALONE && epoch_mode != AA_EPOCH_MODE_CLUSTER)) {
                 return C_ERR;
@@ -4654,16 +4654,16 @@ static int rdbPeekPreambleAA(rio *rdb,
             }
             if (server.aa_enabled) {
                 aaKnownPeer *src_kp = aaFindKnownPeer(&src_id);
-                if ((aaShardIdEq(&src_id, &server.aa_shard_id) && src_region != (uint16_t)server.aa_region_id) ||
-                    (src_kp && src_kp->region_id != 0 && src_kp->region_id != src_region)) {
+                if ((aaShardIdEq(&src_id, &server.aa_shard_id) && src_deployment != (uint16_t)server.aa_deployment_id) ||
+                    (src_kp && src_kp->deployment_id != 0 && src_kp->deployment_id != src_deployment)) {
                     *out_dup_shard_id = 1;
-                    *out_src_region = src_region;
+                    *out_src_deployment = src_deployment;
                     *out_src_id = src_id;
                     *out_has_236 = 1;
                     return C_OK;
                 }
             }
-            *out_src_region = src_region;
+            *out_src_deployment = src_deployment;
             *out_src_id = src_id;
             *out_failover_epoch = rdbAaGetLE64(hdr + 3 + AA_SHARD_ID_WIRE_BYTES + 1);
             uint8_t hist_cnt = hdr[sizeof(hdr) - 1];
@@ -4691,10 +4691,10 @@ static int rdbPeekPreambleAA(rio *rdb,
                 }
                 if (server.aa_enabled) {
                     aaKnownPeer *ekp = aaFindKnownPeer(&pid);
-                    if ((aaShardIdEq(&pid, &server.aa_shard_id) && preg != (uint16_t)server.aa_region_id) ||
-                        (ekp && ekp->region_id != 0 && ekp->region_id != preg)) {
+                    if ((aaShardIdEq(&pid, &server.aa_shard_id) && preg != (uint16_t)server.aa_deployment_id) ||
+                        (ekp && ekp->deployment_id != 0 && ekp->deployment_id != preg)) {
                         *out_dup_shard_id = 1;
-                        *out_src_region = preg;
+                        *out_src_deployment = preg;
                         *out_src_id = pid;
                         *out_has_236 = 1;
                         return C_OK;
@@ -4715,10 +4715,10 @@ static int rdbPeekPreambleAA(rio *rdb,
                 if (!rdbAaIsLowerHex40(vb + AA_SHARD_ID_WIRE_BYTES + 2)) return C_ERR;
                 if (server.aa_enabled) {
                     aaKnownPeer *ekp = aaFindKnownPeer(&vid);
-                    if ((aaShardIdEq(&vid, &server.aa_shard_id) && vreg != (uint16_t)server.aa_region_id) ||
-                        (ekp && ekp->region_id != 0 && ekp->region_id != vreg)) {
+                    if ((aaShardIdEq(&vid, &server.aa_shard_id) && vreg != (uint16_t)server.aa_deployment_id) ||
+                        (ekp && ekp->deployment_id != 0 && ekp->deployment_id != vreg)) {
                         *out_dup_shard_id = 1;
-                        *out_src_region = vreg;
+                        *out_src_deployment = vreg;
                         *out_src_id = vid;
                         *out_has_236 = 1;
                         return C_OK;
@@ -4828,42 +4828,42 @@ rdbIncrLoadState *rdbInitIncrLoadAA(int fd,
             return NULL;
         }
         int has_236 = 0, dup_shard_id = 0, peek_has_filter = 0;
-        uint16_t src_region = 0;
+        uint16_t src_deployment = 0;
         aaShardId src_id;
         uint64_t incoming_epoch = 0;
         uint8_t peek_bmp[AA_SLOT_BITMAP_BYTES];
-        if (rdbPeekPreambleAA(&s->rdb, &has_236, &dup_shard_id, &src_region, &src_id, &incoming_epoch,
+        if (rdbPeekPreambleAA(&s->rdb, &has_236, &dup_shard_id, &src_deployment, &src_id, &incoming_epoch,
                               &peek_has_filter, peek_bmp) == C_ERR) {
             rdbSetErrBuf(errbuf, errbuf_len, "corrupt AA preamble in RDB");
             rdbFreeIncrLoadAA(s);
             return NULL;
         }
-        /* Reject foreign-region shard_id collisions in header, peers[], or vrepls[]
+        /* Reject foreign-deployment shard_id collisions in header, peers[], or vrepls[]
          * BEFORE emptyData() or the zombie check so a remote collision cannot wipe or fence self. */
         if (has_236 && (dup_shard_id ||
                         (aaShardIdEq(&src_id, &server.aa_shard_id) &&
-                         src_region != (uint16_t)server.aa_region_id))) {
+                         src_deployment != (uint16_t)server.aa_deployment_id))) {
             char id_str[AA_SHARD_ID_STR_MAX + 1];
             aaShardIdToStr(&src_id, id_str);
             server.aa_duplicate_shard_id_total++;
             serverLog(LL_WARNING,
                       "AA: DUPLICATE_SHARD_ID in FULLSYNC_AA preamble "
-                      "(shard_id=%s region=%u != local=%d).",
-                      id_str, (unsigned)src_region, server.aa_region_id);
+                      "(shard_id=%s deployment=%u != local=%d).",
+                      id_str, (unsigned)src_deployment, server.aa_deployment_id);
             rdbSetErrBuf(errbuf, errbuf_len, "duplicate-shard-id");
             rdbFreeIncrLoadAA(s);
             return NULL;
         }
         uint64_t cur_ep = aaCurrentEpoch();
         if (has_236 && aaShardIdEq(&src_id, &server.aa_shard_id) &&
-            src_region == (uint16_t)server.aa_region_id &&
+            src_deployment == (uint16_t)server.aa_deployment_id &&
             incoming_epoch > cur_ep) {
             char id_str[AA_SHARD_ID_STR_MAX + 1];
             aaShardIdToStr(&src_id, id_str);
             serverLog(LL_WARNING,
                       "AA: Zombie fence triggered before destructive FULLSYNC_AA clear "
-                      "(shard_id=%s region=%u, incoming epoch=%llu > local=%llu).",
-                      id_str, (unsigned)src_region,
+                      "(shard_id=%s deployment=%u, incoming epoch=%llu > local=%llu).",
+                      id_str, (unsigned)src_deployment,
                       (unsigned long long)incoming_epoch,
                       (unsigned long long)cur_ep);
             server.aa_zombie_fenced = 1;

@@ -19,13 +19,13 @@ typedef unsigned __int128 crdt_u128;
 #define PN_DELTA_ARCHIVE_BYTES 78U
 
 typedef struct aaPNWriterKey {
-    uint16_t region_id;
+    uint16_t deployment_id;
     uint64_t writer_epoch;
     uint64_t replid_tag;
 } aaPNWriterKey; /* 24 B in-memory; 18 B packed LE on wire/disk */
 
 typedef struct aaPNSlot {
-    uint16_t region_id;
+    uint16_t deployment_id;
     uint64_t writer_epoch;
     uint64_t replid_tag;
     uint64_t p_hlc;
@@ -41,7 +41,7 @@ typedef struct aaPNSlot {
  * passes folded_at_hlc across all active streams, keeping steady-state num_folded == 0 without
  * lost counts or double counts. */
 typedef struct aaPNFoldedKey {
-    uint16_t region_id;
+    uint16_t deployment_id;
     uint64_t writer_epoch;
     uint64_t replid_tag;
     uint64_t max_writer_hlc; /* max(s->p_hlc, s->n_hlc) at fold time (reset guard) */
@@ -52,16 +52,16 @@ typedef struct aaPNFoldedKey {
 
 typedef struct aaPNCounter {
     uint64_t reset_hlc;
-    uint16_t reset_region;
+    uint16_t reset_deployment;
     uint8_t is_float;
     uint8_t has_base;
     uint8_t has_archived;
     uint64_t base_hlc;
-    uint16_t base_region;
+    uint16_t base_deployment;
     crdt_i128 base_val;                /* strictly initial string value (when has_base) */
     crdt_i128 archived_base;           /* strictly sum of folded retired (p_val - n_val) (when has_archived) */
     uint64_t archived_max_writer_hlc;  /* max writer HLC across already-purged retired writers */
-    uint16_t archived_max_writer_region;
+    uint16_t archived_max_writer_deployment;
     uint64_t purged_max_folded_at_hlc; /* max fold_hlc across already-purged folded[] markers */
     aaPNSlot *slots;
     uint16_t num_slots;
@@ -74,7 +74,7 @@ typedef struct aaPNCounter {
 typedef struct aaPNCounterGcOps {
     uint64_t (*query_global_floor)(const void *ctx);
     uint64_t (*query_writer_retired)(const void *ctx,
-                                     uint16_t region_id,
+                                     uint16_t deployment_id,
                                      uint64_t writer_epoch,
                                      uint64_t replid_tag);
     int (*is_canonical_folder)(const void *ctx);
@@ -82,7 +82,7 @@ typedef struct aaPNCounterGcOps {
      * primary can fold its own superseded self_owned slots even when another
      * shard is the global canonical folder. */
     int (*is_canonical_for_writer)(const void *ctx,
-                                   uint16_t region_id,
+                                   uint16_t deployment_id,
                                    uint64_t writer_epoch,
                                    uint64_t replid_tag);
     int (*alloc_fold_hlc)(const void *ctx, uint64_t *out_fold_hlc);
@@ -106,7 +106,7 @@ int pnCounterInitFromString(aaPNCounter *c,
                             const char *s,
                             size_t len,
                             uint64_t base_hlc,
-                            uint16_t base_region,
+                            uint16_t base_deployment,
                             int as_float);
 
 /* Parse decimal integer or float string into scaled/unscaled 128-bit integer. */
@@ -121,7 +121,7 @@ size_t pnCounterFormatValue(const aaPNCounter *c, char *buf, size_t buf_sz);
 int pnCounterApplyInt(aaPNCounter *c,
                       int64_t delta,
                       uint64_t hlc,
-                      uint16_t region_id,
+                      uint16_t deployment_id,
                       uint64_t writer_epoch,
                       uint64_t replid_tag,
                       crdtBuf *out_delta,
@@ -132,7 +132,7 @@ int pnCounterApplyFloatStr(aaPNCounter *c,
                            const char *incr_str,
                            size_t incr_len,
                            uint64_t hlc,
-                           uint16_t region_id,
+                           uint16_t deployment_id,
                            uint64_t writer_epoch,
                            uint64_t replid_tag,
                            crdtBuf *out_delta,
@@ -140,8 +140,8 @@ int pnCounterApplyFloatStr(aaPNCounter *c,
 
 /* Encode exact 78-byte LE PN_DELTA_OP_ARCHIVE (7) frame (trailing is_float byte). */
 int pnCounterEncodeArchiveDelta(uint64_t reset_hlc,
-                                uint16_t reset_region,
-                                uint16_t writer_region_id,
+                                uint16_t reset_deployment,
+                                uint16_t writer_deployment_id,
                                 uint64_t writer_epoch,
                                 uint64_t replid_tag,
                                 crdt_u128 p_val,
@@ -164,18 +164,18 @@ int pnCounterMergeDelta(aaPNCounter *c,
                         const char *delta,
                         size_t delta_len,
                         uint64_t remote_hlc,
-                        uint16_t remote_region,
+                        uint16_t remote_deployment,
                         uint64_t writer_epoch,
                         uint64_t replid_tag);
 int pnCounterMergeState(aaPNCounter *c,
                         const char *state,
                         size_t state_len,
                         uint64_t remote_hlc,
-                        uint16_t remote_region);
+                        uint16_t remote_deployment);
 int pnCounterMergeObject(aaPNCounter *dst, const aaPNCounter *src);
 
 /* Causal reset epoch (DEL@200 vs INCR@250 / SET@105 vs INCR@110). Returns 1 if anything changed. */
-int pnCounterOnReset(aaPNCounter *c, uint64_t reset_hlc, uint16_t reset_region);
+int pnCounterOnReset(aaPNCounter *c, uint64_t reset_hlc, uint16_t reset_deployment);
 
 /* Returns 1 if counter has zero surviving slots/base/archived state (still logically "0" if existing key). */
 int pnCounterIsEmptyAfterReset(const aaPNCounter *c);

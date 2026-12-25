@@ -1969,8 +1969,63 @@ static int aaParseU64Strict(const char *s, size_t len, uint64_t *out) {
     return C_OK;
 }
 
+/* Validate and stage an inbound REPLCONF deployment-id / region-id option.
+ * Enforces enabled/TLS/post-handshake guards before parsing or conflict checks
+ * so unauthorized clients cannot probe configured IDs. */
+static int aaHandleReplconfDeploymentId(client *c,
+                                         const char *opt_name,
+                                         sds rv,
+                                         uint16_t *pending_dep,
+                                         int *has_pending_dep) {
+    if (!server.aa_enabled) {
+        addReplyError(c, "Active-Active is not enabled");
+        return C_ERR;
+    }
+    if (!aaIsInboundTlsAllowed(c)) {
+        addReplyError(c, "TLS required for Active-Active peer commands");
+        return C_ERR;
+    }
+    if (getClientType(c) == CLIENT_TYPE_REPLICA || c->flag.aa_outbound_peer || c->flag.icr_peer) {
+        addReplyErrorFormat(c, "REPLCONF %s is not allowed after handshake", opt_name);
+        return C_ERR;
+    }
+    uint64_t dep = 0;
+    if (aaParseU64Strict(rv, sdslen(rv), &dep) != C_OK || dep == 0 || dep > 65534) {
+        addReplyErrorFormat(c, "invalid %s", opt_name);
+        return C_ERR;
+    }
+    aaClientState *aas = aaEnsureClientState(c);
+    uint16_t existing = *has_pending_dep ? *pending_dep : aas->peer_deployment_id;
+    if (existing > 0 && existing != (uint16_t)dep) {
+        addReplyErrorFormat(c, "conflicting %s (%llu) and previously supplied deployment ID (%u)",
+                            opt_name, (unsigned long long)dep, (unsigned)existing);
+        return C_ERR;
+    }
+    if (aas->has_peer_uuid) {
+        aaKnownPeer *kp = aaFindKnownPeer(&aas->peer_shard_id);
+        if ((aaShardIdEq(&aas->peer_shard_id, &server.aa_shard_id) &&
+             (uint16_t)dep != (uint16_t)server.aa_deployment_id) ||
+            (kp && kp->deployment_id > 0 && kp->deployment_id != (uint16_t)dep)) {
+            server.aa_duplicate_shard_id_total++;
+            char sid_str[AA_SHARD_ID_STR_MAX + 1];
+            aaShardIdToStr(&aas->peer_shard_id, sid_str);
+            serverLog(LL_WARNING, "AA: Rejecting REPLCONF %s due to cross-deployment duplicate shard_id=%s deployment=%llu",
+                      opt_name, sid_str, (unsigned long long)dep);
+            static const char dup_err[] = "-DUPLICATE_SHARD_ID cross-deployment shard_id collision\r\n";
+            aaWritePeerProto(c, dup_err, sizeof(dup_err) - 1);
+            c->flag.close_after_reply = 1;
+            return C_ERR;
+        }
+    }
+    *pending_dep = (uint16_t)dep;
+    *has_pending_dep = 1;
+    return C_OK;
+}
+
 void replconfCommand(client *c) {
     int j;
+    uint16_t pending_dep = 0;
+    int has_pending_dep = 0;
 
     if (c->argc >= 2 && !strcasecmp(objectGetVal(c->argv[1]), "aa-ack")) {
         /* REPLCONF aa-ack <shard_id> <acked_hlc> <v_repl_fsync> [replid <40hex> epoch <u64>] [sync-gen <u64>] */
@@ -2019,7 +2074,7 @@ void replconfCommand(client *c) {
             addReplyError(c, "invalid aa-ack arguments");
             return;
         }
-        aaRecordPeerAck(&ack_id, c->aa->peer_region_id, (uint64_t)acked,
+        aaRecordPeerAck(&ack_id, c->aa->peer_deployment_id, (uint64_t)acked,
                         objectGetVal(c->argv[4]), ack_replid, ack_epoch, sync_gen);
         if (!c->flag.reply_off) addReply(c, shared.ok);
         return;
@@ -2055,8 +2110,8 @@ void replconfCommand(client *c) {
         char sid_str[AA_SHARD_ID_STR_MAX + 1];
         aaShardIdToStr(&skew_id, sid_str);
         server.aa_clock.skew_rejections_total++;
-        serverLog(LL_WARNING, "AA: Peer shard_id=%s region=%u reported clock skew rejection at hlc=%llu",
-                  sid_str, (unsigned)c->aa->peer_region_id, (unsigned long long)skew_hlc);
+        serverLog(LL_WARNING, "AA: Peer shard_id=%s deployment=%u reported clock skew rejection at hlc=%llu",
+                  sid_str, (unsigned)c->aa->peer_deployment_id, (unsigned long long)skew_hlc);
         if (!c->flag.reply_off) addReply(c, shared.ok);
         return;
     }
@@ -2317,7 +2372,7 @@ void replconfCommand(client *c) {
             }
             aaCheckClusterTopology();
             if (aaIsTopologyFenced()) {
-                static const char topo_err[] = "-DUPLICATE_SHARD_ID intra-region multi-primary\r\n";
+                static const char topo_err[] = "-DUPLICATE_SHARD_ID intra-deployment multi-primary\r\n";
                 aaWritePeerProto(c, topo_err, sizeof(topo_err) - 1);
                 c->flag.close_after_reply = 1;
                 return;
@@ -2336,58 +2391,31 @@ void replconfCommand(client *c) {
             }
             aaClientState *aas = aaEnsureClientState(c);
             aaKnownPeer *kp = aaFindKnownPeer(&peer_id);
-            if ((aas->peer_region_id > 0 && aaShardIdEq(&peer_id, &server.aa_shard_id) &&
-                 aas->peer_region_id != (uint16_t)server.aa_region_id) ||
-                (kp && kp->region_id > 0 && aas->peer_region_id > 0 && kp->region_id != aas->peer_region_id)) {
+            uint16_t eff_dep = has_pending_dep ? pending_dep : aas->peer_deployment_id;
+            if ((eff_dep > 0 && aaShardIdEq(&peer_id, &server.aa_shard_id) &&
+                 eff_dep != (uint16_t)server.aa_deployment_id) ||
+                (kp && kp->deployment_id > 0 && eff_dep > 0 && kp->deployment_id != eff_dep)) {
                 server.aa_duplicate_shard_id_total++;
                 char sid_str[AA_SHARD_ID_STR_MAX + 1];
                 aaShardIdToStr(&peer_id, sid_str);
-                serverLog(LL_WARNING, "AA: Rejecting REPLCONF aa-peer due to cross-region duplicate shard_id=%s region=%u",
-                          sid_str, (unsigned)aas->peer_region_id);
-                static const char dup_err[] = "-DUPLICATE_SHARD_ID cross-region shard_id collision\r\n";
+                serverLog(LL_WARNING, "AA: Rejecting REPLCONF aa-peer due to cross-deployment duplicate shard_id=%s deployment=%u",
+                          sid_str, (unsigned)eff_dep);
+                static const char dup_err[] = "-DUPLICATE_SHARD_ID cross-deployment shard_id collision\r\n";
                 aaWritePeerProto(c, dup_err, sizeof(dup_err) - 1);
                 c->flag.close_after_reply = 1;
                 return;
             }
             aas->peer_shard_id = peer_id;
             aas->has_peer_uuid = 1;
-        } else if (!strcasecmp(objectGetVal(c->argv[j]), "region-id")) {
-            if (!server.aa_enabled) {
-                addReplyError(c, "Active-Active is not enabled");
+        } else if (!strcasecmp(objectGetVal(c->argv[j]), "deployment-id") ||
+                   !strcasecmp(objectGetVal(c->argv[j]), "region-id")) {
+            if (aaHandleReplconfDeploymentId(c,
+                                             (char *)objectGetVal(c->argv[j]),
+                                             objectGetVal(c->argv[j + 1]),
+                                             &pending_dep,
+                                             &has_pending_dep) != C_OK) {
                 return;
             }
-            if (!aaIsInboundTlsAllowed(c)) {
-                addReplyError(c, "TLS required for Active-Active peer commands");
-                return;
-            }
-            if (getClientType(c) == CLIENT_TYPE_REPLICA || c->flag.aa_outbound_peer || c->flag.icr_peer) {
-                addReplyErrorFormat(c, "REPLCONF %s is not allowed after handshake", (char *)objectGetVal(c->argv[j]));
-                return;
-            }
-            uint64_t reg = 0;
-            sds rv = objectGetVal(c->argv[j + 1]);
-            if (aaParseU64Strict(rv, sdslen(rv), &reg) != C_OK || reg == 0 || reg > 65534) {
-                addReplyError(c, "invalid region-id");
-                return;
-            }
-            aaClientState *aas = aaEnsureClientState(c);
-            if (aas->has_peer_uuid) {
-                aaKnownPeer *kp = aaFindKnownPeer(&aas->peer_shard_id);
-                if ((aaShardIdEq(&aas->peer_shard_id, &server.aa_shard_id) &&
-                     (uint16_t)reg != (uint16_t)server.aa_region_id) ||
-                    (kp && kp->region_id > 0 && kp->region_id != (uint16_t)reg)) {
-                    server.aa_duplicate_shard_id_total++;
-                    char sid_str[AA_SHARD_ID_STR_MAX + 1];
-                    aaShardIdToStr(&aas->peer_shard_id, sid_str);
-                    serverLog(LL_WARNING, "AA: Rejecting REPLCONF region-id due to cross-region duplicate shard_id=%s region=%llu",
-                              sid_str, (unsigned long long)reg);
-                    static const char dup_err[] = "-DUPLICATE_SHARD_ID cross-region shard_id collision\r\n";
-                    aaWritePeerProto(c, dup_err, sizeof(dup_err) - 1);
-                    c->flag.close_after_reply = 1;
-                    return;
-                }
-            }
-            aas->peer_region_id = (uint16_t)reg;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "replid")) {
             if (!server.aa_enabled) {
                 addReplyError(c, "Active-Active is not enabled");
@@ -2454,8 +2482,11 @@ void replconfCommand(client *c) {
             return;
         }
     }
-    if (c->flag.icr_peer && c->aa && c->aa->has_peer_uuid && c->aa->peer_region_id > 0) {
-        aaRegisterPeerMeta(&c->aa->peer_shard_id, c->aa->peer_region_id);
+    if (has_pending_dep) {
+        aaEnsureClientState(c)->peer_deployment_id = pending_dep;
+    }
+    if (c->flag.icr_peer && c->aa && c->aa->has_peer_uuid && c->aa->peer_deployment_id > 0) {
+        aaRegisterPeerMeta(&c->aa->peer_shard_id, c->aa->peer_deployment_id);
     }
     addReply(c, shared.ok);
 }

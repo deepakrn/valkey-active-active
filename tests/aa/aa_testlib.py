@@ -46,8 +46,8 @@ AA_FRAME_HDR_VERSION_V2 = 2
 AA_FRAME_HDR_VERSION_V3 = 3
 AA_FRAME_HDR_VERSION_V4 = 4
 AA_REPLID_SIZE = 40
-AA_SEEN_MASK_MAX_REGION = 64
-AA_MAX_REGION_OVERFLOW = 64
+AA_SEEN_MASK_MAX_DEPLOYMENT = 64
+AA_MAX_DEPLOYMENT_OVERFLOW = 64
 
 AA_EPOCH_MODE_STANDALONE = 1
 AA_EPOCH_MODE_CLUSTER = 2
@@ -77,7 +77,7 @@ AA_FLAG_HAS_PREV_HLC = 1 << 1
 AA_FLAG_LOCAL_REPL_ONLY = 1 << 2
 AA_FLAG_FORCE_STATE = 1 << 3
 AA_FLAG_HAS_VAL_HLC = 1 << 4
-AA_FLAG_HAS_REGION_OVERFLOW = 1 << 5
+AA_FLAG_HAS_DEPLOYMENT_OVERFLOW = 1 << 5
 AA_FLAG_SPLIT_RECONCILED = 1 << 6
 AA_FLAG_LOCAL_HA_REPL = 1 << 7
 AA_FLAG_CRDT_TYPE_SHIFT = 8
@@ -98,10 +98,10 @@ def hlc_pack(ms: int, logical: int = 0) -> int:
     return ((ms & ((1 << 48) - 1)) << 16) | (logical & 0xFFFF)
 
 
-def region_mask_bit(region_id: int) -> int:
-    if not (1 <= region_id <= AA_SEEN_MASK_MAX_REGION):
-        raise ValueError(f"region_id {region_id} outside 1..{AA_SEEN_MASK_MAX_REGION}")
-    return 1 << (region_id - 1)
+def deployment_mask_bit(deployment_id: int) -> int:
+    if not (1 <= deployment_id <= AA_SEEN_MASK_MAX_DEPLOYMENT):
+        raise ValueError(f"deployment_id {deployment_id} outside 1..{AA_SEEN_MASK_MAX_DEPLOYMENT}")
+    return 1 << (deployment_id - 1)
 
 
 def make_test_uuid(num: int) -> str:
@@ -194,7 +194,7 @@ def shard_id_from_kind_raw(kind: int, raw: bytes) -> str:
 
 
 def parse_v_repl2(vr2: str) -> dict[str, tuple[int, str, int, int, int]]:
-    """Parse `<shard_id>@<region_id>=<replid>:<epoch>:<offset>:<durable_offset>[,...]`."""
+    """Parse `<shard_id>@<deployment_id>=<replid>:<epoch>:<offset>:<durable_offset>[,...]`."""
     out: dict[str, tuple[int, str, int, int, int]] = {}
     if not vr2:
         return out
@@ -269,7 +269,7 @@ def parse_lineage_conf_v3(path: Path, verify_checksum: bool = True) -> dict[str,
 
 def pack_aaframe_hdr_v4(
     op_type: int,
-    region_id: int,
+    deployment_id: int,
     dbid: int,
     flags: int,
     hlc: int,
@@ -290,7 +290,7 @@ def pack_aaframe_hdr_v4(
         "<BBHHHQQQQB3s20s40s",
         AA_FRAME_HDR_VERSION_V4,
         op_type,
-        region_id,
+        deployment_id,
         dbid,
         flags,
         hlc,
@@ -313,7 +313,7 @@ def unpack_aaframe_hdr_v4(hdr_bytes: bytes) -> dict[str, Any]:
     return {
         "ver": ver,
         "op_type": op,
-        "region_id": reg,
+        "deployment_id": reg,
         "dbid": dbid,
         "flags": flags,
         "hlc": hlc,
@@ -330,7 +330,7 @@ def unpack_aaframe_hdr_v4(hdr_bytes: bytes) -> dict[str, Any]:
 
 def pack_aaframe_hdr_v3(
     op_type: int,
-    region_id: int,
+    deployment_id: int,
     dbid: int,
     flags: int,
     hlc: int,
@@ -349,7 +349,7 @@ def pack_aaframe_hdr_v3(
         "<BBHHHQQQQ16s40s",
         AA_FRAME_HDR_VERSION_V3,
         op_type,
-        region_id,
+        deployment_id,
         dbid,
         flags,
         hlc,
@@ -370,7 +370,7 @@ def unpack_aaframe_hdr_v3(hdr_bytes: bytes) -> dict[str, Any]:
     return {
         "ver": ver,
         "op_type": op,
-        "region_id": reg,
+        "deployment_id": reg,
         "dbid": dbid,
         "flags": flags,
         "hlc": hlc,
@@ -655,9 +655,11 @@ class ValkeyNode:
         *,
         data_dir: Optional[Path] = None,
         port: Optional[int] = None,
+        deployment_id: Optional[int] = None,
         region_id: Optional[int] = None,
         origin_id: int = 1,
         shard_uuid: Optional[str] = None,
+        use_deprecated_region_id: bool = False,
         use_deprecated_origin_id: bool = False,
         aa_enabled: bool = True,
         load_crdt: bool = False,
@@ -679,9 +681,16 @@ class ValkeyNode:
             self.data_dir.mkdir(parents=True, exist_ok=True)
         self.port = port if port is not None else alloc_free_port()
         self.bus_port = alloc_free_port() if cluster_enabled else None
-        self.region_id = region_id if region_id is not None else origin_id
-        self.origin_id = self.region_id
+        resolved_id = (
+            deployment_id
+            if deployment_id is not None
+            else (region_id if region_id is not None else origin_id)
+        )
+        self.deployment_id = resolved_id
+        self.region_id = resolved_id
+        self.origin_id = resolved_id
         self.shard_uuid_cfg = shard_uuid
+        self.use_deprecated_region_id = use_deprecated_region_id
         self.use_deprecated_origin_id = use_deprecated_origin_id
         self.aa_enabled = aa_enabled
         self.load_crdt = load_crdt
@@ -712,10 +721,15 @@ class ValkeyNode:
             "--enable-debug-command", "yes",
         ]
         if self.aa_enabled:
-            id_flag = "--aa-origin-id" if self.use_deprecated_origin_id else "--aa-region-id"
+            if self.use_deprecated_origin_id:
+                id_flag = "--aa-origin-id"
+            elif self.use_deprecated_region_id:
+                id_flag = "--aa-region-id"
+            else:
+                id_flag = "--aa-deployment-id"
             cmd += [
                 "--aa-enabled", "yes",
-                id_flag, str(self.region_id),
+                id_flag, str(self.deployment_id),
             ]
             if self.shard_uuid_cfg is not None:
                 cmd += ["--aa-shard-uuid", self.shard_uuid_cfg]
@@ -860,9 +874,11 @@ class ValkeyNode:
 def run_server_expect_exit(
     data_dir: Path,
     *,
+    deployment_id: Optional[int] = None,
     region_id: Optional[int] = None,
     origin_id: int = 1,
     shard_uuid: Optional[str] = None,
+    use_deprecated_region_id: bool = False,
     use_deprecated_origin_id: bool = False,
     aa_enabled: bool = True,
     cluster_enabled: bool = False,
@@ -874,8 +890,11 @@ def run_server_expect_exit(
     """Launch `valkey-server` and return (exit_code, log_text) for fail-closed boot tests."""
     node = ValkeyNode(
         data_dir=data_dir,
-        region_id=region_id if region_id is not None else origin_id,
+        deployment_id=deployment_id,
+        region_id=region_id,
+        origin_id=origin_id,
         shard_uuid=shard_uuid,
+        use_deprecated_region_id=use_deprecated_region_id,
         use_deprecated_origin_id=use_deprecated_origin_id,
         aa_enabled=aa_enabled,
         cluster_enabled=cluster_enabled,
@@ -1005,16 +1024,24 @@ def verify_binaries_exist() -> None:
 def open_authenticated_aa_peer(
     node: ValkeyNode,
     peer_shard_id: str,
-    peer_region_id: int = 2,
+    peer_deployment_id: Optional[int] = None,
     replid: Optional[str] = None,
     epoch: int = 0,
     timeout: float = 5.0,
+    *,
+    peer_region_id: Optional[int] = None,
+    replconf_id_option: str = "deployment-id",
 ) -> Tuple[RespClient, str]:
     """Authenticate an inbound AA peer socket via REPLCONF + PSYNC_AA (+CONTINUE_AA).
 
     Note: after PSYNC_AA succeeds, the server promotes `icr_peer=1` and sets
     `reply_off=1`, so subsequent `REPLCONF aa-ack` commands receive no `+OK`.
     """
+    eff_dep = (
+        peer_deployment_id
+        if peer_deployment_id is not None
+        else (peer_region_id if peer_region_id is not None else 2)
+    )
     with node.client(timeout=timeout) as info_c:
         info = info_c.aa_info()
     target_sid = info["aa_shard_id"]
@@ -1022,7 +1049,7 @@ def open_authenticated_aa_peer(
     target_epoch = info["aa_failover_epoch"]
     vr2 = parse_v_repl2(info.get("v_repl2", ""))
     self_off = vr2[target_sid][3] if target_sid in vr2 else 0
-    peer_replid = replid if replid is not None else f"{peer_region_id:040x}"
+    peer_replid = replid if replid is not None else f"{eff_dep:040x}"
     c = node.client(timeout=timeout)
     try:
         assert (
@@ -1030,7 +1057,7 @@ def open_authenticated_aa_peer(
                 "REPLCONF",
                 "aa-proto", "4",
                 "aa-peer", peer_shard_id,
-                "region-id", str(peer_region_id),
+                replconf_id_option, str(eff_dep),
             )
             == "OK"
         )
@@ -1129,7 +1156,7 @@ def connect_mesh(nodes: Sequence[ValkeyNode]) -> dict[ValkeyNode, str]:
             wait_until(
                 lambda ca=ca: sum(1 for s in ca.cmd_str("AA", "PEER", "LIST") if "state=9 " in s) == expected,
                 timeout=6.0,
-                desc=f"mesh links ONLINE on region {a.region_id} shard_id {shard_ids[a]}",
+                desc=f"mesh links ONLINE on deployment {a.deployment_id} shard_id {shard_ids[a]}",
             )
     return shard_ids
 
@@ -1352,7 +1379,7 @@ def parse_rdb_opcode_236_v3(rdb_bytes: bytes) -> dict[str, Any]:
         ver = rdb_bytes[pos]
         if ver != AA_LINEAGE_RDB_VER:
             raise ValueError(f"Unsupported opcode 236 version {ver}")
-        src_region_id = struct.unpack_from("<H", rdb_bytes, pos + 1)[0]
+        src_deployment_id = struct.unpack_from("<H", rdb_bytes, pos + 1)[0]
         src_kind = rdb_bytes[pos + 3]
         src_raw = rdb_bytes[pos + 4 : pos + 24]
         epoch_mode = rdb_bytes[pos + 24]
@@ -1388,7 +1415,7 @@ def parse_rdb_opcode_236_v3(rdb_bytes: bytes) -> dict[str, Any]:
         return {
             "start": start,
             "ver": ver,
-            "src_region_id": src_region_id,
+            "src_deployment_id": src_deployment_id,
             "src_shard_id_kind": src_kind,
             "src_shard_id_raw": src_raw,
             "src_shard_id": shard_id_from_kind_raw(src_kind, src_raw),

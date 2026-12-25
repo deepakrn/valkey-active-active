@@ -1,6 +1,6 @@
 {
     "PSYNC_AA": {
-        "summary": "Multi-origin Active-Active partial/full resynchronization command.",
+        "summary": "Multi-deployment Active-Active partial/full resynchronization command.",
         "group": "server",
         "since": "10.0.0",
         "arity": -3,

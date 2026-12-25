@@ -1449,12 +1449,13 @@ typedef struct ValkeyModuleReplyHandlersV1 {
 
 typedef struct ValkeyModuleAAGcHorizon {
     uint64_t version; /* 1 */
-    uint64_t (*query_region)(const void *ctx, uint16_t region_id); /* returns 0 if unsafe to GC */
+    /* C source-API member renamed from query_region; binary ABI layout/offset/signature unchanged. */
+    uint64_t (*query_deployment)(const void *ctx, uint16_t deployment_id); /* returns 0 if unsafe to GC */
     uint64_t (*query_global_floor)(const void *ctx);              /* returns 0 if unsafe */
-    /* Returns retired_hlc > 0 iff (region_id, writer_epoch, replid_tag) is retired/superseded
+    /* Returns retired_hlc > 0 iff (deployment_id, writer_epoch, replid_tag) is retired/superseded
      * AND global_floor_hlc > retired_hlc (so zero in-flight deltas can arrive). */
     uint64_t (*query_writer_retired)(const void *ctx,
-                                     uint16_t region_id,
+                                     uint16_t deployment_id,
                                      uint64_t writer_epoch,
                                      uint64_t replid_tag);
     /* Mints a fresh aaNextLocalHlc(); returns 0 (C_OK) or -1 (C_ERR) if borrow exhausted. */
@@ -1469,12 +1470,12 @@ typedef struct ValkeyModuleAAGcHorizon {
                               size_t delta_len,
                               uint64_t fold_hlc);
     /* Returns non-zero iff this node is the designated canonical folder
-     * (lowest active non-fenced (region_id, shard_id)). */
+     * (lowest active non-fenced (deployment_id, shard_id)). */
     int (*is_canonical_folder)(const void *ctx);
     /* Returns non-zero iff this node may fold the given retired writer slot
      * (canonical folder, or the live primary owning a self_owned slot). */
     int (*is_canonical_for_writer)(const void *ctx,
-                                   uint16_t region_id,
+                                   uint16_t deployment_id,
                                    uint64_t writer_epoch,
                                    uint64_t replid_tag);
     /* Marks the current full CRDT GC sweep incomplete if a retired slot failed to fold. */
@@ -1491,7 +1492,7 @@ typedef struct ValkeyModuleAACRDTMethodsV2 {
                          ValkeyModuleString **argv,
                          int argc,
                          uint64_t hlc,
-                         uint16_t region_id,
+                         uint16_t deployment_id,
                          uint64_t failover_epoch,
                          const char *origin_replid,
                          ValkeyModuleString **out_delta_frame);
@@ -1500,7 +1501,7 @@ typedef struct ValkeyModuleAACRDTMethodsV2 {
                        const char *delta,
                        size_t delta_len,
                        uint64_t remote_hlc,
-                       uint16_t remote_region,
+                       uint16_t remote_deployment,
                        uint64_t failover_epoch,
                        const char *origin_replid);
     int (*merge_state)(ValkeyModuleCtx *ctx,
@@ -1508,7 +1509,7 @@ typedef struct ValkeyModuleAACRDTMethodsV2 {
                        const char *state,
                        size_t state_len,
                        uint64_t remote_hlc,
-                       uint16_t remote_region,
+                       uint16_t remote_deployment,
                        uint64_t failover_epoch,
                        const char *origin_replid);
     size_t (*gc_tombstones)(void *crdt_val, const ValkeyModuleAAGcHorizon *horizon);
@@ -1516,7 +1517,7 @@ typedef struct ValkeyModuleAACRDTMethodsV2 {
     int (*on_tombstone_reset)(ValkeyModuleCtx *ctx,
                               ValkeyModuleKey *key,
                               uint64_t del_hlc,
-                              uint16_t remote_region,
+                              uint16_t remote_deployment,
                               uint64_t failover_epoch,
                               const char *origin_replid);
     int (*encode_state)(ValkeyModuleCtx *ctx,
@@ -2456,7 +2457,7 @@ VALKEYMODULE_API int (*ValkeyModule_GetKeyAAMetaDb)(ValkeyModuleCtx *ctx,
                                                     ValkeyModuleString *key_name,
                                                     struct aaKeyMeta *out_meta,
                                                     uint64_t *out_tomb_hlc,
-                                                    uint16_t *out_tomb_region) VALKEYMODULE_ATTR;
+                                                    uint16_t *out_tomb_deployment) VALKEYMODULE_ATTR;
 
 #define ValkeyModule_IsAOFClient(id) ((id) == UINT64_MAX)
 /* This is included inline inside each Valkey module. */

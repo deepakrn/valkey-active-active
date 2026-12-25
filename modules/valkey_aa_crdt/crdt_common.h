@@ -234,10 +234,10 @@ static inline uint64_t crdtReplidTag64(const char *replid) {
     return h;
 }
 
-static inline int crdtMaxHlcUpdate(uint64_t *dst_hlc, uint16_t *dst_region, uint64_t src_hlc, uint16_t src_region) {
-    if (aaHlcCompare(src_hlc, src_region, *dst_hlc, *dst_region) > 0) {
+static inline int crdtMaxHlcUpdate(uint64_t *dst_hlc, uint16_t *dst_deployment, uint64_t src_hlc, uint16_t src_deployment) {
+    if (aaHlcCompare(src_hlc, src_deployment, *dst_hlc, *dst_deployment) > 0) {
         *dst_hlc = src_hlc;
-        *dst_region = src_region;
+        *dst_deployment = src_deployment;
         return 1;
     }
     return 0;

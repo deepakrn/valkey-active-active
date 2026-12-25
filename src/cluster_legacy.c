@@ -9589,8 +9589,8 @@ int clusterCommandSpecial(client *c) {
             if (fhlc > 0) {
                 serverDb *db;
                 forEachCreatedDb(db) {
-                    aaSetSlotFlushMeta(db, flush_slot, fhlc, (uint16_t)server.aa_region_id, ++db->aa_db_epoch);
-                    aaEmitSlotFlushEpoch(db, flush_slot, fhlc, (uint16_t)server.aa_region_id, db->aa_db_epoch);
+                    aaSetSlotFlushMeta(db, flush_slot, fhlc, (uint16_t)server.aa_deployment_id, ++db->aa_db_epoch);
+                    aaEmitSlotFlushEpoch(db, flush_slot, fhlc, (uint16_t)server.aa_deployment_id, db->aa_db_epoch);
                 }
             }
         } else {

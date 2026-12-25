@@ -26,23 +26,23 @@ static int (*AA_GetKeyAAMeta)(ValkeyModuleCtx *ctx,
                               ValkeyModuleString *key_name,
                               aaKeyMeta *out_meta,
                               uint64_t *out_tomb_hlc,
-                              uint16_t *out_tomb_origin);
+                              uint16_t *out_tomb_deployment);
 static int (*AA_GetKeyAAMetaDb)(ValkeyModuleCtx *ctx,
                                 int dbid,
                                 ValkeyModuleString *key_name,
                                 aaKeyMeta *out_meta,
                                 uint64_t *out_tomb_hlc,
-                                uint16_t *out_tomb_origin);
+                                uint16_t *out_tomb_deployment);
 static int (*AA_SetKeyAAMeta)(ValkeyModuleKey *key,
                               uint64_t hlc,
-                              uint16_t region_id,
+                              uint16_t deployment_id,
                               uint16_t flags);
 static int (*AA_EmitAAFrame)(ValkeyModuleCtx *ctx,
                              ValkeyModuleString *key_name,
                              uint8_t op_type,
                              uint8_t crdt_type_id,
                              uint64_t hlc,
-                             uint16_t region_id,
+                             uint16_t deployment_id,
                              uint16_t flags,
                              const char *payload,
                              size_t payload_len);
@@ -133,30 +133,30 @@ static void crdtDeriveFallbackMeta(uint8_t crdt_id, const void *value, uint64_t 
     uint16_t o = 0;
     if (crdt_id == CRDT_TYPE_PNCOUNTER && value) {
         const aaPNCounter *c = (const aaPNCounter *)value;
-        crdtMaxHlcUpdate(&h, &o, c->reset_hlc, c->reset_region);
-        if (c->has_base) crdtMaxHlcUpdate(&h, &o, c->base_hlc, c->base_region);
+        crdtMaxHlcUpdate(&h, &o, c->reset_hlc, c->reset_deployment);
+        if (c->has_base) crdtMaxHlcUpdate(&h, &o, c->base_hlc, c->base_deployment);
         for (uint16_t i = 0; i < c->num_slots; i++) {
-            crdtMaxHlcUpdate(&h, &o, c->slots[i].p_hlc, c->slots[i].region_id);
-            crdtMaxHlcUpdate(&h, &o, c->slots[i].n_hlc, c->slots[i].region_id);
+            crdtMaxHlcUpdate(&h, &o, c->slots[i].p_hlc, c->slots[i].deployment_id);
+            crdtMaxHlcUpdate(&h, &o, c->slots[i].n_hlc, c->slots[i].deployment_id);
         }
         for (uint16_t i = 0; i < c->num_folded; i++) {
-            crdtMaxHlcUpdate(&h, &o, c->folded[i].max_writer_hlc, c->folded[i].region_id);
+            crdtMaxHlcUpdate(&h, &o, c->folded[i].max_writer_hlc, c->folded[i].deployment_id);
             if (c->folded[i].folded_at_hlc > h) h = c->folded[i].folded_at_hlc;
         }
     } else if (crdt_id == CRDT_TYPE_ORSET && value) {
         const aaORSet *s = (const aaORSet *)value;
-        crdtMaxHlcUpdate(&h, &o, s->reset_hlc, s->reset_origin);
-        crdtMaxHlcUpdate(&h, &o, s->base_hlc, s->base_origin);
+        crdtMaxHlcUpdate(&h, &o, s->reset_hlc, s->reset_deployment);
+        crdtMaxHlcUpdate(&h, &o, s->base_hlc, s->base_deployment);
         if (s->is_hash && s->u.ht) {
             const aaORHash *ht = s->u.ht;
             for (size_t i = 0; i < ht->num_buckets; i++) {
                 for (const aaORHashEntry *e = ht->buckets[i]; e; e = e->next) {
                     for (uint32_t d = 0; d < e->num_dots; d++) {
-                        crdtMaxHlcUpdate(&h, &o, e->dots[d].hlc, e->dots[d].origin_id);
+                        crdtMaxHlcUpdate(&h, &o, e->dots[d].hlc, e->dots[d].deployment_id);
                     }
                     for (uint32_t t = 0; t < e->num_tombs; t++) {
-                        crdtMaxHlcUpdate(&h, &o, e->tombs[t].del_hlc, e->tombs[t].del_origin);
-                        crdtMaxHlcUpdate(&h, &o, e->tombs[t].dot_hlc, e->tombs[t].dot_origin);
+                        crdtMaxHlcUpdate(&h, &o, e->tombs[t].del_hlc, e->tombs[t].del_deployment);
+                        crdtMaxHlcUpdate(&h, &o, e->tombs[t].dot_hlc, e->tombs[t].dot_deployment);
                     }
                 }
             }
@@ -176,15 +176,15 @@ static void crdtDeriveFallbackMeta(uint8_t crdt_id, const void *value, uint64_t 
         }
     } else if (crdt_id == CRDT_TYPE_HASH && value) {
         const aaHash *hs = (const aaHash *)value;
-        crdtMaxHlcUpdate(&h, &o, hs->reset_hlc, hs->reset_origin);
-        crdtMaxHlcUpdate(&h, &o, hs->base_hlc, hs->base_origin);
+        crdtMaxHlcUpdate(&h, &o, hs->reset_hlc, hs->reset_deployment);
+        crdtMaxHlcUpdate(&h, &o, hs->base_hlc, hs->base_deployment);
         if (hs->is_dict && hs->u.dict) {
             const aaHashDict *d = hs->u.dict;
             for (size_t i = 0; i < d->num_buckets; i++) {
                 for (const aaHashField *f = d->buckets[i]; f; f = f->next) {
-                    crdtMaxHlcUpdate(&h, &o, f->tomb_hlc, f->tomb_origin);
-                    crdtMaxHlcUpdate(&h, &o, f->val_hlc, f->val_origin);
-                    crdtMaxHlcUpdate(&h, &o, f->ttl_hlc, f->ttl_origin);
+                    crdtMaxHlcUpdate(&h, &o, f->tomb_hlc, f->tomb_deployment);
+                    crdtMaxHlcUpdate(&h, &o, f->val_hlc, f->val_deployment);
+                    crdtMaxHlcUpdate(&h, &o, f->ttl_hlc, f->ttl_deployment);
                     if (f->kind == HF_PN && f->pn) {
                         uint64_t ph = 0; uint16_t po = 0;
                         crdtDeriveFallbackMeta(CRDT_TYPE_PNCOUNTER, f->pn, &ph, &po);
@@ -240,8 +240,8 @@ static void crdtCommonAofRewrite(ValkeyModuleIO *io,
         }
     }
     uint64_t hlc = meta.hlc;
-    uint16_t region_id = meta.region_id;
-    if (hlc == 0) crdtDeriveFallbackMeta(crdt_id, value, &hlc, &region_id);
+    uint16_t deployment_id = meta.deployment_id;
+    if (hlc == 0) crdtDeriveFallbackMeta(crdt_id, value, &hlc, &deployment_id);
 
     crdtBuf b;
     int ok = 0;
@@ -256,7 +256,7 @@ static void crdtCommonAofRewrite(ValkeyModuleIO *io,
                          (long long)crdt_id,
                          (long long)AA_OP_CRDT_STATE,
                          hbuf,
-                         (long long)region_id,
+                         (long long)deployment_id,
                          key,
                          (const char *)b.data,
                          (size_t)b.len);
@@ -366,7 +366,7 @@ static int pnInterceptCmd(ValkeyModuleCtx *ctx,
                           ValkeyModuleString **argv,
                           int argc,
                           uint64_t hlc,
-                          uint16_t origin_id,
+                          uint16_t deployment_id,
                           uint64_t failover_epoch,
                           const char *origin_replid,
                           ValkeyModuleString **out_delta_frame) {
@@ -454,7 +454,7 @@ static int pnInterceptCmd(ValkeyModuleCtx *ctx,
         saved_exp = ValkeyModule_GetAbsExpire(key);
 
         c = pnCounterCreate();
-        if (!pnCounterInitFromString(c, sptr, slen, base_meta.hlc, base_meta.region_id, is_float)) {
+        if (!pnCounterInitFromString(c, sptr, slen, base_meta.hlc, base_meta.deployment_id, is_float)) {
             pnCounterFree(c);
             ValkeyModule_ReplyWithError(ctx, is_float ? "ERR value is not a valid float"
                                                      : "ERR value is not an integer or out of range");
@@ -472,9 +472,9 @@ static int pnInterceptCmd(ValkeyModuleCtx *ctx,
     if (is_float) {
         size_t flen = 0;
         const char *fptr = ValkeyModule_StringPtrLen(argv[2], &flen);
-        ok = pnCounterApplyFloatStr(c, fptr, flen, hlc, origin_id, failover_epoch, replid_tag, &delta_buf, &err_msg);
+        ok = pnCounterApplyFloatStr(c, fptr, flen, hlc, deployment_id, failover_epoch, replid_tag, &delta_buf, &err_msg);
     } else {
-        ok = pnCounterApplyInt(c, (int64_t)delta_ll, hlc, origin_id, failover_epoch, replid_tag, &delta_buf, &err_msg);
+        ok = pnCounterApplyInt(c, (int64_t)delta_ll, hlc, deployment_id, failover_epoch, replid_tag, &delta_buf, &err_msg);
     }
 
     if (!ok) {
@@ -488,7 +488,7 @@ static int pnInterceptCmd(ValkeyModuleCtx *ctx,
         ValkeyModule_ModuleTypeSetValue(key, PNType, c);
         if (saved_exp != VALKEYMODULE_NO_EXPIRE) ValkeyModule_SetAbsExpire(key, saved_exp);
     }
-    stampCrdtMeta(key, hlc, origin_id, CRDT_TYPE_PNCOUNTER);
+    stampCrdtMeta(key, hlc, deployment_id, CRDT_TYPE_PNCOUNTER);
     ValkeyModule_SignalModifiedKey(ctx, argv[1]);
 
     char outbuf[128];
@@ -518,7 +518,7 @@ static int pnMergeImpl(ValkeyModuleCtx *ctx,
                        const char *payload,
                        size_t payload_len,
                        uint64_t remote_hlc,
-                       uint16_t remote_region,
+                       uint16_t remote_deployment,
                        uint64_t failover_epoch,
                        const char *origin_replid,
                        int is_state) {
@@ -526,9 +526,9 @@ static int pnMergeImpl(ValkeyModuleCtx *ctx,
     ValkeyModuleString *key_name = (ValkeyModuleString *)ValkeyModule_GetKeyNameFromModuleKey(key);
     aaKeyMeta cur_meta = {0};
     uint64_t tomb_hlc = 0;
-    uint16_t tomb_region = 0;
+    uint16_t tomb_deployment = 0;
     if (AA_GetKeyAAMeta && key_name) {
-        AA_GetKeyAAMeta(ctx, key_name, &cur_meta, &tomb_hlc, &tomb_region);
+        AA_GetKeyAAMeta(ctx, key_name, &cur_meta, &tomb_hlc, &tomb_deployment);
     }
 
     int is_pn_archive = (!is_state && payload_len >= 1 && (uint8_t)payload[0] == PN_DELTA_OP_ARCHIVE);
@@ -539,7 +539,7 @@ static int pnMergeImpl(ValkeyModuleCtx *ctx,
         }
         aaPNCounter *c = (aaPNCounter *)ValkeyModule_ModuleTypeGetValue(key);
         uint64_t replid_tag = crdtReplidTag64(origin_replid);
-        int changed = pnCounterMergeDelta(c, payload, payload_len, remote_hlc, remote_region,
+        int changed = pnCounterMergeDelta(c, payload, payload_len, remote_hlc, remote_deployment,
                                           failover_epoch, replid_tag);
         if (changed < 0) return VALKEYMODULE_ERR;
         if (changed && key_name) ValkeyModule_SignalModifiedKey(ctx, key_name);
@@ -551,14 +551,14 @@ static int pnMergeImpl(ValkeyModuleCtx *ctx,
     mstime_t saved_exp = VALKEYMODULE_NO_EXPIRE;
 
     if (ktype == VALKEYMODULE_KEYTYPE_EMPTY) {
-        if (tomb_hlc != 0 && aaHlcCompare(remote_hlc, remote_region, tomb_hlc, tomb_region) <= 0) {
+        if (tomb_hlc != 0 && aaHlcCompare(remote_hlc, remote_deployment, tomb_hlc, tomb_deployment) <= 0) {
             return VALKEYMODULE_OK; /* Tombstone (rank 3) beats CRDT (rank 2) on equal tie. */
         }
         c = pnCounterCreate();
-        if (tomb_hlc != 0) pnCounterOnReset(c, tomb_hlc, tomb_region);
+        if (tomb_hlc != 0) pnCounterOnReset(c, tomb_hlc, tomb_deployment);
         created_new = 1;
     } else if (ktype == VALKEYMODULE_KEYTYPE_STRING) {
-        int cmp = aaHlcCompare(remote_hlc, remote_region, cur_meta.hlc, cur_meta.region_id);
+        int cmp = aaHlcCompare(remote_hlc, remote_deployment, cur_meta.hlc, cur_meta.deployment_id);
         if (cmp < 0) {
             return VALKEYMODULE_OK; /* Lost whole-key LWW to newer SET */
         }
@@ -574,8 +574,8 @@ static int pnMergeImpl(ValkeyModuleCtx *ctx,
              * on cmp == 0, CRDT rank 2 beats LIVE_STR rank 1). */
             if (cmp > 0 &&
                 (!src->has_base ||
-                 aaHlcCompare(cur_meta.hlc, cur_meta.region_id, src->base_hlc, src->base_region) > 0)) {
-                pnCounterOnReset(c, cur_meta.hlc, cur_meta.region_id);
+                 aaHlcCompare(cur_meta.hlc, cur_meta.deployment_id, src->base_hlc, src->base_deployment) > 0)) {
+                pnCounterOnReset(c, cur_meta.hlc, cur_meta.deployment_id);
             }
             int mres = pnCounterMergeObject(c, src);
             pnCounterFree(src);
@@ -585,20 +585,20 @@ static int pnMergeImpl(ValkeyModuleCtx *ctx,
             }
             ValkeyModule_ModuleTypeSetValue(key, PNType, c);
             if (saved_exp != VALKEYMODULE_NO_EXPIRE) ValkeyModule_SetAbsExpire(key, saved_exp);
-            stampCrdtMeta(key, remote_hlc, remote_region, CRDT_TYPE_PNCOUNTER);
+            stampCrdtMeta(key, remote_hlc, remote_deployment, CRDT_TYPE_PNCOUNTER);
             if (key_name) ValkeyModule_SignalModifiedKey(ctx, key_name);
             return VALKEYMODULE_OK;
         } else {
             /* OP_CRDT_DELTA never saw local SET@cur_meta.hlc; reset only when cmp > 0. */
-            if (cmp > 0) pnCounterOnReset(c, cur_meta.hlc, cur_meta.region_id);
+            if (cmp > 0) pnCounterOnReset(c, cur_meta.hlc, cur_meta.deployment_id);
         }
         created_new = 1;
     } else if (ktype == VALKEYMODULE_KEYTYPE_MODULE && ValkeyModule_ModuleTypeGetType(key) == PNType) {
         c = (aaPNCounter *)ValkeyModule_ModuleTypeGetValue(key);
     } else {
         /* Different CRDT type or non-string native type: CRDT (rank 2) > LIVE_STR (rank 1),
-         * and higher crdt_type_id wins on equal (hlc, region_id) CRDT clash. */
-        int cmp = aaHlcCompare(remote_hlc, remote_region, cur_meta.hlc, cur_meta.region_id);
+         * and higher crdt_type_id wins on equal (hlc, deployment_id) CRDT clash. */
+        int cmp = aaHlcCompare(remote_hlc, remote_deployment, cur_meta.hlc, cur_meta.deployment_id);
         uint8_t cur_crdt_id = (uint8_t)(cur_meta.flags & AA_KEY_CRDT_TYPE_MASK);
         if (cmp < 0) {
             return VALKEYMODULE_OK;
@@ -607,13 +607,13 @@ static int pnMergeImpl(ValkeyModuleCtx *ctx,
             return VALKEYMODULE_OK;
         }
         c = pnCounterCreate();
-        if (cmp > 0) pnCounterOnReset(c, cur_meta.hlc, cur_meta.region_id);
+        if (cmp > 0) pnCounterOnReset(c, cur_meta.hlc, cur_meta.deployment_id);
         created_new = 1;
     }
 
     uint64_t replid_tag = crdtReplidTag64(origin_replid);
-    int changed = is_state ? pnCounterMergeState(c, payload, payload_len, remote_hlc, remote_region)
-                           : pnCounterMergeDelta(c, payload, payload_len, remote_hlc, remote_region,
+    int changed = is_state ? pnCounterMergeState(c, payload, payload_len, remote_hlc, remote_deployment)
+                           : pnCounterMergeDelta(c, payload, payload_len, remote_hlc, remote_deployment,
                                                  failover_epoch, replid_tag);
     if (changed < 0) {
         if (created_new) pnCounterFree(c);
@@ -628,10 +628,10 @@ static int pnMergeImpl(ValkeyModuleCtx *ctx,
         if (saved_exp != VALKEYMODULE_NO_EXPIRE) ValkeyModule_SetAbsExpire(key, saved_exp);
     }
     if (changed || created_new) {
-        int cmp = aaHlcCompare(remote_hlc, remote_region, cur_meta.hlc, cur_meta.region_id);
+        int cmp = aaHlcCompare(remote_hlc, remote_deployment, cur_meta.hlc, cur_meta.deployment_id);
         uint64_t new_hlc = (cmp > 0) ? remote_hlc : cur_meta.hlc;
-        uint16_t new_region = (cmp > 0) ? remote_region : cur_meta.region_id;
-        stampCrdtMeta(key, new_hlc, new_region, CRDT_TYPE_PNCOUNTER);
+        uint16_t new_deployment = (cmp > 0) ? remote_deployment : cur_meta.deployment_id;
+        stampCrdtMeta(key, new_hlc, new_deployment, CRDT_TYPE_PNCOUNTER);
         if (key_name) ValkeyModule_SignalModifiedKey(ctx, key_name);
     }
     return VALKEYMODULE_OK;
@@ -651,10 +651,10 @@ typedef struct vmGcAdaptCtx {
     uint8_t crdt_type_id;
 } vmGcAdaptCtx;
 
-static uint64_t vmAdaptQueryRegion(const void *ctx, uint16_t region_id) {
+static uint64_t vmAdaptQueryDeployment(const void *ctx, uint16_t deployment_id) {
     const vmGcAdaptCtx *ac = (const vmGcAdaptCtx *)ctx;
-    return (ac && ac->horizon && ac->horizon->query_region)
-               ? ac->horizon->query_region(ac->horizon->ctx, region_id)
+    return (ac && ac->horizon && ac->horizon->query_deployment)
+               ? ac->horizon->query_deployment(ac->horizon->ctx, deployment_id)
                : 0;
 }
 static uint64_t vmAdaptQueryGlobalFloor(const void *ctx) {
@@ -664,12 +664,12 @@ static uint64_t vmAdaptQueryGlobalFloor(const void *ctx) {
                : 0;
 }
 static uint64_t vmAdaptQueryWriterRetired(const void *ctx,
-                                          uint16_t region_id,
+                                          uint16_t deployment_id,
                                           uint64_t writer_epoch,
                                           uint64_t replid_tag) {
     const vmGcAdaptCtx *ac = (const vmGcAdaptCtx *)ctx;
     return (ac && ac->horizon && ac->horizon->query_writer_retired)
-               ? ac->horizon->query_writer_retired(ac->horizon->ctx, region_id, writer_epoch, replid_tag)
+               ? ac->horizon->query_writer_retired(ac->horizon->ctx, deployment_id, writer_epoch, replid_tag)
                : 0;
 }
 static int vmAdaptIsCanonicalFolder(const void *ctx) {
@@ -679,12 +679,12 @@ static int vmAdaptIsCanonicalFolder(const void *ctx) {
                : 0;
 }
 static int vmAdaptIsCanonicalForWriter(const void *ctx,
-                                       uint16_t region_id,
+                                       uint16_t deployment_id,
                                        uint64_t writer_epoch,
                                        uint64_t replid_tag) {
     const vmGcAdaptCtx *ac = (const vmGcAdaptCtx *)ctx;
     return (ac && ac->horizon && ac->horizon->is_canonical_for_writer)
-               ? ac->horizon->is_canonical_for_writer(ac->horizon->ctx, region_id, writer_epoch, replid_tag)
+               ? ac->horizon->is_canonical_for_writer(ac->horizon->ctx, deployment_id, writer_epoch, replid_tag)
                : 0;
 }
 static void vmAdaptMarkFoldIncomplete(const void *ctx) {
@@ -726,13 +726,13 @@ static size_t pnGcCB(void *val, const ValkeyModuleAAGcHorizon *horizon) {
     return pnCounterGcArchive((aaPNCounter *)val, &ops);
 }
 static int pnOnTombstoneReset(ValkeyModuleCtx *ctx, ValkeyModuleKey *key, uint64_t del_hlc,
-                              uint16_t remote_origin, uint64_t epoch, const char *replid) {
+                              uint16_t remote_deployment, uint64_t epoch, const char *replid) {
     VALKEYMODULE_NOT_USED(epoch);
     VALKEYMODULE_NOT_USED(replid);
     if (ValkeyModule_ModuleTypeGetType(key) != PNType) return VALKEYMODULE_OK;
     aaPNCounter *c = (aaPNCounter *)ValkeyModule_ModuleTypeGetValue(key);
     /* Guard > 0 so a fail-closed (-1) reset is never treated as truthy. */
-    if (pnCounterOnReset(c, del_hlc, remote_origin) > 0) {
+    if (pnCounterOnReset(c, del_hlc, remote_deployment) > 0) {
         ValkeyModuleString *kn = (ValkeyModuleString *)ValkeyModule_GetKeyNameFromModuleKey(key);
         if (pnCounterIsEmptyAfterReset(c)) {
             ValkeyModule_DeleteKey(key);
@@ -758,7 +758,7 @@ static int orSetInterceptCmd(ValkeyModuleCtx *ctx,
                              ValkeyModuleString **argv,
                              int argc,
                              uint64_t hlc,
-                             uint16_t origin_id,
+                             uint16_t deployment_id,
                              uint64_t failover_epoch,
                              const char *origin_replid,
                              ValkeyModuleString **out_delta_frame) {
@@ -852,12 +852,12 @@ static int orSetInterceptCmd(ValkeyModuleCtx *ctx,
         }
         crdtBuf delta;
         crdtBufInit(&delta);
-        int added = orSetLocalAdd(s, ptrs, lens, n, hlc, origin_id, failover_epoch, replid_tag, &delta);
+        int added = orSetLocalAdd(s, ptrs, lens, n, hlc, deployment_id, failover_epoch, replid_tag, &delta);
         ValkeyModule_Free(ptrs);
         ValkeyModule_Free(lens);
 
         if (created_new) ValkeyModule_ModuleTypeSetValue(key, ORSetType, s);
-        stampCrdtMeta(key, hlc, origin_id, CRDT_TYPE_ORSET);
+        stampCrdtMeta(key, hlc, deployment_id, CRDT_TYPE_ORSET);
         ValkeyModule_SignalModifiedKey(ctx, argv[1]);
         ValkeyModule_ReplyWithLongLong(ctx, added);
 
@@ -878,13 +878,13 @@ static int orSetInterceptCmd(ValkeyModuleCtx *ctx,
         for (size_t i = 0; i < n; i++) ptrs[i] = ValkeyModule_StringPtrLen(argv[2 + i], &lens[i]);
         crdtBuf delta;
         crdtBufInit(&delta);
-        int rem = orSetLocalRem(s, ptrs, lens, n, hlc, origin_id, failover_epoch, replid_tag, &delta);
+        int rem = orSetLocalRem(s, ptrs, lens, n, hlc, deployment_id, failover_epoch, replid_tag, &delta);
         ValkeyModule_Free(ptrs);
         ValkeyModule_Free(lens);
 
         ValkeyModule_ReplyWithLongLong(ctx, rem);
         if (rem > 0) {
-            stampCrdtMeta(key, hlc, origin_id, CRDT_TYPE_ORSET);
+            stampCrdtMeta(key, hlc, deployment_id, CRDT_TYPE_ORSET);
             ValkeyModule_SignalModifiedKey(ctx, argv[1]);
             *out_delta_frame = ValkeyModule_CreateString(ctx, (const char *)delta.data, delta.len);
             crdtBufFree(&delta);
@@ -911,7 +911,7 @@ static int orSetInterceptCmd(ValkeyModuleCtx *ctx,
         size_t pn = 0;
         crdtBuf delta;
         crdtBufInit(&delta);
-        orSetLocalPop(s, (size_t)cnt, hlc, origin_id, failover_epoch, replid_tag, &popped, &pn, &delta);
+        orSetLocalPop(s, (size_t)cnt, hlc, deployment_id, failover_epoch, replid_tag, &popped, &pn, &delta);
         if (!has_cnt) {
             if (pn == 0) ValkeyModule_ReplyWithNull(ctx);
             else ValkeyModule_ReplyWithStringBuffer(ctx, popped[0].ptr, popped[0].len);
@@ -923,7 +923,7 @@ static int orSetInterceptCmd(ValkeyModuleCtx *ctx,
         }
         orSetFreeMembersList(popped, pn);
         if (pn > 0) {
-            stampCrdtMeta(key, hlc, origin_id, CRDT_TYPE_ORSET);
+            stampCrdtMeta(key, hlc, deployment_id, CRDT_TYPE_ORSET);
             ValkeyModule_SignalModifiedKey(ctx, argv[1]);
             *out_delta_frame = ValkeyModule_CreateString(ctx, (const char *)delta.data, delta.len);
             crdtBufFree(&delta);
@@ -941,7 +941,7 @@ static int orSetMergeImpl(ValkeyModuleCtx *ctx,
                           const char *payload,
                           size_t payload_len,
                           uint64_t remote_hlc,
-                          uint16_t remote_origin,
+                          uint16_t remote_deployment,
                           uint64_t failover_epoch,
                           const char *origin_replid,
                           int is_state) {
@@ -957,7 +957,7 @@ static int orSetMergeImpl(ValkeyModuleCtx *ctx,
     aaORSet *s = NULL;
     int created_new = 0;
     if (ktype == VALKEYMODULE_KEYTYPE_EMPTY) {
-        if (tomb_hlc != 0 && aaHlcCompare(remote_hlc, remote_origin, tomb_hlc, tomb_orig) <= 0) {
+        if (tomb_hlc != 0 && aaHlcCompare(remote_hlc, remote_deployment, tomb_hlc, tomb_orig) <= 0) {
             return VALKEYMODULE_OK;
         }
         s = orSetCreate();
@@ -966,7 +966,7 @@ static int orSetMergeImpl(ValkeyModuleCtx *ctx,
     } else if (ktype == VALKEYMODULE_KEYTYPE_MODULE && ValkeyModule_ModuleTypeGetType(key) == ORSetType) {
         s = (aaORSet *)ValkeyModule_ModuleTypeGetValue(key);
     } else {
-        int cmp = aaHlcCompare(remote_hlc, remote_origin, cur_meta.hlc, cur_meta.region_id);
+        int cmp = aaHlcCompare(remote_hlc, remote_deployment, cur_meta.hlc, cur_meta.deployment_id);
         uint8_t cur_crdt_id = (uint8_t)(cur_meta.flags & AA_KEY_CRDT_TYPE_MASK);
         if (cmp < 0) {
             return VALKEYMODULE_OK;
@@ -975,13 +975,13 @@ static int orSetMergeImpl(ValkeyModuleCtx *ctx,
             return VALKEYMODULE_OK;
         }
         s = orSetCreate();
-        if (cmp > 0) orSetOnReset(s, cur_meta.hlc, cur_meta.region_id);
+        if (cmp > 0) orSetOnReset(s, cur_meta.hlc, cur_meta.deployment_id);
         created_new = 1;
     }
 
     uint64_t replid_tag = crdtReplidTag64(origin_replid);
-    int changed = is_state ? orSetMergeState(s, payload, payload_len, remote_hlc, remote_origin)
-                           : orSetMergeDelta(s, payload, payload_len, remote_hlc, remote_origin,
+    int changed = is_state ? orSetMergeState(s, payload, payload_len, remote_hlc, remote_deployment)
+                           : orSetMergeDelta(s, payload, payload_len, remote_hlc, remote_deployment,
                                              failover_epoch, replid_tag);
     if (changed < 0) {
         if (created_new) orSetFree(s);
@@ -995,9 +995,9 @@ static int orSetMergeImpl(ValkeyModuleCtx *ctx,
         ValkeyModule_ModuleTypeSetValue(key, ORSetType, s);
     }
     if (changed || created_new) {
-        int cmp = aaHlcCompare(remote_hlc, remote_origin, cur_meta.hlc, cur_meta.region_id);
+        int cmp = aaHlcCompare(remote_hlc, remote_deployment, cur_meta.hlc, cur_meta.deployment_id);
         uint64_t nh = (cmp > 0) ? remote_hlc : cur_meta.hlc;
-        uint16_t no = (cmp > 0) ? remote_origin : cur_meta.region_id;
+        uint16_t no = (cmp > 0) ? remote_deployment : cur_meta.deployment_id;
         stampCrdtMeta(key, nh, no, CRDT_TYPE_ORSET);
         if (key_name) ValkeyModule_SignalModifiedKey(ctx, key_name);
     }
@@ -1013,17 +1013,17 @@ static int orSetMergeStateCB(ValkeyModuleCtx *c, ValkeyModuleKey *k, const char 
     return orSetMergeImpl(c, k, s, l, h, o, epoch, replid, 1);
 }
 static size_t orSetGcCB(void *val, const ValkeyModuleAAGcHorizon *horizon) {
-    if (!horizon || !horizon->query_region) return 0;
-    return orSetGcTombstones((aaORSet *)val, horizon->query_region, horizon->ctx);
+    if (!horizon || !horizon->query_deployment) return 0;
+    return orSetGcTombstones((aaORSet *)val, horizon->query_deployment, horizon->ctx);
 }
 static int orSetOnTombstoneReset(ValkeyModuleCtx *ctx, ValkeyModuleKey *key, uint64_t del_hlc,
-                                 uint16_t remote_origin, uint64_t epoch, const char *replid) {
+                                 uint16_t remote_deployment, uint64_t epoch, const char *replid) {
     VALKEYMODULE_NOT_USED(epoch);
     VALKEYMODULE_NOT_USED(replid);
     if (ValkeyModule_ModuleTypeGetType(key) != ORSetType) return VALKEYMODULE_OK;
     aaORSet *s = (aaORSet *)ValkeyModule_ModuleTypeGetValue(key);
     /* Guard > 0 so a fail-closed (-1) reset is never treated as truthy. */
-    if (orSetOnReset(s, del_hlc, remote_origin) > 0) {
+    if (orSetOnReset(s, del_hlc, remote_deployment) > 0) {
         ValkeyModuleString *kn = (ValkeyModuleString *)ValkeyModule_GetKeyNameFromModuleKey(key);
         if (orSetIsLogicallyEmpty(s) && !orSetHasPendingTombstones(s)) {
             ValkeyModule_DeleteKey(key);
@@ -1049,7 +1049,7 @@ static int hashInterceptCmd(ValkeyModuleCtx *ctx,
                             ValkeyModuleString **argv,
                             int argc,
                             uint64_t hlc,
-                            uint16_t origin_id,
+                            uint16_t deployment_id,
                             uint64_t failover_epoch,
                             const char *origin_replid,
                             ValkeyModuleString **out_delta_frame) {
@@ -1167,11 +1167,11 @@ static int hashInterceptCmd(ValkeyModuleCtx *ctx,
         }
         crdtBuf delta; crdtBufInit(&delta);
         int fields_created = 0;
-        aaHashLocalSet(h, fls, flens, vls, vlens, n, -1, now_ms, hlc, origin_id, &delta, &fields_created);
+        aaHashLocalSet(h, fls, flens, vls, vlens, n, -1, now_ms, hlc, deployment_id, &delta, &fields_created);
         ValkeyModule_Free(fls); ValkeyModule_Free(flens); ValkeyModule_Free(vls); ValkeyModule_Free(vlens);
 
         if (created_new) ValkeyModule_ModuleTypeSetValue(key, HashType, h);
-        stampCrdtMeta(key, hlc, origin_id, CRDT_TYPE_HASH);
+        stampCrdtMeta(key, hlc, deployment_id, CRDT_TYPE_HASH);
         ValkeyModule_SignalModifiedKey(ctx, argv[1]);
         if (is_hmset) ValkeyModule_ReplyWithSimpleString(ctx, "OK");
         else ValkeyModule_ReplyWithLongLong(ctx, fields_created);
@@ -1244,11 +1244,11 @@ static int hashInterceptCmd(ValkeyModuleCtx *ctx,
         }
         crdtBuf delta; crdtBufInit(&delta);
         int fields_created = 0;
-        aaHashLocalSet(h, fls, flens, vls, vlens, n, keepttl ? -2 : exp_ms, now_ms, hlc, origin_id, &delta, &fields_created);
+        aaHashLocalSet(h, fls, flens, vls, vlens, n, keepttl ? -2 : exp_ms, now_ms, hlc, deployment_id, &delta, &fields_created);
         ValkeyModule_Free(fls); ValkeyModule_Free(flens); ValkeyModule_Free(vls); ValkeyModule_Free(vlens);
 
         if (created_new) ValkeyModule_ModuleTypeSetValue(key, HashType, h);
-        stampCrdtMeta(key, hlc, origin_id, CRDT_TYPE_HASH);
+        stampCrdtMeta(key, hlc, deployment_id, CRDT_TYPE_HASH);
         ValkeyModule_SignalModifiedKey(ctx, argv[1]);
         ValkeyModule_ReplyWithLongLong(ctx, 1);
 
@@ -1268,12 +1268,12 @@ static int hashInterceptCmd(ValkeyModuleCtx *ctx,
         size_t *flens = (size_t *)ValkeyModule_Alloc(n * sizeof(size_t));
         for (size_t i = 0; i < n; i++) fls[i] = ValkeyModule_StringPtrLen(argv[2 + i], &flens[i]);
         crdtBuf delta; crdtBufInit(&delta);
-        int del = aaHashLocalDel(h, fls, flens, n, now_ms, hlc, origin_id, &delta);
+        int del = aaHashLocalDel(h, fls, flens, n, now_ms, hlc, deployment_id, &delta);
         ValkeyModule_Free(fls); ValkeyModule_Free(flens);
 
         ValkeyModule_ReplyWithLongLong(ctx, del);
         if (del > 0) {
-            stampCrdtMeta(key, hlc, origin_id, CRDT_TYPE_HASH);
+            stampCrdtMeta(key, hlc, deployment_id, CRDT_TYPE_HASH);
             ValkeyModule_SignalModifiedKey(ctx, argv[1]);
             *out_delta_frame = ValkeyModule_CreateString(ctx, (const char *)delta.data, delta.len);
             crdtBufFree(&delta);
@@ -1306,10 +1306,10 @@ static int hashInterceptCmd(ValkeyModuleCtx *ctx,
         int ok = 0;
         if (is_float) {
             size_t il = 0; const char *ip = ValkeyModule_StringPtrLen(argv[3], &il);
-            ok = aaHashLocalIncrByFloat(h, fp, fl, ip, il, now_ms, hlc, origin_id,
+            ok = aaHashLocalIncrByFloat(h, fp, fl, ip, il, now_ms, hlc, deployment_id,
                                         failover_epoch, replid_tag, &delta, outbuf, sizeof(outbuf), &outlen, &err);
         } else {
-            ok = aaHashLocalIncrBy(h, fp, fl, (int64_t)inc, now_ms, hlc, origin_id,
+            ok = aaHashLocalIncrBy(h, fp, fl, (int64_t)inc, now_ms, hlc, deployment_id,
                                    failover_epoch, replid_tag, &delta, outbuf, sizeof(outbuf), &outlen, &err);
         }
         if (!ok) {
@@ -1319,7 +1319,7 @@ static int hashInterceptCmd(ValkeyModuleCtx *ctx,
             return AA_INTERCEPT_HANDLED_NO_SYNC;
         }
         if (created_new) ValkeyModule_ModuleTypeSetValue(key, HashType, h);
-        stampCrdtMeta(key, hlc, origin_id, CRDT_TYPE_HASH);
+        stampCrdtMeta(key, hlc, deployment_id, CRDT_TYPE_HASH);
         ValkeyModule_SignalModifiedKey(ctx, argv[1]);
         if (is_float) {
             ValkeyModule_ReplyWithStringBuffer(ctx, outbuf, outlen);
@@ -1390,14 +1390,14 @@ static int hashInterceptCmd(ValkeyModuleCtx *ctx,
         int *res = (int *)ValkeyModule_Alloc(n * sizeof(int));
         for (size_t i = 0; i < n; i++) fls[i] = ValkeyModule_StringPtrLen(argv[idx + 2 + i], &flens[i]);
         crdtBuf delta; crdtBufInit(&delta);
-        int changed = aaHashLocalExpire(h, fls, flens, n, abs_exp, cond, now_ms, hlc, origin_id, res, &delta);
+        int changed = aaHashLocalExpire(h, fls, flens, n, abs_exp, cond, now_ms, hlc, deployment_id, res, &delta);
 
         ValkeyModule_ReplyWithArray(ctx, (long)n);
         for (size_t i = 0; i < n; i++) ValkeyModule_ReplyWithLongLong(ctx, res[i]);
         ValkeyModule_Free(fls); ValkeyModule_Free(flens); ValkeyModule_Free(res);
 
         if (changed > 0) {
-            stampCrdtMeta(key, hlc, origin_id, CRDT_TYPE_HASH);
+            stampCrdtMeta(key, hlc, deployment_id, CRDT_TYPE_HASH);
             ValkeyModule_SignalModifiedKey(ctx, argv[1]);
             *out_delta_frame = ValkeyModule_CreateString(ctx, (const char *)delta.data, delta.len);
             crdtBufFree(&delta);
@@ -1448,7 +1448,7 @@ static int hashMergeImpl(ValkeyModuleCtx *ctx,
                          const char *payload,
                          size_t payload_len,
                          uint64_t remote_hlc,
-                         uint16_t remote_origin,
+                         uint16_t remote_deployment,
                          uint64_t failover_epoch,
                          const char *origin_replid,
                          int is_state) {
@@ -1470,7 +1470,7 @@ static int hashMergeImpl(ValkeyModuleCtx *ctx,
         aaHash *hh = (aaHash *)ValkeyModule_ModuleTypeGetValue(key);
         if (!hh || !hh->is_dict) return VALKEYMODULE_OK;
         uint64_t rtag = crdtReplidTag64(origin_replid);
-        int changed = aaHashMergeDelta(hh, payload, payload_len, remote_hlc, remote_origin,
+        int changed = aaHashMergeDelta(hh, payload, payload_len, remote_hlc, remote_deployment,
                                        failover_epoch, rtag);
         if (changed < 0) return VALKEYMODULE_ERR;
         if (changed && key_name) ValkeyModule_SignalModifiedKey(ctx, key_name);
@@ -1480,7 +1480,7 @@ static int hashMergeImpl(ValkeyModuleCtx *ctx,
     aaHash *h = NULL;
     int created_new = 0;
     if (ktype == VALKEYMODULE_KEYTYPE_EMPTY) {
-        if (tomb_hlc != 0 && aaHlcCompare(remote_hlc, remote_origin, tomb_hlc, tomb_orig) <= 0) {
+        if (tomb_hlc != 0 && aaHlcCompare(remote_hlc, remote_deployment, tomb_hlc, tomb_orig) <= 0) {
             return VALKEYMODULE_OK;
         }
         h = aaHashCreate();
@@ -1489,7 +1489,7 @@ static int hashMergeImpl(ValkeyModuleCtx *ctx,
     } else if (ktype == VALKEYMODULE_KEYTYPE_MODULE && ValkeyModule_ModuleTypeGetType(key) == HashType) {
         h = (aaHash *)ValkeyModule_ModuleTypeGetValue(key);
     } else {
-        int cmp = aaHlcCompare(remote_hlc, remote_origin, cur_meta.hlc, cur_meta.region_id);
+        int cmp = aaHlcCompare(remote_hlc, remote_deployment, cur_meta.hlc, cur_meta.deployment_id);
         uint8_t cur_crdt_id = (uint8_t)(cur_meta.flags & AA_KEY_CRDT_TYPE_MASK);
         if (cmp < 0) {
             return VALKEYMODULE_OK;
@@ -1498,13 +1498,13 @@ static int hashMergeImpl(ValkeyModuleCtx *ctx,
             return VALKEYMODULE_OK;
         }
         h = aaHashCreate();
-        if (cmp > 0) aaHashOnReset(h, cur_meta.hlc, cur_meta.region_id);
+        if (cmp > 0) aaHashOnReset(h, cur_meta.hlc, cur_meta.deployment_id);
         created_new = 1;
     }
 
     uint64_t replid_tag = crdtReplidTag64(origin_replid);
-    int changed = is_state ? aaHashMergeState(h, payload, payload_len, remote_hlc, remote_origin)
-                           : aaHashMergeDelta(h, payload, payload_len, remote_hlc, remote_origin,
+    int changed = is_state ? aaHashMergeState(h, payload, payload_len, remote_hlc, remote_deployment)
+                           : aaHashMergeDelta(h, payload, payload_len, remote_hlc, remote_deployment,
                                               failover_epoch, replid_tag);
     if (changed < 0) {
         if (created_new) aaHashFree(h);
@@ -1519,9 +1519,9 @@ static int hashMergeImpl(ValkeyModuleCtx *ctx,
         ValkeyModule_ModuleTypeSetValue(key, HashType, h);
     }
     if (changed || created_new) {
-        int cmp = aaHlcCompare(remote_hlc, remote_origin, cur_meta.hlc, cur_meta.region_id);
+        int cmp = aaHlcCompare(remote_hlc, remote_deployment, cur_meta.hlc, cur_meta.deployment_id);
         uint64_t nh = (cmp > 0) ? remote_hlc : cur_meta.hlc;
-        uint16_t no = (cmp > 0) ? remote_origin : cur_meta.region_id;
+        uint16_t no = (cmp > 0) ? remote_deployment : cur_meta.deployment_id;
         stampCrdtMeta(key, nh, no, CRDT_TYPE_HASH);
         if (key_name) ValkeyModule_SignalModifiedKey(ctx, key_name);
     }
@@ -1549,16 +1549,16 @@ static size_t hashGcCB(void *val, const ValkeyModuleAAGcHorizon *horizon) {
         .mark_fold_incomplete = horizon->mark_fold_incomplete ? vmAdaptMarkFoldIncomplete : NULL,
         .ctx = &ac,
     };
-    return aaHashGcWithArchive((aaHash *)val, horizon->query_region ? vmAdaptQueryRegion : NULL, &ops);
+    return aaHashGcWithArchive((aaHash *)val, horizon->query_deployment ? vmAdaptQueryDeployment : NULL, &ops);
 }
 static int hashOnTombstoneReset(ValkeyModuleCtx *ctx, ValkeyModuleKey *key, uint64_t del_hlc,
-                                uint16_t remote_origin, uint64_t epoch, const char *replid) {
+                                uint16_t remote_deployment, uint64_t epoch, const char *replid) {
     VALKEYMODULE_NOT_USED(epoch);
     VALKEYMODULE_NOT_USED(replid);
     if (ValkeyModule_ModuleTypeGetType(key) != HashType) return VALKEYMODULE_OK;
     aaHash *h = (aaHash *)ValkeyModule_ModuleTypeGetValue(key);
     /* Guard > 0 so a fail-closed (-1) reset is never treated as truthy. */
-    if (aaHashOnReset(h, del_hlc, remote_origin) > 0) {
+    if (aaHashOnReset(h, del_hlc, remote_deployment) > 0) {
         ValkeyModuleString *kn = (ValkeyModuleString *)ValkeyModule_GetKeyNameFromModuleKey(key);
         int64_t now_ms = (int64_t)ValkeyModule_Milliseconds();
         if (aaHashIsLogicallyEmpty(h, now_ms) && (!h->is_dict || h->u.dict->total_entries == 0)) {

@@ -305,12 +305,12 @@ int pnParseFixed128(const char *s, size_t len, crdt_i128 *out_scaled) {
 }
 
 static aaPNSlot *pnFindOrAddSlot(aaPNCounter *c,
-                                 uint16_t region_id,
+                                 uint16_t deployment_id,
                                  uint64_t writer_epoch,
                                  uint64_t replid_tag,
                                  int create) {
     for (uint16_t i = 0; i < c->num_slots; i++) {
-        if (c->slots[i].region_id == region_id &&
+        if (c->slots[i].deployment_id == deployment_id &&
             c->slots[i].writer_epoch == writer_epoch &&
             c->slots[i].replid_tag == replid_tag) {
             return &c->slots[i];
@@ -329,7 +329,7 @@ static aaPNSlot *pnFindOrAddSlot(aaPNCounter *c,
     }
     aaPNSlot *s = &c->slots[c->num_slots++];
     memset(s, 0, sizeof(*s));
-    s->region_id = region_id;
+    s->deployment_id = deployment_id;
     s->writer_epoch = writer_epoch;
     s->replid_tag = replid_tag;
     return s;
@@ -344,11 +344,11 @@ static void pnRemoveSlotAt(aaPNCounter *c, uint16_t idx) {
 }
 
 static aaPNFoldedKey *pnFindFolded(const aaPNCounter *c,
-                                   uint16_t region_id,
+                                   uint16_t deployment_id,
                                    uint64_t writer_epoch,
                                    uint64_t replid_tag) {
     for (uint16_t i = 0; i < c->num_folded; i++) {
-        if (c->folded[i].region_id == region_id &&
+        if (c->folded[i].deployment_id == deployment_id &&
             c->folded[i].writer_epoch == writer_epoch &&
             c->folded[i].replid_tag == replid_tag) {
             return &c->folded[i];
@@ -504,15 +504,15 @@ static crdtU256 pnU256Sub(crdtU256 a, crdtU256 b) {
     return r;
 }
 
-static void pnEffectiveFloor(const aaPNCounter *c, uint64_t *out_hlc, uint16_t *out_region) {
+static void pnEffectiveFloor(const aaPNCounter *c, uint64_t *out_hlc, uint16_t *out_deployment) {
     uint64_t fhlc = c->reset_hlc;
-    uint16_t freg = c->reset_region;
-    if (c->has_base && aaHlcCompare(c->base_hlc, c->base_region, fhlc, freg) > 0) {
+    uint16_t freg = c->reset_deployment;
+    if (c->has_base && aaHlcCompare(c->base_hlc, c->base_deployment, fhlc, freg) > 0) {
         fhlc = c->base_hlc;
-        freg = c->base_region;
+        freg = c->base_deployment;
     }
     *out_hlc = fhlc;
-    *out_region = freg;
+    *out_deployment = freg;
 }
 
 static crdtU256 pnU256MulScale(crdt_u128 v) {
@@ -624,22 +624,22 @@ static int pnAddFoldedOverCutoff256(crdt_i128 base,
     return 1;
 }
 
-static int pnResetArchivedAndFolded(aaPNCounter *c, uint64_t floor_hlc, uint16_t floor_region) {
+static int pnResetArchivedAndFolded(aaPNCounter *c, uint64_t floor_hlc, uint16_t floor_deployment) {
     if (!c->has_archived && c->num_folded == 0) return 0;
     /* Zero floor means no reset or base exists; recomputing archived_base from folded[]
      * alone would discard already-purged retired writers. */
-    if (floor_hlc == 0 && floor_region == 0) return 0;
+    if (floor_hlc == 0 && floor_deployment == 0) return 0;
     if (c->num_folded == 0) {
         /* Preserve settled archived_base when a purged retired writer post-dates floor. */
         if (c->has_archived &&
-            aaHlcCompare(c->archived_max_writer_hlc, c->archived_max_writer_region,
-                         floor_hlc, floor_region) > 0) {
+            aaHlcCompare(c->archived_max_writer_hlc, c->archived_max_writer_deployment,
+                         floor_hlc, floor_deployment) > 0) {
             return 0;
         }
         c->has_archived = 0;
         c->archived_base = 0;
         c->archived_max_writer_hlc = 0;
-        c->archived_max_writer_region = 0;
+        c->archived_max_writer_deployment = 0;
         c->purged_max_folded_at_hlc = 0;
         return 1;
     }
@@ -648,8 +648,8 @@ static int pnResetArchivedAndFolded(aaPNCounter *c, uint64_t floor_hlc, uint16_t
     crdt_i128 purged_part = 0;
     if (!pnComputePurgedArchived256(c, 0, c->is_float, &purged_part)) return -1;
     if (purged_part != 0 &&
-        aaHlcCompare(c->archived_max_writer_hlc, c->archived_max_writer_region,
-                     floor_hlc, floor_region) > 0) {
+        aaHlcCompare(c->archived_max_writer_hlc, c->archived_max_writer_deployment,
+                     floor_hlc, floor_deployment) > 0) {
         return -1;
     }
     /* Two-stage exact 256-bit accumulation into a scratch array so cancelling positive and
@@ -663,7 +663,7 @@ static int pnResetArchivedAndFolded(aaPNCounter *c, uint64_t floor_hlc, uint16_t
     crdt_u128 ulim = c->is_float ? (crdt_u128)pnFpMaxMag() : (crdt_u128)CRDT_I128_MAX;
     for (uint16_t i = 0; i < c->num_folded; i++) {
         const aaPNFoldedKey *fk = &c->folded[i];
-        if (aaHlcCompare(fk->max_writer_hlc, fk->region_id, floor_hlc, floor_region) > 0) {
+        if (aaHlcCompare(fk->max_writer_hlc, fk->deployment_id, floor_hlc, floor_deployment) > 0) {
             if (fk->folded_p > ulim || fk->folded_n > ulim) {
                 crdt_free(tmp);
                 return -1;
@@ -702,12 +702,12 @@ static int pnResetArchivedAndFolded(aaPNCounter *c, uint64_t floor_hlc, uint16_t
     uint8_t next_has = (kept > 0) ? 1 : 0;
     crdt_i128 next_val = (kept > 0) ? surviving_arch : 0;
     if (c->has_archived != next_has || c->archived_base != next_val ||
-        c->archived_max_writer_hlc != 0 || c->archived_max_writer_region != 0 ||
+        c->archived_max_writer_hlc != 0 || c->archived_max_writer_deployment != 0 ||
         c->purged_max_folded_at_hlc != 0) {
         c->has_archived = next_has;
         c->archived_base = next_val;
         c->archived_max_writer_hlc = 0;
-        c->archived_max_writer_region = 0;
+        c->archived_max_writer_deployment = 0;
         c->purged_max_folded_at_hlc = 0;
         changed = 1;
     }
@@ -718,7 +718,7 @@ int pnCounterInitFromString(aaPNCounter *c,
                             const char *s,
                             size_t len,
                             uint64_t base_hlc,
-                            uint16_t base_region,
+                            uint16_t base_deployment,
                             int as_float) {
     if (!as_float) {
         int64_t iv = 0;
@@ -733,7 +733,7 @@ int pnCounterInitFromString(aaPNCounter *c,
     }
     c->has_base = 1;
     c->base_hlc = base_hlc;
-    c->base_region = base_region;
+    c->base_deployment = base_deployment;
     return 1;
 }
 
@@ -804,22 +804,22 @@ size_t pnCounterFormatValue(const aaPNCounter *c, char *buf, size_t buf_sz) {
 static void pnEncodeDelta(const aaPNCounter *c, const aaPNSlot *slot, int is_neg, crdtBuf *out) {
     crdtBufInit(out);
     /* Exact 44-byte v2 LE delta:
-     * [u8 op (5|6|8|9)][u8 flags][u128 val LE][u64 reset_hlc][u16 reset_region][u64 writer_epoch][u64 replid_tag] */
+     * [u8 op (5|6|8|9)][u8 flags][u128 val LE][u64 reset_hlc][u16 reset_deployment][u64 writer_epoch][u64 replid_tag] */
     uint8_t op;
     if (!c->is_float) op = is_neg ? PN_DELTA_OP_N_INT128 : PN_DELTA_OP_P_INT128;
     else op = is_neg ? PN_DELTA_OP_N_FP128_V2 : PN_DELTA_OP_P_FP128_V2;
     crdtBufPutU8(out, op);
-    crdtBufPutU8(out, (c->reset_hlc || c->reset_region) ? PN_DELTA_FLAG_HAS_RESET : 0);
+    crdtBufPutU8(out, (c->reset_hlc || c->reset_deployment) ? PN_DELTA_FLAG_HAS_RESET : 0);
     pnPutU128(out, is_neg ? slot->n_val : slot->p_val);
     crdtBufPutU64(out, c->reset_hlc);
-    crdtBufPutU16(out, c->reset_region);
+    crdtBufPutU16(out, c->reset_deployment);
     crdtBufPutU64(out, slot->writer_epoch);
     crdtBufPutU64(out, slot->replid_tag);
 }
 
 int pnCounterEncodeArchiveDelta(uint64_t reset_hlc,
-                                uint16_t reset_region,
-                                uint16_t writer_region_id,
+                                uint16_t reset_deployment,
+                                uint16_t writer_deployment_id,
                                 uint64_t writer_epoch,
                                 uint64_t replid_tag,
                                 crdt_u128 p_val,
@@ -831,14 +831,14 @@ int pnCounterEncodeArchiveDelta(uint64_t reset_hlc,
     if (!out || is_float > 1) return 0;
     crdtBufInit(out);
     /* Exact 78-byte LE OP_ARCHIVE (7):
-     * [0] op=7 | [1..8] reset_hlc | [9..10] reset_region | [11..12] writer_region_id |
+     * [0] op=7 | [1..8] reset_hlc | [9..10] reset_deployment | [11..12] writer_deployment_id |
      * [13..20] writer_epoch | [21..28] replid_tag | [29..44] p_val | [45..60] n_val |
      * [61..68] max_writer_hlc | [69..76] fold_hlc | [77] is_float (0 or 1).
      * Carrying is_float lets receivers scale or upgrade mismatched counters without corrupting units. */
     if (!crdtBufPutU8(out, PN_DELTA_OP_ARCHIVE) ||
         !crdtBufPutU64(out, reset_hlc) ||
-        !crdtBufPutU16(out, reset_region) ||
-        !crdtBufPutU16(out, writer_region_id) ||
+        !crdtBufPutU16(out, reset_deployment) ||
+        !crdtBufPutU16(out, writer_deployment_id) ||
         !crdtBufPutU64(out, writer_epoch) ||
         !crdtBufPutU64(out, replid_tag) ||
         !pnPutU128(out, p_val) ||
@@ -855,7 +855,7 @@ int pnCounterEncodeArchiveDelta(uint64_t reset_hlc,
 int pnCounterApplyInt(aaPNCounter *c,
                       int64_t delta,
                       uint64_t hlc,
-                      uint16_t region_id,
+                      uint16_t deployment_id,
                       uint64_t writer_epoch,
                       uint64_t replid_tag,
                       crdtBuf *out_delta,
@@ -886,7 +886,7 @@ int pnCounterApplyInt(aaPNCounter *c,
             if (err_msg) *err_msg = "increment or decrement would overflow";
             return 0;
         }
-        aaPNSlot *slot = pnFindOrAddSlot(c, region_id, writer_epoch, replid_tag, 1);
+        aaPNSlot *slot = pnFindOrAddSlot(c, deployment_id, writer_epoch, replid_tag, 1);
         if (!slot) {
             if (err_msg) *err_msg = "out of memory";
             return 0;
@@ -914,7 +914,7 @@ int pnCounterApplyInt(aaPNCounter *c,
         if (err_msg) *err_msg = "increment or decrement would overflow";
         return 0;
     }
-    aaPNSlot *slot = pnFindOrAddSlot(c, region_id, writer_epoch, replid_tag, 1);
+    aaPNSlot *slot = pnFindOrAddSlot(c, deployment_id, writer_epoch, replid_tag, 1);
     if (!slot) {
         if (err_msg) *err_msg = "out of memory";
         return 0;
@@ -941,7 +941,7 @@ int pnCounterApplyFloatStr(aaPNCounter *c,
                            const char *incr_str,
                            size_t incr_len,
                            uint64_t hlc,
-                           uint16_t region_id,
+                           uint16_t deployment_id,
                            uint64_t writer_epoch,
                            uint64_t replid_tag,
                            crdtBuf *out_delta,
@@ -972,7 +972,7 @@ int pnCounterApplyFloatStr(aaPNCounter *c,
     }
     int is_neg = (delta < 0);
     crdt_u128 mag = is_neg ? ((crdt_u128)0 - (crdt_u128)delta) : (crdt_u128)delta;
-    aaPNSlot *existing = pnFindOrAddSlot(c, region_id, writer_epoch, replid_tag, 0);
+    aaPNSlot *existing = pnFindOrAddSlot(c, deployment_id, writer_epoch, replid_tag, 0);
     crdt_u128 cur_acc = 0;
     if (existing) {
         cur_acc = is_neg ? existing->n_val : existing->p_val;
@@ -987,7 +987,7 @@ int pnCounterApplyFloatStr(aaPNCounter *c,
         if (err_msg) *err_msg = "increment would overflow";
         return 0;
     }
-    aaPNSlot *slot = pnFindOrAddSlot(c, region_id, writer_epoch, replid_tag, 1);
+    aaPNSlot *slot = pnFindOrAddSlot(c, deployment_id, writer_epoch, replid_tag, 1);
     if (!slot) {
         if (err_msg) *err_msg = "out of memory";
         return 0;
@@ -1003,33 +1003,33 @@ int pnCounterApplyFloatStr(aaPNCounter *c,
     return 1;
 }
 
-int pnCounterOnReset(aaPNCounter *c, uint64_t reset_hlc, uint16_t reset_region) {
+int pnCounterOnReset(aaPNCounter *c, uint64_t reset_hlc, uint16_t reset_deployment) {
     if (!c || reset_hlc == 0) return 0;
     uint64_t next_reset_hlc = c->reset_hlc;
-    uint16_t next_reset_region = c->reset_region;
-    int changed = crdtMaxHlcUpdate(&next_reset_hlc, &next_reset_region, reset_hlc, reset_region);
+    uint16_t next_reset_deployment = c->reset_deployment;
+    int changed = crdtMaxHlcUpdate(&next_reset_hlc, &next_reset_deployment, reset_hlc, reset_deployment);
     /* Validate archived/folded recomputation BEFORE mutating reset_hlc, base_val, or slots[]
      * so an overflow or OOM leaves c completely untouched (fail-closed, zero lost counts). */
-    int rrc = pnResetArchivedAndFolded(c, next_reset_hlc, next_reset_region);
+    int rrc = pnResetArchivedAndFolded(c, next_reset_hlc, next_reset_deployment);
     if (rrc < 0) return -1;
     changed |= rrc;
     c->reset_hlc = next_reset_hlc;
-    c->reset_region = next_reset_region;
-    if (c->has_base && aaHlcCompare(c->base_hlc, c->base_region, c->reset_hlc, c->reset_region) <= 0) {
+    c->reset_deployment = next_reset_deployment;
+    if (c->has_base && aaHlcCompare(c->base_hlc, c->base_deployment, c->reset_hlc, c->reset_deployment) <= 0) {
         c->has_base = 0;
         c->base_val = 0;
         c->base_hlc = 0;
-        c->base_region = 0;
+        c->base_deployment = 0;
         changed = 1;
     }
     for (uint16_t i = 0; i < c->num_slots; i++) {
         aaPNSlot *s = &c->slots[i];
-        if (s->p_hlc != 0 && aaHlcCompare(s->p_hlc, s->region_id, c->reset_hlc, c->reset_region) <= 0) {
+        if (s->p_hlc != 0 && aaHlcCompare(s->p_hlc, s->deployment_id, c->reset_hlc, c->reset_deployment) <= 0) {
             s->p_val = 0;
             s->p_hlc = 0;
             changed = 1;
         }
-        if (s->n_hlc != 0 && aaHlcCompare(s->n_hlc, s->region_id, c->reset_hlc, c->reset_region) <= 0) {
+        if (s->n_hlc != 0 && aaHlcCompare(s->n_hlc, s->deployment_id, c->reset_hlc, c->reset_deployment) <= 0) {
             s->n_val = 0;
             s->n_hlc = 0;
             changed = 1;
@@ -1064,14 +1064,14 @@ size_t pnCounterGcArchive(aaPNCounter *c, const aaPNCounterGcOps *ops) {
         while (i < c->num_slots) {
             const aaPNSlot *s = &c->slots[i];
             int can_fold = ops->is_canonical_for_writer
-                               ? ops->is_canonical_for_writer(ops->ctx, s->region_id,
+                               ? ops->is_canonical_for_writer(ops->ctx, s->deployment_id,
                                                               s->writer_epoch, s->replid_tag)
                                : has_global_canonical;
             if (!can_fold) {
                 i++;
                 continue;
             }
-            uint64_t retired_hlc = ops->query_writer_retired(ops->ctx, s->region_id, s->writer_epoch, s->replid_tag);
+            uint64_t retired_hlc = ops->query_writer_retired(ops->ctx, s->deployment_id, s->writer_epoch, s->replid_tag);
             uint64_t max_w_hlc = (s->p_hlc > s->n_hlc) ? s->p_hlc : s->n_hlc;
             if (retired_hlc == 0) {
                 i++;
@@ -1090,7 +1090,7 @@ size_t pnCounterGcArchive(aaPNCounter *c, const aaPNCounterGcOps *ops) {
                     continue;
                 }
             }
-            if (pnFindFolded(c, s->region_id, s->writer_epoch, s->replid_tag) != NULL) {
+            if (pnFindFolded(c, s->deployment_id, s->writer_epoch, s->replid_tag) != NULL) {
                 /* Already folded: defensively drop duplicate slot. */
                 pnRemoveSlotAt(c, i);
                 actions++;
@@ -1114,8 +1114,8 @@ size_t pnCounterGcArchive(aaPNCounter *c, const aaPNCounterGcOps *ops) {
                 break; /* Fail-closed: HLC borrow exhausted. */
             }
             crdtBuf abuf;
-            if (!pnCounterEncodeArchiveDelta(c->reset_hlc, c->reset_region,
-                                             s->region_id, s->writer_epoch, s->replid_tag,
+            if (!pnCounterEncodeArchiveDelta(c->reset_hlc, c->reset_deployment,
+                                             s->deployment_id, s->writer_epoch, s->replid_tag,
                                              s->p_val, s->n_val, max_w_hlc, fold_hlc,
                                              c->is_float, &abuf)) {
                 if (ops->mark_fold_incomplete) ops->mark_fold_incomplete(ops->ctx);
@@ -1130,7 +1130,7 @@ size_t pnCounterGcArchive(aaPNCounter *c, const aaPNCounterGcOps *ops) {
 
             aaPNFoldedKey fk;
             memset(&fk, 0, sizeof(fk));
-            fk.region_id = s->region_id;
+            fk.deployment_id = s->deployment_id;
             fk.writer_epoch = s->writer_epoch;
             fk.replid_tag = s->replid_tag;
             fk.max_writer_hlc = max_w_hlc;
@@ -1159,9 +1159,9 @@ size_t pnCounterGcArchive(aaPNCounter *c, const aaPNCounterGcOps *ops) {
                     /* Track max writer HLC strictly on purge (not fold) so still-present folded[]
                      * entries keep their exact per-writer reset guards during mixed resets. */
                     crdtMaxHlcUpdate(&c->archived_max_writer_hlc,
-                                     &c->archived_max_writer_region,
+                                     &c->archived_max_writer_deployment,
                                      c->folded[i].max_writer_hlc,
-                                     c->folded[i].region_id);
+                                     c->folded[i].deployment_id);
                     if (c->folded[i].folded_at_hlc > c->purged_max_folded_at_hlc) {
                         c->purged_max_folded_at_hlc = c->folded[i].folded_at_hlc;
                     }
@@ -1185,13 +1185,13 @@ int pnCounterEncodeState(const aaPNCounter *c, crdtBuf *out) {
     if (!crdtBufPutU8(out, PN_STATE_VERSION) ||
         !crdtBufPutU8(out, flags) ||
         !crdtBufPutU64(out, c->reset_hlc) ||
-        !crdtBufPutU16(out, c->reset_region)) {
+        !crdtBufPutU16(out, c->reset_deployment)) {
         crdtBufFree(out);
         return 0;
     }
     if (c->has_base) {
         if (!crdtBufPutU64(out, c->base_hlc) ||
-            !crdtBufPutU16(out, c->base_region) ||
+            !crdtBufPutU16(out, c->base_deployment) ||
             !pnPutU128(out, (crdt_u128)c->base_val)) {
             crdtBufFree(out);
             return 0;
@@ -1200,7 +1200,7 @@ int pnCounterEncodeState(const aaPNCounter *c, crdtBuf *out) {
     if (c->has_archived) {
         if (!pnPutU128(out, (crdt_u128)c->archived_base) ||
             !crdtBufPutU64(out, c->archived_max_writer_hlc) ||
-            !crdtBufPutU16(out, c->archived_max_writer_region) ||
+            !crdtBufPutU16(out, c->archived_max_writer_deployment) ||
             !crdtBufPutU64(out, c->purged_max_folded_at_hlc)) {
             crdtBufFree(out);
             return 0;
@@ -1212,7 +1212,7 @@ int pnCounterEncodeState(const aaPNCounter *c, crdtBuf *out) {
     }
     for (uint16_t i = 0; i < c->num_slots; i++) {
         const aaPNSlot *s = &c->slots[i];
-        if (!crdtBufPutU16(out, s->region_id) ||
+        if (!crdtBufPutU16(out, s->deployment_id) ||
             !crdtBufPutU64(out, s->writer_epoch) ||
             !crdtBufPutU64(out, s->replid_tag) ||
             !crdtBufPutU64(out, s->p_hlc) ||
@@ -1230,7 +1230,7 @@ int pnCounterEncodeState(const aaPNCounter *c, crdtBuf *out) {
         }
         for (uint16_t i = 0; i < c->num_folded; i++) {
             const aaPNFoldedKey *fk = &c->folded[i];
-            if (!crdtBufPutU16(out, fk->region_id) ||
+            if (!crdtBufPutU16(out, fk->deployment_id) ||
                 !crdtBufPutU64(out, fk->writer_epoch) ||
                 !crdtBufPutU64(out, fk->replid_tag) ||
                 !crdtBufPutU64(out, fk->max_writer_hlc) ||
@@ -1267,9 +1267,9 @@ aaPNCounter *pnCounterDecodeState(const char *buf, size_t len) {
     c->has_base = (flags & PN_STATE_FLAG_HAS_BASE) ? 1 : 0;
     c->has_archived = (flags & PN_STATE_FLAG_HAS_ARCHIVED) ? 1 : 0;
 
-    if (!crdtReadU64(&r, &c->reset_hlc) || !crdtReadU16(&r, &c->reset_region)) goto err;
+    if (!crdtReadU64(&r, &c->reset_hlc) || !crdtReadU16(&r, &c->reset_deployment)) goto err;
     if (c->has_base) {
-        if (!crdtReadU64(&r, &c->base_hlc) || !crdtReadU16(&r, &c->base_region)) goto err;
+        if (!crdtReadU64(&r, &c->base_hlc) || !crdtReadU16(&r, &c->base_deployment)) goto err;
         if (ver >= 2 || c->is_float) {
             crdt_u128 bv = 0;
             if (!pnReadU128(&r, &bv)) goto err;
@@ -1285,7 +1285,7 @@ aaPNCounter *pnCounterDecodeState(const char *buf, size_t len) {
         crdt_u128 ab = 0;
         if (!pnReadU128(&r, &ab) ||
             !crdtReadU64(&r, &c->archived_max_writer_hlc) ||
-            !crdtReadU16(&r, &c->archived_max_writer_region) ||
+            !crdtReadU16(&r, &c->archived_max_writer_deployment) ||
             !crdtReadU64(&r, &c->purged_max_folded_at_hlc)) goto err;
         c->archived_base = (crdt_i128)ab;
     }
@@ -1324,7 +1324,7 @@ aaPNCounter *pnCounterDecodeState(const char *buf, size_t len) {
         for (uint16_t i = 0; i < nf; i++) {
             aaPNFoldedKey fk;
             memset(&fk, 0, sizeof(fk));
-            if (!crdtReadU16(&r, &fk.region_id) ||
+            if (!crdtReadU16(&r, &fk.deployment_id) ||
                 !crdtReadU64(&r, &fk.writer_epoch) ||
                 !crdtReadU64(&r, &fk.replid_tag) ||
                 !crdtReadU64(&r, &fk.max_writer_hlc) ||
@@ -1333,8 +1333,8 @@ aaPNCounter *pnCounterDecodeState(const char *buf, size_t len) {
                 !pnReadU128(&r, &fk.folded_n)) {
                 goto err;
             }
-            if (pnFindFolded(c, fk.region_id, fk.writer_epoch, fk.replid_tag) != NULL) goto err;
-            if (pnFindOrAddSlot(c, fk.region_id, fk.writer_epoch, fk.replid_tag, 0) != NULL) goto err;
+            if (pnFindFolded(c, fk.deployment_id, fk.writer_epoch, fk.replid_tag) != NULL) goto err;
+            if (pnFindOrAddSlot(c, fk.deployment_id, fk.writer_epoch, fk.replid_tag, 0) != NULL) goto err;
             pnAppendFoldedReserved(c, &fk);
         }
     }
@@ -1362,12 +1362,12 @@ err:
 static int pnMergeArchiveDelta(aaPNCounter *c,
                                crdtReader *r,
                                uint64_t remote_hlc,
-                               uint16_t remote_region) {
+                               uint16_t remote_deployment) {
     (void)remote_hlc;
-    (void)remote_region;
+    (void)remote_deployment;
     uint64_t delta_reset_hlc = 0;
-    uint16_t delta_reset_region = 0;
-    uint16_t writer_region_id = 0;
+    uint16_t delta_reset_deployment = 0;
+    uint16_t writer_deployment_id = 0;
     uint64_t writer_epoch = 0;
     uint64_t replid_tag = 0;
     crdt_u128 frame_p = 0, frame_n = 0;
@@ -1376,8 +1376,8 @@ static int pnMergeArchiveDelta(aaPNCounter *c,
     uint8_t frame_is_float = 0;
 
     if (!crdtReadU64(r, &delta_reset_hlc) ||
-        !crdtReadU16(r, &delta_reset_region) ||
-        !crdtReadU16(r, &writer_region_id) ||
+        !crdtReadU16(r, &delta_reset_deployment) ||
+        !crdtReadU16(r, &writer_deployment_id) ||
         !crdtReadU64(r, &writer_epoch) ||
         !crdtReadU64(r, &replid_tag) ||
         !pnReadU128(r, &frame_p) ||
@@ -1388,7 +1388,7 @@ static int pnMergeArchiveDelta(aaPNCounter *c,
         return -1;
     }
     if (r->p != r->end) return -1;
-    if (writer_region_id == 0 || fold_hlc == 0 || frame_is_float > 1) return -1;
+    if (writer_deployment_id == 0 || fold_hlc == 0 || frame_is_float > 1) return -1;
 
     /* Validate frame magnitudes against frame_is_float before converting units so an int
      * frame arriving at a float counter (or vice versa) fails closed instead of mis-scaling. */
@@ -1407,8 +1407,8 @@ static int pnMergeArchiveDelta(aaPNCounter *c,
 
     int changed = 0;
     if (delta_reset_hlc > 0 &&
-        aaHlcCompare(delta_reset_hlc, delta_reset_region, c->reset_hlc, c->reset_region) > 0) {
-        int rrc = pnCounterOnReset(c, delta_reset_hlc, delta_reset_region);
+        aaHlcCompare(delta_reset_hlc, delta_reset_deployment, c->reset_hlc, c->reset_deployment) > 0) {
+        int rrc = pnCounterOnReset(c, delta_reset_hlc, delta_reset_deployment);
         if (rrc < 0) {
             pnSnapshotRestore(c, &hdr_bak, slots_bak, folded_bak);
             return -1;
@@ -1421,9 +1421,9 @@ static int pnMergeArchiveDelta(aaPNCounter *c,
      * later during compaction, so checking only reset_hlc or fold_hlc would let a
      * pre-reset or pre-SET retired slot fold onto the newer counter value. */
     uint64_t floor_hlc = 0;
-    uint16_t floor_region = 0;
-    pnEffectiveFloor(c, &floor_hlc, &floor_region);
-    if (aaHlcCompare(max_writer_hlc, writer_region_id, floor_hlc, floor_region) <= 0) {
+    uint16_t floor_deployment = 0;
+    pnEffectiveFloor(c, &floor_hlc, &floor_deployment);
+    if (aaHlcCompare(max_writer_hlc, writer_deployment_id, floor_hlc, floor_deployment) <= 0) {
         crdt_free(slots_bak);
         crdt_free(folded_bak);
         return changed;
@@ -1432,7 +1432,7 @@ static int pnMergeArchiveDelta(aaPNCounter *c,
     /* Crossing OP_ARCHIVE race guard: if two emitters fold the same writer at different
      * fold_hlc values (e.g. asymmetric ejection), advance folded_at_hlc to max() so this
      * marker stays held until global_floor_hlc passes both frames and avoids double-counting. */
-    aaPNFoldedKey *existing_fk = pnFindFolded(c, writer_region_id, writer_epoch, replid_tag);
+    aaPNFoldedKey *existing_fk = pnFindFolded(c, writer_deployment_id, writer_epoch, replid_tag);
     if (existing_fk) {
         if (fold_hlc > existing_fk->folded_at_hlc) {
             existing_fk->folded_at_hlc = fold_hlc;
@@ -1459,7 +1459,7 @@ static int pnMergeArchiveDelta(aaPNCounter *c,
         changed = 1;
     }
 
-    aaPNSlot *s = pnFindOrAddSlot(c, writer_region_id, writer_epoch, replid_tag, 0);
+    aaPNSlot *s = pnFindOrAddSlot(c, writer_deployment_id, writer_epoch, replid_tag, 0);
     crdt_u128 eff_p = s ? s->p_val : frame_p;
     crdt_u128 eff_n = s ? s->n_val : frame_n;
     if (!s && !frame_is_float && c->is_float) {
@@ -1482,7 +1482,7 @@ static int pnMergeArchiveDelta(aaPNCounter *c,
 
     aaPNFoldedKey fk;
     memset(&fk, 0, sizeof(fk));
-    fk.region_id = writer_region_id;
+    fk.deployment_id = writer_deployment_id;
     fk.writer_epoch = writer_epoch;
     fk.replid_tag = replid_tag;
     fk.max_writer_hlc = eff_max_hlc;
@@ -1509,7 +1509,7 @@ int pnCounterMergeDelta(aaPNCounter *c,
                         const char *delta,
                         size_t delta_len,
                         uint64_t remote_hlc,
-                        uint16_t remote_region,
+                        uint16_t remote_deployment,
                         uint64_t writer_epoch,
                         uint64_t replid_tag) {
     if (!c || !delta || delta_len == 0) return -1;
@@ -1518,11 +1518,11 @@ int pnCounterMergeDelta(aaPNCounter *c,
     uint8_t op = 0, flags = 0;
     if (!crdtReadU8(&r, &op)) return -1;
     if (op == PN_DELTA_OP_ARCHIVE) {
-        return pnMergeArchiveDelta(c, &r, remote_hlc, remote_region);
+        return pnMergeArchiveDelta(c, &r, remote_hlc, remote_deployment);
     }
 
     uint64_t delta_reset_hlc = 0;
-    uint16_t delta_reset_region = 0;
+    uint16_t delta_reset_deployment = 0;
     uint64_t eff_epoch = writer_epoch;
     uint64_t eff_tag = replid_tag;
     crdt_u128 incoming_val = 0;
@@ -1542,7 +1542,7 @@ int pnCounterMergeDelta(aaPNCounter *c,
     } else if (op == PN_DELTA_OP_P_INT128 || op == PN_DELTA_OP_N_INT128) {
         if (!pnReadU128(&r, &incoming_val) ||
             !crdtReadU64(&r, &delta_reset_hlc) ||
-            !crdtReadU16(&r, &delta_reset_region) ||
+            !crdtReadU16(&r, &delta_reset_deployment) ||
             !crdtReadU64(&r, &eff_epoch) ||
             !crdtReadU64(&r, &eff_tag)) {
             return -1;
@@ -1551,7 +1551,7 @@ int pnCounterMergeDelta(aaPNCounter *c,
     } else if (op == PN_DELTA_OP_P_FP128_V2 || op == PN_DELTA_OP_N_FP128_V2) {
         if (!pnReadU128(&r, &incoming_val) ||
             !crdtReadU64(&r, &delta_reset_hlc) ||
-            !crdtReadU16(&r, &delta_reset_region) ||
+            !crdtReadU16(&r, &delta_reset_deployment) ||
             !crdtReadU64(&r, &eff_epoch) ||
             !crdtReadU64(&r, &eff_tag)) {
             return -1;
@@ -1573,8 +1573,8 @@ int pnCounterMergeDelta(aaPNCounter *c,
 
     int changed = 0;
     if ((flags & PN_DELTA_FLAG_HAS_RESET) &&
-        aaHlcCompare(delta_reset_hlc, delta_reset_region, c->reset_hlc, c->reset_region) > 0) {
-        int rrc = pnCounterOnReset(c, delta_reset_hlc, delta_reset_region);
+        aaHlcCompare(delta_reset_hlc, delta_reset_deployment, c->reset_hlc, c->reset_deployment) > 0) {
+        int rrc = pnCounterOnReset(c, delta_reset_hlc, delta_reset_deployment);
         if (rrc < 0) {
             pnSnapshotRestore(c, &hdr_bak, slots_bak, folded_bak);
             return -1;
@@ -1584,15 +1584,15 @@ int pnCounterMergeDelta(aaPNCounter *c,
     /* Match pnCounterMergeObject() by enforcing max(reset, base) so a delayed delta
      * from before a blind SET base_hlc cannot resurrect onto the newer string base. */
     uint64_t floor_hlc = 0;
-    uint16_t floor_region = 0;
-    pnEffectiveFloor(c, &floor_hlc, &floor_region);
-    if (aaHlcCompare(remote_hlc, remote_region, floor_hlc, floor_region) <= 0) {
+    uint16_t floor_deployment = 0;
+    pnEffectiveFloor(c, &floor_hlc, &floor_deployment);
+    if (aaHlcCompare(remote_hlc, remote_deployment, floor_hlc, floor_deployment) <= 0) {
         crdt_free(slots_bak);
         crdt_free(folded_bak);
         return changed;
     }
     /* Never let a delayed pre-fold delta recreate a slot already folded into archived_base. */
-    if (pnFindFolded(c, remote_region, eff_epoch, eff_tag) != NULL) {
+    if (pnFindFolded(c, remote_deployment, eff_epoch, eff_tag) != NULL) {
         crdt_free(slots_bak);
         crdt_free(folded_bak);
         return changed;
@@ -1607,7 +1607,7 @@ int pnCounterMergeDelta(aaPNCounter *c,
         incoming_val *= PN_FP_SCALE;
     }
 
-    aaPNSlot *s = pnFindOrAddSlot(c, remote_region, eff_epoch, eff_tag, 1);
+    aaPNSlot *s = pnFindOrAddSlot(c, remote_deployment, eff_epoch, eff_tag, 1);
     if (!s) {
         pnSnapshotRestore(c, &hdr_bak, slots_bak, folded_bak);
         return -1;
@@ -1650,7 +1650,7 @@ int pnCounterMergeObject(aaPNCounter *dst, const aaPNCounter *src) {
     int dst_was_empty = (!dst->has_base && !dst->has_archived &&
                          dst->num_slots == 0 && dst->num_folded == 0);
     if (src->reset_hlc > 0) {
-        int rrc = pnCounterOnReset(dst, src->reset_hlc, src->reset_region);
+        int rrc = pnCounterOnReset(dst, src->reset_hlc, src->reset_deployment);
         if (rrc < 0) {
             pnSnapshotRestore(dst, &hdr_bak, slots_bak, folded_bak);
             return -1;
@@ -1669,7 +1669,7 @@ int pnCounterMergeObject(aaPNCounter *dst, const aaPNCounter *src) {
 
     /* Adopt base if surviving reset_hlc and dst doesn't have a newer base */
     if (src->has_base &&
-        aaHlcCompare(src->base_hlc, src->base_region, dst->reset_hlc, dst->reset_region) > 0) {
+        aaHlcCompare(src->base_hlc, src->base_deployment, dst->reset_hlc, dst->reset_deployment) > 0) {
         crdt_i128 sbv = src->base_val;
         if (scale_src) {
             if (!pnMulScaleChecked(sbv, &sbv)) {
@@ -1678,22 +1678,22 @@ int pnCounterMergeObject(aaPNCounter *dst, const aaPNCounter *src) {
             }
         }
         if (!dst->has_base ||
-            aaHlcCompare(src->base_hlc, src->base_region, dst->base_hlc, dst->base_region) > 0) {
+            aaHlcCompare(src->base_hlc, src->base_deployment, dst->base_hlc, dst->base_deployment) > 0) {
             dst->has_base = 1;
             dst->base_hlc = src->base_hlc;
-            dst->base_region = src->base_region;
+            dst->base_deployment = src->base_deployment;
             dst->base_val = sbv;
             /* A newer blind SET base@base_hlc resets any pre-base increments without deleting the new base itself */
-            if (pnResetArchivedAndFolded(dst, dst->base_hlc, dst->base_region) < 0) {
+            if (pnResetArchivedAndFolded(dst, dst->base_hlc, dst->base_deployment) < 0) {
                 pnSnapshotRestore(dst, &hdr_bak, slots_bak, folded_bak);
                 return -1;
             }
             for (uint16_t k = 0; k < dst->num_slots; k++) {
                 aaPNSlot *ds = &dst->slots[k];
-                if (ds->p_hlc != 0 && aaHlcCompare(ds->p_hlc, ds->region_id, dst->base_hlc, dst->base_region) <= 0) {
+                if (ds->p_hlc != 0 && aaHlcCompare(ds->p_hlc, ds->deployment_id, dst->base_hlc, dst->base_deployment) <= 0) {
                     ds->p_val = 0; ds->p_hlc = 0;
                 }
-                if (ds->n_hlc != 0 && aaHlcCompare(ds->n_hlc, ds->region_id, dst->base_hlc, dst->base_region) <= 0) {
+                if (ds->n_hlc != 0 && aaHlcCompare(ds->n_hlc, ds->deployment_id, dst->base_hlc, dst->base_deployment) <= 0) {
                     ds->n_val = 0; ds->n_hlc = 0;
                 }
             }
@@ -1702,18 +1702,18 @@ int pnCounterMergeObject(aaPNCounter *dst, const aaPNCounter *src) {
     }
 
     uint64_t floor_hlc = dst->reset_hlc;
-    uint16_t floor_region = dst->reset_region;
-    if (dst->has_base && aaHlcCompare(dst->base_hlc, dst->base_region, floor_hlc, floor_region) > 0) {
+    uint16_t floor_deployment = dst->reset_deployment;
+    if (dst->has_base && aaHlcCompare(dst->base_hlc, dst->base_deployment, floor_hlc, floor_deployment) > 0) {
         floor_hlc = dst->base_hlc;
-        floor_region = dst->base_region;
+        floor_deployment = dst->base_deployment;
     }
 
-    int src_reset_ge_dst = (aaHlcCompare(src->reset_hlc, src->reset_region,
-                                         dst->reset_hlc, dst->reset_region) >= 0);
+    int src_reset_ge_dst = (aaHlcCompare(src->reset_hlc, src->reset_deployment,
+                                         dst->reset_hlc, dst->reset_deployment) >= 0);
     int src_base_ge_dst = (!dst->has_base ||
                            (src->has_base &&
-                            aaHlcCompare(src->base_hlc, src->base_region,
-                                         dst->base_hlc, dst->base_region) >= 0));
+                            aaHlcCompare(src->base_hlc, src->base_deployment,
+                                         dst->base_hlc, dst->base_deployment) >= 0));
 
     /* Reconcile archived_base and transient folded[] markers with zero double/lost counts.
      * Purging strictly past global_floor_hlc induces a prefix order on purged_max_folded_at_hlc:
@@ -1723,8 +1723,8 @@ int pnCounterMergeObject(aaPNCounter *dst, const aaPNCounter *src) {
     int skip_src_archived = (src->has_archived &&
                              (!src_reset_ge_dst || !src_base_ge_dst) &&
                              aaHlcCompare(src->archived_max_writer_hlc,
-                                          src->archived_max_writer_region,
-                                          floor_hlc, floor_region) <= 0);
+                                          src->archived_max_writer_deployment,
+                                          floor_hlc, floor_deployment) <= 0);
     /* Keep dst's purged watermark when skipping stale src archived history so
      * already-purged writers still in src->folded[] are not re-added. */
     if (skip_src_archived && dst->has_archived && dst->purged_max_folded_at_hlc > 0)
@@ -1745,9 +1745,9 @@ int pnCounterMergeObject(aaPNCounter *dst, const aaPNCounter *src) {
                 return -1;
             }
             if (crdtMaxHlcUpdate(&dst->archived_max_writer_hlc,
-                                 &dst->archived_max_writer_region,
+                                 &dst->archived_max_writer_deployment,
                                  src->archived_max_writer_hlc,
-                                 src->archived_max_writer_region)) {
+                                 src->archived_max_writer_deployment)) {
                 changed = 1;
             }
         } else if (wm_d > wm_s) {
@@ -1758,9 +1758,9 @@ int pnCounterMergeObject(aaPNCounter *dst, const aaPNCounter *src) {
                 return -1;
             }
             if (crdtMaxHlcUpdate(&dst->archived_max_writer_hlc,
-                                 &dst->archived_max_writer_region,
+                                 &dst->archived_max_writer_deployment,
                                  src->archived_max_writer_hlc,
-                                 src->archived_max_writer_region)) {
+                                 src->archived_max_writer_deployment)) {
                 changed = 1;
             }
             skip_folded_le_hlc = wm_d;
@@ -1778,9 +1778,9 @@ int pnCounterMergeObject(aaPNCounter *dst, const aaPNCounter *src) {
             for (uint16_t i = 0; i < dst->num_folded; i++) {
                 if (dst->folded[i].folded_at_hlc <= wm_s) {
                     crdtMaxHlcUpdate(&dst->archived_max_writer_hlc,
-                                     &dst->archived_max_writer_region,
+                                     &dst->archived_max_writer_deployment,
                                      dst->folded[i].max_writer_hlc,
-                                     dst->folded[i].region_id);
+                                     dst->folded[i].deployment_id);
                     continue;
                 }
                 dst->folded[kw++] = dst->folded[i];
@@ -1789,9 +1789,9 @@ int pnCounterMergeObject(aaPNCounter *dst, const aaPNCounter *src) {
             dst->archived_base = new_arch;
             dst->purged_max_folded_at_hlc = wm_s;
             crdtMaxHlcUpdate(&dst->archived_max_writer_hlc,
-                             &dst->archived_max_writer_region,
+                             &dst->archived_max_writer_deployment,
                              src->archived_max_writer_hlc,
-                             src->archived_max_writer_region);
+                             src->archived_max_writer_deployment);
             skip_folded_le_hlc = wm_s;
             changed = 1;
         }
@@ -1806,7 +1806,7 @@ int pnCounterMergeObject(aaPNCounter *dst, const aaPNCounter *src) {
                 dst->has_archived = 1;
                 dst->archived_base = sarch;
                 dst->archived_max_writer_hlc = src->archived_max_writer_hlc;
-                dst->archived_max_writer_region = src->archived_max_writer_region;
+                dst->archived_max_writer_deployment = src->archived_max_writer_deployment;
                 dst->purged_max_folded_at_hlc = src->purged_max_folded_at_hlc;
                 changed = 1;
             }
@@ -1819,7 +1819,7 @@ int pnCounterMergeObject(aaPNCounter *dst, const aaPNCounter *src) {
             dst->has_archived = 1;
             dst->archived_base = sarch;
             dst->archived_max_writer_hlc = src->archived_max_writer_hlc;
-            dst->archived_max_writer_region = src->archived_max_writer_region;
+            dst->archived_max_writer_deployment = src->archived_max_writer_deployment;
             dst->purged_max_folded_at_hlc = src->purged_max_folded_at_hlc;
             if (!pnReserveFolded(dst, src->num_folded)) {
                 pnSnapshotRestore(dst, &hdr_bak, slots_bak, folded_bak);
@@ -1841,14 +1841,14 @@ int pnCounterMergeObject(aaPNCounter *dst, const aaPNCounter *src) {
              * (reset_hlc or initial base_hlc); otherwise recomputing from src->folded[] alone
              * would drop writers that src had already folded and purged into archived_base. */
             uint64_t src_floor_hlc = src->reset_hlc;
-            uint16_t src_floor_region = src->reset_region;
+            uint16_t src_floor_deployment = src->reset_deployment;
             if (src->has_base &&
-                aaHlcCompare(src->base_hlc, src->base_region, src_floor_hlc, src_floor_region) > 0) {
+                aaHlcCompare(src->base_hlc, src->base_deployment, src_floor_hlc, src_floor_deployment) > 0) {
                 src_floor_hlc = src->base_hlc;
-                src_floor_region = src->base_region;
+                src_floor_deployment = src->base_deployment;
             }
-            if (aaHlcCompare(floor_hlc, floor_region, src_floor_hlc, src_floor_region) > 0) {
-                if (pnResetArchivedAndFolded(dst, floor_hlc, floor_region) < 0) {
+            if (aaHlcCompare(floor_hlc, floor_deployment, src_floor_hlc, src_floor_deployment) > 0) {
+                if (pnResetArchivedAndFolded(dst, floor_hlc, floor_deployment) < 0) {
                     pnSnapshotRestore(dst, &hdr_bak, slots_bak, folded_bak);
                     return -1;
                 }
@@ -1866,7 +1866,7 @@ int pnCounterMergeObject(aaPNCounter *dst, const aaPNCounter *src) {
                 dst->has_archived = 1;
                 dst->archived_base = purged_part;
                 dst->archived_max_writer_hlc = src->archived_max_writer_hlc;
-                dst->archived_max_writer_region = src->archived_max_writer_region;
+                dst->archived_max_writer_deployment = src->archived_max_writer_deployment;
                 dst->purged_max_folded_at_hlc = src->purged_max_folded_at_hlc;
                 changed = 1;
             }
@@ -1878,8 +1878,8 @@ int pnCounterMergeObject(aaPNCounter *dst, const aaPNCounter *src) {
             crdt_i128 purged_part = 0;
             if (!pnComputePurgedArchived256(src, scale_src, dst->is_float, &purged_part) ||
                 (purged_part != 0 &&
-                 aaHlcCompare(src->archived_max_writer_hlc, src->archived_max_writer_region,
-                              floor_hlc, floor_region) > 0)) {
+                 aaHlcCompare(src->archived_max_writer_hlc, src->archived_max_writer_deployment,
+                              floor_hlc, floor_deployment) > 0)) {
                 pnSnapshotRestore(dst, &hdr_bak, slots_bak, folded_bak);
                 return -1;
             }
@@ -1889,17 +1889,17 @@ int pnCounterMergeObject(aaPNCounter *dst, const aaPNCounter *src) {
     for (uint16_t i = 0; i < src->num_folded; i++) {
         const aaPNFoldedKey *sfk = &src->folded[i];
         if (skip_folded_le_hlc > 0 && sfk->folded_at_hlc <= skip_folded_le_hlc) {
-            aaPNSlot *ds = pnFindOrAddSlot(dst, sfk->region_id, sfk->writer_epoch, sfk->replid_tag, 0);
+            aaPNSlot *ds = pnFindOrAddSlot(dst, sfk->deployment_id, sfk->writer_epoch, sfk->replid_tag, 0);
             if (ds) {
                 pnRemoveSlotAt(dst, (uint16_t)(ds - dst->slots));
                 changed = 1;
             }
             continue;
         }
-        if (aaHlcCompare(sfk->max_writer_hlc, sfk->region_id, floor_hlc, floor_region) <= 0) {
+        if (aaHlcCompare(sfk->max_writer_hlc, sfk->deployment_id, floor_hlc, floor_deployment) <= 0) {
             continue;
         }
-        aaPNFoldedKey *dfk = pnFindFolded(dst, sfk->region_id, sfk->writer_epoch, sfk->replid_tag);
+        aaPNFoldedKey *dfk = pnFindFolded(dst, sfk->deployment_id, sfk->writer_epoch, sfk->replid_tag);
         if (dfk) {
             /* Crossing OP_ARCHIVE race guard: retain max folded_at_hlc across both sides so
              * neither node purges early while the higher-hlc archive frame is still in flight. */
@@ -1916,7 +1916,7 @@ int pnCounterMergeObject(aaPNCounter *dst, const aaPNCounter *src) {
             pnSnapshotRestore(dst, &hdr_bak, slots_bak, folded_bak);
             return -1;
         }
-        aaPNSlot *ds = pnFindOrAddSlot(dst, sfk->region_id, sfk->writer_epoch, sfk->replid_tag, 0);
+        aaPNSlot *ds = pnFindOrAddSlot(dst, sfk->deployment_id, sfk->writer_epoch, sfk->replid_tag, 0);
         crdt_u128 eff_p = 0, eff_n = 0;
         uint64_t eff_max_hlc = sfk->max_writer_hlc;
         if (ds) {
@@ -1956,11 +1956,11 @@ int pnCounterMergeObject(aaPNCounter *dst, const aaPNCounter *src) {
 
     for (uint16_t i = 0; i < src->num_slots; i++) {
         const aaPNSlot *ss = &src->slots[i];
-        if (pnFindFolded(dst, ss->region_id, ss->writer_epoch, ss->replid_tag) != NULL) {
+        if (pnFindFolded(dst, ss->deployment_id, ss->writer_epoch, ss->replid_tag) != NULL) {
             continue; /* Already folded into dst->archived_base */
         }
         if (ss->p_hlc != 0 &&
-            aaHlcCompare(ss->p_hlc, ss->region_id, floor_hlc, floor_region) > 0) {
+            aaHlcCompare(ss->p_hlc, ss->deployment_id, floor_hlc, floor_deployment) > 0) {
             crdt_u128 pv = ss->p_val;
             if (scale_src) {
                 if (pv > max_unscaled) {
@@ -1969,7 +1969,7 @@ int pnCounterMergeObject(aaPNCounter *dst, const aaPNCounter *src) {
                 }
                 pv *= PN_FP_SCALE;
             }
-            aaPNSlot *ds = pnFindOrAddSlot(dst, ss->region_id, ss->writer_epoch, ss->replid_tag, 1);
+            aaPNSlot *ds = pnFindOrAddSlot(dst, ss->deployment_id, ss->writer_epoch, ss->replid_tag, 1);
             if (!ds) {
                 pnSnapshotRestore(dst, &hdr_bak, slots_bak, folded_bak);
                 return -1;
@@ -1981,7 +1981,7 @@ int pnCounterMergeObject(aaPNCounter *dst, const aaPNCounter *src) {
             }
         }
         if (ss->n_hlc != 0 &&
-            aaHlcCompare(ss->n_hlc, ss->region_id, floor_hlc, floor_region) > 0) {
+            aaHlcCompare(ss->n_hlc, ss->deployment_id, floor_hlc, floor_deployment) > 0) {
             crdt_u128 nv = ss->n_val;
             if (scale_src) {
                 if (nv > max_unscaled) {
@@ -1990,7 +1990,7 @@ int pnCounterMergeObject(aaPNCounter *dst, const aaPNCounter *src) {
                 }
                 nv *= PN_FP_SCALE;
             }
-            aaPNSlot *ds = pnFindOrAddSlot(dst, ss->region_id, ss->writer_epoch, ss->replid_tag, 1);
+            aaPNSlot *ds = pnFindOrAddSlot(dst, ss->deployment_id, ss->writer_epoch, ss->replid_tag, 1);
             if (!ds) {
                 pnSnapshotRestore(dst, &hdr_bak, slots_bak, folded_bak);
                 return -1;
@@ -2016,9 +2016,9 @@ int pnCounterMergeState(aaPNCounter *c,
                         const char *state,
                         size_t state_len,
                         uint64_t remote_hlc,
-                        uint16_t remote_region) {
+                        uint16_t remote_deployment) {
     (void)remote_hlc;
-    (void)remote_region;
+    (void)remote_deployment;
     aaPNCounter *src = pnCounterDecodeState(state, state_len);
     if (!src) return -1;
     int res = pnCounterMergeObject(c, src);

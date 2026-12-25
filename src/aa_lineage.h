@@ -12,8 +12,8 @@ int aaLineageConfSaveAtomic(void);
 int aaLineageConfLoadAndReconcile(int data_dir_nonempty);
 int aaVerifyLoadedRdbIdentity(const char *context);
 void aaClearLoadedRdbIdentity(void);
-int aaStashLoadedIdentity(uint16_t region_id, const aaShardId *shard_id, uint8_t epoch_mode);
-int aaLineageSetPeerForceFullsync(const aaShardId *shard_id, uint16_t region_id, int force);
+int aaStashLoadedIdentity(uint16_t deployment_id, const aaShardId *shard_id, uint8_t epoch_mode);
+int aaLineageSetPeerForceFullsync(const aaShardId *shard_id, uint16_t deployment_id, int force);
 int aaOnLocalPromotionPersist(uint64_t base_epoch,
                               const char *prev_replid,
                               uint64_t cutover_off,

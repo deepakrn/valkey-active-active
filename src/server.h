@@ -1018,7 +1018,7 @@ typedef struct replBufBlock {
 /* Per-slot flush metadata for slot-scoped FLUSHSLOT ordering */
 typedef struct aaSlotFlushMeta {
     uint64_t flush_hlc;
-    uint16_t flush_region;
+    uint16_t flush_deployment;
     uint64_t flush_epoch;
 } aaSlotFlushMeta;
 
@@ -1034,11 +1034,11 @@ typedef struct aaLineageHistEntry {
 typedef struct aaHoldBatch {
     uint64_t seq;           /* Monotonic AOF flush batch sequence (> 0) */
     aaShardId shard_id;
-    uint16_t region_id;
+    uint16_t deployment_id;
     uint64_t end_offset;
     uint64_t hlc_watermark;
-    uint16_t *region_overflow;
-    size_t region_overflow_len;
+    uint16_t *deployment_overflow;
+    size_t deployment_overflow_len;
     sds frame;
 } aaHoldBatch;
 
@@ -1075,7 +1075,7 @@ typedef struct serverDb {
     kvstore *ttl_meta;                    /* Sparse standalone-TTL causal metadata (aaTtlMeta) */
     uint64_t aa_db_epoch;                 /* O(1) FLUSHDB/FLUSHALL epoch */
     uint64_t aa_hlc_flush;                /* Latest HLC of database flush */
-    uint16_t aa_flush_origin;             /* Originating shard of database flush */
+    uint16_t aa_flush_deployment;             /* Originating shard of database flush */
     aaSlotFlushMeta *aa_slot_flush_meta;  /* Sparse CLUSTER_SLOTS array for CLUSTER FLUSHSLOT */
 } serverDb;
 
@@ -2712,8 +2712,13 @@ struct valkeyServer {
     int aa_enabled;
     int aa_proto_version;
     int aa_allow_v1_compat;
-    int aa_region_id;
-    int aa_origin_id; /* Deprecated config alias for aa-region-id; never read in engine logic */
+    int aa_deployment_id;
+    int aa_region_id_cfg; /* Deprecated config alias for aa-deployment-id; never read in engine logic */
+    int aa_origin_id;     /* Deprecated config alias for aa-deployment-id; never read in engine logic */
+    uint8_t aa_id_explicit_mask; /* Bitmask: 1=deployment-id, 2=region-id, 4=origin-id explicitly set */
+    const char *aa_id_dup_conflict_name; /* Sticky repeated-directive conflict (checked only if aa-enabled yes) */
+    int aa_id_dup_val_a;
+    int aa_id_dup_val_b;
     char *aa_shard_uuid_cfg;
     aaShardId aa_shard_id;
     char *aa_lineage_filename;
@@ -2792,7 +2797,7 @@ struct valkeyServer {
     uint64_t aa_unsafe_fallback_total;
     uint64_t aa_pfcount_suppressed_total;
     uint64_t aa_type_clash_total;
-    uint64_t aa_same_region_tie_total;
+    uint64_t aa_same_deployment_tie_total;
     uint64_t aa_streams_retired_gc_total;
     uint64_t aa_crdt_archived_slots_total;
     uint64_t aa_fork_detected_total;

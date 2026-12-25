@@ -2979,7 +2979,7 @@ static int parseStrictU64AA(const char *s, size_t len, uint64_t *out) {
  * delivery token and the maximum HLC across all migrated slot metadata.
  * Advancing the target's HLC strictly past max_hlc guarantees subsequent
  * live writes on the new owner sort cleanly after migrated keys without
- * relying on equal-(hlc, region_id) tie-breaking. */
+ * relying on equal-(hlc, deployment_id) tie-breaking. */
 void clusterCommandSyncSlotsTailFence(client *c) {
     if (!server.aa_enabled) {
         addReplyError(c, "Active-Active is not enabled");

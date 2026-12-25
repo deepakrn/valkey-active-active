@@ -538,7 +538,7 @@ class ValkeyNode:
         valkey_bin: Path,
         crdt_module: Optional[Path] = None,
         *,
-        region_id: int = 1,
+        deployment_id: int = 1,
         aa_enabled: bool = True,
         load_crdt: bool = False,
         peer_ip: Optional[str] = None,
@@ -551,7 +551,7 @@ class ValkeyNode:
     ):
         self.valkey_bin = valkey_bin
         self.crdt_module = crdt_module
-        self.region_id = region_id
+        self.deployment_id = deployment_id
         self.aa_enabled = aa_enabled
         self.load_crdt = load_crdt
         self.peer_ip = peer_ip
@@ -601,7 +601,7 @@ class ValkeyNode:
         else:
             cmd += ["--appendonly", "no"]
         if self.aa_enabled:
-            cmd += ["--aa-enabled", "yes", "--aa-region-id", str(self.region_id)]
+            cmd += ["--aa-enabled", "yes", "--aa-deployment-id", str(self.deployment_id)]
             if self.allow_insecure_plaintext and self.tls_certs is None:
                 cmd += ["--aa-allow-insecure-plaintext", "yes"]
             else:
@@ -734,7 +734,7 @@ def connect_peers(edges: Sequence[tuple[ValkeyNode, ValkeyNode]], timeout: float
                 lambda ca=ca, cnt=cnt: sum(1 for s in ca.cmd_str("AA", "PEER", "LIST") if "state=9 " in s) >= cnt,
                 timeout=timeout,
                 interval=0.05,
-                desc=f"region {a.region_id} reaching {cnt} ONLINE peer(s)",
+                desc=f"deployment {a.deployment_id} reaching {cnt} ONLINE peer(s)",
             )
 
 
@@ -1026,10 +1026,10 @@ def run_suite1(valkey_bin: Path, crdt_module: Path, quick: bool) -> dict[str, An
             peer_node: Optional[ValkeyNode] = None
             try:
                 if mode == "aa_peered":
-                    peer_node = ValkeyNode(valkey_bin, crdt_module, region_id=2, aa_enabled=True,
+                    peer_node = ValkeyNode(valkey_bin, crdt_module, deployment_id=2, aa_enabled=True,
                                            load_crdt=False, appendonly=False, io_threads=1).start()
                 with ValkeyNode(
-                    valkey_bin, crdt_module, region_id=1,
+                    valkey_bin, crdt_module, deployment_id=1,
                     aa_enabled=(mode != "vanilla"),
                     load_crdt=False,
                     appendonly=False,
@@ -1075,7 +1075,7 @@ def run_suite1(valkey_bin: Path, crdt_module: Path, quick: bool) -> dict[str, An
         val = "x" * vs
         row: dict[str, Any] = {"value_bytes": vs, "key_bytes": 16, "num_keys": mem_keys}
         for mode in ("vanilla", "aa"):
-            with ValkeyNode(valkey_bin, crdt_module, region_id=1, aa_enabled=(mode == "aa"),
+            with ValkeyNode(valkey_bin, crdt_module, deployment_id=1, aa_enabled=(mode == "aa"),
                             load_crdt=False, appendonly=False, io_threads=1) as node:
                 with node.client(timeout=30.0) as c:
                     # Warm up once so one-time AA origin backlog allocation (16 MiB default)
@@ -1134,9 +1134,9 @@ def run_suite2(valkey_bin: Path, crdt_module: Path, netem: NetemController, quic
 
     def measure_type(name: str, setup_fn: Callable[[ValkeyNode, ValkeyNode, ValkeyNode], dict[str, Any]]) -> dict[str, Any]:
         with (
-            ValkeyNode(valkey_bin, crdt_module, region_id=1, load_crdt=True, peer_ip=PEER_IPS[1], appendonly=True) as r1,
-            ValkeyNode(valkey_bin, crdt_module, region_id=2, load_crdt=True, peer_ip=PEER_IPS[2], appendonly=False) as r2,
-            ValkeyNode(valkey_bin, crdt_module, region_id=3, load_crdt=True, peer_ip=PEER_IPS[3], appendonly=False) as r3,
+            ValkeyNode(valkey_bin, crdt_module, deployment_id=1, load_crdt=True, peer_ip=PEER_IPS[1], appendonly=True) as r1,
+            ValkeyNode(valkey_bin, crdt_module, deployment_id=2, load_crdt=True, peer_ip=PEER_IPS[2], appendonly=False) as r2,
+            ValkeyNode(valkey_bin, crdt_module, deployment_id=3, load_crdt=True, peer_ip=PEER_IPS[3], appendonly=False) as r3,
         ):
             connect_mesh([r1, r2, r3])
             out = setup_fn(r1, r2, r3)
@@ -1459,11 +1459,11 @@ def _run_hotkey_conflict(
         i2_0 = c2.aa_info()
         lost0 = int(i1_0["lww_remote_lost_total"]) + int(i2_0["lww_remote_lost_total"])
         won0 = int(i1_0["lww_remote_won_total"]) + int(i2_0["lww_remote_won_total"])
-        tie0 = int(i1_0["same_region_tie_total"]) + int(i2_0["same_region_tie_total"])
+        tie0 = int(i1_0["same_deployment_tie_total"]) + int(i2_0["same_deployment_tie_total"])
         sent0 = int(i1_0["frames_sent_total"]) + int(i2_0["frames_sent_total"])
 
-    per_region_rate = total_rate_wps / 2.0
-    interval = 1.0 / per_region_rate
+    per_deployment_rate = total_rate_wps / 2.0
+    interval = 1.0 / per_deployment_rate
     counts = {1: 0, 2: 0}
     start_barrier = threading.Barrier(2)
 
@@ -1477,7 +1477,7 @@ def _run_hotkey_conflict(
             next_t = t0
             while time.perf_counter() < deadline:
                 # Poisson inter-arrival around mean interval.
-                dt = rng.expovariate(per_region_rate) if total_rate_wps <= 1000 else interval
+                dt = rng.expovariate(per_deployment_rate) if total_rate_wps <= 1000 else interval
                 next_t += dt
                 sleep_s = next_t - time.perf_counter()
                 if sleep_s > 0.0002:
@@ -1509,7 +1509,7 @@ def _run_hotkey_conflict(
         i2_1 = c2.aa_info()
         lost1 = int(i1_1["lww_remote_lost_total"]) + int(i2_1["lww_remote_lost_total"])
         won1 = int(i1_1["lww_remote_won_total"]) + int(i2_1["lww_remote_won_total"])
-        tie1 = int(i1_1["same_region_tie_total"]) + int(i2_1["same_region_tie_total"])
+        tie1 = int(i1_1["same_deployment_tie_total"]) + int(i2_1["same_deployment_tie_total"])
         sent1 = int(i1_1["frames_sent_total"]) + int(i2_1["frames_sent_total"])
     lost_delta = lost1 - lost0
     won_delta = won1 - won0
@@ -1522,7 +1522,7 @@ def _run_hotkey_conflict(
         "actual_total_wps": round(total_writes / duration_s, 1),
         "lww_remote_lost_delta": lost_delta,
         "lww_remote_won_delta": won_delta,
-        "same_region_tie_delta": tie1 - tie0,
+        "same_deployment_tie_delta": tie1 - tie0,
         "frames_sent_delta": sent1 - sent0,
         "lost_fraction_of_writes": round(lost_delta / total_writes, 4) if total_writes > 0 else 0.0,
         "lost_fraction_of_remote_frames": round(lost_delta / (lost_delta + won_delta), 4) if (lost_delta + won_delta) > 0 else 0.0,
@@ -1559,7 +1559,7 @@ def _run_crdt_concurrent_convergence(r1: ValkeyNode, r2: ValkeyNode, ops_each: i
             desc="CRDT concurrent convergence",
         )
         return {
-            "ops_per_region": ops_each,
+            "ops_per_deployment": ops_each,
             "expected_total": expected,
             "pn_counter_r1": int(c1.cmd("GET", pn_key)),
             "pn_counter_r2": int(c2.cmd("GET", pn_key)),
@@ -1587,9 +1587,9 @@ def _measure_fullsync_goodput(
     n_keys = (dataset_mb * 1000 * 1000) // val_sz
     rng = random.Random(42)
     with (
-        ValkeyNode(valkey_bin, crdt_module, region_id=1, load_crdt=False, peer_ip=PEER_IPS[1],
+        ValkeyNode(valkey_bin, crdt_module, deployment_id=1, load_crdt=False, peer_ip=PEER_IPS[1],
                    tls_certs=tls_certs, allow_insecure_plaintext=False, appendonly=False) as r1,
-        ValkeyNode(valkey_bin, crdt_module, region_id=2, load_crdt=False, peer_ip=PEER_IPS[2],
+        ValkeyNode(valkey_bin, crdt_module, deployment_id=2, load_crdt=False, peer_ip=PEER_IPS[2],
                    tls_certs=tls_certs, allow_insecure_plaintext=False, appendonly=False) as r2,
     ):
         # Use incompressible random payloads so RDB LZF compression does not shrink transfer size.
@@ -1674,11 +1674,11 @@ def run_suite3(
         for rep in range(reps):
             # 1-hop Mesh (R1 <-> R2 <-> R3 <-> R1)
             with (
-                ValkeyNode(valkey_bin, crdt_module, region_id=1, load_crdt=True, peer_ip=PEER_IPS[1],
+                ValkeyNode(valkey_bin, crdt_module, deployment_id=1, load_crdt=True, peer_ip=PEER_IPS[1],
                            tls_certs=tls_certs, allow_insecure_plaintext=False, appendonly=False) as r1,
-                ValkeyNode(valkey_bin, crdt_module, region_id=2, load_crdt=True, peer_ip=PEER_IPS[2],
+                ValkeyNode(valkey_bin, crdt_module, deployment_id=2, load_crdt=True, peer_ip=PEER_IPS[2],
                            tls_certs=tls_certs, allow_insecure_plaintext=False, appendonly=False) as r2,
-                ValkeyNode(valkey_bin, crdt_module, region_id=3, load_crdt=True, peer_ip=PEER_IPS[3],
+                ValkeyNode(valkey_bin, crdt_module, deployment_id=3, load_crdt=True, peer_ip=PEER_IPS[3],
                            tls_certs=tls_certs, allow_insecure_plaintext=False, appendonly=False) as r3,
             ):
                 if tls_cipher == "unknown":
@@ -1697,11 +1697,11 @@ def run_suite3(
 
             # 2-hop Hub/Line (R1 <-> R2 <-> R3, no direct R1-R3 link)
             with (
-                ValkeyNode(valkey_bin, crdt_module, region_id=1, load_crdt=False, peer_ip=PEER_IPS[1],
+                ValkeyNode(valkey_bin, crdt_module, deployment_id=1, load_crdt=False, peer_ip=PEER_IPS[1],
                            tls_certs=tls_certs, allow_insecure_plaintext=False, appendonly=False) as r1,
-                ValkeyNode(valkey_bin, crdt_module, region_id=2, load_crdt=False, peer_ip=PEER_IPS[2],
+                ValkeyNode(valkey_bin, crdt_module, deployment_id=2, load_crdt=False, peer_ip=PEER_IPS[2],
                            tls_certs=tls_certs, allow_insecure_plaintext=False, appendonly=False) as r2,
-                ValkeyNode(valkey_bin, crdt_module, region_id=3, load_crdt=False, peer_ip=PEER_IPS[3],
+                ValkeyNode(valkey_bin, crdt_module, deployment_id=3, load_crdt=False, peer_ip=PEER_IPS[3],
                            tls_certs=tls_certs, allow_insecure_plaintext=False, appendonly=False) as r3,
             ):
                 connect_hub(r2, [r1, r3], timeout=30.0)
@@ -1770,14 +1770,14 @@ def run_suite4(valkey_bin: Path, crdt_module: Path, netem: NetemController, quic
     seed_keys = 175000 if quick else 220000
     key_len = 32
     with (
-        ValkeyNode(valkey_bin, crdt_module, region_id=1, peer_ip=PEER_IPS[1], appendonly=False, extra_args=[
+        ValkeyNode(valkey_bin, crdt_module, deployment_id=1, peer_ip=PEER_IPS[1], appendonly=False, extra_args=[
             "--aa-max-tombstone-bytes", str(tomb_cap),
             "--aa-peer-eject-timeout-ms", "3600000",
             "--aa-emergency-eject-min-silence-ms", "10000",
             "--aa-eject-cooldown-ms", "5000",
             "--aa-origin-backlog-size", str(64 * 1024 * 1024),
         ]) as r1,
-        ValkeyNode(valkey_bin, crdt_module, region_id=2, peer_ip=PEER_IPS[2], appendonly=False, extra_args=[
+        ValkeyNode(valkey_bin, crdt_module, deployment_id=2, peer_ip=PEER_IPS[2], appendonly=False, extra_args=[
             "--aa-origin-backlog-size", str(64 * 1024 * 1024),
         ]) as r2,
     ):
@@ -1894,8 +1894,8 @@ def run_suite4(valkey_bin: Path, crdt_module: Path, netem: NetemController, quic
     print("  [Suite 4b] High-churn OR-Set dot accumulation under partition...", flush=True)
     dur_4b = 20.0 if quick else 45.0
     with (
-        ValkeyNode(valkey_bin, crdt_module, region_id=1, load_crdt=True, peer_ip=PEER_IPS[1], appendonly=False) as r1,
-        ValkeyNode(valkey_bin, crdt_module, region_id=2, load_crdt=True, peer_ip=PEER_IPS[2], appendonly=False) as r2,
+        ValkeyNode(valkey_bin, crdt_module, deployment_id=1, load_crdt=True, peer_ip=PEER_IPS[1], appendonly=False) as r1,
+        ValkeyNode(valkey_bin, crdt_module, deployment_id=2, load_crdt=True, peer_ip=PEER_IPS[2], appendonly=False) as r2,
     ):
         connect_mesh([r1, r2])
         netem.partition_ip(PEER_IPS[1], PEER_IPS[2])
@@ -1963,8 +1963,8 @@ def run_suite4(valkey_bin: Path, crdt_module: Path, netem: NetemController, quic
 
     def run_4c_case(label: str, seed_fn: Callable[[RespClient], None]) -> dict[str, Any]:
         with (
-            ValkeyNode(valkey_bin, crdt_module, region_id=1, load_crdt=True, peer_ip=PEER_IPS[1], appendonly=False) as sender,
-            ValkeyNode(valkey_bin, crdt_module, region_id=2, load_crdt=True, peer_ip=PEER_IPS[2], appendonly=False, extra_args=[
+            ValkeyNode(valkey_bin, crdt_module, deployment_id=1, load_crdt=True, peer_ip=PEER_IPS[1], appendonly=False) as sender,
+            ValkeyNode(valkey_bin, crdt_module, deployment_id=2, load_crdt=True, peer_ip=PEER_IPS[2], appendonly=False, extra_args=[
                 "--aa-fullsync-load-budget-us", "2000",
                 "--aa-fullsync-load-max-keys", "256",
             ]) as receiver,
@@ -2056,17 +2056,17 @@ def run_suite4(valkey_bin: Path, crdt_module: Path, netem: NetemController, quic
     fsync_cmp: dict[str, Any] = {}
     fsync_ops = 500 if quick else 2000
     for mode in ("everysec", "always"):
-        with ValkeyNode(valkey_bin, crdt_module, region_id=1, appendonly=True, appendfsync=mode) as r1:
+        with ValkeyNode(valkey_bin, crdt_module, deployment_id=1, appendonly=True, appendfsync=mode) as r1:
             lat = run_sequential_latency(r1, lambda i: ("SET", f"fs:{i}", "x" * 128), fsync_ops, warmup=50)
             fsync_cmp[mode] = lat
 
     hold_cap = 64 * 1024 * 1024
     with (
-        ValkeyNode(valkey_bin, crdt_module, region_id=1, peer_ip=PEER_IPS[1], appendonly=True, appendfsync="always", extra_args=[
+        ValkeyNode(valkey_bin, crdt_module, deployment_id=1, peer_ip=PEER_IPS[1], appendonly=True, appendfsync="always", extra_args=[
             "--aa-max-outbound-hold-bytes", str(hold_cap),
             "--aa-sim-fsync-hold", "yes",
         ]) as r1,
-        ValkeyNode(valkey_bin, crdt_module, region_id=2, peer_ip=PEER_IPS[2], appendonly=True, appendfsync="everysec") as r2,
+        ValkeyNode(valkey_bin, crdt_module, deployment_id=2, peer_ip=PEER_IPS[2], appendonly=True, appendfsync="everysec") as r2,
     ):
         connect_mesh([r1, r2])
         payload_16k = "H" * 16384
@@ -2126,10 +2126,10 @@ def run_suite4(valkey_bin: Path, crdt_module: Path, netem: NetemController, quic
             # Target approximate frame size ~1150 B -> adjust ops/s so payload+header matches rate.
             ops_per_s = max(10, int((rate * 1e6) / 1150.0))
             with (
-                ValkeyNode(valkey_bin, crdt_module, region_id=1, peer_ip=PEER_IPS[1], appendonly=False, extra_args=[
+                ValkeyNode(valkey_bin, crdt_module, deployment_id=1, peer_ip=PEER_IPS[1], appendonly=False, extra_args=[
                     "--aa-origin-backlog-size", str(backlog_cap),
                 ]) as r1,
-                ValkeyNode(valkey_bin, crdt_module, region_id=2, peer_ip=PEER_IPS[2], appendonly=False, extra_args=[
+                ValkeyNode(valkey_bin, crdt_module, deployment_id=2, peer_ip=PEER_IPS[2], appendonly=False, extra_args=[
                     "--aa-origin-backlog-size", str(backlog_cap),
                 ]) as r2,
             ):

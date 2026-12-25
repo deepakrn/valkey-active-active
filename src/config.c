@@ -1899,9 +1899,17 @@ int rewriteConfig(char *path, int force_write) {
     dictEntry *de;
     while ((de = dictNext(di)) != NULL) {
         standardConfig *config = dictGetVal(de);
+        const char *name = dictGetKey(de);
         /* Only rewrite the primary names */
         if (config->flags & ALIAS_CONFIG) continue;
-        if (config->interface.rewrite) config->interface.rewrite(config, dictGetKey(de), state);
+        /* When AA is enabled and canonical aa-deployment-id is active, suppress deprecated
+         * alias directives so rewritten valkey.conf emits only aa-deployment-id. */
+        if (server.aa_enabled && server.aa_deployment_id != 0 &&
+            (!strcmp(name, "aa-region-id") || !strcmp(name, "aa-origin-id"))) {
+            rewriteConfigMarkAsProcessed(state, name);
+            continue;
+        }
+        if (config->interface.rewrite) config->interface.rewrite(config, name, state);
     }
     dictReleaseIterator(di);
 
@@ -3579,6 +3587,32 @@ static int isValidDbHashSeed(sds val, const char **err) {
     return 1;
 }
 
+static int aaTrackIdConfig(uint8_t bit, const char *name, long long val, int cur_val) {
+    if ((server.aa_id_explicit_mask & bit) != 0 && cur_val != (int)val &&
+        !server.aa_id_dup_conflict_name) {
+        server.aa_id_dup_conflict_name = name;
+        server.aa_id_dup_val_a = cur_val;
+        server.aa_id_dup_val_b = (int)val;
+    }
+    server.aa_id_explicit_mask |= bit;
+    return 1;
+}
+
+static int aaDeploymentIdIsValid(long long val, const char **err) {
+    UNUSED(err);
+    return aaTrackIdConfig(0x01, "aa-deployment-id", val, server.aa_deployment_id);
+}
+
+static int aaRegionIdCfgIsValid(long long val, const char **err) {
+    UNUSED(err);
+    return aaTrackIdConfig(0x02, "aa-region-id", val, server.aa_region_id_cfg);
+}
+
+static int aaOriginIdCfgIsValid(long long val, const char **err) {
+    UNUSED(err);
+    return aaTrackIdConfig(0x04, "aa-origin-id", val, server.aa_origin_id);
+}
+
 standardConfig static_configs[] = {
     /* Bool configs */
     createBoolConfig("rdbchecksum", NULL, IMMUTABLE_CONFIG, server.rdb_checksum, 1, NULL, NULL),
@@ -3770,9 +3804,11 @@ standardConfig static_configs[] = {
     createIntConfig("hotkeys-top-k", NULL, MODIFIABLE_CONFIG, 0, 1000, server.hotkeys_top_k, 0, INTEGER_CONFIG, NULL, hotkeysTopKCallback),
     createIntConfig("hotkeys-window-seconds", NULL, MODIFIABLE_CONFIG, 1, 300, server.hotkeys_window_seconds, 1, INTEGER_CONFIG, NULL, hotkeysWindowCallback),
     createIntConfig("aa-proto-version", NULL, IMMUTABLE_CONFIG, 4, 4, server.aa_proto_version, 4, INTEGER_CONFIG, NULL, NULL),
-    createIntConfig("aa-region-id", NULL, IMMUTABLE_CONFIG, 0, 65534, server.aa_region_id, 0, INTEGER_CONFIG, NULL, NULL),
-    /* Deprecated startup alias for aa-region-id; startup aborts if both are set and conflict. */
-    createIntConfig("aa-origin-id", NULL, IMMUTABLE_CONFIG, 0, 65534, server.aa_origin_id, 0, INTEGER_CONFIG, NULL, NULL),
+    /* Canonical logical deployment ID plus separate deprecated compatibility inputs.
+     * Deliberately NOT registered via config->alias (last-write-wins would hide conflicts). */
+    createIntConfig("aa-deployment-id", NULL, IMMUTABLE_CONFIG, 0, 65534, server.aa_deployment_id, 0, INTEGER_CONFIG, aaDeploymentIdIsValid, NULL),
+    createIntConfig("aa-region-id", NULL, IMMUTABLE_CONFIG, 0, 65534, server.aa_region_id_cfg, 0, INTEGER_CONFIG, aaRegionIdCfgIsValid, NULL),
+    createIntConfig("aa-origin-id", NULL, IMMUTABLE_CONFIG, 0, 65534, server.aa_origin_id, 0, INTEGER_CONFIG, aaOriginIdCfgIsValid, NULL),
     createIntConfig("aa-embed-threshold-bytes", NULL, IMMUTABLE_CONFIG, 128, 144, server.aa_embed_threshold_bytes, 128, INTEGER_CONFIG, NULL, NULL),
     createIntConfig("aa-max-concurrent-fullsyncs", NULL, MODIFIABLE_CONFIG, 1, 1024, server.aa_max_concurrent_fullsyncs, AA_MAX_CONCURRENT_FULLSYNCS_DEFAULT, INTEGER_CONFIG, NULL, NULL),
     createIntConfig("aa-fullsync-load-max-keys", NULL, MODIFIABLE_CONFIG, 1, 1000000, server.aa_fullsync_load_max_keys, AA_FULLSYNC_LOAD_MAX_KEYS_DEFAULT, INTEGER_CONFIG, NULL, NULL),

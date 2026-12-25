@@ -212,12 +212,12 @@ void aaCheckClusterTopology(void) {
         server.aa_topology_fenced = 1;
         server.aa_duplicate_shard_id_total++;
         serverLog(LL_WARNING,
-                  "AA: Intra-region multi-primary detected for shard_id=%.40s (%s, %s); setting topology fence",
+                  "AA: Intra-deployment multi-primary detected for shard_id=%.40s (%s, %s); setting topology fence",
                   my_sid, p1, p2);
     } else if (!dup && server.aa_topology_fenced) {
         server.aa_topology_fenced = 0;
         serverLog(LL_NOTICE,
-                  "AA: Intra-region multi-primary resolved for shard_id=%.40s; clearing topology fence",
+                  "AA: Intra-deployment multi-primary resolved for shard_id=%.40s; clearing topology fence",
                   my_sid);
     }
 }
@@ -232,7 +232,7 @@ int aaOnConfigEpochBump(uint64_t old_epoch, uint64_t new_epoch) {
     uint64_t prev_v_epoch = self_v ? self_v->epoch : 0;
 
     int staged_rw = 0, rw_existed = 0;
-    uint16_t rw_reg = (uint16_t)server.aa_region_id;
+    uint16_t rw_reg = (uint16_t)server.aa_deployment_id;
     uint64_t rw_tag = 0, rw_prev_hlc = 0, rw_prev_sweep_gen = 0;
     uint8_t rw_prev_self_owned = 0;
 
@@ -277,7 +277,7 @@ int aaOnConfigEpochBump(uint64_t old_epoch, uint64_t new_epoch) {
                 listRewind(server.aa_retired_writers, &li);
                 while ((ln = listNext(&li)) != NULL) {
                     aaRetiredWriter *rw = ln->value;
-                    if (rw->region_id == rw_reg && rw->writer_epoch == old_epoch && rw->replid_tag == rw_tag) {
+                    if (rw->deployment_id == rw_reg && rw->writer_epoch == old_epoch && rw->replid_tag == rw_tag) {
                         listDelNode(server.aa_retired_writers, ln);
                         break;
                     }
@@ -317,7 +317,7 @@ int aaOnClusterReset(int hard) {
             if (server.db[i]) {
                 aaResetDbState(server.db[i], 1, 0);
                 server.db[i]->aa_hlc_flush = 0;
-                server.db[i]->aa_flush_origin = 0;
+                server.db[i]->aa_flush_deployment = 0;
                 server.db[i]->aa_db_epoch = 0;
             }
         }
@@ -327,7 +327,7 @@ int aaOnClusterReset(int hard) {
             listNode *ln = listFirst(server.aa_outbound_hold_list);
             aaHoldBatch *batch = ln->value;
             if (batch) {
-                zfree(batch->region_overflow);
+                zfree(batch->deployment_overflow);
                 sdsfree(batch->frame);
                 zfree(batch);
             }
@@ -407,7 +407,7 @@ int aaOnClusterReset(int hard) {
     aa_peer_force_fullsync_dirty = 0;
     if (hard && !server.cluster_enabled) server.aa_failover_epoch = 0;
     changeReplicationId();
-    aaOriginBacklog *self_b = aaGetOrCreateOriginBacklog(&server.aa_shard_id, (uint16_t)server.aa_region_id);
+    aaOriginBacklog *self_b = aaGetOrCreateOriginBacklog(&server.aa_shard_id, (uint16_t)server.aa_deployment_id);
     if (self_b) self_b->failover_epoch = aaCurrentEpoch();
     return aaLineageConfSaveAtomic();
 }
@@ -443,32 +443,32 @@ int aaOnSelfClusterShardIdChanged(const char *old_hex40, const char *new_hex40) 
 
 /* ---------- Retired CRDT Writer Registry ---------- */
 
-aaRetiredWriter *aaFindRetiredWriter(uint16_t region_id, uint64_t writer_epoch, uint64_t replid_tag) {
-    if (!server.aa_retired_writers || region_id == 0) return NULL;
+aaRetiredWriter *aaFindRetiredWriter(uint16_t deployment_id, uint64_t writer_epoch, uint64_t replid_tag) {
+    if (!server.aa_retired_writers || deployment_id == 0) return NULL;
     listIter li;
     listNode *ln;
     listRewind(server.aa_retired_writers, &li);
     while ((ln = listNext(&li)) != NULL) {
         aaRetiredWriter *rw = ln->value;
-        if (rw->region_id == region_id && rw->writer_epoch == writer_epoch && rw->replid_tag == replid_tag) {
+        if (rw->deployment_id == deployment_id && rw->writer_epoch == writer_epoch && rw->replid_tag == replid_tag) {
             return rw;
         }
     }
     return NULL;
 }
 
-int aaRegisterRetiredWriter(uint16_t region_id,
+int aaRegisterRetiredWriter(uint16_t deployment_id,
                             uint64_t writer_epoch,
                             uint64_t replid_tag,
                             uint64_t retired_hlc,
                             int check_cap,
                             uint8_t self_owned) {
-    if (region_id == 0 || region_id > 65534 || replid_tag == 0) return C_ERR;
+    if (deployment_id == 0 || deployment_id > 65534 || replid_tag == 0) return C_ERR;
     if (!server.aa_retired_writers) {
         server.aa_retired_writers = listCreate();
         listSetFreeMethod(server.aa_retired_writers, zfree);
     }
-    aaRetiredWriter *existing = aaFindRetiredWriter(region_id, writer_epoch, replid_tag);
+    aaRetiredWriter *existing = aaFindRetiredWriter(deployment_id, writer_epoch, replid_tag);
     if (existing) {
         int expanded = (retired_hlc > existing->retired_hlc);
         int promoted = (self_owned && !existing->self_owned);
@@ -485,7 +485,7 @@ int aaRegisterRetiredWriter(uint16_t region_id,
         return C_ERR;
     }
     aaRetiredWriter *rw = zcalloc(sizeof(*rw));
-    rw->region_id = region_id;
+    rw->deployment_id = deployment_id;
     rw->writer_epoch = writer_epoch;
     rw->replid_tag = replid_tag;
     rw->retired_hlc = retired_hlc;
@@ -601,7 +601,7 @@ static inline uint64_t aaGetLE64(const uint8_t *src) {
 static void aaEncodeFrameHdrV4(const aaFrameHdrV4 *hdr, uint8_t out[sizeof(aaFrameHdrV4)]) {
     out[0] = hdr->ver;
     out[1] = hdr->op_type;
-    aaPutLE16(out + 2, hdr->region_id);
+    aaPutLE16(out + 2, hdr->deployment_id);
     aaPutLE16(out + 4, hdr->dbid);
     aaPutLE16(out + 6, hdr->flags);
     aaPutLE64(out + 8, hdr->hlc);
@@ -619,7 +619,7 @@ static void aaEncodeFrameHdrV4(const aaFrameHdrV4 *hdr, uint8_t out[sizeof(aaFra
 static void aaDecodeFrameHdrV4(const uint8_t in[sizeof(aaFrameHdrV4)], aaFrameHdrV4 *hdr) {
     hdr->ver = in[0];
     hdr->op_type = in[1];
-    hdr->region_id = aaGetLE16(in + 2);
+    hdr->deployment_id = aaGetLE16(in + 2);
     hdr->dbid = aaGetLE16(in + 4);
     hdr->flags = aaGetLE16(in + 6);
     hdr->hlc = aaGetLE64(in + 8);
@@ -766,13 +766,13 @@ hashtableType aaTtlMetaKVStoreType = {
     .getMetadataSize = kvstoreHashtableMetadataSize,
 };
 
-static aaTombstone *aaAllocTombstone(const char *key, size_t key_len, uint64_t delete_hlc, uint16_t region_id, uint8_t flags) {
+static aaTombstone *aaAllocTombstone(const char *key, size_t key_len, uint64_t delete_hlc, uint16_t deployment_id, uint8_t flags) {
     char sds_type = sdsReqType(key_len);
     size_t sds_sz = sdsReqSize(key_len, sds_type);
     size_t usable = 0;
     aaTombstone *t = zmalloc_usable(sizeof(aaTombstone) + sds_sz, &usable);
     t->delete_hlc = delete_hlc;
-    t->region_id = region_id;
+    t->deployment_id = deployment_id;
     t->flags = flags;
     t->key_hdr_size = (uint8_t)sdsHdrSize(sds_type);
     sdswrite(t->key_data, sds_sz, sds_type, key, key_len);
@@ -780,12 +780,12 @@ static aaTombstone *aaAllocTombstone(const char *key, size_t key_len, uint64_t d
     return t;
 }
 
-static aaTtlMeta *aaAllocTtlMeta(const char *key, size_t key_len, uint64_t ttl_hlc, uint16_t region_id, uint8_t persisted) {
+static aaTtlMeta *aaAllocTtlMeta(const char *key, size_t key_len, uint64_t ttl_hlc, uint16_t deployment_id, uint8_t persisted) {
     char sds_type = sdsReqType(key_len);
     size_t sds_sz = sdsReqSize(key_len, sds_type);
     aaTtlMeta *m = zmalloc(sizeof(aaTtlMeta) + sds_sz);
     m->ttl_hlc = ttl_hlc;
-    m->region_id = region_id;
+    m->deployment_id = deployment_id;
     m->persisted = persisted;
     m->key_hdr_size = (uint8_t)sdsHdrSize(sds_type);
     sdswrite(m->key_data, sds_sz, sds_type, key, key_len);
@@ -860,7 +860,7 @@ void aaInitServer(void) {
     server.aa_gc_drain_in_progress = 0;
     server.aa_last_eject_mstime = 0;
     server.aa_active_fullsyncs = 0;
-    server.aa_same_region_tie_total = 0;
+    server.aa_same_deployment_tie_total = 0;
     server.aa_streams_retired_gc_total = 0;
     server.aa_crdt_archived_slots_total = 0;
     aa_fullsync_load_slices = 0;
@@ -923,20 +923,47 @@ static void aaSeedClusterPeersConfig(void) {
 
 void aaCheckPreClusterStartupConfig(void) {
     if (!server.aa_enabled) return;
-    if (server.aa_origin_id != 0) {
-        if (server.aa_region_id == 0) {
-            serverLog(LL_WARNING, "AA: Config aa-origin-id is deprecated; mapping to aa-region-id=%d",
-                      server.aa_origin_id);
-            server.aa_region_id = server.aa_origin_id;
-        } else if (server.aa_region_id != server.aa_origin_id) {
-            serverLog(LL_WARNING,
-                      "AA: Conflicting aa-origin-id=%d and aa-region-id=%d; aborting",
-                      server.aa_origin_id, server.aa_region_id);
-            exit(1);
+    if (server.aa_id_dup_conflict_name) {
+        serverLog(LL_WARNING, "AA: Conflicting %s=%d and %s=%d; aborting",
+                  server.aa_id_dup_conflict_name, server.aa_id_dup_val_a,
+                  server.aa_id_dup_conflict_name, server.aa_id_dup_val_b);
+        exit(1);
+    }
+    /* Resolve canonical aa-deployment-id alongside deprecated aa-region-id and
+     * aa-origin-id compatibility inputs. Explicit-presence bits ensure an
+     * explicit 0 conflicts with any non-zero value in every option order. */
+    struct {
+        const char *name;
+        int set;
+        int val;
+    } ids[3] = {
+        {"aa-deployment-id", (server.aa_id_explicit_mask & 0x01) != 0 || server.aa_deployment_id != 0, server.aa_deployment_id},
+        {"aa-region-id",     (server.aa_id_explicit_mask & 0x02) != 0 || server.aa_region_id_cfg != 0, server.aa_region_id_cfg},
+        {"aa-origin-id",     (server.aa_id_explicit_mask & 0x04) != 0 || server.aa_origin_id != 0,     server.aa_origin_id},
+    };
+    int resolved = server.aa_deployment_id;
+    for (int i = 0; i < 3; i++) {
+        if (!ids[i].set) continue;
+        for (int j = i + 1; j < 3; j++) {
+            if (!ids[j].set) continue;
+            if (ids[i].val != ids[j].val) {
+                serverLog(LL_WARNING, "AA: Conflicting %s=%d and %s=%d; aborting",
+                          ids[i].name, ids[i].val, ids[j].name, ids[j].val);
+                exit(1);
+            }
+        }
+        if (i > 0 && server.aa_deployment_id == 0 && ids[i].val != 0) {
+            serverLog(LL_WARNING, "AA: Config %s is deprecated; mapping to aa-deployment-id=%d",
+                      ids[i].name, ids[i].val);
+            resolved = ids[i].val;
+        } else if (i > 0 && (server.aa_id_explicit_mask & (1U << i)) != 0 && server.aa_deployment_id != 0) {
+            serverLog(LL_WARNING, "AA: Config %s is deprecated; mapping to aa-deployment-id=%d",
+                      ids[i].name, server.aa_deployment_id);
         }
     }
-    if (server.aa_region_id <= 0 || server.aa_region_id > 65534) {
-        serverLog(LL_WARNING, "AA: Invalid aa-region-id=%d (must be 1..65534); aborting", server.aa_region_id);
+    server.aa_deployment_id = resolved;
+    if (server.aa_deployment_id <= 0 || server.aa_deployment_id > 65534) {
+        serverLog(LL_WARNING, "AA: Invalid aa-deployment-id=%d (must be 1..65534); aborting", server.aa_deployment_id);
         exit(1);
     }
     if (server.cluster_enabled && server.aa_shard_uuid_cfg && server.aa_shard_uuid_cfg[0] != '\0') {
@@ -981,7 +1008,7 @@ void aaCheckStartupConfig(void) {
         serverLog(LL_WARNING, "AA: aa-lww-fallback-on-collections is enabled; collection writes may lose concurrent updates");
     }
     if (server.aa_unsafe_nx_predicates) {
-        serverLog(LL_WARNING, "AA: aa-unsafe-nx-predicates is enabled; conditional writes are not convergent across regions");
+        serverLog(LL_WARNING, "AA: aa-unsafe-nx-predicates is enabled; conditional writes are not convergent across deployments");
     }
     if (server.forkless_infrastructure_enabled) {
         serverLog(LL_NOTICE, "AA: forkless infrastructure is enabled; BGSAVE and FULLSYNC_AA use COW fork() for consistent snapshots of tombstones and ttl_meta");
@@ -1053,9 +1080,9 @@ static void aaFreePendingSync(aaPeerLink *link) {
         zfree(link->pending_sync_ids);
         link->pending_sync_ids = NULL;
     }
-    if (link->pending_sync_regions) {
-        zfree(link->pending_sync_regions);
-        link->pending_sync_regions = NULL;
+    if (link->pending_sync_deployments) {
+        zfree(link->pending_sync_deployments);
+        link->pending_sync_deployments = NULL;
     }
     if (link->pending_sync_replids) {
         zfree(link->pending_sync_replids);
@@ -1166,7 +1193,7 @@ void aaFreeServerState(void) {
             listNode *ln = listFirst(server.aa_outbound_hold_list);
             aaHoldBatch *batch = ln->value;
             if (batch) {
-                zfree(batch->region_overflow);
+                zfree(batch->deployment_overflow);
                 sdsfree(batch->frame);
                 zfree(batch);
             }
@@ -1215,7 +1242,7 @@ void aaInitDb(serverDb *db) {
         db->ttl_meta = NULL;
         db->aa_db_epoch = 0;
         db->aa_hlc_flush = 0;
-        db->aa_flush_origin = 0;
+        db->aa_flush_deployment = 0;
         db->aa_slot_flush_meta = NULL;
         return;
     }
@@ -1227,7 +1254,7 @@ void aaInitDb(serverDb *db) {
     db->ttl_meta = kvstoreCreate(&aaTtlMetaKVStoreType, slot_bits, flags);
     db->aa_db_epoch = 0;
     db->aa_hlc_flush = 0;
-    db->aa_flush_origin = 0;
+    db->aa_flush_deployment = 0;
     db->aa_slot_flush_meta = NULL;
 }
 
@@ -1258,11 +1285,11 @@ aaKeyMeta *aaGetKeyMeta(const robj *o) {
     return (aaKeyMeta *)objectGetMetadataSlot(o, AA_META_SLOT_KEY);
 }
 
-void aaStampKeyMeta(robj *o, uint64_t hlc, uint16_t region_id, uint16_t flags) {
+void aaStampKeyMeta(robj *o, uint64_t hlc, uint16_t deployment_id, uint16_t flags) {
     aaKeyMeta *km = aaGetKeyMeta(o);
     if (!km) return;
     km->hlc = hlc;
-    km->region_id = region_id;
+    km->deployment_id = deployment_id;
     km->flags = flags;
 }
 
@@ -1304,40 +1331,40 @@ int aaGetSlotFlushMeta(serverDb *db, int slot, aaSlotFlushMeta *out) {
     return 1;
 }
 
-void aaSetSlotFlushMeta(serverDb *db, int slot, uint64_t hlc, uint16_t region_id, uint64_t epoch) {
+void aaSetSlotFlushMeta(serverDb *db, int slot, uint64_t hlc, uint16_t deployment_id, uint64_t epoch) {
     if (!db || slot < 0 || slot >= CLUSTER_SLOTS || hlc == 0) return;
     if (!db->aa_slot_flush_meta) {
         db->aa_slot_flush_meta = zcalloc(sizeof(aaSlotFlushMeta) * CLUSTER_SLOTS);
     }
     aaSlotFlushMeta *m = &db->aa_slot_flush_meta[slot];
-    if (aaHlcCompare(hlc, region_id, m->flush_hlc, m->flush_region) > 0) {
+    if (aaHlcCompare(hlc, deployment_id, m->flush_hlc, m->flush_deployment) > 0) {
         m->flush_hlc = hlc;
-        m->flush_region = region_id;
+        m->flush_deployment = deployment_id;
         if (epoch > m->flush_epoch) m->flush_epoch = epoch;
     }
 }
 
-void aaMaxFlushMetaForKey(serverDb *db, sds key, uint64_t *out_hlc, uint16_t *out_region) {
+void aaMaxFlushMetaForKey(serverDb *db, sds key, uint64_t *out_hlc, uint16_t *out_deployment) {
     if (out_hlc) *out_hlc = 0;
-    if (out_region) *out_region = 0;
+    if (out_deployment) *out_deployment = 0;
     if (!db) return;
     uint64_t best_hlc = db->aa_hlc_flush;
-    uint16_t best_reg = db->aa_flush_origin;
+    uint16_t best_reg = db->aa_flush_deployment;
     if (server.cluster_enabled && db->aa_slot_flush_meta && key) {
         int slot = (int)keyHashSlot(key, (int)sdslen(key));
         aaSlotFlushMeta *sm = &db->aa_slot_flush_meta[slot];
-        if (sm->flush_hlc > 0 && aaHlcCompare(sm->flush_hlc, sm->flush_region, best_hlc, best_reg) > 0) {
+        if (sm->flush_hlc > 0 && aaHlcCompare(sm->flush_hlc, sm->flush_deployment, best_hlc, best_reg) > 0) {
             best_hlc = sm->flush_hlc;
-            best_reg = sm->flush_region;
+            best_reg = sm->flush_deployment;
         }
     }
     if (out_hlc) *out_hlc = best_hlc;
-    if (out_region) *out_region = best_reg;
+    if (out_deployment) *out_deployment = best_reg;
 }
 
 /* ---------- Tombstones & TTL Meta ---------- */
 
-void aaTombstoneRecord(serverDb *db, const char *key, size_t key_len, uint64_t delete_hlc, uint16_t region_id, uint8_t flags) {
+void aaTombstoneRecord(serverDb *db, const char *key, size_t key_len, uint64_t delete_hlc, uint16_t deployment_id, uint8_t flags) {
     if (!db || !db->tombstones || !key) return;
     int didx = aaKeyIndex(key, key_len);
     char sbuf[128];
@@ -1347,19 +1374,19 @@ void aaTombstoneRecord(serverDb *db, const char *key, size_t key_len, uint64_t d
     void *existing = NULL;
     if (kvstoreHashtableFind(db->tombstones, didx, ksds, &existing)) {
         aaTombstone *cur = existing;
-        if (aaHlcCompare(delete_hlc, region_id, cur->delete_hlc, cur->region_id) <= 0) {
+        if (aaHlcCompare(delete_hlc, deployment_id, cur->delete_hlc, cur->deployment_id) <= 0) {
             if (heap) sdsfree(heap);
             return;
         }
         kvstoreHashtableDelete(db->tombstones, didx, ksds);
     }
-    aaTombstone *t = aaAllocTombstone(key, key_len, delete_hlc, region_id, flags);
+    aaTombstone *t = aaAllocTombstone(key, key_len, delete_hlc, deployment_id, flags);
     bool added = kvstoreHashtableAdd(db->tombstones, didx, t);
     serverAssert(added);
     if (heap) sdsfree(heap);
 }
 
-int aaTombstoneFind(serverDb *db, const char *key, size_t key_len, uint64_t *out_hlc, uint16_t *out_region_id, uint8_t *out_flags) {
+int aaTombstoneFind(serverDb *db, const char *key, size_t key_len, uint64_t *out_hlc, uint16_t *out_deployment_id, uint8_t *out_flags) {
     if (!db || !db->tombstones || !key || kvstoreSize(db->tombstones) == 0) return 0;
     int didx = aaKeyIndex(key, key_len);
     char sbuf[128];
@@ -1371,7 +1398,7 @@ int aaTombstoneFind(serverDb *db, const char *key, size_t key_len, uint64_t *out
     if (found) {
         aaTombstone *t = entry;
         if (out_hlc) *out_hlc = t->delete_hlc;
-        if (out_region_id) *out_region_id = t->region_id;
+        if (out_deployment_id) *out_deployment_id = t->deployment_id;
         if (out_flags) *out_flags = t->flags;
     }
     if (heap) sdsfree(heap);
@@ -1388,7 +1415,7 @@ void aaTombstoneRemove(serverDb *db, const char *key, size_t key_len) {
     if (heap) sdsfree(heap);
 }
 
-void aaTtlMetaSet(serverDb *db, const char *key, size_t key_len, uint64_t ttl_hlc, uint16_t region_id, uint8_t persisted) {
+void aaTtlMetaSet(serverDb *db, const char *key, size_t key_len, uint64_t ttl_hlc, uint16_t deployment_id, uint8_t persisted) {
     if (!db || !db->ttl_meta || !key) return;
     int didx = aaKeyIndex(key, key_len);
     char sbuf[128];
@@ -1398,19 +1425,19 @@ void aaTtlMetaSet(serverDb *db, const char *key, size_t key_len, uint64_t ttl_hl
     void *existing = NULL;
     if (kvstoreHashtableFind(db->ttl_meta, didx, ksds, &existing)) {
         aaTtlMeta *cur = existing;
-        if (aaHlcCompare(ttl_hlc, region_id, cur->ttl_hlc, cur->region_id) < 0) {
+        if (aaHlcCompare(ttl_hlc, deployment_id, cur->ttl_hlc, cur->deployment_id) < 0) {
             if (heap) sdsfree(heap);
             return;
         }
         kvstoreHashtableDelete(db->ttl_meta, didx, ksds);
     }
-    aaTtlMeta *m = aaAllocTtlMeta(key, key_len, ttl_hlc, region_id, persisted);
+    aaTtlMeta *m = aaAllocTtlMeta(key, key_len, ttl_hlc, deployment_id, persisted);
     bool added = kvstoreHashtableAdd(db->ttl_meta, didx, m);
     serverAssert(added);
     if (heap) sdsfree(heap);
 }
 
-int aaTtlMetaFind(serverDb *db, const char *key, size_t key_len, uint64_t *out_ttl_hlc, uint16_t *out_region_id, uint8_t *out_persisted) {
+int aaTtlMetaFind(serverDb *db, const char *key, size_t key_len, uint64_t *out_ttl_hlc, uint16_t *out_deployment_id, uint8_t *out_persisted) {
     if (!db || !db->ttl_meta || !key || kvstoreSize(db->ttl_meta) == 0) return 0;
     int didx = aaKeyIndex(key, key_len);
     char sbuf[128];
@@ -1422,7 +1449,7 @@ int aaTtlMetaFind(serverDb *db, const char *key, size_t key_len, uint64_t *out_t
     if (found) {
         aaTtlMeta *m = entry;
         if (out_ttl_hlc) *out_ttl_hlc = m->ttl_hlc;
-        if (out_region_id) *out_region_id = m->region_id;
+        if (out_deployment_id) *out_deployment_id = m->deployment_id;
         if (out_persisted) *out_persisted = m->persisted;
     }
     if (heap) sdsfree(heap);
@@ -1455,7 +1482,7 @@ aaOriginBacklog *aaFindOriginBacklog(const aaShardId *shard_uuid) {
 
 static void aaSyncSelfBacklogLineage(aaOriginBacklog *b) {
     if (!b || !aaShardIdEq(&b->shard_id, &server.aa_shard_id)) return;
-    b->region_id = (uint16_t)server.aa_region_id;
+    b->deployment_id = (uint16_t)server.aa_deployment_id;
     aaCopyReplid(b->active_replid, server.replid);
     b->failover_epoch = aaCurrentEpoch();
     memcpy(b->history, server.aa_lineage_history, sizeof(b->history));
@@ -1463,11 +1490,11 @@ static void aaSyncSelfBacklogLineage(aaOriginBacklog *b) {
     b->hist_count = server.aa_lineage_hist_count;
 }
 
-aaOriginBacklog *aaGetOrCreateOriginBacklog(const aaShardId *shard_uuid, uint16_t region_id) {
+aaOriginBacklog *aaGetOrCreateOriginBacklog(const aaShardId *shard_uuid, uint16_t deployment_id) {
     const aaShardId *eff_uuid = (shard_uuid && aaShardIdIsValid(shard_uuid)) ? shard_uuid : &server.aa_shard_id;
     aaOriginBacklog *b = aaFindOriginBacklog(eff_uuid);
     if (b) {
-        if (region_id > 0 && b->region_id == 0) b->region_id = region_id;
+        if (deployment_id > 0 && b->deployment_id == 0) b->deployment_id = deployment_id;
         aaSyncSelfBacklogLineage(b);
         return b;
     }
@@ -1489,7 +1516,7 @@ aaOriginBacklog *aaGetOrCreateOriginBacklog(const aaShardId *shard_uuid, uint16_
     }
     b = zcalloc(sizeof(*b));
     b->shard_id = *eff_uuid;
-    b->region_id = region_id;
+    b->deployment_id = deployment_id;
     b->cap = cap;
     b->buf = zmalloc(b->cap);
     b->bound_cap = 16384;
@@ -1524,39 +1551,39 @@ static void aaFreeAllBacklogOverflow(aaOriginBacklog *b) {
     b->bound_overflow_len = NULL;
 }
 
-static int aaRegionOverflowContains(const uint16_t *ov, size_t count, uint16_t target) {
-    if (!ov || target <= AA_SEEN_MASK_MAX_REGION) return 0;
+static int aaDeploymentOverflowContains(const uint16_t *ov, size_t count, uint16_t target) {
+    if (!ov || target <= AA_SEEN_MASK_MAX_DEPLOYMENT) return 0;
     for (size_t i = 0; i < count; i++) {
         if (ov[i] == target) return 1;
     }
     return 0;
 }
 
-static int aaRegionOverflowMerge(const uint16_t *a,
+static int aaDeploymentOverflowMerge(const uint16_t *a,
                                  size_t a_len,
                                  const uint16_t *b,
                                  size_t b_len,
                                  uint16_t extra_reg,
-                                 uint16_t out[AA_MAX_REGION_OVERFLOW],
+                                 uint16_t out[AA_MAX_DEPLOYMENT_OVERFLOW],
                                  size_t *out_len) {
     size_t cnt = 0;
     for (size_t i = 0; i < a_len; i++) {
         uint16_t r = a[i];
-        if (r <= AA_SEEN_MASK_MAX_REGION || r > 65534) return C_ERR;
-        if (aaRegionOverflowContains(out, cnt, r)) continue;
-        if (cnt >= AA_MAX_REGION_OVERFLOW) return C_ERR;
+        if (r <= AA_SEEN_MASK_MAX_DEPLOYMENT || r > 65534) return C_ERR;
+        if (aaDeploymentOverflowContains(out, cnt, r)) continue;
+        if (cnt >= AA_MAX_DEPLOYMENT_OVERFLOW) return C_ERR;
         out[cnt++] = r;
     }
     for (size_t i = 0; i < b_len; i++) {
         uint16_t r = b[i];
-        if (r <= AA_SEEN_MASK_MAX_REGION || r > 65534) return C_ERR;
-        if (aaRegionOverflowContains(out, cnt, r)) continue;
-        if (cnt >= AA_MAX_REGION_OVERFLOW) return C_ERR;
+        if (r <= AA_SEEN_MASK_MAX_DEPLOYMENT || r > 65534) return C_ERR;
+        if (aaDeploymentOverflowContains(out, cnt, r)) continue;
+        if (cnt >= AA_MAX_DEPLOYMENT_OVERFLOW) return C_ERR;
         out[cnt++] = r;
     }
-    if (extra_reg > AA_SEEN_MASK_MAX_REGION && extra_reg <= 65534 &&
-        !aaRegionOverflowContains(out, cnt, extra_reg)) {
-        if (cnt >= AA_MAX_REGION_OVERFLOW) return C_ERR;
+    if (extra_reg > AA_SEEN_MASK_MAX_DEPLOYMENT && extra_reg <= 65534 &&
+        !aaDeploymentOverflowContains(out, cnt, extra_reg)) {
+        if (cnt >= AA_MAX_DEPLOYMENT_OVERFLOW) return C_ERR;
         out[cnt++] = extra_reg;
     }
     *out_len = cnt;
@@ -1611,17 +1638,17 @@ static void aaBacklogPushBoundary(aaOriginBacklog *b,
     size_t tail = (b->bound_head + b->bound_count) % b->bound_cap;
     b->bounds[tail] = end_off;
     if (overflow && overflow_len > 0) {
-        uint16_t merged[AA_MAX_REGION_OVERFLOW];
+        uint16_t merged[AA_MAX_DEPLOYMENT_OVERFLOW];
         size_t mlen = 0;
-        uint16_t self_reg = (uint16_t)server.aa_region_id;
-        if (aaRegionOverflowMerge(overflow, overflow_len, NULL, 0, self_reg, merged, &mlen) != C_OK) {
+        uint16_t self_reg = (uint16_t)server.aa_deployment_id;
+        if (aaDeploymentOverflowMerge(overflow, overflow_len, NULL, 0, self_reg, merged, &mlen) != C_OK) {
             /* Preserve the existing <=64 visited >=65 hops when adding self_reg overflows
              * so backlog replay still fails closed on >=65 peers instead of losing the sidecar. */
             mlen = 0;
-            for (size_t i = 0; i < overflow_len && mlen < AA_MAX_REGION_OVERFLOW; i++) {
+            for (size_t i = 0; i < overflow_len && mlen < AA_MAX_DEPLOYMENT_OVERFLOW; i++) {
                 uint16_t r = overflow[i];
-                if (r <= AA_SEEN_MASK_MAX_REGION || r > 65534) continue;
-                if (!aaRegionOverflowContains(merged, mlen, r)) merged[mlen++] = r;
+                if (r <= AA_SEEN_MASK_MAX_DEPLOYMENT || r > 65534) continue;
+                if (!aaDeploymentOverflowContains(merged, mlen, r)) merged[mlen++] = r;
             }
         }
         if (mlen > 0) {
@@ -1663,14 +1690,14 @@ static int aaBacklogHasBoundary(const aaOriginBacklog *b, uint64_t off) {
 }
 
 void aaBacklogAppendEx(const aaShardId *shard_id,
-                       uint16_t region_id,
+                       uint16_t deployment_id,
                        const char *data,
                        size_t len,
                        uint64_t hlc,
                        const uint16_t *overflow,
                        size_t overflow_len) {
     if (!data || len == 0) return;
-    aaOriginBacklog *b = aaGetOrCreateOriginBacklog(shard_id, region_id);
+    aaOriginBacklog *b = aaGetOrCreateOriginBacklog(shard_id, deployment_id);
 
     /* Oversized frame rule: advance canonical cursor and reset ring window. */
     if (len > b->cap / 2) {
@@ -1717,8 +1744,8 @@ void aaBacklogAppendEx(const aaShardId *shard_id,
     if (hlc > b->latest_hlc) b->latest_hlc = hlc;
 }
 
-void aaBacklogAppend(const aaShardId *shard_id, uint16_t region_id, const char *data, size_t len, uint64_t hlc) {
-    aaBacklogAppendEx(shard_id, region_id, data, len, hlc, NULL, 0);
+void aaBacklogAppend(const aaShardId *shard_id, uint16_t deployment_id, const char *data, size_t len, uint64_t hlc) {
+    aaBacklogAppendEx(shard_id, deployment_id, data, len, hlc, NULL, 0);
 }
 
 static void aaBacklogCopyBytes(const aaOriginBacklog *b, uint64_t off, char *dst, size_t len) {
@@ -1750,15 +1777,15 @@ static int aaExtractHdrFromRawFrame(const char *buf, size_t len, size_t *out_hdr
     return 0;
 }
 
-static int aaAppendRegionOverflowToFrame(const char *canon,
+static int aaAppendDeploymentOverflowToFrame(const char *canon,
                                          size_t len,
                                          const uint16_t *in_overflow,
                                          size_t in_count,
                                          uint16_t extra_reg,
                                          sds *out_wire) {
-    uint16_t ov[AA_MAX_REGION_OVERFLOW];
+    uint16_t ov[AA_MAX_DEPLOYMENT_OVERFLOW];
     size_t ov_cnt = 0;
-    if (aaRegionOverflowMerge(in_overflow, in_count, NULL, 0, extra_reg, ov, &ov_cnt) != C_OK) {
+    if (aaDeploymentOverflowMerge(in_overflow, in_count, NULL, 0, extra_reg, ov, &ov_cnt) != C_OK) {
         return C_ERR;
     }
     if (ov_cnt == 0) {
@@ -1792,11 +1819,11 @@ static int aaAppendRegionOverflowToFrame(const char *canon,
         if (ins > end) return C_ERR;
     }
 
-    hdr.flags |= AA_FLAG_HAS_REGION_OVERFLOW;
+    hdr.flags |= AA_FLAG_HAS_DEPLOYMENT_OVERFLOW;
     uint8_t enc_hdr[sizeof(aaFrameHdrV4)];
     aaEncodeFrameHdrV4(&hdr, enc_hdr);
 
-    uint8_t ov_bytes[AA_MAX_REGION_OVERFLOW * 2];
+    uint8_t ov_bytes[AA_MAX_DEPLOYMENT_OVERFLOW * 2];
     for (size_t i = 0; i < ov_cnt; i++) {
         aaPutLE16(ov_bytes + i * 2, ov[i]);
     }
@@ -1819,16 +1846,16 @@ static int aaAppendRegionOverflowToFrame(const char *canon,
 }
 
 static void aaFailClosedOverflowPeer(client *peer, aaKnownPeer *kp, const char *ctx) {
-    static const char err_msg[] = "-AAOVERFLOW_CAP path exceeds 64 regions >=65\r\n";
+    static const char err_msg[] = "-AAOVERFLOW_CAP path exceeds 64 deployments >=65\r\n";
     server.aa_overflow_drop_total++;
-    serverLog(LL_WARNING, "AA: %s hit overflow cap (%u regions >=65); closing peer link",
-              ctx, AA_MAX_REGION_OVERFLOW);
+    serverLog(LL_WARNING, "AA: %s hit overflow cap (%u deployments >=65); closing peer link",
+              ctx, AA_MAX_DEPLOYMENT_OVERFLOW);
     if (peer) {
         aaWritePeerProto(peer, err_msg, sizeof(err_msg) - 1);
         peer->flag.close_after_reply = 1;
     }
     if (kp && !kp->force_fullsync_persisted) {
-        if (aaLineageSetPeerForceFullsync(&kp->shard_id, kp->region_id, 1) != C_OK) {
+        if (aaLineageSetPeerForceFullsync(&kp->shard_id, kp->deployment_id, 1) != C_OK) {
             char ustr[AA_SHARD_ID_STR_MAX + 1];
             aaShardIdToStr(&kp->shard_id, ustr);
             serverLog(LL_WARNING,
@@ -1854,8 +1881,8 @@ static void aaSendSingleFrameToPeers(const char *frame,
     aaShardId msg_id;
     memset(&msg_id, 0, sizeof(msg_id));
     if (has_hdr) aaShardIdFromHdrV4(&hdr, &msg_id);
-    uint16_t self_reg = (uint16_t)server.aa_region_id;
-    /* Locally authored non-reconciled frames must reach same-region sibling shards;
+    uint16_t self_reg = (uint16_t)server.aa_deployment_id;
+    /* Locally authored non-reconciled frames must reach same-deployment sibling shards;
      * siblings stamp self_reg on receipt and skip msg_id so frames never loop back. */
     int is_self_origin = (has_hdr && aaShardIdEq(&msg_id, &server.aa_shard_id) &&
                           !(hdr.flags & AA_FLAG_SPLIT_RECONCILED));
@@ -1873,15 +1900,15 @@ static void aaSendSingleFrameToPeers(const char *frame,
         if (aaShardIdIsValid(&msg_id) && aaShardIdEq(pid, &msg_id)) continue;
         aaKnownPeer *kp = aaFindKnownPeer(pid);
         if (kp && kp->retired) continue;
-        uint16_t peer_reg = kp && kp->region_id ? kp->region_id : peer->aa->peer_region_id;
+        uint16_t peer_reg = kp && kp->deployment_id ? kp->deployment_id : peer->aa->peer_deployment_id;
         int to_same_reg_sibling = (is_self_origin && peer_reg == self_reg);
         if (!to_same_reg_sibling) {
-            if (self_reg > AA_SEEN_MASK_MAX_REGION && peer_reg == self_reg) continue;
-            if (AA_REGION_HAS_MASK_BIT(peer_reg) && (base_mask & AA_REGION_MASK_BIT(peer_reg)) != 0) continue;
-            if (peer_reg > AA_SEEN_MASK_MAX_REGION && aaRegionOverflowContains(in_overflow, in_overflow_len, peer_reg)) continue;
+            if (self_reg > AA_SEEN_MASK_MAX_DEPLOYMENT && peer_reg == self_reg) continue;
+            if (AA_DEPLOYMENT_HAS_MASK_BIT(peer_reg) && (base_mask & AA_DEPLOYMENT_MASK_BIT(peer_reg)) != 0) continue;
+            if (peer_reg > AA_SEEN_MASK_MAX_DEPLOYMENT && aaDeploymentOverflowContains(in_overflow, in_overflow_len, peer_reg)) continue;
         }
         any_peer = 1;
-        if (AA_REGION_HAS_MASK_BIT(peer_reg)) wire_mask |= AA_REGION_MASK_BIT(peer_reg);
+        if (AA_DEPLOYMENT_HAS_MASK_BIT(peer_reg)) wire_mask |= AA_DEPLOYMENT_MASK_BIT(peer_reg);
     }
     if (!any_peer) return;
 
@@ -1889,8 +1916,8 @@ static void aaSendSingleFrameToPeers(const char *frame,
     size_t send_len = len;
     sds ov_wire = NULL;
     int ov_capped_for_high_reg = 0;
-    if (has_hdr && (self_reg > AA_SEEN_MASK_MAX_REGION || in_overflow_len > 0)) {
-        if (aaAppendRegionOverflowToFrame(frame, len, in_overflow, in_overflow_len, self_reg, &ov_wire) != C_OK) {
+    if (has_hdr && (self_reg > AA_SEEN_MASK_MAX_DEPLOYMENT || in_overflow_len > 0)) {
+        if (aaAppendDeploymentOverflowToFrame(frame, len, in_overflow, in_overflow_len, self_reg, &ov_wire) != C_OK) {
             /* Refuse forwarding without self_reg in the loop guard so frames cannot
              * bounce back through <=64 peers after overflow saturation. */
             ov_capped_for_high_reg = 1;
@@ -1916,18 +1943,18 @@ static void aaSendSingleFrameToPeers(const char *frame,
         if (aaShardIdIsValid(&msg_id) && aaShardIdEq(pid, &msg_id)) continue;
         aaKnownPeer *kp = aaFindKnownPeer(pid);
         if (kp && kp->retired) continue;
-        uint16_t peer_reg = kp && kp->region_id ? kp->region_id : peer->aa->peer_region_id;
+        uint16_t peer_reg = kp && kp->deployment_id ? kp->deployment_id : peer->aa->peer_deployment_id;
         int to_same_reg_sibling = (is_self_origin && peer_reg == self_reg);
         if (!to_same_reg_sibling) {
-            if (self_reg > AA_SEEN_MASK_MAX_REGION && peer_reg == self_reg) continue;
-            if (AA_REGION_HAS_MASK_BIT(peer_reg) && (base_mask & AA_REGION_MASK_BIT(peer_reg)) != 0) continue;
-            if (peer_reg > AA_SEEN_MASK_MAX_REGION && aaRegionOverflowContains(in_overflow, in_overflow_len, peer_reg)) continue;
+            if (self_reg > AA_SEEN_MASK_MAX_DEPLOYMENT && peer_reg == self_reg) continue;
+            if (AA_DEPLOYMENT_HAS_MASK_BIT(peer_reg) && (base_mask & AA_DEPLOYMENT_MASK_BIT(peer_reg)) != 0) continue;
+            if (peer_reg > AA_SEEN_MASK_MAX_DEPLOYMENT && aaDeploymentOverflowContains(in_overflow, in_overflow_len, peer_reg)) continue;
             if (ov_capped_for_high_reg) {
                 aaFailClosedOverflowPeer(peer, kp, "relay");
                 continue;
             }
         }
-        if (to_same_reg_sibling && self_reg > AA_SEEN_MASK_MAX_REGION) {
+        if (to_same_reg_sibling && self_reg > AA_SEEN_MASK_MAX_DEPLOYMENT) {
             /* Send canonical frame without self_reg in overflow so sibling Layer 2 accepts it. */
             aaWritePeerProto(peer, frame, len);
             server.aa_frames_sent_total++;
@@ -1935,7 +1962,7 @@ static void aaSendSingleFrameToPeers(const char *frame,
         }
         if (has_hdr) {
             uint64_t pmask = wire_mask;
-            if (AA_REGION_HAS_MASK_BIT(peer_reg)) pmask &= ~AA_REGION_MASK_BIT(peer_reg);
+            if (AA_DEPLOYMENT_HAS_MASK_BIT(peer_reg)) pmask &= ~AA_DEPLOYMENT_MASK_BIT(peer_reg);
             hdr.seen_mask = pmask;
             hdr.flags &= (uint16_t)~AA_FLAG_LOCAL_HA_REPL;
             aaEncodeFrameHdrV4(&hdr, (uint8_t *)(copy + hdr_off));
@@ -1957,25 +1984,25 @@ static int aaReplayFrameWithOverflow(const aaOriginBacklog *b,
     aaFrameHdrV4 hdr;
     size_t hdr_off = 0;
     int has_hdr = aaExtractHdrFromRawFrame(raw, flen, &hdr_off, &hdr);
-    uint16_t self_reg = (uint16_t)server.aa_region_id;
+    uint16_t self_reg = (uint16_t)server.aa_deployment_id;
     const uint16_t *side_ov = (b->bound_overflow && b->bound_overflow[slot_idx]) ? b->bound_overflow[slot_idx] : NULL;
     size_t side_len = (b->bound_overflow && b->bound_overflow_len) ? b->bound_overflow_len[slot_idx] : 0;
     int same_reg_self_origin = (is_self && has_hdr && peer_reg == self_reg &&
                                 !(hdr.flags & AA_FLAG_SPLIT_RECONCILED));
 
     if (!is_self) {
-        if (has_hdr && peer_reg > 0 && peer_reg == hdr.region_id) return C_OK;
+        if (has_hdr && peer_reg > 0 && peer_reg == hdr.deployment_id) return C_OK;
         if (peer_reg > 0 && peer_reg == self_reg) return C_OK;
-        if (has_hdr && AA_REGION_HAS_MASK_BIT(peer_reg) && (hdr.seen_mask & AA_REGION_MASK_BIT(peer_reg)) != 0) {
+        if (has_hdr && AA_DEPLOYMENT_HAS_MASK_BIT(peer_reg) && (hdr.seen_mask & AA_DEPLOYMENT_MASK_BIT(peer_reg)) != 0) {
             return C_OK;
         }
     }
 
     if (same_reg_self_origin) {
-        /* Clear self_reg from wire loop guard so a same-region sibling accepts replayed self frames. */
-        if (AA_REGION_HAS_MASK_BIT(self_reg) && (hdr.seen_mask & AA_REGION_MASK_BIT(self_reg)) != 0) {
+        /* Clear self_reg from wire loop guard so a same-deployment sibling accepts replayed self frames. */
+        if (AA_DEPLOYMENT_HAS_MASK_BIT(self_reg) && (hdr.seen_mask & AA_DEPLOYMENT_MASK_BIT(self_reg)) != 0) {
             sds copy = sdsnewlen(raw, flen);
-            hdr.seen_mask &= ~AA_REGION_MASK_BIT(self_reg);
+            hdr.seen_mask &= ~AA_DEPLOYMENT_MASK_BIT(self_reg);
             aaEncodeFrameHdrV4(&hdr, (uint8_t *)(copy + hdr_off));
             aaWritePeerProto(c, copy, flen);
             sdsfree(copy);
@@ -1985,35 +2012,35 @@ static int aaReplayFrameWithOverflow(const aaOriginBacklog *b,
         return C_OK;
     }
 
-    uint16_t merged[AA_MAX_REGION_OVERFLOW];
+    uint16_t merged[AA_MAX_DEPLOYMENT_OVERFLOW];
     size_t merged_len = 0;
     uint16_t hdr_ov[1];
     size_t hdr_ov_len = 0;
-    if (has_hdr && hdr.region_id > AA_SEEN_MASK_MAX_REGION) {
-        hdr_ov[0] = hdr.region_id;
+    if (has_hdr && hdr.deployment_id > AA_SEEN_MASK_MAX_DEPLOYMENT) {
+        hdr_ov[0] = hdr.deployment_id;
         hdr_ov_len = 1;
     }
     /* Suppress already-visited >=65 peers before merge so overflow saturation
      * never needlessly fails closed on a peer already recorded in side_ov. */
-    if (!is_self && peer_reg > AA_SEEN_MASK_MAX_REGION &&
-        aaRegionOverflowContains(side_ov, side_len, peer_reg)) {
+    if (!is_self && peer_reg > AA_SEEN_MASK_MAX_DEPLOYMENT &&
+        aaDeploymentOverflowContains(side_ov, side_len, peer_reg)) {
         return C_OK;
     }
-    if (aaRegionOverflowMerge(side_ov, side_len, hdr_ov, hdr_ov_len, self_reg, merged, &merged_len) != C_OK) {
+    if (aaDeploymentOverflowMerge(side_ov, side_len, hdr_ov, hdr_ov_len, self_reg, merged, &merged_len) != C_OK) {
         if (!is_self) {
             aaFailClosedOverflowPeer(c, kp, "backlog-replay");
             return C_ERR;
         }
         /* Self-origin replay does not require appending self_reg; preserve existing sidecar. */
-        merged_len = (side_len <= AA_MAX_REGION_OVERFLOW) ? side_len : AA_MAX_REGION_OVERFLOW;
+        merged_len = (side_len <= AA_MAX_DEPLOYMENT_OVERFLOW) ? side_len : AA_MAX_DEPLOYMENT_OVERFLOW;
         if (side_ov && merged_len > 0) memcpy(merged, side_ov, merged_len * sizeof(uint16_t));
     }
-    if (!is_self && peer_reg > AA_SEEN_MASK_MAX_REGION && aaRegionOverflowContains(merged, merged_len, peer_reg)) {
+    if (!is_self && peer_reg > AA_SEEN_MASK_MAX_DEPLOYMENT && aaDeploymentOverflowContains(merged, merged_len, peer_reg)) {
         return C_OK;
     }
     if (merged_len > 0) {
         sds wire = NULL;
-        if (aaAppendRegionOverflowToFrame(raw, flen, merged, merged_len, 0, &wire) != C_OK) {
+        if (aaAppendDeploymentOverflowToFrame(raw, flen, merged, merged_len, 0, &wire) != C_OK) {
             aaFailClosedOverflowPeer(c, kp, "backlog-replay");
             return C_ERR;
         }
@@ -2059,28 +2086,28 @@ aaOriginOffset *aaFindVRepl(const aaShardId *shard_uuid) {
     return NULL;
 }
 
-aaOriginOffset *aaFindVReplByRegion(uint16_t region_id) {
-    if (!server.aa_v_repl || region_id == 0) return NULL;
+aaOriginOffset *aaFindVReplByDeployment(uint16_t deployment_id) {
+    if (!server.aa_v_repl || deployment_id == 0) return NULL;
     listIter li;
     listNode *ln;
     listRewind(server.aa_v_repl, &li);
     while ((ln = listNext(&li)) != NULL) {
         aaOriginOffset *v = ln->value;
-        if (v->region_id == region_id) return v;
+        if (v->deployment_id == deployment_id) return v;
     }
     return NULL;
 }
 
-aaOriginOffset *aaGetOrCreateVRepl(const aaShardId *shard_uuid, uint16_t region_id) {
+aaOriginOffset *aaGetOrCreateVRepl(const aaShardId *shard_uuid, uint16_t deployment_id) {
     const aaShardId *eff_uuid = (shard_uuid && aaShardIdIsValid(shard_uuid)) ? shard_uuid : &server.aa_shard_id;
     aaOriginOffset *v = aaFindVRepl(eff_uuid);
     if (v) {
-        if (region_id > 0 && v->region_id == 0) v->region_id = region_id;
+        if (deployment_id > 0 && v->deployment_id == 0) v->deployment_id = deployment_id;
         return v;
     }
     v = zcalloc(sizeof(*v));
     v->shard_id = *eff_uuid;
-    v->region_id = region_id;
+    v->deployment_id = deployment_id;
     aaCopyReplid(v->origin_replid, aaShardIdEq(eff_uuid, &server.aa_shard_id) ? server.replid : NULL);
     listAddNodeTail(server.aa_v_repl, v);
     return v;
@@ -2200,14 +2227,14 @@ static void aaDedupReset(aaOriginOffset *v) {
 }
 
 static void aaAdvanceVReplEx(const aaShardId *shard_uuid,
-                             uint16_t region_id,
+                             uint16_t deployment_id,
                              const char *origin_replid,
                              uint64_t epoch,
                              uint64_t hdr_origin_offset,
                              uint64_t canon_len,
                              uint64_t hlc,
                              int advance_offset) {
-    aaOriginOffset *v = aaGetOrCreateVRepl(shard_uuid, region_id);
+    aaOriginOffset *v = aaGetOrCreateVRepl(shard_uuid, deployment_id);
     if (origin_replid && aaIsHex40(origin_replid, strlen(origin_replid))) {
         if (epoch > v->epoch ||
             (epoch == v->epoch && (v->origin_replid[0] == '\0' || aaIsAllZeroHex40(v->origin_replid)))) {
@@ -2245,8 +2272,8 @@ static void aaAdvanceVReplEx(const aaShardId *shard_uuid,
     }
 }
 
-void aaSetVReplDurable(const aaShardId *shard_uuid, uint16_t region_id, uint64_t durable_offset) {
-    aaOriginOffset *v = aaGetOrCreateVRepl(shard_uuid, region_id);
+void aaSetVReplDurable(const aaShardId *shard_uuid, uint16_t deployment_id, uint64_t durable_offset) {
+    aaOriginOffset *v = aaGetOrCreateVRepl(shard_uuid, deployment_id);
     if (durable_offset > v->offset) v->offset = durable_offset;
     if (durable_offset > v->durable_offset) v->durable_offset = durable_offset;
 }
@@ -2265,28 +2292,28 @@ aaKnownPeer *aaFindKnownPeer(const aaShardId *shard_uuid) {
     return NULL;
 }
 
-aaKnownPeer *aaGetOrCreateKnownPeer(const aaShardId *shard_uuid, uint16_t region_id, int activate_in_quorum) {
+aaKnownPeer *aaGetOrCreateKnownPeer(const aaShardId *shard_uuid, uint16_t deployment_id, int activate_in_quorum) {
     if (!shard_uuid || !aaShardIdIsValid(shard_uuid)) return NULL;
     aaKnownPeer *p = aaFindKnownPeer(shard_uuid);
     if (p) {
-        if (region_id > 0 && p->region_id == 0) p->region_id = region_id;
+        if (deployment_id > 0 && p->deployment_id == 0) p->deployment_id = deployment_id;
         return p;
     }
     p = zcalloc(sizeof(*p));
     p->shard_id = *shard_uuid;
-    p->region_id = region_id;
+    p->deployment_id = deployment_id;
     p->last_ack_mstime = mstime();
     p->active_in_quorum = activate_in_quorum ? 1 : 0;
     listAddNodeTail(server.aa_known_peers, p);
     return p;
 }
 
-void aaRegisterPeerMeta(const aaShardId *shard_id, uint16_t region_id) {
+void aaRegisterPeerMeta(const aaShardId *shard_id, uint16_t deployment_id) {
     if (!shard_id || !aaShardIdIsValid(shard_id) || aaShardIdEq(shard_id, &server.aa_shard_id)) return;
     aaKnownPeer *kp = aaFindKnownPeer(shard_id);
-    if (!kp) kp = aaGetOrCreateKnownPeer(shard_id, region_id, 1);
+    if (!kp) kp = aaGetOrCreateKnownPeer(shard_id, deployment_id, 1);
     if (!kp || kp->retired) return;
-    if (region_id > 0 && kp->region_id == 0) kp->region_id = region_id;
+    if (deployment_id > 0 && kp->deployment_id == 0) kp->deployment_id = deployment_id;
 }
 
 static const aaPeerOriginAck *aaPeerLookupOriginAckEntry(const aaKnownPeer *p, const aaShardId *shard_uuid) {
@@ -2300,14 +2327,14 @@ static const aaPeerOriginAck *aaPeerLookupOriginAckEntry(const aaKnownPeer *p, c
 }
 
 static void aaPeerUpdateOriginAck(aaKnownPeer *p, const aaShardId *shard_uuid,
-                                  uint16_t region_id,
+                                  uint16_t deployment_id,
                                   uint64_t off,
                                   uint64_t hlc,
                                   int replace_entry) {
     if (!p || !shard_uuid || !aaShardIdIsValid(shard_uuid)) return;
     for (size_t i = 0; i < p->acked_origin_count; i++) {
         if (aaShardIdEq(&p->acked_origins[i].shard_id, shard_uuid)) {
-            if (region_id > 0 && p->acked_origins[i].region_id == 0) p->acked_origins[i].region_id = region_id;
+            if (deployment_id > 0 && p->acked_origins[i].deployment_id == 0) p->acked_origins[i].deployment_id = deployment_id;
             if (replace_entry) {
                 p->acked_origins[i].acked_offset = off;
                 p->acked_origins[i].acked_hlc = hlc;
@@ -2325,7 +2352,7 @@ static void aaPeerUpdateOriginAck(aaKnownPeer *p, const aaShardId *shard_uuid,
     }
     aaPeerOriginAck *e = &p->acked_origins[p->acked_origin_count++];
     e->shard_id = *shard_uuid;
-    e->region_id = region_id;
+    e->deployment_id = deployment_id;
     e->acked_offset = off;
     e->acked_hlc = hlc;
 }
@@ -2372,14 +2399,14 @@ static int aaParsePeerAckVRepl(aaKnownPeer *p, const char *v_repl_str, int repla
             hlc = 0; /* Legacy format without @hlc: fail-closed, never GC. */
         }
         ents[parsed].shard_id = suuid;
-        ents[parsed].region_id = 0;
+        ents[parsed].deployment_id = 0;
         ents[parsed].acked_offset = off;
         ents[parsed].acked_hlc = hlc;
         parsed++;
     }
     if (ok) {
         for (size_t i = 0; i < parsed; i++) {
-            aaPeerUpdateOriginAck(p, &ents[i].shard_id, ents[i].region_id,
+            aaPeerUpdateOriginAck(p, &ents[i].shard_id, ents[i].deployment_id,
                                   ents[i].acked_offset, ents[i].acked_hlc,
                                   replace_self_entry && aaShardIdEq(&ents[i].shard_id, &p->shard_id));
         }
@@ -2442,11 +2469,11 @@ uint64_t aaComputeOriginStableHorizon(const aaShardId *shard_uuid) {
     return min_hlc;
 }
 
-uint64_t aaComputeRegionStableHorizon(uint16_t region_id) {
-    if (region_id == 0 || !server.aa_known_peers) return 0;
+uint64_t aaComputeDeploymentStableHorizon(uint16_t deployment_id) {
+    if (deployment_id == 0 || !server.aa_known_peers) return 0;
     uint64_t min_hlc = UINT64_MAX;
     int found = 0;
-    if (region_id == (uint16_t)server.aa_region_id && aaShardIdIsValid(&server.aa_shard_id)) {
+    if (deployment_id == (uint16_t)server.aa_deployment_id && aaShardIdIsValid(&server.aa_shard_id)) {
         uint64_t oh = aaComputeOriginStableHorizon(&server.aa_shard_id);
         if (oh == 0) return 0;
         min_hlc = oh;
@@ -2458,7 +2485,7 @@ uint64_t aaComputeRegionStableHorizon(uint16_t region_id) {
     while ((ln = listNext(&li)) != NULL) {
         aaKnownPeer *p = ln->value;
         if (!p->active_in_quorum || p->reintegration_fenced || p->retired) continue;
-        if (p->region_id != region_id) continue;
+        if (p->deployment_id != deployment_id) continue;
         uint64_t oh = aaComputeOriginStableHorizon(&p->shard_id);
         if (oh == 0) return 0;
         if (oh < min_hlc) min_hlc = oh;
@@ -2468,7 +2495,7 @@ uint64_t aaComputeRegionStableHorizon(uint16_t region_id) {
         listRewind(server.aa_v_repl, &li);
         while ((ln = listNext(&li)) != NULL) {
             aaOriginOffset *v = ln->value;
-            if (v->region_id != region_id || aaShardIdEq(&v->shard_id, &server.aa_shard_id)) continue;
+            if (v->deployment_id != deployment_id || aaShardIdEq(&v->shard_id, &server.aa_shard_id)) continue;
             aaKnownPeer *kp = aaFindKnownPeer(&v->shard_id);
             if (kp && (!kp->active_in_quorum || kp->reintegration_fenced || kp->retired)) continue;
             uint64_t oh = aaComputeOriginStableHorizon(&v->shard_id);
@@ -2510,20 +2537,20 @@ uint64_t aaComputeGlobalCausalFloor(void) {
     return floor_hlc;
 }
 
-typedef struct aaRegionFloorEntry {
-    uint16_t region_id;
+typedef struct aaDeploymentFloorEntry {
+    uint16_t deployment_id;
     uint64_t floor_hlc;
-} aaRegionFloorEntry;
+} aaDeploymentFloorEntry;
 
 typedef struct aaGcHorizonCache {
     uint64_t global_floor_hlc;
     int is_canonical;
-    aaRegionFloorEntry *regions;
-    size_t region_count;
+    aaDeploymentFloorEntry *deployments;
+    size_t deployment_count;
 } aaGcHorizonCache;
 
 static int aaComputeIsCanonicalFolder(void) {
-    uint16_t best_reg = (uint16_t)server.aa_region_id;
+    uint16_t best_reg = (uint16_t)server.aa_deployment_id;
     const aaShardId *best_uuid = &server.aa_shard_id;
     if (!server.aa_known_peers) return 1;
     listIter li;
@@ -2532,10 +2559,10 @@ static int aaComputeIsCanonicalFolder(void) {
     while ((ln = listNext(&li)) != NULL) {
         aaKnownPeer *kp = ln->value;
         if (!kp->active_in_quorum || kp->reintegration_fenced || kp->retired) continue;
-        if (kp->region_id == 0) continue;
-        if (kp->region_id < best_reg ||
-            (kp->region_id == best_reg && aaShardIdCmp(&kp->shard_id, best_uuid) < 0)) {
-            best_reg = kp->region_id;
+        if (kp->deployment_id == 0) continue;
+        if (kp->deployment_id < best_reg ||
+            (kp->deployment_id == best_reg && aaShardIdCmp(&kp->shard_id, best_uuid) < 0)) {
+            best_reg = kp->deployment_id;
             best_uuid = &kp->shard_id;
         }
     }
@@ -2548,29 +2575,29 @@ static uint64_t aaGcHorizonQueryGlobalFloor(const void *ctx) {
     return cache->global_floor_hlc;
 }
 
-static uint64_t aaGcHorizonQueryRegion(const void *ctx, uint16_t region_id) {
-    if (!ctx || region_id == 0) return 0;
+static uint64_t aaGcHorizonQueryDeployment(const void *ctx, uint16_t deployment_id) {
+    if (!ctx || deployment_id == 0) return 0;
     const aaGcHorizonCache *cache = ctx;
     if (cache->global_floor_hlc == 0) return 0;
-    for (size_t i = 0; i < cache->region_count; i++) {
-        if (cache->regions[i].region_id == region_id) {
-            uint64_t oh = cache->regions[i].floor_hlc;
+    for (size_t i = 0; i < cache->deployment_count; i++) {
+        if (cache->deployments[i].deployment_id == deployment_id) {
+            uint64_t oh = cache->deployments[i].floor_hlc;
             if (oh == 0) return 0;
             return (oh < cache->global_floor_hlc) ? oh : cache->global_floor_hlc;
         }
     }
-    /* Region not represented by any active local/known stream: fall back to global floor. */
+    /* Deployment not represented by any active local/known stream: fall back to global floor. */
     return cache->global_floor_hlc;
 }
 
 static uint64_t aaGcHorizonQueryWriterRetired(const void *ctx,
-                                              uint16_t region_id,
+                                              uint16_t deployment_id,
                                               uint64_t writer_epoch,
                                               uint64_t replid_tag) {
-    if (!ctx || region_id == 0 || replid_tag == 0) return 0;
+    if (!ctx || deployment_id == 0 || replid_tag == 0) return 0;
     const aaGcHorizonCache *cache = ctx;
     if (cache->global_floor_hlc == 0) return 0;
-    aaRetiredWriter *rw = aaFindRetiredWriter(region_id, writer_epoch, replid_tag);
+    aaRetiredWriter *rw = aaFindRetiredWriter(deployment_id, writer_epoch, replid_tag);
     if (!rw || rw->retired_hlc == 0) return 0;
     return (cache->global_floor_hlc > rw->retired_hlc) ? rw->retired_hlc : 0;
 }
@@ -2602,7 +2629,7 @@ static int aaGcHorizonEmitArchiveDelta(const void *ctx,
     robj *sub[2] = {key_obj, delta_obj};
     uint16_t flags = AA_FRAME_SET_CRDT_TYPE(0, crdt_type_id);
     int rc = aaEmitFrame(AA_OP_CRDT_DELTA, (uint16_t)dbid, flags, fold_hlc,
-                         (uint16_t)server.aa_region_id, &server.aa_shard_id,
+                         (uint16_t)server.aa_deployment_id, &server.aa_shard_id,
                          0, 0, 0, sub, 2);
     decrRefCount(key_obj);
     decrRefCount(delta_obj);
@@ -2625,28 +2652,28 @@ static int aaGcHorizonIsCanonicalFolder(const void *ctx) {
 }
 
 static int aaGcHorizonIsCanonicalForWriter(const void *ctx,
-                                           uint16_t region_id,
+                                           uint16_t deployment_id,
                                            uint64_t writer_epoch,
                                            uint64_t replid_tag) {
     const aaGcHorizonCache *cache = ctx;
     if (cache && cache->is_canonical) return 1;
-    aaRetiredWriter *rw = aaFindRetiredWriter(region_id, writer_epoch, replid_tag);
+    aaRetiredWriter *rw = aaFindRetiredWriter(deployment_id, writer_epoch, replid_tag);
     return (rw && rw->self_owned) ? 1 : 0;
 }
 
-static void aaAddRegionToCache(aaGcHorizonCache *cache, size_t *cap, uint16_t region_id) {
-    if (region_id == 0) return;
-    for (size_t i = 0; i < cache->region_count; i++) {
-        if (cache->regions[i].region_id == region_id) return;
+static void aaAddDeploymentToCache(aaGcHorizonCache *cache, size_t *cap, uint16_t deployment_id) {
+    if (deployment_id == 0) return;
+    for (size_t i = 0; i < cache->deployment_count; i++) {
+        if (cache->deployments[i].deployment_id == deployment_id) return;
     }
-    if (cache->region_count >= *cap) {
+    if (cache->deployment_count >= *cap) {
         size_t ncap = (*cap == 0) ? 16 : (*cap * 2);
-        cache->regions = zrealloc(cache->regions, ncap * sizeof(*cache->regions));
+        cache->deployments = zrealloc(cache->deployments, ncap * sizeof(*cache->deployments));
         *cap = ncap;
     }
-    cache->regions[cache->region_count].region_id = region_id;
-    cache->regions[cache->region_count].floor_hlc = aaComputeRegionStableHorizon(region_id);
-    cache->region_count++;
+    cache->deployments[cache->deployment_count].deployment_id = deployment_id;
+    cache->deployments[cache->deployment_count].floor_hlc = aaComputeDeploymentStableHorizon(deployment_id);
+    cache->deployment_count++;
 }
 
 static void aaInitGcHorizonCache(aaGcHorizon *out, aaGcHorizonCache *cache) {
@@ -2655,7 +2682,7 @@ static void aaInitGcHorizonCache(aaGcHorizon *out, aaGcHorizonCache *cache) {
     cache->is_canonical = aaComputeIsCanonicalFolder();
     size_t cap = 0;
     if (cache->global_floor_hlc > 0) {
-        aaAddRegionToCache(cache, &cap, (uint16_t)server.aa_region_id);
+        aaAddDeploymentToCache(cache, &cap, (uint16_t)server.aa_deployment_id);
         if (server.aa_known_peers) {
             listIter li;
             listNode *ln;
@@ -2663,7 +2690,7 @@ static void aaInitGcHorizonCache(aaGcHorizon *out, aaGcHorizonCache *cache) {
             while ((ln = listNext(&li)) != NULL) {
                 aaKnownPeer *kp = ln->value;
                 if (!kp->active_in_quorum || kp->reintegration_fenced || kp->retired) continue;
-                aaAddRegionToCache(cache, &cap, kp->region_id);
+                aaAddDeploymentToCache(cache, &cap, kp->deployment_id);
             }
         }
         if (server.aa_v_repl) {
@@ -2674,12 +2701,12 @@ static void aaInitGcHorizonCache(aaGcHorizon *out, aaGcHorizonCache *cache) {
                 aaOriginOffset *v = ln->value;
                 aaKnownPeer *kp = aaFindKnownPeer(&v->shard_id);
                 if (kp && (!kp->active_in_quorum || kp->reintegration_fenced || kp->retired)) continue;
-                aaAddRegionToCache(cache, &cap, v->region_id);
+                aaAddDeploymentToCache(cache, &cap, v->deployment_id);
             }
         }
     }
     out->global_floor_hlc = cache->global_floor_hlc;
-    out->query_region = aaGcHorizonQueryRegion;
+    out->query_deployment = aaGcHorizonQueryDeployment;
     out->query_global_floor = aaGcHorizonQueryGlobalFloor;
     out->query_writer_retired = aaGcHorizonQueryWriterRetired;
     out->alloc_fold_hlc = aaGcHorizonAllocFoldHlc;
@@ -2692,9 +2719,9 @@ static void aaInitGcHorizonCache(aaGcHorizon *out, aaGcHorizonCache *cache) {
 }
 
 static void aaFreeGcHorizonCache(aaGcHorizonCache *cache) {
-    if (cache && cache->regions) {
-        zfree(cache->regions);
-        cache->regions = NULL;
+    if (cache && cache->deployments) {
+        zfree(cache->deployments);
+        cache->deployments = NULL;
     }
 }
 
@@ -2703,7 +2730,7 @@ void aaBuildGcHorizon(aaGcHorizon *out) {
     /* Lightweight non-cached fallback (standalone callers must not retain ctx). */
     memset(out, 0, sizeof(*out));
     out->global_floor_hlc = aaComputeGlobalCausalFloor();
-    out->query_region = NULL;
+    out->query_deployment = NULL;
     out->query_global_floor = NULL;
     out->query_writer_retired = NULL;
     out->alloc_fold_hlc = aaGcHorizonAllocFoldHlc;
@@ -2719,7 +2746,7 @@ uint64_t aaComputeStableHorizon(void) {
 }
 
 void aaRecordPeerAck(const aaShardId *shard_id,
-                     uint16_t region_id,
+                     uint16_t deployment_id,
                      uint64_t acked_hlc,
                      const char *v_repl_str,
                      const char *replid,
@@ -2733,12 +2760,12 @@ void aaRecordPeerAck(const aaShardId *shard_id,
     /* Never resurrect a GC'd retired shard_uuid as active_in_quorum=1 via delayed aa-ack. */
     aaKnownPeer *p = aaFindKnownPeer(shard_id);
     if (!p || p->retired) return;
-    if (region_id > 0 && p->region_id != 0 && p->region_id != region_id) {
-        serverLog(LL_WARNING, "AA: Ignoring aa-ack with mismatched region_id=%u (expected %u)",
-                  region_id, p->region_id);
+    if (deployment_id > 0 && p->deployment_id != 0 && p->deployment_id != deployment_id) {
+        serverLog(LL_WARNING, "AA: Ignoring aa-ack with mismatched deployment_id=%u (expected %u)",
+                  deployment_id, p->deployment_id);
         return;
     }
-    if (region_id > 0 && p->region_id == 0) p->region_id = region_id;
+    if (deployment_id > 0 && p->deployment_id == 0) p->deployment_id = deployment_id;
     int has_valid_replid = (replid && aaIsHex40(replid, strlen(replid)));
     int is_new_lineage = (epoch > p->last_ack_epoch) ||
                          (epoch == p->last_ack_epoch && has_valid_replid &&
@@ -2922,7 +2949,7 @@ static void aaTombstoneGcCycle(void) {
     }
     if (saved != stack_saved) zfree(saved);
 
-    /* 3. Purge tombstones < min(region_horizon, global_causal_floor) across DBs (bounded per tick). */
+    /* 3. Purge tombstones < min(deployment_horizon, global_causal_floor) across DBs (bounded per tick). */
     aaGcHorizon hz;
     aaGcHorizonCache hz_cache;
     aaInitGcHorizonCache(&hz, &hz_cache);
@@ -2942,7 +2969,7 @@ static void aaTombstoneGcCycle(void) {
         void *entry;
         while (purged < max_purge && kvstoreIteratorNext(it, &entry)) {
             aaTombstone *t = entry;
-            uint64_t safe_h = hz.query_region(&hz_cache, t->region_id);
+            uint64_t safe_h = hz.query_deployment(&hz_cache, t->deployment_id);
             if (safe_h > 0 && t->delete_hlc < safe_h) {
                 sds key = t->key_data + t->key_hdr_size;
                 int didx = aaKeyIndex(key, sdslen(key));
@@ -3038,8 +3065,8 @@ static sds aaCatBulkObj(sds frame, robj *o) {
 sds aaBuildFrameRespV4(const aaFrameHdrV4 *hdr,
                        uint64_t prev_hlc,
                        uint64_t val_hlc,
-                       const uint16_t *region_overflow,
-                       size_t region_overflow_len,
+                       const uint16_t *deployment_overflow,
+                       size_t deployment_overflow_len,
                        robj **sub_argv,
                        int sub_argc) {
     aaFrameHdrV4 eff = *hdr;
@@ -3047,10 +3074,10 @@ sds aaBuildFrameRespV4(const aaFrameHdrV4 *hdr,
     eff.reserved[0] = 0;
     eff.reserved[1] = 0;
     eff.reserved[2] = 0;
-    if (region_overflow && region_overflow_len > 0) {
-        eff.flags |= AA_FLAG_HAS_REGION_OVERFLOW;
+    if (deployment_overflow && deployment_overflow_len > 0) {
+        eff.flags |= AA_FLAG_HAS_DEPLOYMENT_OVERFLOW;
     } else {
-        eff.flags &= (uint16_t)~AA_FLAG_HAS_REGION_OVERFLOW;
+        eff.flags &= (uint16_t)~AA_FLAG_HAS_DEPLOYMENT_OVERFLOW;
     }
     uint8_t enc_hdr[sizeof(aaFrameHdrV4)];
     aaEncodeFrameHdrV4(&eff, enc_hdr);
@@ -3058,7 +3085,7 @@ sds aaBuildFrameRespV4(const aaFrameHdrV4 *hdr,
     int extra_args = 0;
     if (eff.flags & AA_FLAG_HAS_PREV_HLC) extra_args++;
     if (eff.flags & AA_FLAG_HAS_VAL_HLC) extra_args++;
-    if (eff.flags & AA_FLAG_HAS_REGION_OVERFLOW) extra_args++;
+    if (eff.flags & AA_FLAG_HAS_DEPLOYMENT_OVERFLOW) extra_args++;
 
     int total_argc = 2 + extra_args + sub_argc;
     sds frame = sdsempty();
@@ -3079,12 +3106,12 @@ sds aaBuildFrameRespV4(const aaFrameHdrV4 *hdr,
         frame = sdscatlen(frame, le, sizeof(le));
         frame = sdscatlen(frame, "\r\n", 2);
     }
-    if (eff.flags & AA_FLAG_HAS_REGION_OVERFLOW) {
-        size_t blen = region_overflow_len * 2;
+    if (eff.flags & AA_FLAG_HAS_DEPLOYMENT_OVERFLOW) {
+        size_t blen = deployment_overflow_len * 2;
         frame = aaCatBulkLen(frame, blen);
-        for (size_t i = 0; i < region_overflow_len; i++) {
+        for (size_t i = 0; i < deployment_overflow_len; i++) {
             uint8_t b[2];
-            aaPutLE16(b, region_overflow[i]);
+            aaPutLE16(b, deployment_overflow[i]);
             frame = sdscatlen(frame, b, 2);
         }
         frame = sdscatlen(frame, "\r\n", 2);
@@ -3099,7 +3126,7 @@ sds aaBuildFrameResp(uint8_t op_type,
                      uint16_t dbid,
                      uint16_t flags,
                      uint64_t hlc,
-                     uint16_t region_id,
+                     uint16_t deployment_id,
                      const aaShardId *shard_id,
                      uint64_t seen_mask,
                      uint64_t prev_hlc,
@@ -3111,9 +3138,9 @@ sds aaBuildFrameResp(uint8_t op_type,
     memset(&hdr, 0, sizeof(hdr));
     hdr.ver = AA_FRAME_HDR_VERSION_V4;
     hdr.op_type = op_type;
-    hdr.region_id = region_id ? region_id : (uint16_t)server.aa_region_id;
+    hdr.deployment_id = deployment_id ? deployment_id : (uint16_t)server.aa_deployment_id;
     hdr.dbid = dbid;
-    hdr.flags = (uint16_t)(flags & ~(AA_FLAG_LOCAL_HA_REPL | AA_FLAG_HAS_REGION_OVERFLOW));
+    hdr.flags = (uint16_t)(flags & ~(AA_FLAG_LOCAL_HA_REPL | AA_FLAG_HAS_DEPLOYMENT_OVERFLOW));
     hdr.hlc = hlc;
     hdr.seen_mask = seen_mask;
     hdr.shard_id_kind = eff_id->kind;
@@ -3158,7 +3185,7 @@ static void aaSendFrameToOutboundPeers(const char *frame,
                                        size_t len,
                                        uint64_t hdr_seen_mask,
                                        const aaShardId *shard_id,
-                                       uint16_t region_id,
+                                       uint16_t deployment_id,
                                        uint64_t end_offset,
                                        uint64_t hlc,
                                        const uint16_t *in_overflow,
@@ -3184,17 +3211,17 @@ static void aaSendFrameToOutboundPeers(const char *frame,
         aaHoldBatch *batch = zmalloc(sizeof(*batch));
         batch->seq = ++server.aa_aof_batch_seq_next;
         batch->shard_id = *shard_id;
-        batch->region_id = region_id;
+        batch->deployment_id = deployment_id;
         batch->end_offset = end_offset;
         batch->hlc_watermark = hlc;
         if (in_overflow && in_overflow_len > 0) {
             size_t obytes = in_overflow_len * sizeof(uint16_t);
-            batch->region_overflow = zmalloc(obytes);
-            memcpy(batch->region_overflow, in_overflow, obytes);
-            batch->region_overflow_len = in_overflow_len;
+            batch->deployment_overflow = zmalloc(obytes);
+            memcpy(batch->deployment_overflow, in_overflow, obytes);
+            batch->deployment_overflow_len = in_overflow_len;
         } else {
-            batch->region_overflow = NULL;
-            batch->region_overflow_len = 0;
+            batch->deployment_overflow = NULL;
+            batch->deployment_overflow_len = 0;
         }
         batch->frame = sdsnewlen(frame, len);
         listAddNodeTail(server.aa_outbound_hold_list, batch);
@@ -3223,7 +3250,7 @@ void aaOnDurableCommit(uint64_t committed_seq, int partial_err) {
             if (batch->seq > committed_seq) break;
             if (!aaIsNodeFenced()) {
                 aaSendSingleFrameToPeers(batch->frame, sdslen(batch->frame), 0,
-                                         batch->region_overflow, batch->region_overflow_len);
+                                         batch->deployment_overflow, batch->deployment_overflow_len);
             }
             aaOriginOffset *v = aaFindVRepl(&batch->shard_id);
             if (v && batch->end_offset > v->durable_offset) {
@@ -3245,7 +3272,7 @@ void aaOnDurableCommit(uint64_t committed_seq, int partial_err) {
                 server.aa_outbound_hold_bytes -= flen;
             else
                 server.aa_outbound_hold_bytes = 0;
-            if (batch->region_overflow) zfree(batch->region_overflow);
+            if (batch->deployment_overflow) zfree(batch->deployment_overflow);
             sdsfree(batch->frame);
             zfree(batch);
             listDelNode(server.aa_outbound_hold_list, head);
@@ -3322,7 +3349,7 @@ static void aaFeedLocalHaReplicasFrame(uint16_t dbid,
 
     aaFrameHdrV4 ha_hdr = *canon_hdr;
     ha_hdr.flags |= AA_FLAG_LOCAL_HA_REPL;
-    ha_hdr.flags &= (uint16_t)~AA_FLAG_HAS_REGION_OVERFLOW;
+    ha_hdr.flags &= (uint16_t)~AA_FLAG_HAS_DEPLOYMENT_OVERFLOW;
     uint8_t enc_hdr[sizeof(aaFrameHdrV4)];
     aaEncodeFrameHdrV4(&ha_hdr, enc_hdr);
 
@@ -3366,7 +3393,7 @@ int aaEmitFrame(uint8_t op_type,
                 uint16_t dbid,
                 uint16_t flags,
                 uint64_t hlc,
-                uint16_t region_id,
+                uint16_t deployment_id,
                 const aaShardId *shard_id,
                 uint64_t seen_mask,
                 uint64_t prev_hlc,
@@ -3377,14 +3404,14 @@ int aaEmitFrame(uint8_t op_type,
     if (flags & AA_FLAG_LOCAL_REPL_ONLY) return C_OK;
 
     const aaShardId *eff_id = (shard_id && aaShardIdIsValid(shard_id)) ? shard_id : &server.aa_shard_id;
-    uint16_t eff_region = region_id ? region_id : (uint16_t)server.aa_region_id;
-    uint16_t self_reg = (uint16_t)server.aa_region_id;
+    uint16_t eff_deployment = deployment_id ? deployment_id : (uint16_t)server.aa_deployment_id;
+    uint16_t self_reg = (uint16_t)server.aa_deployment_id;
     uint16_t self_ov[1];
     size_t self_ov_len = 0;
-    /* Always mark server.aa_region_id (never eff_region) so orphan re-emit does not loop back to self. */
-    if (AA_REGION_HAS_MASK_BIT(self_reg)) {
-        seen_mask |= AA_REGION_MASK_BIT(self_reg);
-    } else if (self_reg > AA_SEEN_MASK_MAX_REGION && self_reg <= 65534) {
+    /* Always mark server.aa_deployment_id (never eff_deployment) so orphan re-emit does not loop back to self. */
+    if (AA_DEPLOYMENT_HAS_MASK_BIT(self_reg)) {
+        seen_mask |= AA_DEPLOYMENT_MASK_BIT(self_reg);
+    } else if (self_reg > AA_SEEN_MASK_MAX_DEPLOYMENT && self_reg <= 65534) {
         self_ov[0] = self_reg;
         self_ov_len = 1;
     }
@@ -3393,9 +3420,9 @@ int aaEmitFrame(uint8_t op_type,
     memset(&hdr, 0, sizeof(hdr));
     hdr.ver = AA_FRAME_HDR_VERSION_V4;
     hdr.op_type = op_type;
-    hdr.region_id = eff_region;
+    hdr.deployment_id = eff_deployment;
     hdr.dbid = dbid;
-    hdr.flags = (uint16_t)(flags & ~(AA_FLAG_LOCAL_HA_REPL | AA_FLAG_HAS_REGION_OVERFLOW));
+    hdr.flags = (uint16_t)(flags & ~(AA_FLAG_LOCAL_HA_REPL | AA_FLAG_HAS_DEPLOYMENT_OVERFLOW));
     hdr.hlc = hlc;
     hdr.seen_mask = seen_mask;
     hdr.shard_id_kind = eff_id->kind;
@@ -3412,7 +3439,7 @@ int aaEmitFrame(uint8_t op_type,
     }
 
     sds frame = aaBuildFrameRespV4(&hdr, prev_hlc, val_hlc, NULL, 0, sub_argv, sub_argc);
-    aaOriginBacklog *b = aaGetOrCreateOriginBacklog(eff_id, eff_region);
+    aaOriginBacklog *b = aaGetOrCreateOriginBacklog(eff_id, eff_deployment);
     uint64_t end_off = b->end_offset + sdslen(frame);
     hdr.origin_offset = end_off;
 
@@ -3423,12 +3450,12 @@ int aaEmitFrame(uint8_t op_type,
         memcpy(frame + hdr_off, enc_hdr, sizeof(enc_hdr));
     }
 
-    aaBacklogAppendEx(eff_id, eff_region, frame, sdslen(frame), hlc, self_ov, self_ov_len);
+    aaBacklogAppendEx(eff_id, eff_deployment, frame, sdslen(frame), hlc, self_ov, self_ov_len);
     if (is_self_stream) {
         server.aa_last_emitted_epoch = cur_ep;
         server.aa_emitted_at_epoch = 1;
         b->failover_epoch = cur_ep;
-        aaOriginOffset *v = aaGetOrCreateVRepl(eff_id, eff_region);
+        aaOriginOffset *v = aaGetOrCreateVRepl(eff_id, eff_deployment);
         aaCopyReplid(v->origin_replid, server.replid);
         if (cur_ep > v->epoch) v->epoch = cur_ep;
         v->offset = end_off;
@@ -3444,7 +3471,7 @@ int aaEmitFrame(uint8_t op_type,
             }
         }
     }
-    aaSendFrameToOutboundPeers(frame, sdslen(frame), seen_mask, eff_id, eff_region, end_off, hlc, self_ov, self_ov_len);
+    aaSendFrameToOutboundPeers(frame, sdslen(frame), seen_mask, eff_id, eff_deployment, end_off, hlc, self_ov, self_ov_len);
     aaFeedLocalHaReplicasFrame(dbid, &hdr, prev_hlc, val_hlc, sub_argv, sub_argc, 1);
 
     /* Persist canonical AAFRAME into local AOF. */
@@ -3458,13 +3485,13 @@ int aaEmitFrame(uint8_t op_type,
     return C_OK;
 }
 
-int aaEmitSlotFlushEpoch(serverDb *db, int slot, uint64_t hlc, uint16_t region_id, uint64_t epoch) {
+int aaEmitSlotFlushEpoch(serverDb *db, int slot, uint64_t hlc, uint16_t deployment_id, uint64_t epoch) {
     if (!server.aa_enabled || !db || slot < 0 || slot >= CLUSTER_SLOTS) return C_OK;
-    aaSetSlotFlushMeta(db, slot, hlc, region_id, epoch);
+    aaSetSlotFlushMeta(db, slot, hlc, deployment_id, epoch);
     robj *cmd_obj = createStringObject("FLUSHSLOT", 9);
     robj *slot_obj = createStringObjectFromLongLong(slot);
     robj *sub[2] = {cmd_obj, slot_obj};
-    int res = aaEmitFrame(AA_OP_DB_EPOCH, (uint16_t)db->id, 0, hlc, region_id, &server.aa_shard_id, 0, 0, 0, sub, 2);
+    int res = aaEmitFrame(AA_OP_DB_EPOCH, (uint16_t)db->id, 0, hlc, deployment_id, &server.aa_shard_id, 0, 0, 0, sub, 2);
     decrRefCount(cmd_obj);
     decrRefCount(slot_obj);
     return res;
@@ -3534,7 +3561,7 @@ void aaCheckFencedClients(void) {
     }
 }
 
-/* ---------- Same-Region Equal-(hlc, region_id) ACI Tie-Break Helpers ---------- */
+/* ---------- Same-Deployment Equal-(hlc, deployment_id) ACI Tie-Break Helpers ---------- */
 
 static long long aaNormExpireForTie(long long exp_ms) {
     return (exp_ms == EXPIRY_NONE || exp_ms == -1) ? INT64_MAX : exp_ms;
@@ -3570,19 +3597,19 @@ static int aaCompareLivePayloadForTie(int type_a,
     return 0;
 }
 
-static void aaLogSameRegionTie(const char *kind,
+static void aaLogSameDeploymentTie(const char *kind,
                                const aaShardId *shard_uuid,
-                               uint16_t region_id,
+                               uint16_t deployment_id,
                                uint64_t epoch,
                                const char *replid,
                                uint64_t hlc,
                                const char *key) {
     char us[AA_SHARD_ID_STR_MAX + 1];
     aaShardIdToStr(shard_uuid, us);
-    server.aa_same_region_tie_total++;
+    server.aa_same_deployment_tie_total++;
     serverLog(LL_WARNING,
-              "AA: Same-region equal-(hlc,region_id) tie [%s] key='%s' hlc=%llu region=%u stream=%s epoch=%llu replid=%s",
-              kind, key ? key : "?", (unsigned long long)hlc, region_id, us,
+              "AA: Same-deployment equal-(hlc,deployment_id) tie [%s] key='%s' hlc=%llu deployment=%u stream=%s epoch=%llu replid=%s",
+              kind, key ? key : "?", (unsigned long long)hlc, deployment_id, us,
               (unsigned long long)epoch, replid ? replid : "-");
 }
 
@@ -3592,7 +3619,7 @@ void aaHandleExpiredKey(serverDb *db, robj *keyobj, const aaKeyMeta *meta, uint6
     if (!server.aa_enabled || !db || !keyobj) return;
     sds key = objectGetVal(keyobj);
     uint64_t val_hlc = meta ? meta->hlc : 0;
-    uint16_t reg = meta ? meta->region_id : (uint16_t)server.aa_region_id;
+    uint16_t reg = meta ? meta->deployment_id : (uint16_t)server.aa_deployment_id;
     if (ttl_hlc > val_hlc) val_hlc = ttl_hlc;
     if (val_hlc == 0) {
         int stalled = 0;
@@ -3612,15 +3639,15 @@ int aaMergeRdbEntry(serverDb *db,
                     const aaTtlMeta *ttl_meta,
                     int has_ttl_meta) {
     robj *val = *valref;
-    /* Fail closed on missing metadata during merge: never fabricate region_id or mint HLC. */
-    if (!has_meta || !meta || meta->hlc == 0 || meta->region_id == 0) {
+    /* Fail closed on missing metadata during merge: never fabricate deployment_id or mint HLC. */
+    if (!has_meta || !meta || meta->hlc == 0 || meta->deployment_id == 0) {
         serverLog(LL_WARNING, "AA: Rejecting RDB merge entry '%s' missing valid aaKeyMeta", key);
         decrRefCount(val);
         *valref = NULL;
         return -1;
     }
     uint64_t remote_hlc = meta->hlc;
-    uint16_t remote_reg = meta->region_id;
+    uint16_t remote_reg = meta->deployment_id;
     uint16_t remote_flags = meta->flags;
     size_t key_len = sdslen(key);
     mstime_t now = mstime();
@@ -3640,7 +3667,7 @@ int aaMergeRdbEntry(serverDb *db,
         int tcmp = aaHlcCompare(remote_hlc, remote_reg, tomb_hlc, tomb_reg);
         if (tcmp <= 0) {
             if (tcmp == 0) {
-                aaLogSameRegionTie("rdb-vs-tombstone", NULL, remote_reg, 0, NULL, remote_hlc, key);
+                aaLogSameDeploymentTie("rdb-vs-tombstone", NULL, remote_reg, 0, NULL, remote_hlc, key);
             }
             server.aa_lww_remote_lost_total++;
             decrRefCount(val);
@@ -3657,9 +3684,9 @@ int aaMergeRdbEntry(serverDb *db,
 
     if (expiretime != -1 && expiretime < now) {
         uint64_t exp_hlc = (has_ttl_meta && ttl_meta->ttl_hlc > remote_hlc) ? ttl_meta->ttl_hlc : remote_hlc;
-        uint16_t exp_reg = (has_ttl_meta && ttl_meta->ttl_hlc > remote_hlc) ? ttl_meta->region_id : remote_reg;
+        uint16_t exp_reg = (has_ttl_meta && ttl_meta->ttl_hlc > remote_hlc) ? ttl_meta->deployment_id : remote_reg;
         if (cur != NULL && cur_meta && cur_meta->hlc != 0 &&
-            aaHlcCompare(exp_hlc, exp_reg, cur_meta->hlc, cur_meta->region_id) < 0) {
+            aaHlcCompare(exp_hlc, exp_reg, cur_meta->hlc, cur_meta->deployment_id) < 0) {
             server.aa_lww_remote_lost_total++;
             decrRefCount(val);
             *valref = NULL;
@@ -3685,7 +3712,7 @@ int aaMergeRdbEntry(serverDb *db,
      * on_fullsync_merge() never receives an OBJ_STRING and aborts FULLSYNC_AA. */
     if (!val_is_crdt && cur_is_crdt) {
         if (cur_meta && cur_meta->hlc != 0) {
-            int hcmp = aaHlcCompare(remote_hlc, remote_reg, cur_meta->hlc, cur_meta->region_id);
+            int hcmp = aaHlcCompare(remote_hlc, remote_reg, cur_meta->hlc, cur_meta->deployment_id);
             if (hcmp < 0) {
                 /* Mirror aaframeCommand(): apply losing non-CRDT write as a CRDT
                  * reset at remote_hlc so live AAFRAME and FULLSYNC_AA stay symmetric. */
@@ -3703,8 +3730,8 @@ int aaMergeRdbEntry(serverDb *db,
                 return 0;
             }
             if (hcmp == 0) {
-                /* CRDT (rank 2) beats LIVE_STR (rank 1) on equal (hlc, region_id). */
-                aaLogSameRegionTie("rdb-str-vs-crdt", NULL, remote_reg, 0, NULL, remote_hlc, key);
+                /* CRDT (rank 2) beats LIVE_STR (rank 1) on equal (hlc, deployment_id). */
+                aaLogSameDeploymentTie("rdb-str-vs-crdt", NULL, remote_reg, 0, NULL, remote_hlc, key);
                 server.aa_lww_remote_lost_total++;
                 decrRefCount(val);
                 *valref = NULL;
@@ -3714,10 +3741,10 @@ int aaMergeRdbEntry(serverDb *db,
         /* hcmp > 0 (or uninitialized cur_meta): fall through to replace CRDT with string. */
     } else if (val_is_crdt && aa_hooks.on_fullsync_merge) {
         if (cur != NULL && !cur_is_crdt && cur_meta && cur_meta->hlc != 0 &&
-            aaHlcCompare(remote_hlc, remote_reg, cur_meta->hlc, cur_meta->region_id) == 0) {
-            aaLogSameRegionTie("rdb-crdt-vs-str", NULL, remote_reg, 0, NULL, remote_hlc, key);
+            aaHlcCompare(remote_hlc, remote_reg, cur_meta->hlc, cur_meta->deployment_id) == 0) {
+            aaLogSameDeploymentTie("rdb-crdt-vs-str", NULL, remote_reg, 0, NULL, remote_hlc, key);
         }
-        aaKeyMeta eff_meta = {.hlc = remote_hlc, .region_id = remote_reg, .flags = remote_flags};
+        aaKeyMeta eff_meta = {.hlc = remote_hlc, .deployment_id = remote_reg, .flags = remote_flags};
         if (aa_hooks.on_fullsync_merge(db, key, key_len, val, &eff_meta, expiretime) != C_OK) {
             serverLog(LL_WARNING, "AA: CRDT fullsync merge failed for key '%s'; rejecting fail-closed", key);
             decrRefCount(val);
@@ -3731,8 +3758,8 @@ int aaMergeRdbEntry(serverDb *db,
             uint64_t cur_ttl_hlc = 0;
             uint16_t cur_ttl_reg = 0;
             if (!aaTtlMetaFind(db, key, key_len, &cur_ttl_hlc, &cur_ttl_reg, NULL) ||
-                aaHlcCompare(ttl_meta->ttl_hlc, ttl_meta->region_id, cur_ttl_hlc, cur_ttl_reg) > 0) {
-                aaTtlMetaSet(db, key, key_len, ttl_meta->ttl_hlc, ttl_meta->region_id, ttl_meta->persisted);
+                aaHlcCompare(ttl_meta->ttl_hlc, ttl_meta->deployment_id, cur_ttl_hlc, cur_ttl_reg) > 0) {
+                aaTtlMetaSet(db, key, key_len, ttl_meta->ttl_hlc, ttl_meta->deployment_id, ttl_meta->persisted);
             }
         }
         server.aa_lww_remote_won_total++;
@@ -3742,7 +3769,7 @@ int aaMergeRdbEntry(serverDb *db,
     }
 
     if (cur != NULL && cur_meta && cur_meta->hlc != 0) {
-        int hcmp = aaHlcCompare(remote_hlc, remote_reg, cur_meta->hlc, cur_meta->region_id);
+        int hcmp = aaHlcCompare(remote_hlc, remote_reg, cur_meta->hlc, cur_meta->deployment_id);
         if (hcmp < 0) {
             server.aa_lww_remote_lost_total++;
             decrRefCount(val);
@@ -3772,7 +3799,7 @@ int aaMergeRdbEntry(serverDb *db,
                 sdsfree(db_p.io.buffer.ptr);
             }
             if (pcmp != 0) {
-                aaLogSameRegionTie("rdb-live-tie", NULL, remote_reg, 0, NULL, remote_hlc, key);
+                aaLogSameDeploymentTie("rdb-live-tie", NULL, remote_reg, 0, NULL, remote_hlc, key);
             }
             if (pcmp <= 0) {
                 server.aa_lww_remote_lost_total++;
@@ -3798,7 +3825,7 @@ int aaMergeRdbEntry(serverDb *db,
     }
     aaStampKeyMeta(val, remote_hlc, remote_reg, remote_flags);
     if (has_ttl_meta) {
-        aaTtlMetaSet(db, key, key_len, ttl_meta->ttl_hlc, ttl_meta->region_id, ttl_meta->persisted);
+        aaTtlMetaSet(db, key, key_len, ttl_meta->ttl_hlc, ttl_meta->deployment_id, ttl_meta->persisted);
     } else {
         aaTtlMetaDelete(db, key, key_len);
     }
@@ -3822,7 +3849,7 @@ static void aaPurgeSupersededInSlots(serverDb *db,
             if (!aaSlotBitmapTest(slot_bmp, slot)) continue;
         }
         aaKeyMeta *km = aaGetKeyMeta(o);
-        if (!km || aaHlcCompare(km->hlc, km->region_id, flush_hlc, flush_reg) <= 0) {
+        if (!km || aaHlcCompare(km->hlc, km->deployment_id, flush_hlc, flush_reg) <= 0) {
             robj kobj;
             initStaticStringObject(kobj, ksds);
             dbSyncDelete(db, &kobj);
@@ -3839,7 +3866,7 @@ static void aaPurgeSupersededInSlots(serverDb *db,
                 int slot = (int)keyHashSlot(ksds, (int)sdslen(ksds));
                 if (!aaSlotBitmapTest(slot_bmp, slot)) continue;
             }
-            if (aaHlcCompare(t->delete_hlc, t->region_id, flush_hlc, flush_reg) <= 0) {
+            if (aaHlcCompare(t->delete_hlc, t->deployment_id, flush_hlc, flush_reg) <= 0) {
                 int didx = aaKeyIndex(ksds, sdslen(ksds));
                 kvstoreHashtableDelete(db->tombstones, didx, ksds);
             }
@@ -3873,7 +3900,7 @@ int aaRdbSaveDbExtras(rio *rdb, serverDb *db, int rdbver, const uint8_t *slot_fi
             uint8_t hdr[8 + 8 + 2 + 4];
             aaPutLE64(hdr, db->aa_db_epoch);
             aaPutLE64(hdr + 8, db->aa_hlc_flush);
-            aaPutLE16(hdr + 16, db->aa_flush_origin);
+            aaPutLE16(hdr + 16, db->aa_flush_deployment);
             aaPutLE32(hdr + 18, slot_cnt);
 
             if ((res = rdbSaveType(rdb, RDB_OPCODE_AA_DB_EPOCH_V2)) < 0) return -1;
@@ -3889,7 +3916,7 @@ int aaRdbSaveDbExtras(rio *rdb, serverDb *db, int rdbver, const uint8_t *slot_fi
                         uint8_t tup[4 + 8 + 2 + 8];
                         aaPutLE32(tup, s);
                         aaPutLE64(tup + 4, sm->flush_hlc);
-                        aaPutLE16(tup + 12, sm->flush_region);
+                        aaPutLE16(tup + 12, sm->flush_deployment);
                         aaPutLE64(tup + 14, sm->flush_epoch);
                         if (rdbWriteRaw(rdb, tup, sizeof(tup)) == -1) return -1;
                         written += (ssize_t)sizeof(tup);
@@ -3922,7 +3949,7 @@ int aaRdbSaveDbExtras(rio *rdb, serverDb *db, int rdbver, const uint8_t *slot_fi
             written += klen;
             uint8_t tbuf[8 + 2 + 1];
             aaPutLE64(tbuf, t->delete_hlc);
-            aaPutLE16(tbuf + 8, t->region_id);
+            aaPutLE16(tbuf + 8, t->deployment_id);
             tbuf[10] = t->flags;
             if (rdbWriteRaw(rdb, tbuf, sizeof(tbuf)) == -1) {
                 kvstoreIteratorRelease(it);
@@ -3950,32 +3977,32 @@ int aaRdbLoadTombstone(rio *rdb, serverDb *db, int rdbflags) {
         return C_ERR;
     }
     uint64_t delete_hlc = aaGetLE64(tbuf);
-    uint16_t region_id = aaGetLE16(tbuf + 8);
+    uint16_t deployment_id = aaGetLE16(tbuf + 8);
     uint8_t flags = tbuf[10];
 
     if (rdbflags & RDBFLAGS_AA_MERGE) {
         if (aa_hooks.on_tombstone_apply) {
-            aa_hooks.on_tombstone_apply(db, key, sdslen(key), delete_hlc, region_id);
+            aa_hooks.on_tombstone_apply(db, key, sdslen(key), delete_hlc, deployment_id);
         }
         robj *cur = dbFind(db, key);
         if (cur != NULL) {
             aaKeyMeta *km = aaGetKeyMeta(cur);
-            if (!km || km->hlc == 0 || aaHlcCompare(delete_hlc, region_id, km->hlc, km->region_id) >= 0) {
-                if (km && km->hlc != 0 && aaHlcCompare(delete_hlc, region_id, km->hlc, km->region_id) == 0) {
-                    aaLogSameRegionTie("rdb-tombstone-vs-live", NULL, region_id, 0, NULL, delete_hlc, key);
+            if (!km || km->hlc == 0 || aaHlcCompare(delete_hlc, deployment_id, km->hlc, km->deployment_id) >= 0) {
+                if (km && km->hlc != 0 && aaHlcCompare(delete_hlc, deployment_id, km->hlc, km->deployment_id) == 0) {
+                    aaLogSameDeploymentTie("rdb-tombstone-vs-live", NULL, deployment_id, 0, NULL, delete_hlc, key);
                 }
                 robj keyobj;
                 initStaticStringObject(keyobj, key);
                 dbSyncDelete(db, &keyobj);
                 signalModifiedKey(NULL, db, &keyobj);
                 aaTtlMetaDelete(db, key, sdslen(key));
-                aaTombstoneRecord(db, key, sdslen(key), delete_hlc, region_id, flags);
+                aaTombstoneRecord(db, key, sdslen(key), delete_hlc, deployment_id, flags);
             }
         } else {
-            aaTombstoneRecord(db, key, sdslen(key), delete_hlc, region_id, flags);
+            aaTombstoneRecord(db, key, sdslen(key), delete_hlc, deployment_id, flags);
         }
     } else {
-        aaTombstoneRecord(db, key, sdslen(key), delete_hlc, region_id, flags);
+        aaTombstoneRecord(db, key, sdslen(key), delete_hlc, deployment_id, flags);
     }
     sdsfree(key);
     return C_OK;
@@ -4006,10 +4033,10 @@ int aaRdbLoadDbEpoch(rio *rdb, serverDb *db, int rdbflags, int is_v2) {
     uint32_t slot_cnt = aaGetLE32(hdr + 18);
     if (slot_cnt > CLUSTER_SLOTS) return C_ERR;
 
-    if (hlc_flush > 0 && aaHlcCompare(hlc_flush, flush_reg, db->aa_hlc_flush, db->aa_flush_origin) > 0) {
+    if (hlc_flush > 0 && aaHlcCompare(hlc_flush, flush_reg, db->aa_hlc_flush, db->aa_flush_deployment) > 0) {
         if (!server.cluster_enabled || !(rdbflags & RDBFLAGS_AA_MERGE)) {
             db->aa_hlc_flush = hlc_flush;
-            db->aa_flush_origin = flush_reg;
+            db->aa_flush_deployment = flush_reg;
             if (epoch > db->aa_db_epoch) db->aa_db_epoch = epoch;
         }
         if (rdbflags & RDBFLAGS_AA_MERGE) {
@@ -4084,7 +4111,7 @@ int aaRewriteSlotExtrasRio(rio *aof, int db_num, int hashslot, size_t *key_count
             robj keyobj;
             initStaticStringObject(keyobj, k);
             robj *sub[2] = {shared.del, &keyobj};
-            sds frame = aaBuildFrameResp(AA_OP_TOMBSTONE, (uint16_t)db_num, 0, t->delete_hlc, t->region_id,
+            sds frame = aaBuildFrameResp(AA_OP_TOMBSTONE, (uint16_t)db_num, 0, t->delete_hlc, t->deployment_id,
                                          &server.aa_shard_id, 0, 0, 0, sub, 2);
             if (!rioWrite(aof, frame, sdslen(frame))) {
                 sdsfree(frame);
@@ -4110,14 +4137,14 @@ int aaRewriteSlotExtrasRio(rio *aof, int db_num, int hashslot, size_t *key_count
             sds frame = NULL;
             if (tm->persisted) {
                 robj *sub[2] = {shared.persist, &keyobj};
-                frame = aaBuildFrameResp(AA_OP_TTL_ONLY, (uint16_t)db_num, 0, tm->ttl_hlc, tm->region_id,
+                frame = aaBuildFrameResp(AA_OP_TTL_ONLY, (uint16_t)db_num, 0, tm->ttl_hlc, tm->deployment_id,
                                          &server.aa_shard_id, 0, 0, 0, sub, 2);
             } else {
                 long long exp = objectGetExpire(val);
                 if (exp == EXPIRY_NONE) continue;
                 robj *pxat = createStringObjectFromLongLong(exp);
                 robj *sub[3] = {shared.pexpireat, &keyobj, pxat};
-                frame = aaBuildFrameResp(AA_OP_TTL_ONLY, (uint16_t)db_num, 0, tm->ttl_hlc, tm->region_id,
+                frame = aaBuildFrameResp(AA_OP_TTL_ONLY, (uint16_t)db_num, 0, tm->ttl_hlc, tm->deployment_id,
                                          &server.aa_shard_id, 0, 0, 0, sub, 3);
                 decrRefCount(pxat);
             }
@@ -4285,7 +4312,7 @@ void aaAfterCommandCall(client *c, long long dirty_delta, int propagate_flags) {
         serverLog(LL_WARNING, "AA: HLC borrow budget exhausted; refusing to emit duplicate HLC");
         return;
     }
-    uint16_t reg = (uint16_t)server.aa_region_id;
+    uint16_t reg = (uint16_t)server.aa_deployment_id;
     uint16_t dbid = (uint16_t)c->db->id;
 
     if (aa_hooks.on_local_mutation) {
@@ -4300,12 +4327,12 @@ void aaAfterCommandCall(client *c, long long dirty_delta, int propagate_flags) {
             forEachCreatedDb(db) {
                 db->aa_db_epoch++;
                 db->aa_hlc_flush = hlc;
-                db->aa_flush_origin = reg;
+                db->aa_flush_deployment = reg;
             }
         } else {
             c->db->aa_db_epoch++;
             c->db->aa_hlc_flush = hlc;
-            c->db->aa_flush_origin = reg;
+            c->db->aa_flush_deployment = reg;
         }
         robj *sub[1] = {c->argv[0]};
         aaEmitFrame(AA_OP_DB_EPOCH, dbid, 0, hlc, reg, &server.aa_shard_id, 0, 0, 0, sub, 1);
@@ -4385,7 +4412,7 @@ void aaAfterCommandCall(client *c, long long dirty_delta, int propagate_flags) {
         aaTtlMetaSet(c->db, ksds, sdslen(ksds), hlc, reg, (uint8_t)is_persist);
         if (km) {
             if (km->hlc == 0) km->hlc = val_hlc;
-            if (km->region_id == 0) km->region_id = reg;
+            if (km->deployment_id == 0) km->deployment_id = reg;
             km->flags |= AA_KEY_FLAG_HAS_TTL_META;
         }
 
@@ -4494,7 +4521,7 @@ static int aaIsPnArchiveDeltaFrame(uint8_t crdt_id, const char *buf, size_t len)
         return p[0] == 7;
     }
     if (crdt_id == 3) {
-        /* Hash-wrapped delta: [raw_op][reset_hlc:8][opt reset_origin:2][flen:uleb][field][plen:uleb][pn_delta]. */
+        /* Hash-wrapped delta: [raw_op][reset_hlc:8][opt reset_deployment:2][flen:uleb][field][plen:uleb][pn_delta]. */
         if (len < 1 + 8) return 0;
         uint8_t raw_op = *p++;
         uint8_t op = (uint8_t)(raw_op & ~0x10U);
@@ -4546,11 +4573,11 @@ static void aaReemitOrphanFrame(serverDb *db,
                                 uint64_t val_hlc,
                                 robj **sub_argv,
                                 int sub_argc) {
-    uint16_t rec_flags = (uint16_t)((h->flags & ~(AA_FLAG_LOCAL_HA_REPL | AA_FLAG_HAS_REGION_OVERFLOW)) |
+    uint16_t rec_flags = (uint16_t)((h->flags & ~(AA_FLAG_LOCAL_HA_REPL | AA_FLAG_HAS_DEPLOYMENT_OVERFLOW)) |
                                     AA_FLAG_SPLIT_RECONCILED);
     if ((h->op_type == AA_OP_CRDT_DELTA || h->op_type == AA_OP_CRDT_STATE) && sub_argc >= 1) {
         /* Re-emit orphan CRDT mutations as idempotent AA_OP_CRDT_STATE so every
-         * writer's exact (region_id, author_epoch, replid_tag) travels inside the
+         * writer's exact (deployment_id, author_epoch, replid_tag) travels inside the
          * state payload regardless of the relay's (epoch, replid) envelope. */
         robj *key_obj = sub_argv[0];
         robj *live = dbFind(db, objectGetVal(key_obj));
@@ -4566,19 +4593,19 @@ static void aaReemitOrphanFrame(serverDb *db,
             robj *pxat_obj = createStringObjectFromLongLong(exp);
             robj *state_argv[4] = {key_obj, state_obj, shared.pxat, pxat_obj};
             aaEmitFrame(AA_OP_CRDT_STATE, h->dbid, crdt_flags, h->hlc,
-                        h->region_id, &server.aa_shard_id, 0, 0, 0, state_argv, 4);
+                        h->deployment_id, &server.aa_shard_id, 0, 0, 0, state_argv, 4);
             decrRefCount(pxat_obj);
         } else {
             robj *state_argv[2] = {key_obj, state_obj};
             aaEmitFrame(AA_OP_CRDT_STATE, h->dbid, crdt_flags, h->hlc,
-                        h->region_id, &server.aa_shard_id, 0, 0, 0, state_argv, 2);
+                        h->deployment_id, &server.aa_shard_id, 0, 0, 0, state_argv, 2);
         }
         decrRefCount(state_obj);
         return;
     }
-    /* Non-CRDT ops preserve original author region_id for LWW/tombstone tie-break. */
+    /* Non-CRDT ops preserve original author deployment_id for LWW/tombstone tie-break. */
     aaEmitFrame(h->op_type, h->dbid, rec_flags, h->hlc,
-                h->region_id, &server.aa_shard_id,
+                h->deployment_id, &server.aa_shard_id,
                 0, prev_hlc, val_hlc, sub_argv, sub_argc);
 }
 
@@ -4603,7 +4630,7 @@ void aaframeCommand(client *c) {
             freeClientAsync(c);
         } else if (!c->flag.reply_off) {
             addReplyErrorFormat(c, "-AAFENCED_ZOMBIE %d %llu",
-                                server.aa_region_id, (unsigned long long)aaCurrentEpoch());
+                                server.aa_deployment_id, (unsigned long long)aaCurrentEpoch());
         }
         return;
     }
@@ -4625,8 +4652,8 @@ void aaframeCommand(client *c) {
             return;
         }
         aaShardIdFromHdrV4(&hdr, &hdr_sid);
-        if (hdr.region_id == 0 || hdr.region_id > 65534 || !aaShardIdIsValid(&hdr_sid)) {
-            addReplyError(c, "invalid AAFRAME region_id or shard_id");
+        if (hdr.deployment_id == 0 || hdr.deployment_id > 65534 || !aaShardIdIsValid(&hdr_sid)) {
+            addReplyError(c, "invalid AAFRAME deployment_id or shard_id");
             return;
         }
     } else if (hdr_len == sizeof(aaFrameHdrV3) || hdr_len == sizeof(aaFrameHdrV2) || hdr_len == sizeof(aaFrameHdr)) {
@@ -4643,8 +4670,8 @@ void aaframeCommand(client *c) {
 
     int idx = 2;
     uint64_t prev_hlc = 0, val_hlc = 0;
-    uint16_t region_overflow[AA_MAX_REGION_OVERFLOW];
-    size_t region_overflow_len = 0;
+    uint16_t deployment_overflow[AA_MAX_DEPLOYMENT_OVERFLOW];
+    size_t deployment_overflow_len = 0;
     if (hdr.flags & AA_FLAG_HAS_PREV_HLC) {
         if (idx >= c->argc || sdslen(objectGetVal(c->argv[idx])) != sizeof(uint64_t)) {
             if (!c->flag.reply_off && c->id != CLIENT_ID_AOF) addReplyError(c, "invalid AAFRAME prev_hlc");
@@ -4661,35 +4688,35 @@ void aaframeCommand(client *c) {
         val_hlc = aaGetLE64((const uint8_t *)objectGetVal(c->argv[idx]));
         idx++;
     }
-    if (hdr.flags & AA_FLAG_HAS_REGION_OVERFLOW) {
+    if (hdr.flags & AA_FLAG_HAS_DEPLOYMENT_OVERFLOW) {
         if (is_aof_replay || is_slot_migration || is_local_ha_repl) {
-            serverLog(LL_WARNING, "AA: Rejecting wire-only AA_FLAG_HAS_REGION_OVERFLOW on non-wire path");
+            serverLog(LL_WARNING, "AA: Rejecting wire-only AA_FLAG_HAS_DEPLOYMENT_OVERFLOW on non-wire path");
             if (is_aof_replay) exit(1);
             freeClientAsync(c);
             return;
         }
         if (idx >= c->argc) {
-            if (!c->flag.reply_off) addReplyError(c, "missing AAFRAME region_overflow");
+            if (!c->flag.reply_off) addReplyError(c, "missing AAFRAME deployment_overflow");
             return;
         }
         sds ob = objectGetVal(c->argv[idx]);
         size_t oblen = sdslen(ob);
-        if (oblen < 2 || oblen > AA_MAX_REGION_OVERFLOW * 2 || (oblen % 2) != 0) {
-            serverLog(LL_WARNING, "AA: Invalid v4 region_overflow length=%zu; closing link", oblen);
+        if (oblen < 2 || oblen > AA_MAX_DEPLOYMENT_OVERFLOW * 2 || (oblen % 2) != 0) {
+            serverLog(LL_WARNING, "AA: Invalid v4 deployment_overflow length=%zu; closing link", oblen);
             freeClientAsync(c);
             return;
         }
         size_t ocnt = oblen / 2;
         for (size_t i = 0; i < ocnt; i++) {
             uint16_t reg = aaGetLE16((const uint8_t *)ob + i * 2);
-            if (reg <= AA_SEEN_MASK_MAX_REGION || reg > 65534 ||
-                aaRegionOverflowContains(region_overflow, region_overflow_len, reg)) {
-                serverLog(LL_WARNING, "AA: Invalid or duplicate region_id=%u in v4 region_overflow; closing link",
+            if (reg <= AA_SEEN_MASK_MAX_DEPLOYMENT || reg > 65534 ||
+                aaDeploymentOverflowContains(deployment_overflow, deployment_overflow_len, reg)) {
+                serverLog(LL_WARNING, "AA: Invalid or duplicate deployment_id=%u in v4 deployment_overflow; closing link",
                           (unsigned)reg);
                 freeClientAsync(c);
                 return;
             }
-            region_overflow[region_overflow_len++] = reg;
+            deployment_overflow[deployment_overflow_len++] = reg;
         }
         idx++;
     }
@@ -4705,7 +4732,7 @@ void aaframeCommand(client *c) {
     if (hdr.op_type == AA_OP_ORIGIN_LINEAGE) {
         if (!is_aof_replay || sub_argc < 3 || !aaStrEq(sub_argv[0], "LINEAGE")) goto done;
         int self_id_loaded = aaShardIdIsValid(&server.aa_shard_id);
-        int id_mismatch = (hdr.region_id != (uint16_t)server.aa_region_id);
+        int id_mismatch = (hdr.deployment_id != (uint16_t)server.aa_deployment_id);
         if (!id_mismatch) {
             if (self_id_loaded) {
                 id_mismatch = !aaShardIdEq(&hdr_sid, &server.aa_shard_id);
@@ -4731,7 +4758,7 @@ void aaframeCommand(client *c) {
                     uint8_t mode = (hdr_sid.kind == AA_SHARD_ID_CLUSTER_HEX40)
                                        ? AA_EPOCH_MODE_CLUSTER
                                        : AA_EPOCH_MODE_STANDALONE;
-                    if (aaStashLoadedIdentity(hdr.region_id, &hdr_sid, mode) != C_OK) {
+                    if (aaStashLoadedIdentity(hdr.deployment_id, &hdr_sid, mode) != C_OK) {
                         id_mismatch = 1;
                     }
                 }
@@ -4742,8 +4769,8 @@ void aaframeCommand(client *c) {
             aaShardIdToStr(&hdr_sid, hs);
             aaShardIdToStr(&server.aa_shard_id, ls);
             serverLog(LL_WARNING,
-                      "Fatal: AOF AA_OP_ORIGIN_LINEAGE identity mismatch (got region=%u shard_id=%s, local region=%d shard_id=%s)",
-                      (unsigned)hdr.region_id, hs, server.aa_region_id, ls);
+                      "Fatal: AOF AA_OP_ORIGIN_LINEAGE identity mismatch (got deployment=%u shard_id=%s, local deployment=%d shard_id=%s)",
+                      (unsigned)hdr.deployment_id, hs, server.aa_deployment_id, ls);
             exit(1);
         }
         uint64_t rec_epoch = 0;
@@ -4759,12 +4786,12 @@ void aaframeCommand(client *c) {
         goto done;
     }
 
-    /* Build canonical frame (no LOCAL_HA_REPL, no HAS_REGION_OVERFLOW) for offset tracking, backlog, and AOF. */
-    uint16_t self_reg = (uint16_t)server.aa_region_id;
+    /* Build canonical frame (no LOCAL_HA_REPL, no HAS_DEPLOYMENT_OVERFLOW) for offset tracking, backlog, and AOF. */
+    uint16_t self_reg = (uint16_t)server.aa_deployment_id;
     aaFrameHdrV4 canon_hdr = hdr;
-    canon_hdr.flags &= (uint16_t)~(AA_FLAG_LOCAL_HA_REPL | AA_FLAG_HAS_REGION_OVERFLOW);
-    if (!is_local_ha_repl && !is_aof_replay && AA_REGION_HAS_MASK_BIT(self_reg)) {
-        canon_hdr.seen_mask |= AA_REGION_MASK_BIT(self_reg);
+    canon_hdr.flags &= (uint16_t)~(AA_FLAG_LOCAL_HA_REPL | AA_FLAG_HAS_DEPLOYMENT_OVERFLOW);
+    if (!is_local_ha_repl && !is_aof_replay && AA_DEPLOYMENT_HAS_MASK_BIT(self_reg)) {
+        canon_hdr.seen_mask |= AA_DEPLOYMENT_MASK_BIT(self_reg);
     }
     sds canon_frame = aaBuildFrameRespV4(&canon_hdr, prev_hlc, val_hlc, NULL, 0, sub_argv, sub_argc);
     size_t canon_len = sdslen(canon_frame);
@@ -4777,14 +4804,14 @@ void aaframeCommand(client *c) {
 
     if (!is_aof_replay && !is_slot_migration && !is_local_ha_repl) {
         server.aa_frames_recv_total++;
-        /* Cross-region duplicate shard_id check runs before zombie-epoch fencing. */
-        if (aaShardIdEq(&hdr_sid, &server.aa_shard_id) && hdr.region_id != self_reg) {
+        /* Cross-deployment duplicate shard_id check runs before zombie-epoch fencing. */
+        if (aaShardIdEq(&hdr_sid, &server.aa_shard_id) && hdr.deployment_id != self_reg) {
             server.aa_duplicate_shard_id_total++;
             char ss[AA_SHARD_ID_STR_MAX + 1];
             aaShardIdToStr(&hdr_sid, ss);
             serverLog(LL_WARNING,
-                      "AA: Dropping AAFRAME with cross-region duplicate shard_id=%s region=%u (local=%u)",
-                      ss, (unsigned)hdr.region_id, (unsigned)self_reg);
+                      "AA: Dropping AAFRAME with cross-deployment duplicate shard_id=%s deployment=%u (local=%u)",
+                      ss, (unsigned)hdr.deployment_id, (unsigned)self_reg);
             freeClientAsync(c);
             sdsfree(canon_frame);
             return;
@@ -4816,13 +4843,13 @@ void aaframeCommand(client *c) {
                 goto done;
             }
         }
-        /* Layer 2: 64-bit visited-region mask (1..64) and overflow list (>=65). */
-        if (AA_REGION_HAS_MASK_BIT(self_reg) && (hdr.seen_mask & AA_REGION_MASK_BIT(self_reg)) != 0) {
+        /* Layer 2: 64-bit visited-deployment mask (1..64) and overflow list (>=65). */
+        if (AA_DEPLOYMENT_HAS_MASK_BIT(self_reg) && (hdr.seen_mask & AA_DEPLOYMENT_MASK_BIT(self_reg)) != 0) {
             sdsfree(canon_frame);
             goto done;
         }
-        if (self_reg > AA_SEEN_MASK_MAX_REGION &&
-            aaRegionOverflowContains(region_overflow, region_overflow_len, self_reg)) {
+        if (self_reg > AA_SEEN_MASK_MAX_DEPLOYMENT &&
+            aaDeploymentOverflowContains(deployment_overflow, deployment_overflow_len, self_reg)) {
             sdsfree(canon_frame);
             goto done;
         }
@@ -4849,7 +4876,7 @@ void aaframeCommand(client *c) {
             return;
         }
         /* Layer 1.5: Dedup check only (insert + cursor advance happen strictly after processing). */
-        aaOriginOffset *v = aaGetOrCreateVRepl(&hdr_sid, hdr.region_id);
+        aaOriginOffset *v = aaGetOrCreateVRepl(&hdr_sid, hdr.deployment_id);
         uint8_t is_split = (hdr.flags & AA_FLAG_SPLIT_RECONCILED) ? 1 : 0;
         if (!is_self_orphan && v->origin_replid[0] && !aaIsAllZeroHex40(v->origin_replid) &&
             strcmp(v->origin_replid, replid_str) != 0) {
@@ -4866,10 +4893,10 @@ void aaframeCommand(client *c) {
     } else {
         hlcReceive(&server.aa_clock, hdr.hlc, mstime(), -1, NULL);
         if (is_aof_replay || is_local_ha_repl) {
-            aaAdvanceVReplEx(&hdr_sid, hdr.region_id, replid_str, hdr.failover_epoch,
+            aaAdvanceVReplEx(&hdr_sid, hdr.deployment_id, replid_str, hdr.failover_epoch,
                              hdr.origin_offset, (uint64_t)canon_len, hdr.hlc, 1);
             if (is_aof_replay) {
-                aaOriginOffset *v = aaGetOrCreateVRepl(&hdr_sid, hdr.region_id);
+                aaOriginOffset *v = aaGetOrCreateVRepl(&hdr_sid, hdr.deployment_id);
                 if (v->offset > v->durable_offset) v->durable_offset = v->offset;
                 if (v->last_applied_hlc > v->last_durable_hlc) v->last_durable_hlc = v->last_applied_hlc;
                 if (v->last_contig_hlc > v->last_contig_durable_hlc) v->last_contig_durable_hlc = v->last_contig_hlc;
@@ -4904,13 +4931,13 @@ void aaframeCommand(client *c) {
          * exempt. Keep pre-closure writers (including post-promotion orphans before
          * global_floor_hlc passes retired_hlc) open so they can merge and re-emit
          * SPLIT_RECONCILED, extending retired_hlc if a higher-HLC delta arrives.
-         * SPLIT_RECONCILED preserves original region_id under a relay's (epoch, replid),
+         * SPLIT_RECONCILED preserves original deployment_id under a relay's (epoch, replid),
          * so skip aaFindRetiredWriter() when is_split_hdr is set. */
         int is_split_hdr = (hdr.flags & AA_FLAG_SPLIT_RECONCILED) != 0;
         aaRetiredWriter *rw = NULL;
         int writer_closed = 0;
         if (!is_pn_archive && hdr.op_type == AA_OP_CRDT_DELTA && !is_split_hdr) {
-            rw = aaFindRetiredWriter(hdr.region_id, hdr.failover_epoch, aaReplidTag64(replid_str));
+            rw = aaFindRetiredWriter(hdr.deployment_id, hdr.failover_epoch, aaReplidTag64(replid_str));
             if (rw != NULL && rw->retired_hlc > 0 && aaComputeGlobalCausalFloor() > rw->retired_hlc) {
                 writer_closed = 1;
             }
@@ -4929,8 +4956,8 @@ void aaframeCommand(client *c) {
                 rw->retired_hlc = prev_rw_hlc;
                 rw->sweep_gen = prev_rw_gen;
                 serverLog(LL_WARNING,
-                          "AA: Failed persisting extended retired_hlc for region=%u epoch=%llu; dropping frame",
-                          (unsigned)hdr.region_id, (unsigned long long)hdr.failover_epoch);
+                          "AA: Failed persisting extended retired_hlc for deployment=%u epoch=%llu; dropping frame",
+                          (unsigned)hdr.deployment_id, (unsigned long long)hdr.failover_epoch);
                 server.aa_lww_remote_lost_total++;
                 lost_frame = 1;
                 goto relay_and_aof;
@@ -4944,26 +4971,26 @@ void aaframeCommand(client *c) {
             if (getLongLongFromObject(sub_argv[1], &slot) == C_OK && slot >= 0 && slot < CLUSTER_SLOTS) {
                 aaSlotFlushMeta cur;
                 int has_cur = aaGetSlotFlushMeta(db, (int)slot, &cur);
-                if (!has_cur || aaHlcCompare(hdr.hlc, hdr.region_id, cur.flush_hlc, cur.flush_region) > 0) {
-                    aaSetSlotFlushMeta(db, (int)slot, hdr.hlc, hdr.region_id, hdr.failover_epoch);
+                if (!has_cur || aaHlcCompare(hdr.hlc, hdr.deployment_id, cur.flush_hlc, cur.flush_deployment) > 0) {
+                    aaSetSlotFlushMeta(db, (int)slot, hdr.hlc, hdr.deployment_id, hdr.failover_epoch);
                     uint8_t bmp[AA_SLOT_BITMAP_BYTES];
                     memset(bmp, 0, sizeof(bmp));
                     bmp[slot >> 3] = (uint8_t)(1U << (slot & 7));
-                    aaPurgeSupersededInSlots(db, bmp, hdr.hlc, hdr.region_id);
+                    aaPurgeSupersededInSlots(db, bmp, hdr.hlc, hdr.deployment_id);
                     if (!is_aof_replay) aaPropagateLocalOnly(db, sub_argv, sub_argc);
                     server.aa_lww_remote_won_total++;
                 } else {
                     server.aa_lww_remote_lost_total++;
                 }
             }
-        } else if (aaHlcCompare(hdr.hlc, hdr.region_id, db->aa_hlc_flush, db->aa_flush_origin) > 0) {
+        } else if (aaHlcCompare(hdr.hlc, hdr.deployment_id, db->aa_hlc_flush, db->aa_flush_deployment) > 0) {
             db->aa_hlc_flush = hdr.hlc;
-            db->aa_flush_origin = hdr.region_id;
+            db->aa_flush_deployment = hdr.deployment_id;
             db->aa_db_epoch++;
             if (server.cluster_enabled) {
                 uint8_t self_bmp[AA_SLOT_BITMAP_BYTES];
                 aaSlotBitmapGetSelf(self_bmp);
-                aaPurgeSupersededInSlots(db, self_bmp, hdr.hlc, hdr.region_id);
+                aaPurgeSupersededInSlots(db, self_bmp, hdr.hlc, hdr.deployment_id);
             } else {
                 int is_all = (sub_argc >= 1 && aaStrEq(sub_argv[0], "flushall"));
                 emptyData(is_all ? -1 : db->id, EMPTYDB_NO_FLAGS | EMPTYDB_NOFUNCTIONS, NULL);
@@ -4987,7 +5014,7 @@ void aaframeCommand(client *c) {
     uint64_t flush_hlc = 0;
     uint16_t flush_reg = 0;
     aaMaxFlushMetaForKey(db, ksds, &flush_hlc, &flush_reg);
-    if (flush_hlc != 0 && aaHlcCompare(hdr.hlc, hdr.region_id, flush_hlc, flush_reg) <= 0) {
+    if (flush_hlc != 0 && aaHlcCompare(hdr.hlc, hdr.deployment_id, flush_hlc, flush_reg) <= 0) {
         server.aa_lww_remote_lost_total++;
         lost_frame = 1;
         goto relay_and_aof;
@@ -5007,24 +5034,24 @@ void aaframeCommand(client *c) {
         if (cur != NULL) {
             aaKeyMeta *km = aaGetKeyMeta(cur);
             if (km && km->hlc != 0) {
-                int cmp = aaHlcCompare(hdr.hlc, hdr.region_id, km->hlc, km->region_id);
+                int cmp = aaHlcCompare(hdr.hlc, hdr.deployment_id, km->hlc, km->deployment_id);
                 if (cmp < 0) {
                     server.aa_lww_remote_lost_total++;
                     lost_frame = 1;
                     goto relay_and_aof;
                 }
                 if (cmp == 0) {
-                    /* TOMBSTONE (rank 3) beats CRDT (2) and LIVE_STR (1) on equal (hlc, region_id). */
-                    aaLogSameRegionTie("tombstone-vs-live", &hdr_sid, hdr.region_id,
+                    /* TOMBSTONE (rank 3) beats CRDT (2) and LIVE_STR (1) on equal (hlc, deployment_id). */
+                    aaLogSameDeploymentTie("tombstone-vs-live", &hdr_sid, hdr.deployment_id,
                                        hdr.failover_epoch, replid_str, hdr.hlc, ksds);
                 }
             }
             if (aa_hooks.on_tombstone_apply) {
-                int crdt_reset = aa_hooks.on_tombstone_apply(db, ksds, klen, hdr.hlc, hdr.region_id);
+                int crdt_reset = aa_hooks.on_tombstone_apply(db, ksds, klen, hdr.hlc, hdr.deployment_id);
                 if (crdt_reset == 1) {
                     if (km) {
                         km->hlc = hdr.hlc;
-                        km->region_id = hdr.region_id;
+                        km->deployment_id = hdr.deployment_id;
                     }
                     if (!is_aof_replay && !is_local_ha_repl) aaCrdtPropagateLocalState(db, key, cur);
                     goto relay_and_aof;
@@ -5034,10 +5061,10 @@ void aaframeCommand(client *c) {
             signalModifiedKey(NULL, db, key);
             notifyKeyspaceEvent(NOTIFY_GENERIC, "del", key, db->id);
         } else if (aa_hooks.on_tombstone_apply) {
-            aa_hooks.on_tombstone_apply(db, ksds, klen, hdr.hlc, hdr.region_id);
+            aa_hooks.on_tombstone_apply(db, ksds, klen, hdr.hlc, hdr.deployment_id);
         }
         aaTtlMetaDelete(db, ksds, klen);
-        aaTombstoneRecord(db, ksds, klen, hdr.hlc, hdr.region_id, 0);
+        aaTombstoneRecord(db, ksds, klen, hdr.hlc, hdr.deployment_id, 0);
         if (!is_aof_replay && !is_local_ha_repl && sub_argc >= 2) {
             if (dbFind(db, ksds) == NULL)
                 aaPropagateLocalOnly(db, sub_argv, 2);
@@ -5049,7 +5076,7 @@ void aaframeCommand(client *c) {
         uint64_t tomb_hlc = 0;
         uint16_t tomb_reg = 0;
         if (aaTombstoneFind(db, ksds, klen, &tomb_hlc, &tomb_reg, NULL) &&
-            aaHlcCompare(hdr.hlc, hdr.region_id, tomb_hlc, tomb_reg) <= 0) {
+            aaHlcCompare(hdr.hlc, hdr.deployment_id, tomb_hlc, tomb_reg) <= 0) {
             server.aa_lww_remote_lost_total++;
             lost_frame = 1;
             goto relay_and_aof;
@@ -5066,7 +5093,7 @@ void aaframeCommand(client *c) {
         uint16_t old_ttl_reg = 0;
         uint8_t old_persisted = 0;
         if (aaTtlMetaFind(db, ksds, klen, &old_ttl_hlc, &old_ttl_reg, &old_persisted)) {
-            int tcmp = aaHlcCompare(hdr.hlc, hdr.region_id, old_ttl_hlc, old_ttl_reg);
+            int tcmp = aaHlcCompare(hdr.hlc, hdr.deployment_id, old_ttl_hlc, old_ttl_reg);
             if (tcmp < 0) {
                 server.aa_lww_remote_lost_total++;
                 lost_frame = 1;
@@ -5079,14 +5106,14 @@ void aaframeCommand(client *c) {
                 long long eb = aaNormExpireForTie(old_persisted ? EXPIRY_NONE : cur_exp);
                 if (ea < eb || (ea == eb && is_persist <= old_persisted)) {
                     if (ea != eb || is_persist != old_persisted) {
-                        aaLogSameRegionTie("ttl-tie", &hdr_sid, hdr.region_id,
+                        aaLogSameDeploymentTie("ttl-tie", &hdr_sid, hdr.deployment_id,
                                            hdr.failover_epoch, replid_str, hdr.hlc, ksds);
                     }
                     server.aa_lww_remote_lost_total++;
                     lost_frame = 1;
                     goto relay_and_aof;
                 }
-                aaLogSameRegionTie("ttl-tie", &hdr_sid, hdr.region_id,
+                aaLogSameDeploymentTie("ttl-tie", &hdr_sid, hdr.deployment_id,
                                    hdr.failover_epoch, replid_str, hdr.hlc, ksds);
             }
         }
@@ -5097,7 +5124,7 @@ void aaframeCommand(client *c) {
             goto relay_and_aof;
         }
         aaKeyMeta *km = aaGetKeyMeta(cur);
-        if (km && km->hlc != 0 && aaHlcCompare(hdr.hlc, hdr.region_id, km->hlc, km->region_id) <= 0) {
+        if (km && km->hlc != 0 && aaHlcCompare(hdr.hlc, hdr.deployment_id, km->hlc, km->deployment_id) <= 0) {
             server.aa_lww_remote_lost_total++;
             lost_frame = 1;
             goto relay_and_aof;
@@ -5108,7 +5135,7 @@ void aaframeCommand(client *c) {
             cur = setExpire(NULL, db, key, when);
             km = aaGetKeyMeta(cur);
         }
-        aaTtlMetaSet(db, ksds, klen, hdr.hlc, hdr.region_id, (uint8_t)is_persist);
+        aaTtlMetaSet(db, ksds, klen, hdr.hlc, hdr.deployment_id, (uint8_t)is_persist);
         if (km) km->flags |= AA_KEY_FLAG_HAS_TTL_META;
         signalModifiedKey(NULL, db, key);
         if (!is_aof_replay && !is_local_ha_repl) aaPropagateLocalOnly(db, sub_argv, sub_argc);
@@ -5122,10 +5149,10 @@ void aaframeCommand(client *c) {
         if (aaTombstoneFind(db, ksds, klen, &tomb_hlc, &tomb_reg, NULL)) {
             /* Compare eff_val_hlc (not TTL hdr.hlc) so inline-TTL extensions match
              * local DEL comparisons against km->hlc and never resurrect deleted keys. */
-            int tcmp = aaHlcCompare(eff_val_hlc, hdr.region_id, tomb_hlc, tomb_reg);
+            int tcmp = aaHlcCompare(eff_val_hlc, hdr.deployment_id, tomb_hlc, tomb_reg);
             if (tcmp <= 0) {
                 if (tcmp == 0) {
-                    aaLogSameRegionTie("live-vs-tombstone", &hdr_sid, hdr.region_id,
+                    aaLogSameDeploymentTie("live-vs-tombstone", &hdr_sid, hdr.deployment_id,
                                        hdr.failover_epoch, replid_str, eff_val_hlc, ksds);
                 }
                 server.aa_lww_remote_lost_total++;
@@ -5145,11 +5172,11 @@ void aaframeCommand(client *c) {
         if (cur != NULL) {
             aaKeyMeta *km = aaGetKeyMeta(cur);
             if (km && km->hlc != 0) {
-                int cmp_val = aaHlcCompare(eff_val_hlc, hdr.region_id, km->hlc, km->region_id);
+                int cmp_val = aaHlcCompare(eff_val_hlc, hdr.deployment_id, km->hlc, km->deployment_id);
                 if (cmp_val == 0) {
                     if (km->flags & AA_KEY_FLAG_IS_CRDT) {
-                        /* CRDT (rank 2) beats LIVE_STR (rank 1) on equal (hlc, region_id). */
-                        aaLogSameRegionTie("str-vs-crdt", &hdr_sid, hdr.region_id,
+                        /* CRDT (rank 2) beats LIVE_STR (rank 1) on equal (hlc, deployment_id). */
+                        aaLogSameDeploymentTie("str-vs-crdt", &hdr_sid, hdr.deployment_id,
                                            hdr.failover_epoch, replid_str, eff_val_hlc, ksds);
                         server.aa_lww_remote_lost_total++;
                         lost_frame = 1;
@@ -5205,7 +5232,7 @@ void aaframeCommand(client *c) {
                         sdsfree(cur_dump.io.buffer.ptr);
                     }
                     if (pcmp != 0) {
-                        aaLogSameRegionTie("live-tie", &hdr_sid, hdr.region_id,
+                        aaLogSameDeploymentTie("live-tie", &hdr_sid, hdr.deployment_id,
                                            hdr.failover_epoch, replid_str, eff_val_hlc, ksds);
                     }
                     if (pcmp <= 0) {
@@ -5220,23 +5247,23 @@ void aaframeCommand(client *c) {
                     int crdt_survived = 1;
                     if ((km->flags & AA_KEY_FLAG_IS_CRDT) && aa_hooks.on_tombstone_apply) {
                         server.aa_type_clash_total++;
-                        crdt_survived = aa_hooks.on_tombstone_apply(db, ksds, klen, eff_val_hlc, hdr.region_id);
+                        crdt_survived = aa_hooks.on_tombstone_apply(db, ksds, klen, eff_val_hlc, hdr.deployment_id);
                         signalModifiedKey(NULL, db, key);
                         server.dirty++;
                         cur = crdt_survived ? dbFind(db, ksds) : NULL;
                         km = cur ? aaGetKeyMeta(cur) : NULL;
                     }
                     if (crdt_survived && cur && km && (hdr.flags & AA_FLAG_HAS_VAL_HLC) &&
-                        aaHlcCompare(eff_ttl_hlc, hdr.region_id, km->hlc, km->region_id) > 0) {
+                        aaHlcCompare(eff_ttl_hlc, hdr.deployment_id, km->hlc, km->deployment_id) > 0) {
                         uint64_t old_ttl_hlc = 0;
                         uint16_t old_ttl_reg = 0;
                         if (!aaTtlMetaFind(db, ksds, klen, &old_ttl_hlc, &old_ttl_reg, NULL) ||
-                            aaHlcCompare(eff_ttl_hlc, hdr.region_id, old_ttl_hlc, old_ttl_reg) > 0) {
+                            aaHlcCompare(eff_ttl_hlc, hdr.deployment_id, old_ttl_hlc, old_ttl_reg) > 0) {
                             if (pxat == EXPIRY_NONE)
                                 removeExpire(db, key);
                             else
                                 cur = setExpire(NULL, db, key, pxat);
-                            aaTtlMetaSet(db, ksds, klen, eff_ttl_hlc, hdr.region_id, (pxat == EXPIRY_NONE));
+                            aaTtlMetaSet(db, ksds, klen, eff_ttl_hlc, hdr.deployment_id, (pxat == EXPIRY_NONE));
                             km = aaGetKeyMeta(cur);
                             if (km) km->flags |= AA_KEY_FLAG_HAS_TTL_META;
                             signalModifiedKey(NULL, db, key);
@@ -5265,7 +5292,7 @@ void aaframeCommand(client *c) {
         long long preserved_exp = EXPIRY_NONE;
         uint16_t meta_flags = 0;
         if (had_ttl_meta && !(hdr.flags & AA_FLAG_HAS_VAL_HLC)) {
-            if (aaHlcCompare(hdr.hlc, hdr.region_id, prev_ttl_hlc, prev_ttl_reg) > 0) {
+            if (aaHlcCompare(hdr.hlc, hdr.deployment_id, prev_ttl_hlc, prev_ttl_reg) > 0) {
                 aaTtlMetaDelete(db, ksds, klen);
             } else if (cur != NULL) {
                 preserve_ttl = 1;
@@ -5273,7 +5300,7 @@ void aaframeCommand(client *c) {
                 meta_flags |= AA_KEY_FLAG_HAS_TTL_META;
             }
         } else if (hdr.flags & AA_FLAG_HAS_VAL_HLC) {
-            aaTtlMetaSet(db, ksds, klen, eff_ttl_hlc, hdr.region_id, (pxat == EXPIRY_NONE));
+            aaTtlMetaSet(db, ksds, klen, eff_ttl_hlc, hdr.deployment_id, (pxat == EXPIRY_NONE));
             meta_flags |= AA_KEY_FLAG_HAS_TTL_META;
         }
 
@@ -5284,7 +5311,7 @@ void aaframeCommand(client *c) {
             if (final_exp != EXPIRY_NONE) {
                 newval = setExpire(NULL, db, key, final_exp);
             }
-            aaStampKeyMeta(newval, eff_val_hlc, hdr.region_id, meta_flags);
+            aaStampKeyMeta(newval, eff_val_hlc, hdr.deployment_id, meta_flags);
             signalModifiedKey(NULL, db, key);
             if (!is_aof_replay && !is_local_ha_repl) aaPropagateLocalOnly(db, sub_argv, sub_argc);
             server.aa_lww_remote_won_total++;
@@ -5319,7 +5346,7 @@ void aaframeCommand(client *c) {
                     if (rex != EXPIRY_NONE) {
                         newval = setExpire(NULL, db, key, rex);
                     }
-                    aaStampKeyMeta(newval, eff_val_hlc, hdr.region_id, meta_flags);
+                    aaStampKeyMeta(newval, eff_val_hlc, hdr.deployment_id, meta_flags);
                     signalModifiedKey(NULL, db, key);
                     notifyKeyspaceEvent(NOTIFY_GENERIC, "restore", key, db->id);
                     if (!is_aof_replay && !is_local_ha_repl) aaPropagateLocalOnly(db, sub_argv, sub_argc);
@@ -5344,7 +5371,7 @@ relay_and_aof:
         uint8_t is_split = (hdr.flags & AA_FLAG_SPLIT_RECONCILED) ? 1 : 0;
         if (is_self_orphan) {
             /* Never poison v_repl[self] or self backlog with a foreign origin_replid. */
-            aaOriginOffset *self_v = aaGetOrCreateVRepl(&server.aa_shard_id, (uint16_t)server.aa_region_id);
+            aaOriginOffset *self_v = aaGetOrCreateVRepl(&server.aa_shard_id, (uint16_t)server.aa_deployment_id);
             if (hdr.origin_offset != 0 && aaDedupInsert(self_v, replid_str, hdr.origin_offset, is_split) != C_OK) {
                 serverLog(LL_WARNING, "AA: Dedup table cap reached for self orphan; resetting peer link");
                 freeClientAsync(c);
@@ -5360,7 +5387,7 @@ relay_and_aof:
             sdsfree(canon_frame);
             goto done;
         }
-        aaOriginOffset *dv = aaGetOrCreateVRepl(&hdr_sid, hdr.region_id);
+        aaOriginOffset *dv = aaGetOrCreateVRepl(&hdr_sid, hdr.deployment_id);
         if (dv->origin_replid[0] && strcmp(dv->origin_replid, replid_str) != 0 && hdr.failover_epoch > dv->epoch) {
             aaDedupReset(dv);
         }
@@ -5377,7 +5404,7 @@ relay_and_aof:
              * avoiding per-frame fsync churn and unknown-UUID entries in aa-lineage.conf. */
             aaKnownPeer *kp = aaFindKnownPeer(&hdr_sid);
             if (kp != NULL && kp->force_fullsync_persisted && !kp->reintegration_fenced && !kp->retired) {
-                if (aaLineageSetPeerForceFullsync(&hdr_sid, hdr.region_id, 0) == C_OK) {
+                if (aaLineageSetPeerForceFullsync(&hdr_sid, hdr.deployment_id, 0) == C_OK) {
                     kp->force_fullsync_persisted = 0;
                 } else {
                     char us[AA_SHARD_ID_STR_MAX + 1];
@@ -5396,14 +5423,14 @@ relay_and_aof:
         }
         if (c->flag.icr_peer && canon_len > 0) {
             int direct_origin = (c->aa && c->aa->has_peer_uuid && aaShardIdEq(&c->aa->peer_shard_id, &hdr_sid));
-            aaAdvanceVReplEx(&hdr_sid, hdr.region_id, replid_str, hdr.failover_epoch,
+            aaAdvanceVReplEx(&hdr_sid, hdr.deployment_id, replid_str, hdr.failover_epoch,
                              hdr.origin_offset, (uint64_t)canon_len, hdr.hlc, direct_origin);
         }
     }
     if (!is_aof_replay) {
         if (!is_slot_migration) {
-            aaBacklogAppendEx(&hdr_sid, canon_hdr.region_id, canon_frame, canon_len, canon_hdr.hlc,
-                              region_overflow, region_overflow_len);
+            aaBacklogAppendEx(&hdr_sid, canon_hdr.deployment_id, canon_frame, canon_len, canon_hdr.hlc,
+                              deployment_overflow, deployment_overflow_len);
             if (!aaShardIdEq(&hdr_sid, &server.aa_shard_id)) {
                 aaOriginBacklog *ob = aaFindOriginBacklog(&hdr_sid);
                 if (ob && replid_str[0] != '\0') {
@@ -5417,8 +5444,8 @@ relay_and_aof:
             }
             if (!is_local_ha_repl) {
                 aaSendFrameToOutboundPeers(canon_frame, canon_len, canon_hdr.seen_mask,
-                                           &hdr_sid, canon_hdr.region_id, canon_hdr.origin_offset,
-                                           canon_hdr.hlc, region_overflow, region_overflow_len);
+                                           &hdr_sid, canon_hdr.deployment_id, canon_hdr.origin_offset,
+                                           canon_hdr.hlc, deployment_overflow, deployment_overflow_len);
                 aaFeedLocalHaReplicasFrame(canon_hdr.dbid, &canon_hdr, prev_hlc, val_hlc, sub_argv, sub_argc, !lost_frame);
             }
         }
@@ -5752,7 +5779,7 @@ static void aaFullSyncSendChunkHandler(connection *conn) {
     /* Snapshot fully transmitted; detach write handler before backlog catch-up & online promotion. */
     connSetWriteHandler(conn, NULL);
     aaKnownPeer *kp = aaShardIdIsValid(&s->peer_shard_id) ? aaFindKnownPeer(&s->peer_shard_id) : NULL;
-    uint16_t peer_reg = kp && kp->region_id ? kp->region_id : (peer->aa ? peer->aa->peer_region_id : 0);
+    uint16_t peer_reg = kp && kp->deployment_id ? kp->deployment_id : (peer->aa ? peer->aa->peer_deployment_id : 0);
     int replay_ok = aaReplayFromForkSnapshot(s, peer, kp, peer_reg);
     char peer_uuid_str[AA_SHARD_ID_STR_MAX + 1];
     aaShardIdToStr(&s->peer_shard_id, peer_uuid_str);
@@ -5775,7 +5802,7 @@ static void aaFullSyncSendChunkHandler(connection *conn) {
         return;
     }
     if (kp && !kp->reintegration_fenced && kp->force_fullsync_persisted) {
-        if (aaLineageSetPeerForceFullsync(&kp->shard_id, kp->region_id, 0) != C_OK) {
+        if (aaLineageSetPeerForceFullsync(&kp->shard_id, kp->deployment_id, 0) != C_OK) {
             serverLog(LL_WARNING,
                       "AA: Failed to clear persisted force_fullsync for shard_id=%s after FULLSYNC_AA",
                       peer_uuid_str);
@@ -5905,7 +5932,7 @@ static void aaSendFullSyncRdb(client *c, const uint8_t *slot_filter_bmp, const c
     s->tmp_fd = -1;
     s->sync_gen = sync_gen;
     s->peer_shard_id = aas->peer_shard_id;
-    s->peer_region_id = aas->peer_region_id;
+    s->peer_deployment_id = aas->peer_deployment_id;
     if (slot_filter_bmp) {
         memcpy(s->slot_filter_bmp, slot_filter_bmp, AA_SLOT_BITMAP_BYTES);
         s->has_slot_filter = 1;
@@ -5923,7 +5950,7 @@ static void aaSendFullSyncRdb(client *c, const uint8_t *slot_filter_bmp, const c
             aaOriginBacklog *b = ln->value;
             aaFullSyncForkOrigin *fo = &s->fork_origins[s->fork_origin_count++];
             fo->shard_id = b->shard_id;
-            fo->region_id = b->region_id;
+            fo->deployment_id = b->deployment_id;
             fo->end_offset = b->end_offset;
             fo->failover_epoch = b->failover_epoch;
             aaCopyReplid(fo->active_replid, b->active_replid);
@@ -5936,7 +5963,7 @@ static void aaSendFullSyncRdb(client *c, const uint8_t *slot_filter_bmp, const c
     if (!saw_self) {
         aaFullSyncForkOrigin *fo = &s->fork_origins[s->fork_origin_count++];
         fo->shard_id = server.aa_shard_id;
-        fo->region_id = (uint16_t)server.aa_region_id;
+        fo->deployment_id = (uint16_t)server.aa_deployment_id;
         fo->end_offset = 0;
         fo->failover_epoch = aaCurrentEpoch();
         aaCopyReplid(fo->active_replid, server.replid);
@@ -6137,7 +6164,7 @@ static uint64_t aaBumpPendingSyncGen(aaKnownPeer *kp) {
     return kp->pending_sync_gen;
 }
 
-static void aaTriggerReverseForkPull(const aaShardId *peer_uuid, uint16_t peer_region_id) {
+static void aaTriggerReverseForkPull(const aaShardId *peer_uuid, uint16_t peer_deployment_id) {
     if (!server.aa_peer_links || !peer_uuid || !aaShardIdIsValid(peer_uuid)) return;
     listIter li;
     listNode *ln;
@@ -6146,7 +6173,7 @@ static void aaTriggerReverseForkPull(const aaShardId *peer_uuid, uint16_t peer_r
         aaPeerLink *link = ln->value;
         if (link->has_peer_uuid && aaShardIdEq(&link->peer_shard_id, peer_uuid)) {
             link->force_fullsync = 1;
-            if (aaLineageSetPeerForceFullsync(peer_uuid, peer_region_id, 1) != C_OK) {
+            if (aaLineageSetPeerForceFullsync(peer_uuid, peer_deployment_id, 1) != C_OK) {
                 char ustr[AA_SHARD_ID_STR_MAX + 1];
                 aaShardIdToStr(peer_uuid, ustr);
                 serverLog(LL_WARNING, "AA: Failed to persist force_fullsync for uuid=%s on reverse fork pull",
@@ -6176,13 +6203,13 @@ void fullsyncAACommand(client *c) {
     }
     aaCheckClusterTopology();
     if (aaIsTopologyFenced()) {
-        static const char topo_msg[] = "-DUPLICATE_SHARD_ID intra-region multi-primary\r\n";
+        static const char topo_msg[] = "-DUPLICATE_SHARD_ID intra-deployment multi-primary\r\n";
         aaWritePeerProto(c, topo_msg, sizeof(topo_msg) - 1);
         c->flag.close_after_reply = 1;
         return;
     }
-    if (!c->aa || !c->aa->has_peer_uuid || c->aa->peer_region_id == 0) {
-        addReplyError(c, "REPLCONF aa-peer and region-id required before FULLSYNC_AA");
+    if (!c->aa || !c->aa->has_peer_uuid || c->aa->peer_deployment_id == 0) {
+        addReplyError(c, "REPLCONF aa-peer and deployment-id (or region-id) required before FULLSYNC_AA");
         return;
     }
 
@@ -6214,19 +6241,19 @@ void fullsyncAACommand(client *c) {
         has_peer_epoch = 1;
         arg_idx = 4;
     }
-    /* Check cross-region shard_id collisions before self zombie-epoch fencing.
-     * Zombie-fence checks compare shard_id (never region_id) because multiple
-     * active shards in the same region legitimately share region_id with
+    /* Check cross-deployment shard_id collisions before self zombie-epoch fencing.
+     * Zombie-fence checks compare shard_id (never deployment_id) because multiple
+     * active shards in the same deployment legitimately share deployment_id with
      * independent failover epochs. */
     aaKnownPeer *existing_kp = aaFindKnownPeer(&peer_uuid);
-    if ((aaShardIdEq(&peer_uuid, &server.aa_shard_id) && aas->peer_region_id != (uint16_t)server.aa_region_id) ||
-        (existing_kp && existing_kp->region_id != 0 && existing_kp->region_id != aas->peer_region_id)) {
+    if ((aaShardIdEq(&peer_uuid, &server.aa_shard_id) && aas->peer_deployment_id != (uint16_t)server.aa_deployment_id) ||
+        (existing_kp && existing_kp->deployment_id != 0 && existing_kp->deployment_id != aas->peer_deployment_id)) {
         server.aa_duplicate_shard_id_total++;
         char pstr[AA_SHARD_ID_STR_MAX + 1];
         aaShardIdToStr(&peer_uuid, pstr);
-        serverLog(LL_WARNING, "AA: Rejecting sync due to cross-region duplicate shard_id=%s region=%u",
-                  pstr, (unsigned)aas->peer_region_id);
-        static const char dup_msg[] = "-DUPLICATE_SHARD_ID cross-region shard_id collision\r\n";
+        serverLog(LL_WARNING, "AA: Rejecting sync due to cross-deployment duplicate shard_id=%s deployment=%u",
+                  pstr, (unsigned)aas->peer_deployment_id);
+        static const char dup_msg[] = "-DUPLICATE_SHARD_ID cross-deployment shard_id collision\r\n";
         aaWritePeerProto(c, dup_msg, sizeof(dup_msg) - 1);
         c->flag.close_after_reply = 1;
         return;
@@ -6236,7 +6263,7 @@ void fullsyncAACommand(client *c) {
             server.aa_zombie_write_fenced = 1;
             server.aa_zombie_fenced = 1;
             sds zerr = sdscatprintf(sdsempty(), "-AAFENCED_ZOMBIE %d %llu\r\n",
-                                    server.aa_region_id, (unsigned long long)peer_epoch);
+                                    server.aa_deployment_id, (unsigned long long)peer_epoch);
             aaWritePeerProto(c, zerr, sdslen(zerr));
             sdsfree(zerr);
             c->flag.close_after_reply = 1;
@@ -6280,7 +6307,7 @@ void fullsyncAACommand(client *c) {
     }
 
     uint64_t sync_gen = 0;
-    aaKnownPeer *kp = aaGetOrCreateKnownPeer(&peer_uuid, aas->peer_region_id, 1);
+    aaKnownPeer *kp = aaGetOrCreateKnownPeer(&peer_uuid, aas->peer_deployment_id, 1);
 
     if (kp->reintegration_fenced) {
         sync_gen = aaBumpPendingSyncGen(kp);
@@ -6315,13 +6342,13 @@ void psyncAACommand(client *c) {
     }
     aaCheckClusterTopology();
     if (aaIsTopologyFenced()) {
-        static const char topo_msg[] = "-DUPLICATE_SHARD_ID intra-region multi-primary\r\n";
+        static const char topo_msg[] = "-DUPLICATE_SHARD_ID intra-deployment multi-primary\r\n";
         aaWritePeerProto(c, topo_msg, sizeof(topo_msg) - 1);
         c->flag.close_after_reply = 1;
         return;
     }
-    if (!c->aa || !c->aa->has_peer_uuid || c->aa->peer_region_id == 0) {
-        addReplyError(c, "REPLCONF aa-peer and region-id required before PSYNC_AA");
+    if (!c->aa || !c->aa->has_peer_uuid || c->aa->peer_deployment_id == 0) {
+        addReplyError(c, "REPLCONF aa-peer and deployment-id (or region-id) required before PSYNC_AA");
         return;
     }
     if (c->argc < 3) {
@@ -6350,19 +6377,19 @@ void psyncAACommand(client *c) {
         has_peer_epoch = 1;
         count_idx = 4;
     }
-    /* Check cross-region shard_id collisions before self zombie-epoch fencing.
-     * Zombie-fence checks compare shard_id (never region_id) because multiple
-     * active shards in the same region legitimately share region_id with
+    /* Check cross-deployment shard_id collisions before self zombie-epoch fencing.
+     * Zombie-fence checks compare shard_id (never deployment_id) because multiple
+     * active shards in the same deployment legitimately share deployment_id with
      * independent failover epochs. */
     aaKnownPeer *existing_kp = aaFindKnownPeer(&peer_uuid);
-    if ((aaShardIdEq(&peer_uuid, &server.aa_shard_id) && aas->peer_region_id != (uint16_t)server.aa_region_id) ||
-        (existing_kp && existing_kp->region_id != 0 && existing_kp->region_id != aas->peer_region_id)) {
+    if ((aaShardIdEq(&peer_uuid, &server.aa_shard_id) && aas->peer_deployment_id != (uint16_t)server.aa_deployment_id) ||
+        (existing_kp && existing_kp->deployment_id != 0 && existing_kp->deployment_id != aas->peer_deployment_id)) {
         server.aa_duplicate_shard_id_total++;
         char pstr[AA_SHARD_ID_STR_MAX + 1];
         aaShardIdToStr(&peer_uuid, pstr);
-        serverLog(LL_WARNING, "AA: Rejecting sync due to cross-region duplicate shard_id=%s region=%u",
-                  pstr, (unsigned)aas->peer_region_id);
-        static const char dup_msg[] = "-DUPLICATE_SHARD_ID cross-region shard_id collision\r\n";
+        serverLog(LL_WARNING, "AA: Rejecting sync due to cross-deployment duplicate shard_id=%s deployment=%u",
+                  pstr, (unsigned)aas->peer_deployment_id);
+        static const char dup_msg[] = "-DUPLICATE_SHARD_ID cross-deployment shard_id collision\r\n";
         aaWritePeerProto(c, dup_msg, sizeof(dup_msg) - 1);
         c->flag.close_after_reply = 1;
         return;
@@ -6372,7 +6399,7 @@ void psyncAACommand(client *c) {
             server.aa_zombie_write_fenced = 1;
             server.aa_zombie_fenced = 1;
             sds zerr = sdscatprintf(sdsempty(), "-AAFENCED_ZOMBIE %d %llu\r\n",
-                                    server.aa_region_id, (unsigned long long)peer_epoch);
+                                    server.aa_deployment_id, (unsigned long long)peer_epoch);
             aaWritePeerProto(c, zerr, sdslen(zerr));
             sdsfree(zerr);
             c->flag.close_after_reply = 1;
@@ -6396,7 +6423,7 @@ void psyncAACommand(client *c) {
         return;
     }
 
-    aaKnownPeer *kp = aaGetOrCreateKnownPeer(&peer_uuid, aas->peer_region_id, 1);
+    aaKnownPeer *kp = aaGetOrCreateKnownPeer(&peer_uuid, aas->peer_deployment_id, 1);
 
 
     if (!strcasecmp(objectGetVal(c->argv[count_idx]), "?")) {
@@ -6502,7 +6529,7 @@ void psyncAACommand(client *c) {
             else if (!c->conn) freeClientAsync(c);
             return;
         }
-        if (!strcmp(fs_mode, "FORK")) aaTriggerReverseForkPull(&peer_uuid, aas->peer_region_id);
+        if (!strcmp(fs_mode, "FORK")) aaTriggerReverseForkPull(&peer_uuid, aas->peer_deployment_id);
         uint64_t sync_gen = 0;
         if (kp->reintegration_fenced) {
             sync_gen = aaBumpPendingSyncGen(kp);
@@ -6544,7 +6571,7 @@ void psyncAACommand(client *c) {
             replay_cap = sv ? sv->durable_offset : 0;
         }
         if (replay_cap > req_self_off) {
-            if (aaReplayBacklogFromOffset(self_b, c, kp, req_self_off, replay_cap, 1, kp->region_id) != C_OK) return;
+            if (aaReplayBacklogFromOffset(self_b, c, kp, req_self_off, replay_cap, 1, kp->deployment_id) != C_OK) return;
         }
     }
 
@@ -6573,7 +6600,7 @@ void psyncAACommand(client *c) {
                 aaOriginOffset *fv = aaFindVRepl(&b->shard_id);
                 replay_cap = fv ? fv->durable_offset : 0;
             }
-            if (aaBacklogReplayOtherUnseen(b, c, kp, kp->region_id, replay_cap) != C_OK) return;
+            if (aaBacklogReplayOtherUnseen(b, c, kp, kp->deployment_id, replay_cap) != C_OK) return;
         }
     }
 
@@ -6742,9 +6769,9 @@ static long long aaIncrRdbLoadTimerProc(aeEventLoop *el, long long id, void *cli
             loader->timer_id = AE_NOMORE;
             aaFreeIncrLoadResources(loader);
             for (size_t i = 0; i < link->pending_sync_count; i++) {
-                uint16_t reg = link->pending_sync_regions[i]
-                                   ? link->pending_sync_regions[i]
-                                   : link->peer_region_id;
+                uint16_t reg = link->pending_sync_deployments[i]
+                                   ? link->pending_sync_deployments[i]
+                                   : link->peer_deployment_id;
                 aaOriginOffset *v = aaGetOrCreateVRepl(&link->pending_sync_ids[i], reg);
                 uint64_t new_ep = link->pending_sync_epochs[i];
                 uint64_t new_off = link->pending_sync_offsets[i];
@@ -6774,9 +6801,9 @@ static long long aaIncrRdbLoadTimerProc(aeEventLoop *el, long long id, void *cli
             link->has_synced_once = 1;
             link->force_fullsync = 0;
             if (link->has_peer_uuid && aaShardIdIsValid(&link->peer_shard_id)) {
-                aaKnownPeer *kp = aaGetOrCreateKnownPeer(&link->peer_shard_id, link->peer_region_id, 1);
+                aaKnownPeer *kp = aaGetOrCreateKnownPeer(&link->peer_shard_id, link->peer_deployment_id, 1);
                 if (!kp->reintegration_fenced && !kp->retired && kp->force_fullsync_persisted) {
-                    if (aaLineageSetPeerForceFullsync(&kp->shard_id, kp->region_id, 0) == C_OK) {
+                    if (aaLineageSetPeerForceFullsync(&kp->shard_id, kp->deployment_id, 0) == C_OK) {
                         kp->force_fullsync_persisted = 0;
                     } else {
                         serverLog(LL_WARNING,
@@ -6858,7 +6885,7 @@ static int aaStartIncrRdbLoad(aaPeerLink *link) {
     aaIncrRdbLoadState *loader = zcalloc(sizeof(*loader));
     loader->link = link;
     loader->peer_shard_id = link->peer_shard_id;
-    loader->peer_region_id = link->peer_region_id;
+    loader->peer_deployment_id = link->peer_deployment_id;
     loader->tmpfile = link->rdb_tmpfile;
     link->rdb_tmpfile = NULL; /* Single owner of tmpfile is now loader. */
     loader->rdb_state = rdb_state;
@@ -7071,7 +7098,7 @@ static void aaPromoteLinkToOnline(aaPeerLink *link) {
     clientSetUser(icr_c, NULL, 1);
     aaClientState *aas = aaEnsureClientState(icr_c);
     aas->peer_shard_id = link->peer_shard_id;
-    aas->peer_region_id = link->peer_region_id;
+    aas->peer_deployment_id = link->peer_deployment_id;
     aas->has_peer_uuid = link->has_peer_uuid;
     aas->peer_link = link;
     link->icr_client = icr_c;
@@ -7136,7 +7163,7 @@ static int aaSendPeerReplconf(aaPeerLink *link, connection *conn) {
     char u_str[AA_SHARD_ID_STR_MAX + 1], reg_str[32], e_str[32];
     aaShardIdToStr(&server.aa_shard_id, u_str);
     int u_len = (int)strlen(u_str);
-    int reg_len = snprintf(reg_str, sizeof(reg_str), "%d", server.aa_region_id);
+    int reg_len = snprintf(reg_str, sizeof(reg_str), "%d", server.aa_deployment_id);
     int e_len = snprintf(e_str, sizeof(e_str), "%llu", (unsigned long long)aaCurrentEpoch());
     char r_str[AA_REPLID_SIZE + 1];
     aaCopyReplid(r_str, server.replid);
@@ -7191,7 +7218,7 @@ static void aaParseStreamStartHeader(aaPeerLink *link, const char *line_after_uu
     size_t max_pairs = (pair_start < argc) ? (size_t)(argc - pair_start) : 0;
     if (is_fullsync && max_pairs > 0) {
         link->pending_sync_ids = zcalloc(max_pairs * sizeof(*link->pending_sync_ids));
-        link->pending_sync_regions = zcalloc(max_pairs * sizeof(*link->pending_sync_regions));
+        link->pending_sync_deployments = zcalloc(max_pairs * sizeof(*link->pending_sync_deployments));
         link->pending_sync_replids = zcalloc(max_pairs * sizeof(*link->pending_sync_replids));
         link->pending_sync_epochs = zcalloc(max_pairs * sizeof(*link->pending_sync_epochs));
         link->pending_sync_offsets = zcalloc(max_pairs * sizeof(*link->pending_sync_offsets));
@@ -7213,12 +7240,12 @@ static void aaParseStreamStartHeader(aaPeerLink *link, const char *line_after_uu
             if (is_fullsync) {
                 size_t idx = link->pending_sync_count++;
                 link->pending_sync_ids[idx] = u;
-                link->pending_sync_regions[idx] = link->peer_region_id;
+                link->pending_sync_deployments[idx] = link->peer_deployment_id;
                 aaCopyReplid(link->pending_sync_replids[idx], r);
                 link->pending_sync_epochs[idx] = ep;
                 link->pending_sync_offsets[idx] = off;
             } else {
-                aaOriginOffset *v = aaGetOrCreateVRepl(&u, link->peer_region_id);
+                aaOriginOffset *v = aaGetOrCreateVRepl(&u, link->peer_deployment_id);
                 if (off > v->offset) {
                     v->offset = off;
                     aaCopyReplid(v->origin_replid, r);
@@ -7634,7 +7661,7 @@ static void aaPeerSyncHandler(connection *conn) {
                 if (link->has_peer_uuid && aaShardIdIsValid(&link->peer_shard_id)) {
                     /* Do not pre-set force_fullsync_persisted before aaLineageSetPeerForceFullsync(),
                      * or its unchanged-flag short-circuit will skip aaLineageConfSaveAtomic(). */
-                    if (aaLineageSetPeerForceFullsync(&link->peer_shard_id, link->peer_region_id, 1) != C_OK) {
+                    if (aaLineageSetPeerForceFullsync(&link->peer_shard_id, link->peer_deployment_id, 1) != C_OK) {
                         serverLog(LL_WARNING, "AA: Failed to persist force_fullsync for uuid=%s on -AAFENCED",
                                   peer_uuid_str);
                     }
@@ -7671,7 +7698,7 @@ static void aaPeerSyncHandler(connection *conn) {
                 aaParseStreamStartHeader(link, sp + 1, 0);
                 link->has_synced_once = 1;
                 link->force_fullsync = 0;
-                aaKnownPeer *kp = aaGetOrCreateKnownPeer(&link->peer_shard_id, link->peer_region_id, 1);
+                aaKnownPeer *kp = aaGetOrCreateKnownPeer(&link->peer_shard_id, link->peer_deployment_id, 1);
                 /* Do NOT clear reintegration_fenced here; wait for matching sync-gen ack. */
                 kp->last_ack_mstime = mstime();
                 sdsfree(line);
@@ -7781,7 +7808,7 @@ sds aaFormatVRepl2String(int durable_only) {
         out = sdscatprintf(out, "%s%s@%u=%s:%llu:%llu:%llu",
                            first ? "" : ",",
                            ustr,
-                           (unsigned)v->region_id,
+                           (unsigned)v->deployment_id,
                            r,
                            (unsigned long long)v->epoch,
                            (unsigned long long)v->offset,
@@ -8018,7 +8045,7 @@ void aaCron(void) {
 /* ---------- Admin / Diagnostic Commands ---------- */
 
 typedef struct aaRetireWriterCand {
-    uint16_t region_id;
+    uint16_t deployment_id;
     uint64_t epoch;
     uint64_t replid_tag;
 } aaRetireWriterCand;
@@ -8032,12 +8059,12 @@ typedef struct aaRetireExistingBackup {
 static void aaCollectRetireCand(aaRetireWriterCand **cands,
                                 size_t *cnt,
                                 size_t *cap,
-                                uint16_t region_id,
+                                uint16_t deployment_id,
                                 uint64_t epoch,
                                 uint64_t replid_tag) {
-    if (region_id == 0 || replid_tag == 0) return;
+    if (deployment_id == 0 || replid_tag == 0) return;
     for (size_t i = 0; i < *cnt; i++) {
-        if ((*cands)[i].region_id == region_id &&
+        if ((*cands)[i].deployment_id == deployment_id &&
             (*cands)[i].epoch == epoch &&
             (*cands)[i].replid_tag == replid_tag) {
             return;
@@ -8048,7 +8075,7 @@ static void aaCollectRetireCand(aaRetireWriterCand **cands,
         *cands = zrealloc(*cands, ncap * sizeof(**cands));
         *cap = ncap;
     }
-    (*cands)[*cnt].region_id = region_id;
+    (*cands)[*cnt].deployment_id = deployment_id;
     (*cands)[*cnt].epoch = epoch;
     (*cands)[*cnt].replid_tag = replid_tag;
     (*cnt)++;
@@ -8080,6 +8107,7 @@ void aaCommand(client *c) {
         sds info = sdscatprintf(sdsempty(),
                                 "aa_enabled:%d\r\n"
                                 "aa_proto_version:%d\r\n"
+                                "aa_deployment_id:%d\r\n"
                                 "aa_region_id:%d\r\n"
                                 "aa_shard_id:%s\r\n"
                                 "aa_shard_id_kind:%s\r\n"
@@ -8106,6 +8134,7 @@ void aaCommand(client *c) {
                                 "durable_hlc_watermark:%llu\r\n"
                                 "lww_remote_won_total:%llu\r\n"
                                 "lww_remote_lost_total:%llu\r\n"
+                                "same_deployment_tie_total:%llu\r\n"
                                 "same_region_tie_total:%llu\r\n"
                                 "streams_retired_count:%zu\r\n"
                                 "streams_retired_gc_total:%llu\r\n"
@@ -8135,7 +8164,8 @@ void aaCommand(client *c) {
                                 "v_repl2:%s\r\n",
                                 server.aa_enabled,
                                 server.aa_proto_version,
-                                server.aa_region_id,
+                                server.aa_deployment_id,
+                                server.aa_deployment_id,
                                 self_uuid_str,
                                 server.aa_shard_id.kind == AA_SHARD_ID_CLUSTER_HEX40 ? "cluster_hex40" :
                                     (server.aa_shard_id.kind == AA_SHARD_ID_UUID4 ? "uuid4" : "none"),
@@ -8162,7 +8192,8 @@ void aaCommand(client *c) {
                                 (unsigned long long)server.aa_durable_hlc_watermark,
                                 (unsigned long long)server.aa_lww_remote_won_total,
                                 (unsigned long long)server.aa_lww_remote_lost_total,
-                                (unsigned long long)server.aa_same_region_tie_total,
+                                (unsigned long long)server.aa_same_deployment_tie_total,
+                                (unsigned long long)server.aa_same_deployment_tie_total,
                                 retired_cnt,
                                 (unsigned long long)server.aa_streams_retired_gc_total,
                                 (unsigned long long)server.aa_crdt_archived_slots_total,
@@ -8198,11 +8229,11 @@ void aaCommand(client *c) {
         int ffp_first = 1;
         osh = sdscatprintf(osh, "%s=%llu",
                            self_uuid_str, (unsigned long long)aaComputeOriginStableHorizon(&server.aa_shard_id));
-        if (server.aa_region_id > 0) {
-            seen_regs[seen_reg_cnt++] = (uint16_t)server.aa_region_id;
+        if (server.aa_deployment_id > 0) {
+            seen_regs[seen_reg_cnt++] = (uint16_t)server.aa_deployment_id;
             rsh = sdscatprintf(rsh, "%d=%llu",
-                               server.aa_region_id,
-                               (unsigned long long)aaComputeRegionStableHorizon((uint16_t)server.aa_region_id));
+                               server.aa_deployment_id,
+                               (unsigned long long)aaComputeDeploymentStableHorizon((uint16_t)server.aa_deployment_id));
         }
         if (server.aa_known_peers) {
             listIter li;
@@ -8219,10 +8250,10 @@ void aaCommand(client *c) {
                 }
                 osh = sdscatprintf(osh, ",%s=%llu",
                                    kp_uuid, (unsigned long long)aaComputeOriginStableHorizon(&kp->shard_id));
-                if (kp->region_id > 0) {
+                if (kp->deployment_id > 0) {
                     int found = 0;
                     for (size_t ri = 0; ri < seen_reg_cnt; ri++) {
-                        if (seen_regs[ri] == kp->region_id) { found = 1; break; }
+                        if (seen_regs[ri] == kp->deployment_id) { found = 1; break; }
                     }
                     if (!found) {
                         if (seen_reg_cnt == seen_reg_cap) {
@@ -8233,11 +8264,11 @@ void aaCommand(client *c) {
                             seen_regs = nptr;
                             seen_reg_cap = ncap;
                         }
-                        seen_regs[seen_reg_cnt++] = kp->region_id;
+                        seen_regs[seen_reg_cnt++] = kp->deployment_id;
                         if (sdslen(rsh) > 0) rsh = sdscatlen(rsh, ",", 1);
                         rsh = sdscatprintf(rsh, "%u=%llu",
-                                           (unsigned)kp->region_id,
-                                           (unsigned long long)aaComputeRegionStableHorizon(kp->region_id));
+                                           (unsigned)kp->deployment_id,
+                                           (unsigned long long)aaComputeDeploymentStableHorizon(kp->deployment_id));
                     }
                 }
             }
@@ -8246,9 +8277,11 @@ void aaCommand(client *c) {
         info = sdscatprintf(info,
                             "force_fullsync_peers:%s\r\n"
                             "origin_stable_horizon:%s\r\n"
+                            "deployment_stable_horizon:%s\r\n"
                             "region_stable_horizon:%s\r\n",
                             ffp_first ? "-" : ffp,
                             osh,
+                            sdslen(rsh) ? rsh : "-",
                             sdslen(rsh) ? rsh : "-");
         sdsfree(ffp);
         sdsfree(osh);
@@ -8268,7 +8301,7 @@ void aaCommand(client *c) {
             uint8_t tflags = 0;
             sds k = objectGetVal(c->argv[2]);
             if (aaTombstoneFind(c->db, k, sdslen(k), &thlc, &treg, &tflags)) {
-                sds rep = sdscatprintf(sdsempty(), "tombstone hlc=%llu region=%u flags=%u",
+                sds rep = sdscatprintf(sdsempty(), "tombstone hlc=%llu deployment=%u flags=%u",
                                        (unsigned long long)thlc, treg, tflags);
                 addReplyBulkSds(c, rep);
             } else {
@@ -8288,11 +8321,11 @@ void aaCommand(client *c) {
         int has_ttl = aaTtlMetaFind(c->db, k, sdslen(k), &ttl_hlc, &ttl_reg, &persisted);
         sds rep = has_ttl
                       ? sdscatprintf(sdsempty(),
-                                     "live hlc=%llu region=%u flags=%u ttl_hlc=%llu ttl_region=%u persisted=%u",
-                                     (unsigned long long)km->hlc, km->region_id, km->flags,
+                                     "live hlc=%llu deployment=%u flags=%u ttl_hlc=%llu ttl_deployment=%u persisted=%u",
+                                     (unsigned long long)km->hlc, km->deployment_id, km->flags,
                                      (unsigned long long)ttl_hlc, ttl_reg, persisted)
-                      : sdscatprintf(sdsempty(), "live hlc=%llu region=%u flags=%u",
-                                     (unsigned long long)km->hlc, km->region_id, km->flags);
+                      : sdscatprintf(sdsempty(), "live hlc=%llu deployment=%u flags=%u",
+                                     (unsigned long long)km->hlc, km->deployment_id, km->flags);
         addReplyBulkSds(c, rep);
         return;
     }
@@ -8369,8 +8402,8 @@ void aaCommand(client *c) {
                     ustr[0] = '-';
                     ustr[1] = '\0';
                 }
-                sds s = sdscatprintf(sdsempty(), "%s:%d shard_id=%s region=%u state=%d retired=%d last_error=%s",
-                                     link->host, link->port, ustr, (unsigned)link->peer_region_id,
+                sds s = sdscatprintf(sdsempty(), "%s:%d shard_id=%s deployment=%u state=%d retired=%d last_error=%s",
+                                     link->host, link->port, ustr, (unsigned)link->peer_deployment_id,
                                      (int)link->state, link->retired,
                                      (link->last_error && sdslen(link->last_error)) ? link->last_error : "none");
                 addReplyBulkSds(c, s);
@@ -8410,9 +8443,9 @@ void aaCommand(client *c) {
                     char ustr[AA_SHARD_ID_STR_MAX + 1];
                     aaShardIdToStr(&kp->shard_id, ustr);
                     sds s = sdscatprintf(sdsempty(),
-                                         "shard_id=%s region=%u active=%d fenced=%d retired=%d retired_hlc=%llu acked_hlc=%llu",
+                                         "shard_id=%s deployment=%u active=%d fenced=%d retired=%d retired_hlc=%llu acked_hlc=%llu",
                                          ustr,
-                                         (unsigned)kp->region_id,
+                                         (unsigned)kp->deployment_id,
                                          kp->active_in_quorum,
                                          kp->reintegration_fenced,
                                          kp->retired,
@@ -8479,18 +8512,18 @@ void aaCommand(client *c) {
             aaOriginOffset *v = aaFindVRepl(&uuid);
             if (v && v->last_applied_hlc > new_retired_hlc) new_retired_hlc = v->last_applied_hlc;
 
-            /* Collect deduplicated (region_id, epoch, replid_tag) candidates before single atomic persist. */
+            /* Collect deduplicated (deployment_id, epoch, replid_tag) candidates before single atomic persist. */
             aaRetireWriterCand *cands = NULL;
             size_t cand_cnt = 0, cand_cap = 0;
-            uint16_t reg = kp->region_id;
+            uint16_t reg = kp->deployment_id;
             if (v && v->origin_replid[0]) {
-                uint16_t vr = reg ? reg : v->region_id;
+                uint16_t vr = reg ? reg : v->deployment_id;
                 aaCollectRetireCand(&cands, &cand_cnt, &cand_cap,
                                     vr, v->epoch, aaReplidTag64(v->origin_replid));
             }
             aaOriginBacklog *b = aaFindOriginBacklog(&uuid);
             if (b) {
-                uint16_t br = reg ? reg : b->region_id;
+                uint16_t br = reg ? reg : b->deployment_id;
                 if (b->active_replid[0]) {
                     aaCollectRetireCand(&cands, &cand_cnt, &cand_cap,
                                         br, b->failover_epoch, aaReplidTag64(b->active_replid));
@@ -8512,7 +8545,7 @@ void aaCommand(client *c) {
             size_t new_needed = 0;
             size_t existing_cnt = 0;
             for (size_t i = 0; i < cand_cnt; i++) {
-                if (aaFindRetiredWriter(cands[i].region_id, cands[i].epoch, cands[i].replid_tag)) {
+                if (aaFindRetiredWriter(cands[i].deployment_id, cands[i].epoch, cands[i].replid_tag)) {
                     existing_cnt++;
                 } else {
                     new_needed++;
@@ -8533,7 +8566,7 @@ void aaCommand(client *c) {
             size_t backup_cnt = 0;
             int stage_ok = 1;
             for (size_t i = 0; i < cand_cnt; i++) {
-                aaRetiredWriter *ex = aaFindRetiredWriter(cands[i].region_id, cands[i].epoch, cands[i].replid_tag);
+                aaRetiredWriter *ex = aaFindRetiredWriter(cands[i].deployment_id, cands[i].epoch, cands[i].replid_tag);
                 if (ex) {
                     backups[backup_cnt].rw = ex;
                     backups[backup_cnt].prev_hlc = ex->retired_hlc;
@@ -8542,7 +8575,7 @@ void aaCommand(client *c) {
                     if (new_retired_hlc > ex->retired_hlc) ex->retired_hlc = new_retired_hlc;
                     ex->sweep_gen = 0;
                 } else {
-                    if (aaRegisterRetiredWriter(cands[i].region_id, cands[i].epoch,
+                    if (aaRegisterRetiredWriter(cands[i].deployment_id, cands[i].epoch,
                                                 cands[i].replid_tag, new_retired_hlc, 1, 0) != C_OK) {
                         stage_ok = 0;
                         break;
@@ -8703,6 +8736,6 @@ void aaFetchMissingCommand(client *c) {
     aaKeyMeta *km = aaGetKeyMeta(val);
     addReplyArrayLen(c, 3);
     addReplyBulkLongLong(c, km ? (long long)km->hlc : 0);
-    addReplyBulkLongLong(c, km ? km->region_id : 0);
+    addReplyBulkLongLong(c, km ? km->deployment_id : 0);
     addReplyBulk(c, val);
 }

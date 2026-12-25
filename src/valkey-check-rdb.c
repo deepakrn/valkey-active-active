@@ -828,9 +828,9 @@ int redis_check_rdb(char *rdbfilename, FILE *fp) {
                 rdbCheckError("Unsupported RDB_OPCODE_AA_ORIGIN_LINEAGE version %u", (unsigned)ver);
                 goto err;
             }
-            uint16_t src_region_id = vcrGetLE16(hdr + 1);
-            if (src_region_id == 0 || src_region_id > 65534) {
-                rdbCheckError("Invalid AA lineage src_region_id %u", (unsigned)src_region_id);
+            uint16_t src_deployment_id = vcrGetLE16(hdr + 1);
+            if (src_deployment_id == 0 || src_deployment_id > 65534) {
+                rdbCheckError("Invalid AA lineage src_deployment_id %u", (unsigned)src_deployment_id);
                 goto err;
             }
             aaShardId src_id;
@@ -882,7 +882,7 @@ int redis_check_rdb(char *rdbfilename, FILE *fp) {
                 }
                 uint16_t preg = vcrGetLE16(pb + AA_SHARD_ID_WIRE_BYTES);
                 if (preg == 0 || preg > 65534) {
-                    rdbCheckError("Invalid AA lineage peer region_id %u", (unsigned)preg);
+                    rdbCheckError("Invalid AA lineage peer deployment_id %u", (unsigned)preg);
                     goto err;
                 }
                 size_t flg_off = AA_SHARD_ID_WIRE_BYTES + 2 + 8;
@@ -910,7 +910,7 @@ int redis_check_rdb(char *rdbfilename, FILE *fp) {
                 }
                 uint16_t vreg = vcrGetLE16(vb + AA_SHARD_ID_WIRE_BYTES);
                 if (vreg == 0 || vreg > 65534) {
-                    rdbCheckError("Invalid AA lineage vrepl region_id %u", (unsigned)vreg);
+                    rdbCheckError("Invalid AA lineage vrepl deployment_id %u", (unsigned)vreg);
                     goto err;
                 }
                 if (!vcrIsLowerHex40(vb + AA_SHARD_ID_WIRE_BYTES + 2)) {
@@ -932,7 +932,7 @@ int redis_check_rdb(char *rdbfilename, FILE *fp) {
                 uint64_t rw_tag = vcrGetLE64(rb + 10);
                 uint8_t rw_owned = rb[26];
                 if (rw_reg == 0 || rw_reg > 65534) {
-                    rdbCheckError("Invalid AA lineage retired_writer region_id %u at index %u",
+                    rdbCheckError("Invalid AA lineage retired_writer deployment_id %u at index %u",
                                   (unsigned)rw_reg, (unsigned)i);
                     goto err;
                 }
@@ -1035,7 +1035,7 @@ int redis_check_rdb(char *rdbfilename, FILE *fp) {
             if (rioRead(rdb, buf, sizeof(buf)) == 0) goto eoferr;
             uint16_t reg = vcrGetLE16(buf + 8);
             if (reg == 0 || reg > 65534) {
-                rdbCheckError("Invalid AA tombstone region_id %u", (unsigned)reg);
+                rdbCheckError("Invalid AA tombstone deployment_id %u", (unsigned)reg);
                 goto err;
             }
             continue;

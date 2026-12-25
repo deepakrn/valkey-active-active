@@ -82,9 +82,9 @@ AA_STATIC_ASSERT(sizeof(aaShardId) == AA_SHARD_ID_WIRE_BYTES, "aaShardId must be
 #define AA_EPOCH_MODE_STANDALONE 1
 #define AA_EPOCH_MODE_CLUSTER    2
 
-/* Same-region equal-(hlc, region_id) canonical kind ranks.
+/* Same-deployment equal-(hlc, deployment_id) canonical kind ranks.
  * Using a zero-RAM total order (kind rank + payload bytes + ABSTTL) guarantees
- * associative convergence across 3+ regions without maintaining an evictable
+ * associative convergence across 3+ deployments without maintaining an evictable
  * tie-break cache that could drop entries unevenly under memory pressure. */
 #define AA_TIE_RANK_LIVE_STR 1
 #define AA_TIE_RANK_CRDT 2
@@ -107,13 +107,13 @@ AA_STATIC_ASSERT(sizeof(aaShardId) == AA_SHARD_ID_WIRE_BYTES, "aaShardId must be
 #define AA_KEY_FLAG_HAS_TTL_META (1U << 9)
 
 /* 12-byte live-key metadata in Slot 0 (packed; 12 B + 4 B BgIter = 16 B aligned).
- * Per-key metadata stores uint16_t region_id rather than a 21-byte aaShardId
+ * Per-key metadata stores uint16_t deployment_id rather than a 21-byte aaShardId
  * to keep RAM overhead at 12 B/key instead of 33 B/key while streams, backlogs,
  * and zombie fences use tagged aaShardId values so unbounded shard scale-up,
  * scale-down, and failover cycles never exhaust numeric IDs. */
 typedef struct __attribute__((packed)) aaKeyMeta {
     uint64_t hlc;       /* 8 B: HLC-64 (48b ms + 16b logical) */
-    uint16_t region_id; /* 2 B: regional authorship ID (1..65534, 0=uninitialized) */
+    uint16_t deployment_id; /* 2 B: logical deployment authorship ID (1..65534, 0=uninitialized) */
     uint16_t flags;     /* 2 B: [7:0]=crdt_type_id, [8]=is_crdt, [9]=has_ttl_meta, [15:10]=reserved */
 } aaKeyMeta;
 
@@ -124,10 +124,10 @@ AA_STATIC_ASSERT(sizeof(aaKeyMeta) == 12, "aaKeyMeta must be exactly 12 bytes");
 #define AA_FRAME_HDR_VERSION_V2 2 /* Reject-only under v4 */
 #define AA_FRAME_HDR_VERSION_V3 3 /* Reject-only under v4 */
 #define AA_FRAME_HDR_VERSION_V4 4
-#define AA_SEEN_MASK_MAX_REGION     64U
-#define AA_REGION_HAS_MASK_BIT(reg) ((reg) >= 1U && (reg) <= AA_SEEN_MASK_MAX_REGION)
-#define AA_REGION_MASK_BIT(reg)     (1ULL << ((uint32_t)(reg) - 1U))
-#define AA_MAX_REGION_OVERFLOW      64U /* 64 * 2 B = 128 B max wire-only trailer */
+#define AA_SEEN_MASK_MAX_DEPLOYMENT     64U
+#define AA_DEPLOYMENT_HAS_MASK_BIT(reg) ((reg) >= 1U && (reg) <= AA_SEEN_MASK_MAX_DEPLOYMENT)
+#define AA_DEPLOYMENT_MASK_BIT(reg)     (1ULL << ((uint32_t)(reg) - 1U))
+#define AA_MAX_DEPLOYMENT_OVERFLOW      64U /* 64 * 2 B = 128 B max wire-only trailer */
 #define AA_LINEAGE_HISTORY_CAP 8
 #define AA_SLOT_BITMAP_BYTES 2048 /* 16384 bits */
 #define AA_REPLID_SIZE 40
@@ -149,7 +149,7 @@ typedef enum aaFrameOpType {
 #define AA_FLAG_LOCAL_REPL_ONLY (1U << 2)
 #define AA_FLAG_FORCE_STATE (1U << 3)
 #define AA_FLAG_HAS_VAL_HLC (1U << 4)
-#define AA_FLAG_HAS_REGION_OVERFLOW (1U << 5) /* Wire-only; excluded from canonical offset */
+#define AA_FLAG_HAS_DEPLOYMENT_OVERFLOW (1U << 5) /* Wire-only; excluded from canonical offset */
 #define AA_FLAG_SPLIT_RECONCILED (1U << 6) /* Fork/orphan recovery marker */
 #define AA_FLAG_LOCAL_HA_REPL (1U << 7)    /* Wire-only; excluded from canonical offset */
 #define AA_FLAG_CRDT_TYPE_SHIFT 8
@@ -204,15 +204,15 @@ typedef struct __attribute__((packed)) aaFrameHdrV3 {
 
 AA_STATIC_ASSERT(sizeof(aaFrameHdrV3) == 96, "legacy v3 reject size");
 
-/* Canonical 104-byte little-endian v4 header (region_id authorship + tagged aaShardId) */
+/* Canonical 104-byte little-endian v4 header (deployment_id authorship + tagged aaShardId) */
 typedef struct __attribute__((packed)) aaFrameHdrV4 {
     uint8_t ver;                                /* Byte   0:      4 (AA_FRAME_HDR_VERSION_V4) */
     uint8_t op_type;                            /* Byte   1:      aaFrameOpType (1..7) */
-    uint16_t region_id;                         /* Bytes  2..3:   Regional authorship ID (1..65534) */
+    uint16_t deployment_id;                         /* Bytes  2..3:   Logical deployment authorship ID (1..65534) */
     uint16_t dbid;                              /* Bytes  4..5:   Target logical DB ID */
     uint16_t flags;                             /* Bytes  6..7:   [7:0] AA_FLAG_*, [15:8] crdt_type_id */
     uint64_t hlc;                               /* Bytes  8..15:  HLC-64 timestamp */
-    uint64_t seen_mask;                         /* Bytes 16..23:  64-bit visited-region mask (bit region_id - 1) */
+    uint64_t seen_mask;                         /* Bytes 16..23:  64-bit visited-deployment mask (bit deployment_id - 1) */
     uint64_t failover_epoch;                    /* Bytes 24..31:  Writer epoch (configEpoch in CME, persisted in standalone) */
     uint64_t origin_offset;                     /* Bytes 32..39:  Canonical exclusive end-offset */
     uint8_t shard_id_kind;                      /* Byte  40:      AA_SHARD_ID_UUID4 | AA_SHARD_ID_CLUSTER_HEX40 */
@@ -301,12 +301,12 @@ static inline uint64_t aaReplidTag64(const char *replid) {
     return h;
 }
 
-/* Deterministic total-order HLC-64 + region_id winner check */
-static inline int aaHlcCompare(uint64_t hlc_a, uint16_t region_a, uint64_t hlc_b, uint16_t region_b) {
+/* Deterministic total-order HLC-64 + deployment_id winner check */
+static inline int aaHlcCompare(uint64_t hlc_a, uint16_t deployment_a, uint64_t hlc_b, uint16_t deployment_b) {
     if (hlc_a > hlc_b) return 1;
     if (hlc_a < hlc_b) return -1;
-    if (region_a > region_b) return 1;
-    if (region_a < region_b) return -1;
+    if (deployment_a > deployment_b) return 1;
+    if (deployment_a < deployment_b) return -1;
     return 0;
 }
 
@@ -350,7 +350,7 @@ typedef struct valkey_aa_hooks {
                               const char *key,
                               size_t key_len,
                               uint64_t delete_hlc,
-                              uint16_t region_id);
+                              uint16_t deployment_id);
 } valkey_aa_hooks;
 
 #ifdef __cplusplus

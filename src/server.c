@@ -4330,11 +4330,11 @@ void call(client *c, int flags) {
             if (!c->flag.reply_off) {
                 if (aaIsNodeFenced() && aa_zombie_block) {
                     sds zerr = sdscatprintf(sdsempty(), "-AAFENCED_ZOMBIE %d %llu\r\n",
-                                            server.aa_region_id, (unsigned long long)aaCurrentEpoch());
+                                            server.aa_deployment_id, (unsigned long long)aaCurrentEpoch());
                     addReplyProto(c, zerr, sdslen(zerr));
                     sdsfree(zerr);
                 } else {
-                    static const char dup_err[] = "-DUPLICATE_SHARD_ID intra-region multi-primary\r\n";
+                    static const char dup_err[] = "-DUPLICATE_SHARD_ID intra-deployment multi-primary\r\n";
                     addReplyProto(c, dup_err, sizeof(dup_err) - 1);
                 }
             }
@@ -5293,11 +5293,11 @@ int processCommand(client *c) {
         if (is_exec) discardTransaction(c);
         if (aa_zombie_block) {
             sds zerr = sdscatprintf(sdsempty(), "-AAFENCED_ZOMBIE %d %llu\r\n",
-                                    server.aa_region_id, (unsigned long long)aaCurrentEpoch());
+                                    server.aa_deployment_id, (unsigned long long)aaCurrentEpoch());
             addReplyProto(c, zerr, sdslen(zerr));
             sdsfree(zerr);
         } else {
-            static const char dup_err[] = "-DUPLICATE_SHARD_ID intra-region multi-primary\r\n";
+            static const char dup_err[] = "-DUPLICATE_SHARD_ID intra-deployment multi-primary\r\n";
             addReplyProto(c, dup_err, sizeof(dup_err) - 1);
         }
         c->duration = 0;
@@ -7316,6 +7316,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                             "# Replication_AA\r\n"
                             "aa_enabled:%d\r\n"
                             "aa_proto_version:%d\r\n"
+                            "aa_deployment_id:%d\r\n"
                             "aa_region_id:%d\r\n"
                             "aa_shard_id:%s\r\n"
                             "aa_shard_id_kind:%s\r\n"
@@ -7355,13 +7356,15 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                             "aa_backlog_oversize_reset_total:%llu\r\n"
                             "aa_router_reroutes_total:%llu\r\n"
                             "type_clash_total:%llu\r\n"
+                            "same_deployment_tie_total:%llu\r\n"
                             "same_region_tie_total:%llu\r\n"
                             "streams_retired_count:%zu\r\n"
                             "streams_retired_gc_total:%llu\r\n"
                             "crdt_archived_slots_total:%llu\r\n",
                             server.aa_enabled,
                             server.aa_proto_version,
-                            server.aa_region_id,
+                            server.aa_deployment_id,
+                            server.aa_deployment_id,
                             self_id_str,
                             id_kind_str,
                             epoch_src_str,
@@ -7400,7 +7403,8 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                             (unsigned long long)server.aa_backlog_oversize_reset_total,
                             (unsigned long long)server.aa_router_reroutes_total,
                             (unsigned long long)server.aa_type_clash_total,
-                            (unsigned long long)server.aa_same_region_tie_total,
+                            (unsigned long long)server.aa_same_deployment_tie_total,
+                            (unsigned long long)server.aa_same_deployment_tie_total,
                             retired_streams,
                             (unsigned long long)server.aa_streams_retired_gc_total,
                             (unsigned long long)server.aa_crdt_archived_slots_total);
@@ -7412,11 +7416,11 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
             uint16_t seen_reg_stack[64];
             uint16_t *seen_regs = seen_reg_stack;
             size_t seen_reg_cnt = 0, seen_reg_cap = 64;
-            if (server.aa_region_id > 0) {
-                seen_regs[seen_reg_cnt++] = (uint16_t)server.aa_region_id;
+            if (server.aa_deployment_id > 0) {
+                seen_regs[seen_reg_cnt++] = (uint16_t)server.aa_deployment_id;
                 rsh = sdscatprintf(rsh, "%d=%llu",
-                                   server.aa_region_id,
-                                   (unsigned long long)aaComputeRegionStableHorizon((uint16_t)server.aa_region_id));
+                                   server.aa_deployment_id,
+                                   (unsigned long long)aaComputeDeploymentStableHorizon((uint16_t)server.aa_deployment_id));
             }
             sds ffs = sdsempty();
             int ffs_first = 1;
@@ -7438,10 +7442,10 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                         ffs = sdscat(ffs, kp_id);
                         ffs_first = 0;
                     }
-                    if (kp->region_id > 0) {
+                    if (kp->deployment_id > 0) {
                         int found = 0;
                         for (size_t ri = 0; ri < seen_reg_cnt; ri++) {
-                            if (seen_regs[ri] == kp->region_id) { found = 1; break; }
+                            if (seen_regs[ri] == kp->deployment_id) { found = 1; break; }
                         }
                         if (!found) {
                             if (seen_reg_cnt == seen_reg_cap) {
@@ -7452,11 +7456,11 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                                 seen_regs = nptr;
                                 seen_reg_cap = ncap;
                             }
-                            seen_regs[seen_reg_cnt++] = kp->region_id;
+                            seen_regs[seen_reg_cnt++] = kp->deployment_id;
                             if (sdslen(rsh) > 0) rsh = sdscatlen(rsh, ",", 1);
                             rsh = sdscatprintf(rsh, "%u=%llu",
-                                               (unsigned)kp->region_id,
-                                               (unsigned long long)aaComputeRegionStableHorizon(kp->region_id));
+                                               (unsigned)kp->deployment_id,
+                                               (unsigned long long)aaComputeDeploymentStableHorizon(kp->deployment_id));
                         }
                     }
                 }
@@ -7467,12 +7471,14 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
             sds vr2 = aaFormatVRepl2String(0);
             info = sdscatprintf(info,
                                 "origin_stable_horizon:%s\r\n"
+                                "deployment_stable_horizon:%s\r\n"
                                 "region_stable_horizon:%s\r\n"
                                 "v_repl:%s\r\n"
                                 "v_repl_fsync:%s\r\n"
                                 "v_repl2:%s\r\n"
                                 "force_fullsync_peers:%s\r\n",
                                 osh,
+                                sdslen(rsh) ? rsh : "-",
                                 sdslen(rsh) ? rsh : "-",
                                 (vr && sdslen(vr)) ? vr : "-",
                                 (vrf && sdslen(vrf)) ? vrf : "-",
@@ -7505,10 +7511,10 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 const char *lerr = (link->last_error && sdslen(link->last_error)) ? link->last_error :
                                    (kp && kp->last_error && sdslen(kp->last_error)) ? kp->last_error : "none";
                 info = sdscatprintf(info,
-                                    "peer%d:shard_id=%s,region=%u,replid=%s,epoch=%llu,state=%d,ack_ms=%lld,last_error=%s,fenced=%d,quorum=%d,retired=%d,obuf=%zu\r\n",
+                                    "peer%d:shard_id=%s,deployment=%u,replid=%s,epoch=%llu,state=%d,ack_ms=%lld,last_error=%s,fenced=%d,quorum=%d,retired=%d,obuf=%zu\r\n",
                                     idx++,
                                     peer_id_str,
-                                    (unsigned)link->peer_region_id,
+                                    (unsigned)link->peer_deployment_id,
                                     link->remote_replid[0] ? link->remote_replid : "-",
                                     (unsigned long long)link->remote_epoch,
                                     (int)link->state,

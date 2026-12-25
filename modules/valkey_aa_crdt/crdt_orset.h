@@ -7,18 +7,18 @@
 
 typedef struct aaORDot {
     uint64_t hlc;
-    uint16_t origin_id;
+    uint16_t deployment_id;
     uint64_t writer_epoch;
     uint64_t replid_tag;
 } aaORDot;
 
 typedef struct aaORTombDot {
     uint64_t dot_hlc;
-    uint16_t dot_origin;
+    uint16_t dot_deployment;
     uint64_t dot_epoch;
     uint64_t dot_replid_tag;
     uint64_t del_hlc;
-    uint16_t del_origin;
+    uint16_t del_deployment;
     uint64_t del_epoch;
     uint64_t del_replid_tag;
 } aaORTombDot;
@@ -55,11 +55,11 @@ typedef struct aaORHash {
 
 typedef struct aaORSet {
     uint64_t reset_hlc;
-    uint16_t reset_origin;
+    uint16_t reset_deployment;
     uint8_t is_hash;      /* 0 = crdtIntset, 1 = aaORHash */
     uint8_t reserved;
     uint64_t base_hlc;       /* container-base HLC for crdtIntset */
-    uint16_t base_origin;    /* container-base origin for crdtIntset */
+    uint16_t base_deployment;    /* container-base origin for crdtIntset */
     uint64_t base_epoch;     /* container-base writer epoch for crdtIntset */
     uint64_t base_replid_tag;/* container-base replid tag for crdtIntset */
     union {
@@ -95,7 +95,7 @@ int orSetLocalAdd(aaORSet *s,
                   const size_t *lens,
                   size_t n,
                   uint64_t hlc,
-                  uint16_t origin_id,
+                  uint16_t deployment_id,
                   uint64_t writer_epoch,
                   uint64_t replid_tag,
                   crdtBuf *out_delta);
@@ -105,7 +105,7 @@ int orSetLocalRem(aaORSet *s,
                   const size_t *lens,
                   size_t n,
                   uint64_t hlc,
-                  uint16_t origin_id,
+                  uint16_t deployment_id,
                   uint64_t writer_epoch,
                   uint64_t replid_tag,
                   crdtBuf *out_delta);
@@ -113,7 +113,7 @@ int orSetLocalRem(aaORSet *s,
 int orSetLocalPop(aaORSet *s,
                   size_t count,
                   uint64_t hlc,
-                  uint16_t origin_id,
+                  uint16_t deployment_id,
                   uint64_t writer_epoch,
                   uint64_t replid_tag,
                   aaORMemberSlice **out_popped,
@@ -129,18 +129,18 @@ int orSetMergeDelta(aaORSet *s,
                     const char *delta,
                     size_t delta_len,
                     uint64_t remote_hlc,
-                    uint16_t remote_origin,
+                    uint16_t remote_deployment,
                     uint64_t writer_epoch,
                     uint64_t replid_tag);
 int orSetMergeState(aaORSet *s,
                     const char *state,
                     size_t state_len,
                     uint64_t remote_hlc,
-                    uint16_t remote_origin);
+                    uint16_t remote_deployment);
 int orSetMergeObject(aaORSet *dst, const aaORSet *src);
-int orSetOnReset(aaORSet *s, uint64_t reset_hlc, uint16_t reset_origin);
+int orSetOnReset(aaORSet *s, uint64_t reset_hlc, uint16_t reset_deployment);
 size_t orSetGcTombstones(aaORSet *s,
-                         uint64_t (*query_region)(const void *ctx, uint16_t region_id),
+                         uint64_t (*query_deployment)(const void *ctx, uint16_t deployment_id),
                          const void *ctx);
 
 #endif /* CRDT_ORSET_H */

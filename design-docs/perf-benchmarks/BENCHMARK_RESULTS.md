@@ -2,13 +2,19 @@
 
 **A fast write and a fresh remote read are different outcomes.** One test timed
 how quickly Valkey replied to the writer. Another timed how long a reader in a
-different region waited to see a new key. The tests used different loads and
+different deployment waited to see a new key. The tests used different loads and
 network settings. Don't add the results or treat one as a prediction of the
 other.
 
 These are measurements of a prototype on **one Linux machine**. We ran separate
-Valkey processes as regions and added network delay between them. We did not
-deploy servers in different countries or test a complete application.
+Valkey processes as independently writable **deployments** (labeled as simulated
+regions in the recorded archive) and added network delay between them. Each
+deployment is identified by a numeric `deployment_id` (`--aa-deployment-id`,
+`1..65534`; legacy `--aa-region-id` remains accepted for compatibility). Two
+independent clusters in the same zone need distinct IDs; one cluster spanning
+three zones uses one ID. We did not deploy servers in different countries or
+test a complete application. The raw numbers and labels in `results.json` are
+preserved unchanged as recorded.
 
 [Choose a workload](../ACTIVE_ACTIVE_PERFORMANCE_AND_WORKLOAD_FIT.md) ·
 [Recorded measurements](results.json) · [Test program](run_aa_perf_bench.py) ·
@@ -19,12 +25,12 @@ deploy servers in different countries or test a complete application.
 If you are asking…                                     | Read this experiment
 ------------------------------------------------------ | --------------------
 Will enabling replication slow down local requests?    | [Local cost](#what-does-active-active-cost-locally)
-Can a user change regions and immediately see an edit? | [Remote visibility](#when-does-a-remote-reader-see-a-write)
-Do two concurrent edits both survive?                  | [Overwrites and merges](#what-happens-when-two-regions-edit-the-same-key)
+Can a user switch deployments and immediately see an edit? | [Remote visibility](#when-does-a-remote-reader-see-a-write)
+Do two concurrent edits both survive?                      | [Overwrites and merges](#what-happens-when-two-deployments-edit-the-same-key)
 Does changing one field send the whole object?         | [Update size](#how-much-data-does-one-edit-send)
 What happens when the network drops packets?           | [Replication under load](#can-the-link-keep-up)
 How much memory will an outage consume?                | [Set removals](#why-can-an-empty-set-use-memory) and [key deletions](#does-the-deletion-budget-protect-the-server)
-Can a recovering region still serve clients?           | [Snapshot loading](#can-clients-keep-writing-during-a-full-sync)
+Can a recovering deployment still serve clients?           | [Snapshot loading](#can-clients-keep-writing-during-a-full-sync)
 How much does local durability cost?                   | [Disk writes and buffering](#what-does-waiting-for-disk-cost)
 
 **How to read the numbers:** The median, or p50, is the middle observation. The
@@ -103,7 +109,7 @@ each time so a later write couldn't hide an earlier one. A client in C
 repeatedly issued `GET` until it found the key. The timer therefore includes
 local command handling and polling, not just travel time on the network.
 
-We compared a mesh, where each of three regions connects to both others, against
+We compared a mesh, where each of three deployments connects to both others, against
 a chain where the only route was through B. We applied the same delay to each
 link. The servers authenticated each other and encrypted replication traffic
 using mutual TLS. Each row summarizes three runs per route, 350 writes per run.
@@ -126,15 +132,15 @@ the slowest requests take much longer.
 path, direct p99 ranged from 270 to 479 ms. We paused 0.5 ms between batches of
 reads. We spaced writes by 5 ms on the two shorter paths and 10 ms on the two
 longer paths. These are light-load visibility measurements, not a test of peak
-throughput, durable storage, or how long a disconnected region takes to recover.
+throughput, durable storage, or how long a disconnected deployment takes to recover.
 
-## What happens when two regions edit the same key?
+## What happens when two deployments edit the same key?
 
 **Question.** If two users update one value before seeing each other's changes,
-what does the receiving region keep?
+what does the receiving deployment keep?
 
 **Test A: replace a string.** Two writers repeatedly ran `SET` on the same key,
-one in each of two regions. Each value identified the writer and its sequence
+one in each of two deployments. Each value identified the writer and its sequence
 number. After the writers stopped, the harness waited for the two values to
 agree. It then counted remote updates the two writers' servers ignored because a
 newer version already existed.
@@ -151,7 +157,7 @@ Round trip per link  | Target 10 writes/s total | Target 100 writes/s total
 
 **What “535 of 536” means.** Imagine A writes `blue` while B writes `red`. B
 already has the newer version when `blue` arrives, so B ignores `blue`. A later
-accepts `red`. Both local writes can succeed, both regions can agree, and one
+accepts `red`. Both local writes can succeed, both deployments can agree, and one
 user's choice can disappear. The table counts such remote comparisons relative
 to writes issued. **It does not measure failed client requests, network packet
 loss, or the fraction of customers who lost data.**
@@ -162,12 +168,12 @@ updating different keys are not equivalent to a million updates of one key. The
 raw results also include 1,000 and 5,000 writes/s targets. Each rate ran once
 per profile.
 
-**Test B: merge additions.** Each region incremented one counter 300 times and
+**Test B: merge additions.** Each deployment incremented one counter 300 times and
 added 300 distinct names to one set. After synchronization, both writers read
 **600** from the counter and **600** as the set size on every network profile.
 The module merged the changes instead of choosing a single replacement value.
 
-This second test checked final totals, not how quickly both regions agreed. It
+This second test checked final totals, not how quickly both deployments agreed. It
 did not test removals, duplicate client retries, a hard spending limit, or the
 same offered rates as Test A. It shows why counting events and authorizing
 purchases are different requirements.
@@ -177,7 +183,7 @@ purchases are different requirements.
 **Question.** Does editing one field of a large profile require sending the
 whole profile?
 
-**Test.** On a three-region setup with a 10 ms round trip, we created hashes
+**Test.** On a three-deployment setup with a 10 ms round trip, we created hashes
 with 100-byte values and six-byte field names. We issued 200 edits, changing one
 field per `HSET`. We compared the size of the logical contents with local
 append-only log growth and network traffic. The network estimate divides traffic
@@ -223,7 +229,7 @@ that sample, not the negative server delta.
 
 ## Can the link keep up?
 
-**Question.** Can the other region absorb changes as quickly as the application
+**Question.** Can the other deployment absorb changes as quickly as the application
 produces them? We used two different experiments because moving bytes and
 applying writes are different jobs.
 
@@ -267,7 +273,7 @@ The long TCP transfer slowed sharply with loss. The short snapshot happened to
 finish slightly faster in the lossy run. Short transfers spend much of their
 time starting up and can see different packet loss by chance. **135 KB/s is one
 observed TCP rate, not a Valkey throughput ceiling.** Neither test establishes
-how long a production region will take to recover.
+how long a production deployment will take to recover.
 
 ## Why can an empty set use memory?
 

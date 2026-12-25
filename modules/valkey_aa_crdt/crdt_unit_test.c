@@ -16,10 +16,10 @@ typedef struct testVecGcState {
     int force_zero;
 } testVecGcState;
 
-static uint64_t testVecGcQuery(const void *ctx, uint16_t region_id) {
+static uint64_t testVecGcQuery(const void *ctx, uint16_t deployment_id) {
     const testVecGcState *st = (const testVecGcState *)ctx;
-    if (!st || st->force_zero || region_id == 0 || region_id >= 8) return 0;
-    uint64_t oh = st->horizon[region_id];
+    if (!st || st->force_zero || deployment_id == 0 || deployment_id >= 8) return 0;
+    uint64_t oh = st->horizon[deployment_id];
     if (oh == 0 || st->global_floor == 0) return 0;
     return (oh < st->global_floor) ? oh : st->global_floor;
 }
@@ -478,7 +478,7 @@ static void test_v2_codecs_overflow_lineage_and_tiebreaks(void) {
     assert(pn_rt->slots[0].p_val == pn->slots[0].p_val);
     pnCounterFree(pn_rt);
 
-    /* Split-brain writer with same origin_id=1 but different (writer_epoch, replid_tag) gets its own slot */
+    /* Split-brain writer with same deployment_id=1 but different (writer_epoch, replid_tag) gets its own slot */
     assert(pnCounterApplyInt(pn, 42, 200, 1, 2, tag_b, &d, &err));
     assert(pn->num_slots == 2);
     assert(pnCounterMergeDelta(pn_peer, (const char *)d.data, d.len, 200, 1, 2, tag_b) >= 0);
@@ -601,7 +601,7 @@ static void test_v2_codecs_overflow_lineage_and_tiebreaks(void) {
     crdtBufPutU64(&rd_lo, 200); crdtBufPutU16(&rd_lo, 0); /* lower origin: no reset */
     crdtBufPutU64(&rd_lo, 1); crdtBufPutU64(&rd_lo, tag_b);
     assert(pnCounterMergeDelta(pn, (const char *)rd_lo.data, rd_lo.len, 190, 3, 1, tag_b) == 0);
-    assert(pn->reset_region == 1);
+    assert(pn->reset_deployment == 1);
     pnCounterFormatValue(pn, buf, sizeof(buf));
     assert(strcmp(buf, "11") == 0);
     crdtBufFree(&rd_lo);
@@ -613,13 +613,13 @@ static void test_v2_codecs_overflow_lineage_and_tiebreaks(void) {
     crdtBufPutU64(&rd_hi, 200); crdtBufPutU16(&rd_hi, 2); /* equal HLC, higher region: resets (200,2)! */
     crdtBufPutU64(&rd_hi, 1); crdtBufPutU64(&rd_hi, tag_b);
     assert(pnCounterMergeDelta(pn, (const char *)rd_hi.data, rd_hi.len, 190, 3, 1, tag_b) == 1);
-    assert(pn->reset_region == 2);
+    assert(pn->reset_deployment == 2);
     pnCounterFormatValue(pn, buf, sizeof(buf));
     assert(strcmp(buf, "0") == 0);
     crdtBufFree(&rd_hi);
     pnCounterFree(pn);
 
-    /* 4. OR-Set v2 state round-trip + del_origin reset tie-break + split-brain dots + v1 compat */
+    /* 4. OR-Set v2 state round-trip + del_deployment reset tie-break + split-brain dots + v1 compat */
     aaORSet *os = orSetCreate();
     const char *m_str = "alpha";
     size_t m_len = 5;
@@ -630,12 +630,12 @@ static void test_v2_codecs_overflow_lineage_and_tiebreaks(void) {
     crdtBufFree(&d);
     assert(os->u.ht->buckets[crdtHashBytes(m_str, m_len) & (os->u.ht->num_buckets - 1)]->num_dots == 2);
 
-    /* Rem records del_origin=5, del_epoch=9, del_replid_tag=tag_b */
+    /* Rem records del_deployment=5, del_epoch=9, del_replid_tag=tag_b */
     assert(orSetLocalRem(os, &m_str, &m_len, 1, 150, 5, 9, tag_b, &d) == 1);
     crdtBufFree(&d);
     assert(orSetHasPendingTombstones(os) == 1);
 
-    /* Encode/decode v2 state preserves is_hash=1, dot/del epoch & tag, and del_origin=5 */
+    /* Encode/decode v2 state preserves is_hash=1, dot/del epoch & tag, and del_deployment=5 */
     crdtBuf ost;
     assert(orSetEncodeState(os, &ost));
     assert(ost.data[0] == 2 && ost.data[11] == 1); /* ver=2, is_hash=1 */
@@ -680,12 +680,12 @@ static void test_v2_codecs_overflow_lineage_and_tiebreaks(void) {
     crdtBufInit(&ord);
     crdtBufPutU8(&ord, 3); /* ORSET_DELTA_ADD_V2 */
     crdtBufPutU64(&ord, 200);
-    crdtBufPutU16(&ord, 2); /* delta_reset_orig=2 > reset_origin=1 */
+    crdtBufPutU16(&ord, 2); /* delta_reset_orig=2 > reset_deployment=1 */
     crdtBufPutULEB128(&ord, 1);
     crdtBufPutLenBytes(&ord, "beta", 4);
     assert(orSetMergeDelta(or_tie, (const char *)ord.data, ord.len, 210, 3, 1, tag_b) == 1);
     crdtBufFree(&ord);
-    assert(or_tie->reset_origin == 2);
+    assert(or_tie->reset_deployment == 2);
     assert(orSetIsMember(or_tie, m_str, m_len) == 0);
     assert(orSetIsMember(or_tie, "beta", 4) == 1);
     orSetFree(or_tie);
@@ -808,7 +808,7 @@ static void test_v2_codecs_overflow_lineage_and_tiebreaks(void) {
     crdtBufPutLenBytes(&hd, "v3", 2);
     assert(aaHashMergeDelta(hh, (const char *)hd.data, hd.len, 210, 3, 1, tag_b) == 1);
     crdtBufFree(&hd);
-    assert(hh->reset_origin == 2);
+    assert(hh->reset_deployment == 2);
     assert(aaHashExists(hh, hf2, hf2l, 1006) == 0);
     assert(aaHashExists(hh, "k3", 2, 1006) == 1);
 
@@ -822,7 +822,7 @@ static void test_v2_codecs_overflow_lineage_and_tiebreaks(void) {
     assert(aaHashMergeDelta(hh, (const char *)hd.data, hd.len, 300, 1, 0, 0) == -1);
     crdtBufFree(&hd);
 
-    /* Equal-(val_hlc, val_origin) HSET vs HF_PN preserves HF_PN */
+    /* Equal-(val_hlc, val_deployment) HSET vs HF_PN preserves HF_PN */
     const char *pf = "pf", *pv = "10";
     size_t pfl = 2, pvl = 2;
     crdtBuf hset_eq;
@@ -913,14 +913,14 @@ static void test_remediation_regressions(void) {
     gs.force_zero = 0;
     assert(orSetGcTombstones(os, testVecGcQuery, &gs) == 0);
     assert(orSetHasPendingTombstones(os) == 1);
-    /* origin_id == 0 tombstone must never be GC'd (fail-closed) */
-    os->u.ht->buckets[crdtHashBytes(k, kl) & (os->u.ht->num_buckets - 1)]->tombs[0].del_origin = 0;
+    /* deployment_id == 0 tombstone must never be GC'd (fail-closed) */
+    os->u.ht->buckets[crdtHashBytes(k, kl) & (os->u.ht->num_buckets - 1)]->tombs[0].del_deployment = 0;
     gs.horizon[3] = 300;
     gs.global_floor = 200;
     assert(orSetGcTombstones(os, testVecGcQuery, &gs) == 0);
     assert(orSetHasPendingTombstones(os) == 1);
     /* Restore origin=1: now C caught up past 150, tombstone safely purged */
-    os->u.ht->buckets[crdtHashBytes(k, kl) & (os->u.ht->num_buckets - 1)]->tombs[0].del_origin = 1;
+    os->u.ht->buckets[crdtHashBytes(k, kl) & (os->u.ht->num_buckets - 1)]->tombs[0].del_deployment = 1;
     assert(orSetGcTombstones(os, testVecGcQuery, &gs) == 1);
     assert(orSetHasPendingTombstones(os) == 0);
     orSetFree(os);
@@ -943,11 +943,11 @@ static void test_remediation_regressions(void) {
         if (gh->u.dict->buckets[i]) { tf = gh->u.dict->buckets[i]; break; }
     }
     assert(tf != NULL);
-    tf->tomb_origin = 0;
+    tf->tomb_deployment = 0;
     gs.horizon[3] = 200;
     gs.global_floor = 200;
     assert(aaHashGcTombstones(gh, testVecGcQuery, &gs) == 0);
-    tf->tomb_origin = 1;
+    tf->tomb_deployment = 1;
     assert(aaHashGcTombstones(gh, testVecGcQuery, &gs) == 1);
     assert(gh->u.dict->total_entries == 0);
     aaHashFree(gh);
@@ -975,12 +975,12 @@ static void test_remediation_regressions(void) {
     assert(rtf != NULL && rtf->kind == HF_TOMB);
     rtf->expire_at_ms = 9999;
     rtf->ttl_hlc = 123;
-    rtf->ttl_origin = 2;
+    rtf->ttl_deployment = 2;
     size_t act_before = rh->u.dict->active_count;
     assert(aaHashLocalIncrByFloat(rh, rf, rfl, "nan", 3, 1002, 130, 1, 1, 0xaaULL,
                                   NULL, outv, sizeof(outv), &outl, &err) == 0);
     assert(rtf->kind == HF_TOMB && rtf->pn == NULL);
-    assert(rtf->expire_at_ms == 9999 && rtf->ttl_hlc == 123 && rtf->ttl_origin == 2);
+    assert(rtf->expire_at_ms == 9999 && rtf->ttl_hlc == 123 && rtf->ttl_deployment == 2);
     assert(rh->u.dict->active_count == act_before);
 
     /* Existing HF_STR promoted then failing HINCRBYFLOAT nan restores HF_STR intact */
@@ -1146,9 +1146,9 @@ typedef struct testArchiveGcCtx {
 static uint64_t testArchGlobalFloor(const void *ctx) {
     return ((const testArchiveGcCtx *)ctx)->global_floor;
 }
-static uint64_t testArchWriterRetired(const void *ctx, uint16_t region_id, uint64_t writer_epoch, uint64_t replid_tag) {
+static uint64_t testArchWriterRetired(const void *ctx, uint16_t deployment_id, uint64_t writer_epoch, uint64_t replid_tag) {
     const testArchiveGcCtx *ac = (const testArchiveGcCtx *)ctx;
-    (void)region_id;
+    (void)deployment_id;
     (void)replid_tag;
     if (ac->retire_cutoff_epoch == 0) return 0;
     if (writer_epoch >= 1 && writer_epoch <= ac->retire_cutoff_epoch) {
@@ -1194,8 +1194,8 @@ static void testArchFreeFrames(testArchiveGcCtx *ac) {
     ac->nframes = 0;
     ac->capframes = 0;
 }
-static uint64_t testArchRegionQuery(const void *ctx, uint16_t region_id) {
-    (void)region_id;
+static uint64_t testArchDeploymentQuery(const void *ctx, uint16_t deployment_id) {
+    (void)deployment_id;
     return ((const testArchiveGcCtx *)ctx)->global_floor;
 }
 
@@ -1448,7 +1448,7 @@ static void test_archived_base_compaction_and_tiebreak(void) {
             .retired_hlc_val = 5000,
             .check_exact_78 = 0,
         };
-        assert(aaHashGcWithArchive(ha, testArchRegionQuery, &ops) == 998);
+        assert(aaHashGcWithArchive(ha, testArchDeploymentQuery, &ops) == 998);
         assert(ac.nframes == 998);
         uint64_t hmax_hlc = 0;
         for (size_t i = 0; i < ac.nframes; i++) {
@@ -1474,8 +1474,8 @@ static void test_archived_base_compaction_and_tiebreak(void) {
         aaHashFree(hstr);
 
         ac.global_floor = hmax_hlc + 1;
-        assert(aaHashGcWithArchive(ha, testArchRegionQuery, &ops) == 998);
-        assert(aaHashGcWithArchive(hb, testArchRegionQuery, &ops) == 998);
+        assert(aaHashGcWithArchive(ha, testArchDeploymentQuery, &ops) == 998);
+        assert(aaHashGcWithArchive(hb, testArchDeploymentQuery, &ops) == 998);
         /* Verify field val_hlc was NOT bumped to fold_hlc (~7000..7997). */
         aaHashField *mfa = NULL, *mfb = NULL;
         for (size_t i = 0; i < ha->u.dict->num_buckets; i++) {
@@ -1619,7 +1619,7 @@ static void test_archived_base_compaction_and_tiebreak(void) {
         aaPNCounterGcOps gzo = {.query_global_floor = testArchGlobalFloor, .ctx = &gz};
         assert(pnCounterGcArchive(zc, &gzo) == 1);
         assert(zc->has_archived == 1 && zc->archived_base == 0 && pnCounterFoldedCount(zc) == 0);
-        assert(zc->archived_max_writer_hlc == 50 && zc->archived_max_writer_region == 1);
+        assert(zc->archived_max_writer_hlc == 50 && zc->archived_max_writer_deployment == 1);
         assert(zc->purged_max_folded_at_hlc == 60);
         crdtBuf zst;
         assert(pnCounterEncodeState(zc, &zst));
@@ -1628,7 +1628,7 @@ static void test_archived_base_compaction_and_tiebreak(void) {
         aaPNCounter *zdec = pnCounterDecodeState((const char *)zst.data, zst.len);
         crdtBufFree(&zst);
         assert(zdec != NULL && zdec->has_archived == 1 && zdec->archived_base == 0);
-        assert(zdec->archived_max_writer_hlc == 50 && zdec->archived_max_writer_region == 1);
+        assert(zdec->archived_max_writer_hlc == 50 && zdec->archived_max_writer_deployment == 1);
         assert(zdec->purged_max_folded_at_hlc == 60);
         pnCounterFormatValue(zdec, ba, sizeof(ba));
         assert(strcmp(ba, "0") == 0);
@@ -1786,9 +1786,9 @@ static void test_archived_base_compaction_and_tiebreak(void) {
         assert(aaHashLocalSet(ht, &hf, &hfl, &hv, &hvl, 1, -1, 100, 10, 1, NULL, &cr) == 1);
         assert(aaHashLocalDel(ht, &hf, &hfl, 1, 101, 50, 1, NULL) == 1);
         g.global_floor = 50;
-        assert(aaHashGcTombstones(ht, testArchRegionQuery, &g) == 0);
+        assert(aaHashGcTombstones(ht, testArchDeploymentQuery, &g) == 0);
         g.global_floor = 51;
-        assert(aaHashGcTombstones(ht, testArchRegionQuery, &g) == 1);
+        assert(aaHashGcTombstones(ht, testArchDeploymentQuery, &g) == 1);
         aaHashFree(ht);
 
         crdtBufFree(&f1);
@@ -1811,7 +1811,7 @@ static void test_archived_base_compaction_and_tiebreak(void) {
         assert(strcmp(ba, "10") == 0 && pnCounterFoldedCount(bc) == 0);
         crdtBufFree(&pre_arch);
 
-        /* Equal-(base_hlc, base_region) OP_ARCHIVE rejected; strictly greater accepted. */
+        /* Equal-(base_hlc, base_deployment) OP_ARCHIVE rejected; strictly greater accepted. */
         crdtBuf eq_arch, gt_arch;
         assert(pnCounterEncodeArchiveDelta(0, 0, 1, 2, 0xbbULL, 7, 0, 80, 91, 0, &eq_arch));
         assert(pnCounterMergeDelta(bc, (const char *)eq_arch.data, eq_arch.len, 91, 1, 0, 0) == 0);
@@ -2050,7 +2050,7 @@ static void test_crdt_edge_regressions(void) {
         assert(pnCounterMergeObject(dlive, sfull) == 1);
         pnCounterFormatValue(dlive, buf, sizeof(buf));
         assert(strcmp(buf, "37") == 0 && pnCounterSlotCount(dlive) == 1 && pnCounterFoldedCount(dlive) == 1);
-        assert(dlive->archived_max_writer_hlc == 20 && dlive->archived_max_writer_region == 1);
+        assert(dlive->archived_max_writer_hlc == 20 && dlive->archived_max_writer_deployment == 1);
 
         crdtBufFree(&f1); crdtBufFree(&f2); crdtBufFree(&f3);
         pnCounterFree(da); pnCounterFree(sa); pnCounterFree(dlive); pnCounterFree(sfull);
@@ -2069,13 +2069,13 @@ static void test_crdt_edge_regressions(void) {
         assert(pnCounterOnReset(sc, 200, 1) == 1);
         pnCounterFormatValue(sc, buf, sizeof(buf));
         assert(strcmp(buf, "10") == 0 && sc->has_archived == 1 && sc->reset_hlc == 200 &&
-               sc->archived_max_writer_hlc == 250 && sc->archived_max_writer_region == 2);
+               sc->archived_max_writer_hlc == 250 && sc->archived_max_writer_deployment == 2);
         assert(pnCounterOnReset(sc, 250, 2) == 1);
         pnCounterFormatValue(sc, buf, sizeof(buf));
         assert(strcmp(buf, "0") == 0 && sc->has_archived == 0 && sc->archived_max_writer_hlc == 0);
 
         /* Non-empty folded[] with purged_part != 0 and archived_max_writer_hlc > floor fails closed. */
-        sc->reset_hlc = 0; sc->reset_region = 0;
+        sc->reset_hlc = 0; sc->reset_deployment = 0;
         assert(pnCounterMergeDelta(sc, (const char *)f1.data, f1.len, 260, 2, 0, 0) == 1);
         assert(pnCounterGcArchive(sc, &go) == 1);
         assert(pnCounterEncodeArchiveDelta(0, 0, 1, 2, 0x2ULL, 5, 0, 300, 310, 0, &f2));
@@ -2109,7 +2109,7 @@ static void test_crdt_edge_regressions(void) {
                 if (p->field_len == 1 && p->field[0] == 'k') f = p;
             }
         }
-        assert(f && f->kind == HF_STR && f->expire_at_ms == -1 && f->ttl_hlc == 500 && f->ttl_origin == 2);
+        assert(f && f->kind == HF_STR && f->expire_at_ms == -1 && f->ttl_hlc == 500 && f->ttl_deployment == 2);
         aaHashFree(dec);
     }
 
@@ -2289,10 +2289,10 @@ static void test_crdt_edge_regressions(void) {
 
 typedef struct testTargetedWriterCtx {
     testArchiveGcCtx base;
-    uint16_t owned_region;
+    uint16_t owned_deployment;
     uint64_t owned_epoch;
     uint64_t owned_tag;
-    uint16_t other_retired_region;
+    uint16_t other_retired_deployment;
     uint64_t other_retired_epoch;
     uint64_t other_retired_tag;
     int canonical_for_writer_calls;
@@ -2302,16 +2302,16 @@ static uint64_t testTargetedGlobalFloor(const void *ctx) {
     return ((const testTargetedWriterCtx *)ctx)->base.global_floor;
 }
 static uint64_t testTargetedWriterRetired(const void *ctx,
-                                          uint16_t region_id,
+                                          uint16_t deployment_id,
                                           uint64_t writer_epoch,
                                           uint64_t replid_tag) {
     const testTargetedWriterCtx *tc = (const testTargetedWriterCtx *)ctx;
-    if (region_id == tc->owned_region &&
+    if (deployment_id == tc->owned_deployment &&
         writer_epoch == tc->owned_epoch &&
         replid_tag == tc->owned_tag) {
         return tc->base.retired_hlc_val;
     }
-    if (region_id == tc->other_retired_region &&
+    if (deployment_id == tc->other_retired_deployment &&
         writer_epoch == tc->other_retired_epoch &&
         replid_tag == tc->other_retired_tag) {
         return tc->base.retired_hlc_val;
@@ -2322,12 +2322,12 @@ static int testTargetedIsCanonical(const void *ctx) {
     return ((const testTargetedWriterCtx *)ctx)->base.is_canonical;
 }
 static int testTargetedIsCanonicalForWriter(const void *ctx,
-                                            uint16_t region_id,
+                                            uint16_t deployment_id,
                                             uint64_t writer_epoch,
                                             uint64_t replid_tag) {
     testTargetedWriterCtx *tc = (testTargetedWriterCtx *)ctx;
     tc->canonical_for_writer_calls++;
-    return (region_id == tc->owned_region &&
+    return (deployment_id == tc->owned_deployment &&
             writer_epoch == tc->owned_epoch &&
             replid_tag == tc->owned_tag);
 }
@@ -2344,7 +2344,7 @@ static int testTargetedEmitDelta(const void *ctx,
     return testArchEmitDelta(&((testTargetedWriterCtx *)ctx)->base, delta, delta_len, fold_hlc);
 }
 
-static void test_epoch_bump_self_owned_archive_and_region_mask(void) {
+static void test_epoch_bump_self_owned_archive_and_deployment_mask(void) {
     const char *err = NULL;
     char ba[128], bb[128];
 
@@ -2399,7 +2399,7 @@ static void test_epoch_bump_self_owned_archive_and_region_mask(void) {
                 .retired_hlc_val = 1005,
                 .check_exact_78 = 1,
             },
-            .owned_region = 1,
+            .owned_deployment = 1,
             .owned_epoch = 10,
             .owned_tag = tag,
         };
@@ -2481,10 +2481,10 @@ static void test_epoch_bump_self_owned_archive_and_region_mask(void) {
                 .retired_hlc_val = 2005,
                 .check_exact_78 = 1,
             },
-            .owned_region = 1,
+            .owned_deployment = 1,
             .owned_epoch = 0,
             .owned_tag = self_tag,
-            .other_retired_region = 2,
+            .other_retired_deployment = 2,
             .other_retired_epoch = 20,
             .other_retired_tag = other_tag,
         };
@@ -2509,9 +2509,9 @@ static void test_epoch_bump_self_owned_archive_and_region_mask(void) {
         /* Confirm other retired slot (2, 20, other_tag) and active slot (1, 1, self_tag) stayed intact. */
         int saw_other = 0, saw_active = 0;
         for (uint16_t i = 0; i < c->num_slots; i++) {
-            if (c->slots[i].region_id == 2 && c->slots[i].writer_epoch == 20 &&
+            if (c->slots[i].deployment_id == 2 && c->slots[i].writer_epoch == 20 &&
                 c->slots[i].replid_tag == other_tag) saw_other = 1;
-            if (c->slots[i].region_id == 1 && c->slots[i].writer_epoch == 1 &&
+            if (c->slots[i].deployment_id == 1 && c->slots[i].writer_epoch == 1 &&
                 c->slots[i].replid_tag == self_tag) saw_active = 1;
         }
         assert(saw_other && saw_active);
@@ -2555,10 +2555,10 @@ static void test_epoch_bump_self_owned_archive_and_region_mask(void) {
                 .retired_hlc_val = 2005,
                 .check_exact_78 = 0,
             },
-            .owned_region = 1,
+            .owned_deployment = 1,
             .owned_epoch = 0,
             .owned_tag = self_tag,
-            .other_retired_region = 2,
+            .other_retired_deployment = 2,
             .other_retired_epoch = 20,
             .other_retired_tag = other_tag,
         };
@@ -2598,27 +2598,27 @@ static void test_epoch_bump_self_owned_archive_and_region_mask(void) {
         aaHashFree(hb);
     }
 
-    /* 3. AA_REGION_MASK_BIT / AA_REGION_HAS_MASK_BIT / AA_SEEN_MASK_MAX_REGION boundary checks. */
+    /* 3. AA_DEPLOYMENT_MASK_BIT / AA_DEPLOYMENT_HAS_MASK_BIT / AA_SEEN_MASK_MAX_DEPLOYMENT boundary checks. */
     {
         assert(VALKEY_AA_CONTRACT_VERSION == 4);
         assert(AA_SHARD_ID_WIRE_BYTES == 21U);
-        assert(AA_SEEN_MASK_MAX_REGION == 64U);
+        assert(AA_SEEN_MASK_MAX_DEPLOYMENT == 64U);
 
-        assert(!AA_REGION_HAS_MASK_BIT(0U));
-        assert(AA_REGION_HAS_MASK_BIT(1U));
-        assert(AA_REGION_HAS_MASK_BIT(64U));
-        assert(!AA_REGION_HAS_MASK_BIT(65U));
-        assert(!AA_REGION_HAS_MASK_BIT(65534U));
-        assert(!AA_REGION_HAS_MASK_BIT(65535U));
+        assert(!AA_DEPLOYMENT_HAS_MASK_BIT(0U));
+        assert(AA_DEPLOYMENT_HAS_MASK_BIT(1U));
+        assert(AA_DEPLOYMENT_HAS_MASK_BIT(64U));
+        assert(!AA_DEPLOYMENT_HAS_MASK_BIT(65U));
+        assert(!AA_DEPLOYMENT_HAS_MASK_BIT(65534U));
+        assert(!AA_DEPLOYMENT_HAS_MASK_BIT(65535U));
 
-        assert(AA_REGION_MASK_BIT(1U) == (1ULL << 0));
-        assert(AA_REGION_MASK_BIT(64U) == (1ULL << 63));
-        assert((AA_REGION_MASK_BIT(1U) & AA_REGION_MASK_BIT(64U)) == 0ULL);
+        assert(AA_DEPLOYMENT_MASK_BIT(1U) == (1ULL << 0));
+        assert(AA_DEPLOYMENT_MASK_BIT(64U) == (1ULL << 63));
+        assert((AA_DEPLOYMENT_MASK_BIT(1U) & AA_DEPLOYMENT_MASK_BIT(64U)) == 0ULL);
 
         uint64_t combined = 0ULL;
-        for (uint32_t r = 1U; r <= AA_SEEN_MASK_MAX_REGION; r++) {
-            assert(AA_REGION_HAS_MASK_BIT(r));
-            uint64_t bit = AA_REGION_MASK_BIT(r);
+        for (uint32_t r = 1U; r <= AA_SEEN_MASK_MAX_DEPLOYMENT; r++) {
+            assert(AA_DEPLOYMENT_HAS_MASK_BIT(r));
+            uint64_t bit = AA_DEPLOYMENT_MASK_BIT(r);
             assert(bit != 0ULL && (bit & (bit - 1ULL)) == 0ULL);
             assert((combined & bit) == 0ULL);
             combined |= bit;
@@ -2646,7 +2646,7 @@ static void test_epoch_bump_self_owned_archive_and_region_mask(void) {
                 .retired_hlc_val = 1000,
                 .check_exact_78 = 1,
             },
-            .owned_region = 1,
+            .owned_deployment = 1,
             .owned_epoch = 1,
             .owned_tag = tag,
         };
@@ -2701,7 +2701,7 @@ static void test_epoch_bump_self_owned_archive_and_region_mask(void) {
         pnCounterFree(b);
     }
 
-    printf("[PASS] test_epoch_bump_self_owned_archive_and_region_mask\n");
+    printf("[PASS] test_epoch_bump_self_owned_archive_and_deployment_mask\n");
 }
 
 int main(void) {
@@ -2712,7 +2712,7 @@ int main(void) {
     test_remediation_regressions();
     test_archived_base_compaction_and_tiebreak();
     test_crdt_edge_regressions();
-    test_epoch_bump_self_owned_archive_and_region_mask();
+    test_epoch_bump_self_owned_archive_and_deployment_mask();
     printf("ALL CRDT UNIT TESTS PASSED\n");
     return 0;
 }

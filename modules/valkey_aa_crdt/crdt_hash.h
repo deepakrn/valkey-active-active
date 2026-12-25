@@ -20,12 +20,12 @@ typedef struct aaHashField {
     uint64_t hash;
     uint8_t kind;
     uint64_t val_hlc;
-    uint16_t val_origin;
+    uint16_t val_deployment;
     uint64_t tomb_hlc;
-    uint16_t tomb_origin;
+    uint16_t tomb_deployment;
     int64_t expire_at_ms; /* -1 = no expire */
     uint64_t ttl_hlc;
-    uint16_t ttl_origin;
+    uint16_t ttl_deployment;
     char *val;
     size_t val_len;
     aaPNCounter *pn;
@@ -49,11 +49,11 @@ typedef struct crdtListpack {
 
 typedef struct aaHash {
     uint64_t reset_hlc;
-    uint16_t reset_origin;
+    uint16_t reset_deployment;
     uint8_t is_dict; /* 0 = crdtListpack, 1 = aaHashDict */
     uint8_t reserved;
     uint64_t base_hlc;
-    uint16_t base_origin;
+    uint16_t base_deployment;
     union {
         crdtListpack *lp;
         aaHashDict *dict;
@@ -94,7 +94,7 @@ int aaHashLocalSet(aaHash *h,
                    int64_t expire_at_ms, /* -1 if none, -2 if keep_ttl */
                    int64_t now_ms,
                    uint64_t hlc,
-                   uint16_t origin_id,
+                   uint16_t deployment_id,
                    crdtBuf *out_delta,
                    int *out_created);
 
@@ -104,7 +104,7 @@ int aaHashLocalDel(aaHash *h,
                    size_t n,
                    int64_t now_ms,
                    uint64_t hlc,
-                   uint16_t origin_id,
+                   uint16_t deployment_id,
                    crdtBuf *out_delta);
 
 int aaHashLocalIncrBy(aaHash *h,
@@ -113,7 +113,7 @@ int aaHashLocalIncrBy(aaHash *h,
                       int64_t delta,
                       int64_t now_ms,
                       uint64_t hlc,
-                      uint16_t origin_id,
+                      uint16_t deployment_id,
                       uint64_t writer_epoch,
                       uint64_t replid_tag,
                       crdtBuf *out_delta,
@@ -129,7 +129,7 @@ int aaHashLocalIncrByFloat(aaHash *h,
                            size_t incr_len,
                            int64_t now_ms,
                            uint64_t hlc,
-                           uint16_t origin_id,
+                           uint16_t deployment_id,
                            uint64_t writer_epoch,
                            uint64_t replid_tag,
                            crdtBuf *out_delta,
@@ -153,7 +153,7 @@ int aaHashLocalExpire(aaHash *h,
                       unsigned cond_flags,
                       int64_t now_ms,
                       uint64_t hlc,
-                      uint16_t origin_id,
+                      uint16_t deployment_id,
                       int *out_results,
                       crdtBuf *out_delta);
 
@@ -166,21 +166,21 @@ int aaHashMergeDelta(aaHash *h,
                      const char *delta,
                      size_t delta_len,
                      uint64_t remote_hlc,
-                     uint16_t remote_origin,
+                     uint16_t remote_deployment,
                      uint64_t writer_epoch,
                      uint64_t replid_tag);
 int aaHashMergeState(aaHash *h,
                      const char *state,
                      size_t state_len,
                      uint64_t remote_hlc,
-                     uint16_t remote_origin);
+                     uint16_t remote_deployment);
 int aaHashMergeObject(aaHash *dst, const aaHash *src);
-int aaHashOnReset(aaHash *h, uint64_t reset_hlc, uint16_t reset_origin);
+int aaHashOnReset(aaHash *h, uint64_t reset_hlc, uint16_t reset_deployment);
 size_t aaHashGcTombstones(aaHash *h,
-                          uint64_t (*query_region)(const void *ctx, uint16_t region_id),
+                          uint64_t (*query_deployment)(const void *ctx, uint16_t deployment_id),
                           const void *ctx);
 size_t aaHashGcWithArchive(aaHash *h,
-                           uint64_t (*query_region)(const void *ctx, uint16_t region_id),
+                           uint64_t (*query_deployment)(const void *ctx, uint16_t deployment_id),
                            const aaPNCounterGcOps *pn_ops);
 
 #endif /* CRDT_HASH_H */
