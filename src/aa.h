@@ -5,8 +5,19 @@
 #include "hlc.h"
 #include "sds.h"
 
+struct client;
 struct serverObject;
 typedef struct serverObject robj;
+
+/* Heap-allocated per-client Active-Active state (NULL when AA disabled/inactive) */
+typedef struct aaClientState {
+    long long prev_expire;
+    uint8_t *del_exists_bmp;
+    size_t del_exists_count;
+} aaClientState;
+
+/* Global hooks table (defined in aa.c; CRDT modules bind callbacks here) */
+extern valkey_aa_hooks aa_hooks;
 
 /* UUIDv4 & unified aaShardId helpers */
 void aaUuidGenerateV4(uint8_t out[AA_UUID_BYTES]);
@@ -32,6 +43,12 @@ int aaIsTakeoverPending(void);
 uint64_t aaGetTakeoverPrevEpoch(void);
 void aaSetResetInProgress(int in_progress);
 int aaIsResetInProgress(void);
+aaClientState *aaEnsureClientState(struct client *c);
+void aaFreeClientState(struct client *c);
+aaCmdGateAction aaCommandGateCore(struct client *c, bool is_multi_queue, uint8_t *out_crdt_type_id);
+aaCmdGateAction aaCommandGate(struct client *c, bool is_multi_queue, uint8_t *out_crdt_type_id);
+void aaBeforeCommandCall(struct client *c);
+void aaAfterCommandCall(struct client *c, long long dirty_delta, int propagate_flags);
 
 /* Key metadata and HLC wrappers */
 aaKeyMeta *aaGetKeyMeta(const robj *o);

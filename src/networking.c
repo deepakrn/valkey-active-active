@@ -434,6 +434,7 @@ client *createClient(connection *conn) {
     c->io_last_written.data_len = 0;
     memset(&c->reply_blocking_state, 0, sizeof(c->reply_blocking_state));
     replyBlockingClientInit(c);
+    c->aa = NULL;
 
     return c;
 }
@@ -2560,6 +2561,7 @@ int freeClient(client *c) {
      * places where active clients may be referenced. */
     unlinkClient(c);
 
+    aaFreeClientState(c);
     freeClientReplicationData(c);
 
     /* Remove client from memory usage buckets */

@@ -4295,6 +4295,64 @@ void call(client *c, int flags) {
      * In that case, the module is in charge of propagation. */
 
     /* Call the command. */
+    uint8_t aa_crdt_id = 0;
+    aaCmdGateAction aa_act = AA_GATE_PASS_LOCAL_NO_AA;
+    if (server.aa_enabled && !c->flag.primary && c->id != CLIENT_ID_AOF && !c->slot_migration_job) {
+        int aa_topo_cluster_block = 0;
+        if (aaIsTopologyFenced() && c->cmd->proc == clusterCommand && c->argc >= 2) {
+            const char *sub = objectGetVal(c->argv[1]);
+            if (!strcasecmp(sub, "flushslot") ||
+                !strcasecmp(sub, "failover") ||
+                !strcasecmp(sub, "bumpepoch") ||
+                !strcasecmp(sub, "set-config-epoch") ||
+                !strcasecmp(sub, "setslot") ||
+                (!strcasecmp(sub, "syncslots") && c->argc >= 3 && !strcasecmp(objectGetVal(c->argv[2]), "establish"))) {
+                aa_topo_cluster_block = 1;
+            }
+        }
+        int aa_topo_block = aaIsTopologyFenced() &&
+                            (aa_topo_cluster_block ||
+                             (c->cmd->proc != clusterCommand &&
+                              c->cmd->proc != configSetCommand && c->cmd->proc != configRewriteCommand &&
+                              (c->cmd->proc == execCommand || c->cmd->proc == evalCommand ||
+                               c->cmd->proc == evalShaCommand || c->cmd->proc == fcallCommand ||
+                               (c->cmd->flags & (CMD_WRITE | CMD_MAY_REPLICATE)))));
+        if (aa_topo_block) {
+            if (!c->flag.reply_off) {
+                static const char dup_err[] = "-DUPLICATE_SHARD_ID intra-deployment multi-primary\r\n";
+                addReplyProto(c, dup_err, sizeof(dup_err) - 1);
+            }
+            c->duration = 0;
+            c->cmd->rejected_calls++;
+            server.executing_client = prev_client;
+            server.in_call--;
+            return;
+        }
+        aa_act = aa_hooks.on_command_gate ? aa_hooks.on_command_gate(c, false, &aa_crdt_id) : AA_GATE_PASS_LOCAL_NO_AA;
+        if (aa_act == AA_GATE_REJECT_FAIL_CLOSED) {
+            if (!c->flag.reply_off) {
+                addReplyErrorFormat(c, "-ERR command '%s' is not convergent in active-active mode", c->cmd->fullname);
+            }
+            c->duration = 0;
+            c->cmd->rejected_calls++;
+            server.executing_client = prev_client;
+            server.in_call--;
+            return;
+        }
+        if ((aa_act == AA_GATE_ALLOW_LWW || aa_act == AA_GATE_ALLOW_OPTIN_LWW) && aaHlcBorrowExhausted()) {
+            server.aa_clock.borrow_stalls_total++;
+            if (!c->flag.reply_off) {
+                addReplyError(c, "-TRYAGAIN HLC borrow budget exhausted");
+            }
+            c->duration = 0;
+            c->cmd->rejected_calls++;
+            server.executing_client = prev_client;
+            server.in_call--;
+            return;
+        }
+    }
+    if (server.aa_enabled && aa_act != AA_GATE_DELEGATE_CRDT) aaBeforeCommandCall(c);
+
     dirty = server.dirty;
     long long old_primary_repl_offset = server.primary_repl_offset;
     incrCommandStatsOnError(NULL, 0);
@@ -4475,9 +4533,20 @@ void call(client *c, int flags) {
         if (c->flag.prevent_aof_prop || c->flag.module_prevent_aof_prop || !(flags & CMD_CALL_PROPAGATE_AOF))
             propagate_flags &= ~PROPAGATE_AOF;
 
+        if (server.aa_enabled) {
+            if (c->cmd->proc == pfcountCommand) {
+                propagate_flags = PROPAGATE_NONE;
+            } else {
+                aaAfterCommandCall(c, dirty, propagate_flags);
+            }
+        }
+
         /* Call alsoPropagate() only if at least one of AOF / replication
          * propagation is needed. */
         if (propagate_flags != PROPAGATE_NONE) alsoPropagate(c->db->id, c->argv, c->argc, propagate_flags, c->slot);
+    } else if (server.aa_enabled && !c->flag.primary && !c->slot_migration_job &&
+               c->id != CLIENT_ID_AOF && aa_act != AA_GATE_DELEGATE_CRDT) {
+        aaAfterCommandCall(c, dirty, PROPAGATE_NONE);
     }
 
     /* Restore the old replication flags, since call() can be executed
@@ -5133,10 +5202,56 @@ int processCommand(client *c) {
 
     if (throttle_throttleClientIfNeeded(c)) return C_OK;
 
+    /* Reject topology-fenced writes and HLC borrow exhaustion at command / EXEC entry. */
+    int aa_topo_cluster_block = 0;
+    if (server.aa_enabled && aaIsTopologyFenced() && c->cmd->proc == clusterCommand && c->argc >= 2) {
+        const char *sub = objectGetVal(c->argv[1]);
+        if (!strcasecmp(sub, "flushslot") ||
+            !strcasecmp(sub, "failover") ||
+            !strcasecmp(sub, "bumpepoch") ||
+            !strcasecmp(sub, "set-config-epoch") ||
+            !strcasecmp(sub, "setslot") ||
+            (!strcasecmp(sub, "syncslots") && c->argc >= 3 && !strcasecmp(objectGetVal(c->argv[2]), "establish"))) {
+            aa_topo_cluster_block = 1;
+        }
+    }
+    int aa_topo_block = server.aa_enabled && aaIsTopologyFenced() &&
+                        !c->flag.primary && c->id != CLIENT_ID_AOF && !c->slot_migration_job &&
+                        (aa_topo_cluster_block ||
+                         (c->cmd->proc != clusterCommand &&
+                          c->cmd->proc != configSetCommand && c->cmd->proc != configRewriteCommand &&
+                          (is_exec || is_write_command || is_may_replicate_command ||
+                           c->cmd->proc == evalCommand || c->cmd->proc == evalShaCommand ||
+                           c->cmd->proc == fcallCommand)));
+    if (aa_topo_block) {
+        if (is_exec) discardTransaction(c);
+        static const char dup_err[] = "-DUPLICATE_SHARD_ID intra-deployment multi-primary\r\n";
+        addReplyProto(c, dup_err, sizeof(dup_err) - 1);
+        c->duration = 0;
+        c->cmd->rejected_calls++;
+        return C_OK;
+    }
+    if (server.aa_enabled && !c->flag.primary && !c->slot_migration_job &&
+        c->id != CLIENT_ID_AOF && (is_exec || is_write_command) && aaHlcBorrowExhausted()) {
+        server.aa_clock.borrow_stalls_total++;
+        if (is_exec) discardTransaction(c);
+        rejectCommandFormat(c, 1, "-TRYAGAIN HLC borrow budget exhausted");
+        return C_OK;
+    }
+
     /* Exec the command */
     if (c->flag.multi && c->cmd->proc != execCommand && c->cmd->proc != discardCommand &&
         c->cmd->proc != quitCommand &&
         c->cmd->proc != resetCommand) {
+        if (server.aa_enabled && !c->flag.primary && !c->slot_migration_job && c->id != CLIENT_ID_AOF) {
+            uint8_t aa_crdt_id = 0;
+            aaCmdGateAction aa_act =
+                aa_hooks.on_command_gate ? aa_hooks.on_command_gate(c, true, &aa_crdt_id) : AA_GATE_PASS_LOCAL_NO_AA;
+            if (aa_act == AA_GATE_REJECT_FAIL_CLOSED) {
+                rejectCommandFormat(c, 1, "-ERR command '%s' is not convergent in active-active mode", c->cmd->fullname);
+                return C_OK;
+            }
+        }
         queueMultiCommand(c, cmd_flags);
         addReply(c, shared.queued);
     } else {
