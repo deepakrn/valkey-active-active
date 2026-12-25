@@ -3,6 +3,7 @@
 
 #include "aa_contract.h"
 #include "hlc.h"
+#include "sds.h"
 
 struct serverObject;
 typedef struct serverObject robj;
@@ -56,5 +57,27 @@ void aaLogSameDeploymentTie(const char *kind,
                         const char *replid,
                         uint64_t hlc,
                         const char *key);
+
+/* Wire header codec & AAFRAME v4 RESP builders */
+void aaEncodeFrameHdrV4(const aaFrameHdrV4 *hdr, uint8_t out[sizeof(aaFrameHdrV4)]);
+void aaDecodeFrameHdrV4(const uint8_t in[sizeof(aaFrameHdrV4)], aaFrameHdrV4 *hdr);
+sds aaBuildFrameRespV4(const aaFrameHdrV4 *hdr,
+                       uint64_t prev_hlc,
+                       uint64_t val_hlc,
+                       const uint16_t *deployment_overflow,
+                       size_t deployment_overflow_len,
+                       robj **sub_argv,
+                       int sub_argc);
+sds aaBuildFrameResp(uint8_t op_type,
+                     uint16_t dbid,
+                     uint16_t flags,
+                     uint64_t hlc,
+                     uint16_t deployment_id,
+                     const aaShardId *shard_id,
+                     uint64_t seen_mask,
+                     uint64_t prev_hlc,
+                     uint64_t val_hlc,
+                     robj **sub_argv,
+                     int sub_argc);
 
 #endif /* VALKEY_AA_H */
