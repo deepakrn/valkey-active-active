@@ -7343,6 +7343,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                             "aa_active_fullsyncs:%d\r\n"
                             "frames_sent_total:%llu\r\n"
                             "frames_recv_total:%llu\r\n"
+                            "aa_slot_filtered_total:%llu\r\n"
                             "fenced_drops_total:%llu\r\n"
                             "fork_detected_total:%llu\r\n"
                             "fork_sibling_merged_total:%llu\r\n"
@@ -7391,6 +7392,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                             server.aa_active_fullsyncs,
                             (unsigned long long)server.aa_frames_sent_total,
                             (unsigned long long)server.aa_frames_recv_total,
+                            (unsigned long long)server.aa_slot_filtered_total,
                             (unsigned long long)server.aa_fenced_drops_total,
                             (unsigned long long)server.aa_fork_detected_total,
                             (unsigned long long)server.aa_fork_sibling_merged_total,

@@ -101,6 +101,12 @@ typedef struct slotMigrationJob {
     uint64_t aa_last_tail_fence_seen;
     uint64_t aa_tail_max_hlc;
     int aa_tail_confirmed;
+    /* Active-Active pre-pause watermark barrier ensuring the source has caught up
+     * to every stream the target already applied before ownership cutover. */
+    aaVReplWatermarkEntry *aa_w_target;
+    size_t aa_w_target_count;
+    int aa_has_w_target;
+    mstime_t aa_w_target_deadline;
 } slotMigrationJob;
 
 static bool isSlotMigrationJobFinished(slotMigrationJob *job);
@@ -117,6 +123,7 @@ static void updateSlotMigrationJobState(slotMigrationJob *job,
 static void sendSyncSlotsMessage(slotMigrationJob *job, const char *subcommand);
 static void sendSyncSlotsMessageWithU64(slotMigrationJob *job, const char *subcommand, uint64_t value);
 static void sendSyncSlotsMessageWithTwoU64(slotMigrationJob *job, const char *subcommand, uint64_t v1, uint64_t v2);
+static void sendSyncSlotsAaWatermark(slotMigrationJob *job);
 static uint64_t computeSlotRangesMaxHlcAA(list *slot_ranges);
 static int parseStrictU64AA(const char *s, size_t len, uint64_t *out);
 static void proceedWithSlotMigration(slotMigrationJob *job);
@@ -396,6 +403,7 @@ void delKeysNotOwnedByMyself(list *slot_ranges) {
         for (int i = range->start_slot; i <= range->end_slot; i++) {
             if (server.cluster->slots[i] != server.cluster->myself) {
                 delKeysInSlot(i, 1, true, false);
+                aaClearSlotAuxMeta(i);
             }
         }
     }
@@ -856,7 +864,25 @@ void clusterCommandSyncSlotsEstablish(client *c) {
         goto cleanup;
     }
 
+    aaVReplWatermarkEntry *w_target = NULL;
+    size_t w_target_count = 0;
+    if (server.aa_enabled && !is_tracking_only) {
+        /* Capture W_target before creating the import job so a fail-closed abort
+         * never leaves slot_importing[slot] armed on the target. */
+        const char *wm_err = NULL;
+        if (aaCaptureVReplWatermark(&w_target, &w_target_count, &wm_err) != C_OK) {
+            addReplyErrorFormat(c, "Cannot establish AA slot import: %s",
+                                wm_err ? wm_err : "watermark capture failed");
+            goto cleanup;
+        }
+    }
+
     slotMigrationJob *job = createSlotImportJob(c, source_node, name, slot_ranges, server.db);
+    if (server.aa_enabled && !is_tracking_only) {
+        job->aa_w_target = w_target;
+        job->aa_w_target_count = w_target_count;
+        job->aa_has_w_target = 1;
+    }
     fireModuleSlotMigrationEvent(job, VALKEYMODULE_SUBEVENT_ATOMIC_SLOT_MIGRATION_IMPORT_STARTED);
     slotMigrationJobListAdd(job, true);
     /* A forkless sync that is still scanning would drop the migration's
@@ -898,6 +924,14 @@ void clusterCommandSyncSlotsSnapshotEof(client *c) {
               "Slot migration %s successfully received slot snapshot. "
               "Beginning incremental stream...",
               c->slot_migration_job->description);
+    if (server.aa_enabled) {
+        if (!c->slot_migration_job->aa_has_w_target) {
+            finishSlotMigrationJob(c->slot_migration_job, SLOT_MIGRATION_JOB_FAILED,
+                                   "Missing AA W_target watermark on import");
+            return;
+        }
+        sendSyncSlotsAaWatermark(c->slot_migration_job);
+    }
     sendSyncSlotsMessage(c->slot_migration_job, "REQUEST-PAUSE");
     updateSlotMigrationJobState(c->slot_migration_job,
                                 SLOT_IMPORT_WAITING_FOR_PAUSED);
@@ -1033,6 +1067,23 @@ void clusterCommandSyncSlotsFinish(client *c) {
      * job. Otherwise follow the primary's outcome, which is authoritative for
      * the replica's tracking job. */
     if (job->state == target_state) return;
+    if (server.aa_enabled && target_state != SLOT_MIGRATION_JOB_SUCCESS &&
+        !nodeIsPrimary(server.cluster->myself) && !server.loading) {
+        /* delKeysInSlot() only propagates DEL for live keys, so clear aborted-import
+         * tombstones and ttl_meta directly on local HA replicas. */
+        clusterNode *owner = clusterNodeGetPrimary(server.cluster->myself);
+        listIter li;
+        listNode *ln;
+        listRewind(job->slot_ranges, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            slotRange *r = ln->value;
+            for (int s = r->start_slot; s <= r->end_slot; s++) {
+                if (!owner || clusterNodeIsReplica(owner) || server.cluster->slots[s] != owner) {
+                    aaClearSlotAuxMeta(s);
+                }
+            }
+        }
+    }
     finishSlotMigrationJob(job, target_state, message);
 }
 
@@ -1772,6 +1823,31 @@ bool clusterIsSlotPendingAaExportDrain(int slot) {
 int slotExportTryDoPause(slotMigrationJob *job) {
     serverAssert(job->type == SLOT_MIGRATION_EXPORT);
 
+    if (server.aa_enabled) {
+        if (!job->aa_has_w_target) {
+            finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_FAILED,
+                                   "Missing AA W_target watermark");
+            return C_ERR;
+        }
+        const char *wm_err = NULL;
+        aaWatermarkCheckResult wm_res =
+            aaCheckSourceCaughtUpToWatermark(job->aa_w_target, job->aa_w_target_count, &wm_err);
+        if (wm_res == AA_WM_FATAL) {
+            finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_FAILED,
+                                   (char *)(wm_err ? wm_err : "AA W_target watermark check failed"));
+            return C_ERR;
+        }
+        if (wm_res == AA_WM_WAIT) {
+            if (job->aa_w_target_deadline == 0) {
+                job->aa_w_target_deadline = mstime() + server.cluster_mf_timeout * CLUSTER_MF_PAUSE_MULT;
+            }
+            if (mstime() >= job->aa_w_target_deadline) {
+                finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_FAILED,
+                                       "Timed out waiting for AA W_target catch-up");
+            }
+            return C_ERR;
+        }
+    }
     if (server.debug_slot_migration_prevent_pause ||
         (server.slot_migration_max_failover_repl_bytes >= 0 &&
          job->client->reply_bytes > (size_t)server.slot_migration_max_failover_repl_bytes)) {
@@ -1826,13 +1902,15 @@ void clusterCommandSyncSlotsRequestPause(client *c) {
         slotExportBeginStreaming(c->slot_migration_job);
     }
 
-    if (slotExportTryDoPause(c->slot_migration_job) == C_ERR) {
-        updateSlotMigrationJobState(c->slot_migration_job,
-                                    SLOT_EXPORT_WAITING_TO_PAUSE);
+    slotMigrationJob *job = c->slot_migration_job;
+    if (slotExportTryDoPause(job) == C_ERR) {
+        /* finishSlotMigrationJob() clears c->slot_migration_job via resetSlotMigrationJob(),
+         * so check c->slot_migration_job first to avoid dereferencing NULL on fatal failure. */
+        if (!c->slot_migration_job || !isSlotMigrationJobInProgress(job)) return;
+        updateSlotMigrationJobState(job, SLOT_EXPORT_WAITING_TO_PAUSE);
         return;
     }
-    updateSlotMigrationJobState(c->slot_migration_job,
-                                SLOT_EXPORT_FAILOVER_PAUSED);
+    updateSlotMigrationJobState(job, SLOT_EXPORT_FAILOVER_PAUSED);
 }
 
 /* Sent by the target to the source to request final authorization for
@@ -2597,6 +2675,9 @@ void freeSlotMigrationJob(void *o) {
     sdsfree(job->status_msg);
     sdsfree(job->response_buf);
     sdsfree(job->description);
+    zfree(job->aa_w_target);
+    job->aa_w_target = NULL;
+    job->aa_w_target_count = 0;
     zfree(o);
 }
 
@@ -2942,6 +3023,113 @@ static uint64_t computeSlotRangesMaxHlcAA(list *slot_ranges) {
     return max_hlc;
 }
 
+static void sendSyncSlotsAaWatermark(slotMigrationJob *job) {
+    serverAssert(job->client);
+    ClientFlags old_flags = job->client->flag;
+    if (job->type == SLOT_MIGRATION_IMPORT) {
+        /* Import clients run with reply_off=1, so push temporarily to emit control frames. */
+        job->client->flag.pushing = 1;
+    }
+    char cnt_buf[32];
+    int cnt_len = ull2string(cnt_buf, sizeof(cnt_buf), (unsigned long long)job->aa_w_target_count);
+    addReplyArrayLen(job->client, 4 + 5 * (long)job->aa_w_target_count);
+    addReplyBulkCString(job->client, "CLUSTER");
+    addReplyBulkCString(job->client, "SYNCSLOTS");
+    addReplyBulkCString(job->client, "AA-WATERMARK");
+    addReplyBulkCBuffer(job->client, cnt_buf, (size_t)cnt_len);
+    for (size_t i = 0; i < job->aa_w_target_count; i++) {
+        const aaVReplWatermarkEntry *w = &job->aa_w_target[i];
+        char sid_buf[AA_SHARD_ID_STR_MAX + 1];
+        char dep_buf[16], ep_buf[32], off_buf[32];
+        aaShardIdToStr(&w->shard_id, sid_buf);
+        int dep_len = ull2string(dep_buf, sizeof(dep_buf), (unsigned long long)w->deployment_id);
+        int ep_len = ull2string(ep_buf, sizeof(ep_buf), (unsigned long long)w->epoch);
+        int off_len = ull2string(off_buf, sizeof(off_buf), (unsigned long long)w->target_offset);
+        addReplyBulkCString(job->client, sid_buf);
+        addReplyBulkCBuffer(job->client, dep_buf, (size_t)dep_len);
+        addReplyBulkCBuffer(job->client, w->origin_replid, AA_REPLID_SIZE);
+        addReplyBulkCBuffer(job->client, ep_buf, (size_t)ep_len);
+        addReplyBulkCBuffer(job->client, off_buf, (size_t)off_len);
+    }
+    if (!old_flags.pushing) job->client->flag.pushing = 0;
+}
+
+static void clusterCommandSyncSlotsAaWatermark(client *c) {
+    if (!server.aa_enabled) {
+        addReplyError(c, "Active-Active is not enabled");
+        return;
+    }
+    slotMigrationJob *job = c->slot_migration_job;
+    if (!job || !isSlotMigrationJobInProgress(job) ||
+        job->type != SLOT_MIGRATION_EXPORT ||
+        (job->state != SLOT_EXPORT_SNAPSHOTTING && job->state != SLOT_EXPORT_STREAMING) ||
+        job->aa_has_w_target) {
+        if (job && isSlotMigrationJobInProgress(job)) {
+            finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_FAILED,
+                                   "Unexpected AA-WATERMARK state");
+        } else {
+            addReplyError(c, "CLUSTER SYNCSLOTS AA-WATERMARK should only be used by exporting slot migration clients");
+        }
+        return;
+    }
+    if (c->argc < 4) {
+        finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_FAILED, "Malformed AA-WATERMARK");
+        return;
+    }
+    uint64_t count = 0;
+    sds cnt_sds = objectGetVal(c->argv[3]);
+    if (parseStrictU64AA(cnt_sds, sdslen(cnt_sds), &count) != C_OK ||
+        count > AA_MAX_WATERMARK_ENTRIES ||
+        (size_t)c->argc != 4 + 5 * (size_t)count) {
+        finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_FAILED, "Malformed AA-WATERMARK");
+        return;
+    }
+    aaVReplWatermarkEntry *entries =
+        (count > 0) ? zcalloc((size_t)count * sizeof(*entries)) : NULL;
+    for (size_t i = 0; i < (size_t)count; i++) {
+        size_t base = 4 + 5 * i;
+        sds sid_sds = objectGetVal(c->argv[base]);
+        sds dep_sds = objectGetVal(c->argv[base + 1]);
+        sds rep_sds = objectGetVal(c->argv[base + 2]);
+        sds ep_sds = objectGetVal(c->argv[base + 3]);
+        sds off_sds = objectGetVal(c->argv[base + 4]);
+        aaVReplWatermarkEntry *ent = &entries[i];
+        uint64_t dep = 0;
+        if (aaShardIdFromStr(sid_sds, sdslen(sid_sds), &ent->shard_id) != C_OK ||
+            !aaShardIdIsValid(&ent->shard_id) ||
+            parseStrictU64AA(dep_sds, sdslen(dep_sds), &dep) != C_OK ||
+            dep == 0 || dep > 65534 ||
+            sdslen(rep_sds) != AA_REPLID_SIZE ||
+            parseStrictU64AA(ep_sds, sdslen(ep_sds), &ent->epoch) != C_OK ||
+            parseStrictU64AA(off_sds, sdslen(off_sds), &ent->target_offset) != C_OK) {
+            zfree(entries);
+            finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_FAILED, "Malformed AA-WATERMARK");
+            return;
+        }
+        for (size_t k = 0; k < AA_REPLID_SIZE; k++) {
+            char ch = rep_sds[k];
+            if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))) {
+                zfree(entries);
+                finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_FAILED, "Malformed AA-WATERMARK");
+                return;
+            }
+        }
+        for (size_t j = 0; j < i; j++) {
+            if (aaShardIdEq(&entries[j].shard_id, &ent->shard_id)) {
+                zfree(entries);
+                finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_FAILED, "Malformed AA-WATERMARK");
+                return;
+            }
+        }
+        ent->deployment_id = (uint16_t)dep;
+        memcpy(ent->origin_replid, rep_sds, AA_REPLID_SIZE);
+        ent->origin_replid[AA_REPLID_SIZE] = '\0';
+    }
+    job->aa_w_target = entries;
+    job->aa_w_target_count = (size_t)count;
+    job->aa_has_w_target = 1;
+}
+
 static void sendSyncSlotsMessageWithTwoU64(slotMigrationJob *job, const char *subcommand, uint64_t v1, uint64_t v2) {
     serverAssert(job->client);
     char buf1[32], buf2[32];
@@ -3175,6 +3363,11 @@ void clusterCommandSyncSlots(client *c) {
     if (!strcasecmp(objectGetVal(c->argv[2]), "snapshot-eof")) {
         /* CLUSTER SYNCSLOTS SNAPSHOT-EOF */
         clusterCommandSyncSlotsSnapshotEof(c);
+        return;
+    }
+    if (!strcasecmp(objectGetVal(c->argv[2]), "aa-watermark")) {
+        /* CLUSTER SYNCSLOTS AA-WATERMARK <count> [<sid> <dep> <replid> <epoch> <off>]... */
+        clusterCommandSyncSlotsAaWatermark(c);
         return;
     }
     if (!strcasecmp(objectGetVal(c->argv[2]), "request-pause")) {

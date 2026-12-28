@@ -2267,8 +2267,12 @@ void aaSlotBitmapGetSelf(uint8_t out_bmp[AA_SLOT_BITMAP_BYTES]) {
         memset(out_bmp, 0xFF, AA_SLOT_BITMAP_BYTES);
         return;
     }
+    /* Cluster slot tables point at primaries, so resolve replicas to their primary
+     * and fail closed if a replica is unattached. */
+    clusterNode *owner = clusterNodeGetPrimary(server.cluster->myself);
+    if (!owner || clusterNodeIsReplica(owner)) return;
     for (int s = 0; s < CLUSTER_SLOTS; s++) {
-        if (server.cluster->slots[s] == server.cluster->myself) {
+        if (server.cluster->slots[s] == owner) {
             out_bmp[s >> 3] |= (uint8_t)(1U << (s & 7));
         }
     }

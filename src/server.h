@@ -2733,6 +2733,7 @@ struct valkeyServer {
     int aa_unsafe_nx_predicates;
     int aa_allow_insecure_plaintext;
     uint64_t aa_frames_recv_total;
+    uint64_t aa_slot_filtered_total;
     uint64_t aa_frames_sent_total;
     uint64_t aa_overflow_drop_total;
     uint64_t aa_crdt_gc_sweep_gen;
@@ -2791,6 +2792,7 @@ struct valkeyServer {
     size_t aa_outbound_hold_bytes;
     uint64_t aa_aof_batch_seq_next;
     uint64_t aa_aof_batch_seq_committed;
+    int aa_aof_lineage_dirty;
     uint64_t aa_backlog_oversize_reset_total;
     uint64_t aa_router_reroutes_total;
     long long aa_expire_grace_ms;

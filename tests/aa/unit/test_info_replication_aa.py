@@ -153,6 +153,7 @@ def main():
                 "aa_backlog_total_bytes",
                 "aa_peer_tls_failures_total",
                 "frames_recv_total",
+                "aa_slot_filtered_total",
             ):
                 assert info_kv[field] == aa_kv[field], (field, info_kv[field], aa_kv[field])
             assert info_kv["aa_deployment_id"] == info_kv["aa_region_id"] == "1"

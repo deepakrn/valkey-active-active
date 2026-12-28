@@ -480,8 +480,33 @@ int aaRdbLoadReplVector(rio *rdb, int rdbflags);
 
 sds aaFormatVReplString(int durable_only);
 sds aaFormatVRepl2String(int durable_only);
+sds aaFormatVRepl2StringForFlush(int promote_durable);
 void aaApplyAofLineageHeader(const char *vrepl, size_t vrepl_len, const char *vrepl2, size_t vrepl2_len);
 void aaOnDurableCommit(uint64_t committed_seq, int partial_err);
+
+#define AA_MAX_WATERMARK_ENTRIES 4096U
+
+typedef struct aaVReplWatermarkEntry {
+    aaShardId shard_id;
+    uint16_t deployment_id;
+    char origin_replid[AA_REPLID_SIZE + 1];
+    uint64_t epoch;
+    uint64_t target_offset;
+} aaVReplWatermarkEntry;
+
+typedef enum aaWatermarkCheckResult {
+    AA_WM_OK = 0,
+    AA_WM_WAIT = 1,
+    AA_WM_FATAL = 2,
+} aaWatermarkCheckResult;
+
+int aaCaptureVReplWatermark(aaVReplWatermarkEntry **out_entries,
+                            size_t *out_count,
+                            const char **out_err);
+aaWatermarkCheckResult aaCheckSourceCaughtUpToWatermark(const aaVReplWatermarkEntry *entries,
+                                                        size_t count,
+                                                        const char **out_err);
+void aaClearSlotAuxMeta(int slot);
 
 typedef struct aaFullSyncForkOrigin {
     aaShardId shard_id;

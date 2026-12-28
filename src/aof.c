@@ -72,7 +72,7 @@ static uint64_t aof_last_written_batch_seq = 0;
 static uint64_t aof_pending_sync_batch_seq = 0;
 
 /* Build an AA_OP_ORIGIN_LINEAGE (0x07) frame for AOF durability and tail reconciliation. */
-static sds aaBuildOriginLineageFrame(void) {
+static sds aaBuildOriginLineageFrame(int promote_durable) {
     if (!server.aa_enabled) return NULL;
     aaOriginBacklog *bl = aaFindOriginBacklog(&server.aa_shard_id);
     uint64_t cur_ep = aaCurrentEpoch();
@@ -96,7 +96,7 @@ static sds aaBuildOriginLineageFrame(void) {
         memset(hdr.origin_replid, '0', AA_REPLID_SIZE);
     }
 
-    sds vrepl2 = aaFormatVRepl2String(0);
+    sds vrepl2 = aaFormatVRepl2StringForFlush(promote_durable);
     if (!vrepl2 || sdslen(vrepl2) == 0) {
         if (vrepl2) sdsfree(vrepl2);
         vrepl2 = sdsnew("-");
@@ -159,7 +159,7 @@ static int aofAppendLineageToIncrFile(const char *filepath,
         undo->prev_aof_last_incr_fsync_offset = server.aof_last_incr_fsync_offset;
         undo->prev_aof_running_checksum = server.aof_running_checksum;
     }
-    sds frame = aaBuildOriginLineageFrame();
+    sds frame = aaBuildOriginLineageFrame(0);
     if (!frame) return C_OK;
 
     int fd = open(filepath, O_WRONLY | O_APPEND);
@@ -1864,6 +1864,27 @@ void flushAppendOnlyFile(int force) {
     /* A partially written block must be completed before anything else is written. */
     if (sdslen(server.aof_retry_buf) > 0 && aofWriteRetryBuf() == C_ERR) return;
 
+    int aa_emitted_lineage = 0;
+    int aa_promote_durable = (server.aa_enabled &&
+                              server.aof_fsync == AOF_FSYNC_ALWAYS &&
+                              !server.aa_sim_fsync_hold &&
+                              !(server.aof_no_fsync_on_rewrite && hasActiveChildProcess()));
+    if (server.aa_enabled && server.aa_aof_lineage_dirty) {
+        /* Coalesce skipped unowned frames into at most one lineage bookmark per flush batch
+         * so appendfsync always drains outbound hold queues without writing raw payloads.
+         * Promote durable_offset in the serialized frame only when this flush will fsync
+         * immediately so in-memory durable_offset still waits for valkey_fsync(). */
+        if (sdslen(server.aof_buf) == 0 || !server.aof_integrity_active) {
+            sds lframe = aaBuildOriginLineageFrame(aa_promote_durable);
+            if (lframe) {
+                server.aof_buf = sdscatlen(server.aof_buf, lframe, sdslen(lframe));
+                sdsfree(lframe);
+                aa_emitted_lineage = 1;
+            }
+        }
+        server.aa_aof_lineage_dirty = 0;
+    }
+
     if (sdslen(server.aof_buf) == 0) {
         /* Nothing to write: the paths below fsync on the main thread if
          * anything written is not fsynced, so the request is satisfied. */
@@ -1973,7 +1994,7 @@ void flushAppendOnlyFile(int force) {
         sds vrepl2_str = NULL;
         if (server.aa_enabled) {
             vrepl_str = aaFormatVReplString(0);
-            vrepl2_str = aaFormatVRepl2String(0);
+            vrepl2_str = aaFormatVRepl2StringForFlush(aa_promote_durable);
             size_t est = 64 + (vrepl_str ? sdslen(vrepl_str) + 8 : 0) + (vrepl2_str ? sdslen(vrepl2_str) + 9 : 0);
             if (est > AA_AOF_HDR_MAX_BYTES) {
                 emit_inline_lineage = 1;
@@ -1985,8 +2006,8 @@ void flushAppendOnlyFile(int force) {
                 }
             }
         }
-        if (emit_inline_lineage) {
-            sds lframe = aaBuildOriginLineageFrame();
+        if (emit_inline_lineage && !aa_emitted_lineage) {
+            sds lframe = aaBuildOriginLineageFrame(aa_promote_durable);
             if (lframe) {
                 server.aof_buf = sdscatlen(server.aof_buf, lframe, sdslen(lframe));
                 sdsfree(lframe);
