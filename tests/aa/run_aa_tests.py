@@ -6401,6 +6401,406 @@ def test_deployment_id_compat_and_conflicts() -> None:
                 assert c1.cmd_str("GET", "mv06:tie") == "win2"
 
 
+def _build_canon_lww_frame(
+    dep_id: int,
+    flags: int,
+    hlc: int,
+    shard_id: str,
+    replid: str,
+    epoch: int,
+    prev_off: int,
+    *sub_args: str,
+) -> Tuple[bytes, bytes, int]:
+    """Pack a canonical AAFRAME v4 SET frame and compute its exact end offset."""
+    dummy = pack_aaframe_hdr_v4(
+        AA_OP_LWW_BLIND,
+        dep_id,
+        0,
+        flags,
+        hlc,
+        shard_id=shard_id,
+        failover_epoch=epoch,
+        origin_offset=0,
+        origin_replid=replid,
+    )
+    canon_len = len(encode_resp("AAFRAME", dummy, *sub_args))
+    end_off = prev_off + canon_len
+    hdr = pack_aaframe_hdr_v4(
+        AA_OP_LWW_BLIND,
+        dep_id,
+        0,
+        flags,
+        hlc,
+        shard_id=shard_id,
+        failover_epoch=epoch,
+        origin_offset=end_off,
+        origin_replid=replid,
+    )
+    raw = encode_resp("AAFRAME", hdr, *sub_args)
+    assert len(raw) == canon_len
+    return hdr, raw, end_off
+
+
+def test_bug1_relayed_hub_and_spoke_diamond_and_fsync_chain() -> None:
+    """Bug 1: relayed frames advance contiguous v_repl offset, GC horizons, and survive diamond/gap/fsync chains."""
+    # (a) 3-node hub-and-spoke: D1 <-> Hub D2 <-> Spoke D3 (no direct D1 <-> D3 link).
+    gc_args = ["--aa-peer-eject-timeout-ms", "600000", "--aa-max-tombstone-bytes", "0"]
+    with (
+        ValkeyNode(deployment_id=1, extra_args=gc_args) as d1,
+        ValkeyNode(deployment_id=2, extra_args=gc_args) as d2,
+        ValkeyNode(deployment_id=3, extra_args=gc_args) as d3,
+    ):
+        u1, u2, u3 = d1.fetch_shard_id(), d2.fetch_shard_id(), d3.fetch_shard_id()
+        with d1.client() as c1, d2.client() as c2, d3.client() as c3:
+            assert c1.cmd("AA", "PEER", "ADD", "127.0.0.1", d2.port, u2) == "OK"
+            assert c2.cmd("AA", "PEER", "ADD", "127.0.0.1", d1.port, u1) == "OK"
+            assert c2.cmd("AA", "PEER", "ADD", "127.0.0.1", d3.port, u3) == "OK"
+            assert c3.cmd("AA", "PEER", "ADD", "127.0.0.1", d2.port, u2) == "OK"
+            for cc, expected in ((c1, 1), (c2, 2), (c3, 1)):
+                wait_until(
+                    lambda cc=cc, expected=expected: sum(1 for s in cc.cmd_str("AA", "PEER", "LIST") if "state=9 " in s) == expected,
+                    timeout=6.0,
+                    desc="hub-and-spoke links ONLINE",
+                )
+
+            assert c1.cmd("SET", "hns:live", "v1") == "OK"
+            assert c1.cmd("SET", "hns:tomb", "gone") == "OK"
+            assert c1.cmd("DEL", "hns:tomb") == 1
+            # One more write on D1 advances D1's last_contig_hlc strictly past hns:tomb's delete_hlc
+            # so Hub D2's GC condition (global_floor_hlc > delete_hlc) fires deterministically.
+            time.sleep(0.01)
+            assert c1.cmd("SET", "hns:advance", "1") == "OK"
+            # D3 emits one write so D1 learns u3 via relay (bidirectional Bug 1 coverage);
+            # idle non-adjacent peer ack forwarding remains Track 2 item B1.
+            assert c3.cmd("SET", "hns:d3", "from_d3") == "OK"
+            d1_vr2 = parse_v_repl2(c1.aa_info().get("v_repl2", ""))
+            d3_self_vr2 = parse_v_repl2(c3.aa_info().get("v_repl2", ""))
+            off1 = d1_vr2[u1][3]
+            off3 = d3_self_vr2[u3][3]
+            replid1 = d1_vr2[u1][1]
+            epoch1 = d1_vr2[u1][2]
+            assert off1 > 0 and off3 > 0
+
+            def spoke_and_hub_ready() -> bool:
+                if c3.cmd_str("GET", "hns:live") != "v1" or c3.cmd("GET", "hns:tomb") is not None:
+                    return False
+                if c1.cmd_str("GET", "hns:d3") != "from_d3":
+                    return False
+                vr3 = parse_v_repl2(c3.aa_info().get("v_repl2", ""))
+                vr1 = parse_v_repl2(c1.aa_info().get("v_repl2", ""))
+                if u1 not in vr3 or vr3[u1][3] != off1:
+                    return False
+                if u3 not in vr1 or vr1[u3][3] != off3:
+                    return False
+                info2 = c2.aa_info()
+                osh2 = dict(item.split("=", 1) for item in info2.get("origin_stable_horizon", "").split(",") if "=" in item)
+                return (
+                    int(osh2.get(u1, "0")) > 0
+                    and int(info2.get("stable_horizon_hlc", "0")) > 0
+                    and int(info2.get("tombstone_count", "1")) == 0
+                )
+
+            wait_until(
+                spoke_and_hub_ready,
+                timeout=8.0,
+                desc="D3 advanced v_repl2[D1], Hub D2 horizon[D1] > 0 & global_floor > 0 & GC tombstones",
+            )
+            assert int(c2.aa_info()["aa_dedup_evictions_total"]) == 0
+            assert int(c3.aa_info()["aa_dedup_evictions_total"]) == 0
+
+            # Direct failover D3 -> D1 PSYNC_AA with D3's relayed v_repl2[D1] tuple must
+            # return incremental +CONTINUE_AA (not +FULLRESYNC_AA). Note: AA PEER ADD on a
+            # brand-new link still starts with link->has_synced_once == 0 (outside Track 1).
+            with d1.client() as psync_c:
+                psync_c.cmd("REPLCONF", "aa-proto", "4", "aa-peer", u3, "deployment-id", "3")
+                psync_c.send_raw(encode_resp("PSYNC_AA", u3, "1", f"{u1}:{replid1}:{epoch1}:{off1}"))
+                reply = psync_c.read_line().decode("ascii", errors="replace")
+                assert reply.startswith("+CONTINUE_AA "), f"expected incremental +CONTINUE_AA on D3->D1 failover, got {reply!r}"
+            assert c3.cmd("AA", "PEER", "ADD", "127.0.0.1", d1.port, u1) == "OK"
+            wait_until(
+                lambda: sum(1 for s in c3.cmd_str("AA", "PEER", "LIST") if "state=9 " in s) == 2,
+                timeout=6.0,
+                desc="direct failover link D3->D1 ONLINE",
+            )
+            assert c1.cmd("SET", "hns:post", "ok") == "OK"
+            wait_until(lambda: c3.cmd_str("GET", "hns:post") == "ok", timeout=6.0, desc="hns:post replicated")
+
+    # (b) Diamond race (relayed Frame 1 beats direct copy), losing relayed Frame 2, and gap hold (Frame 4 then 3).
+    with ValkeyNode(deployment_id=3) as n3:
+        u1 = make_test_uuid(11)
+        u2 = make_test_uuid(12)
+        r1 = "1" * AA_REPLID_SIZE
+        r2 = "2" * AA_REPLID_SIZE
+        p_relay, _ = open_authenticated_aa_peer(n3, u2, peer_deployment_id=2, replid=r2, epoch=1)
+        p_direct, _ = open_authenticated_aa_peer(n3, u1, peer_deployment_id=1, replid=r1, epoch=1)
+        try:
+            with n3.client() as c3:
+                base_ms = int(time.time() * 1000)
+                _, f1_raw, off1 = _build_canon_lww_frame(1, 0, hlc_pack(base_ms + 1000, 1), u1, r1, 1, 0, "SET", "dia:k", "win1")
+                p_relay.send_raw(f1_raw)
+                wait_until(
+                    lambda: c3.cmd_str("GET", "dia:k") == "win1"
+                    and parse_v_repl2(c3.aa_info().get("v_repl2", "")).get(u1, (0, "", 0, 0, 0))[3] == off1,
+                    timeout=5.0,
+                    desc="relayed Frame 1 advanced v_repl2[u1]",
+                )
+                assert int(c3.aa_info()["aa_dedup_evictions_total"]) == 0
+
+                # Direct duplicate of Frame 1 with mutated payload must be dropped by contiguous coverage.
+                hdr1_dup = pack_aaframe_hdr_v4(
+                    AA_OP_LWW_BLIND, 1, 0, 0, hlc_pack(base_ms + 1500, 1),
+                    shard_id=u1, failover_epoch=1, origin_offset=off1, origin_replid=r1,
+                )
+                p_direct.send_raw(encode_resp("AAFRAME", hdr1_dup, "SET", "dia:k", "bad_dup"))
+                # Same-socket barrier with origin_offset=0 bypasses both aaAdvanceVReplEx and
+                # aaDedupInsert (keeping seen_entries NULL) while proving p_direct processed hdr1_dup.
+                hdr1_bar = pack_aaframe_hdr_v4(
+                    AA_OP_LWW_BLIND, 1, 0, 0, hlc_pack(base_ms + 1501, 1),
+                    shard_id=u1, failover_epoch=1, origin_offset=0, origin_replid=r1,
+                )
+                p_direct.send_raw(encode_resp("AAFRAME", hdr1_bar, "SET", "dia:dup1_barrier", "ok"))
+                wait_until(lambda: c3.cmd_str("GET", "dia:dup1_barrier") == "ok", timeout=5.0, desc="p_direct hdr1_dup barrier applied")
+                assert c3.cmd_str("GET", "dia:k") == "win1"
+
+                # Losing relayed Frame 2 (older HLC on dia:k) still advances v_repl2[u1] contiguously.
+                _, f2_raw, off2 = _build_canon_lww_frame(1, 0, hlc_pack(base_ms + 500, 1), u1, r1, 1, off1, "SET", "dia:k", "lose2")
+                p_relay.send_raw(f2_raw)
+                wait_until(
+                    lambda: parse_v_repl2(c3.aa_info().get("v_repl2", "")).get(u1, (0, "", 0, 0, 0))[3] == off2,
+                    timeout=5.0,
+                    desc="losing relayed Frame 2 advanced v_repl2[u1]",
+                )
+                assert c3.cmd_str("GET", "dia:k") == "win1"
+
+                # Gap: deliver Frame 4 before Frame 3; offset must hold at off2 until Frame 3 arrives.
+                _, f3_raw, off3 = _build_canon_lww_frame(1, 0, hlc_pack(base_ms + 1100, 1), u1, r1, 1, off2, "SET", "dia:gap3", "v3")
+                _, f4_raw, off4 = _build_canon_lww_frame(1, 0, hlc_pack(base_ms + 1200, 1), u1, r1, 1, off3, "SET", "dia:gap4", "v4")
+                p_relay.send_raw(f4_raw)
+                wait_until(lambda: c3.cmd_str("GET", "dia:gap4") == "v4", timeout=5.0, desc="gap Frame 4 applied")
+                assert parse_v_repl2(c3.aa_info().get("v_repl2", ""))[u1][3] == off2
+
+                p_direct.send_raw(f3_raw)
+                wait_until(
+                    lambda: c3.cmd_str("GET", "dia:gap3") == "v3"
+                    and parse_v_repl2(c3.aa_info().get("v_repl2", "")).get(u1, (0, "", 0, 0, 0))[3] == off3,
+                    timeout=5.0,
+                    desc="Frame 3 closed gap to off3",
+                )
+                # Replayed Frame 4 with mutated key must still be dropped by the FIFO dedup ring.
+                hdr4_dup = pack_aaframe_hdr_v4(
+                    AA_OP_LWW_BLIND, 1, 0, 0, hlc_pack(base_ms + 1200, 1),
+                    shard_id=u1, failover_epoch=1, origin_offset=off4, origin_replid=r1,
+                )
+                p_relay.send_raw(encode_resp("AAFRAME", hdr4_dup, "SET", "dia:gap4_dup", "bad"))
+                p_relay.send_raw(encode_resp("AAFRAME",
+                    pack_aaframe_hdr_v4(AA_OP_LWW_BLIND, 1, 0, 0, hlc_pack(base_ms + 1201, 1),
+                                        shard_id=u1, failover_epoch=1, origin_offset=off4 + 200, origin_replid=r1),
+                    "SET", "dia:barrier", "ok",
+                ))
+                wait_until(lambda: c3.cmd_str("GET", "dia:barrier") == "ok", timeout=5.0, desc="barrier applied")
+                assert c3.cmd("GET", "dia:gap4_dup") is None
+        finally:
+            p_relay.close()
+            p_direct.close()
+
+    # (c) 4-node appendfsync always chain: D1 -> D2 -> D3 -> D4.
+    aof_args = [
+        "--appendonly", "yes",
+        "--appendfsync", "always",
+        "--aof-use-rdb-preamble", "yes",
+        "--aof-integrity-check", "yes",
+    ]
+    with tempfile.TemporaryDirectory(prefix="valkey_aa_chain_") as td:
+        d4_dir = Path(td) / "d4"
+        with (
+            ValkeyNode(data_dir=Path(td) / "d1", deployment_id=1, extra_args=aof_args) as d1,
+            ValkeyNode(data_dir=Path(td) / "d2", deployment_id=2, extra_args=aof_args) as d2,
+            ValkeyNode(data_dir=Path(td) / "d3", deployment_id=3, extra_args=aof_args) as d3,
+        ):
+            d4 = ValkeyNode(data_dir=d4_dir, deployment_id=4, extra_args=aof_args)
+            d4.start()
+            try:
+                u1, u2, u3 = d1.fetch_shard_id(), d2.fetch_shard_id(), d3.fetch_shard_id()
+                with d1.client() as c1, d2.client() as c2, d3.client() as c3, d4.client() as c4:
+                    assert c2.cmd("AA", "PEER", "ADD", "127.0.0.1", d1.port, u1) == "OK"
+                    assert c3.cmd("AA", "PEER", "ADD", "127.0.0.1", d2.port, u2) == "OK"
+                    assert c4.cmd("AA", "PEER", "ADD", "127.0.0.1", d3.port, u3) == "OK"
+                    for cc in (c2, c3, c4):
+                        wait_until(
+                            lambda cc=cc: any("state=9 " in s for s in cc.cmd_str("AA", "PEER", "LIST")),
+                            timeout=6.0,
+                            desc="fsync chain link ONLINE",
+                        )
+                    for i in range(5):
+                        assert c1.cmd("SET", f"chain:k{i}", f"v{i}") == "OK"
+                    d1_off = parse_v_repl2(c1.aa_info()["v_repl2"])[u1][3]
+                    for cc, name in ((c2, "D2"), (c3, "D3"), (c4, "D4")):
+                        wait_until(
+                            lambda cc=cc: cc.cmd_str("GET", "chain:k4") == "v4"
+                            and parse_v_repl2(cc.aa_info().get("v_repl2", "")).get(u1, (0, "", 0, 0, 0))[3] == d1_off
+                            and parse_v_repl2(cc.aa_info().get("v_repl2", "")).get(u1, (0, "", 0, 0, 0))[4] == d1_off,
+                            timeout=8.0,
+                            desc=f"{name} contiguous offset == durable_offset == {d1_off}",
+                        )
+                d4.stop(cleanup_dir=False)
+                with d1.client() as c1:
+                    d1_replid = c1.aa_info()["aa_origin_replid"]
+                    d1_epoch = int(c1.aa_info()["aa_failover_epoch"])
+                    assert c1.cmd("SET", "chain:post", "after_restart") == "OK"
+                d4 = ValkeyNode(data_dir=d4_dir, deployment_id=4, extra_args=aof_args)
+                d4.start()
+                u4 = d4.fetch_shard_id()
+                with d4.client() as c4, d3.client() as psync_c:
+                    vr4 = parse_v_repl2(c4.aa_info()["v_repl2"])
+                    assert u1 in vr4 and vr4[u1][3] == d1_off and vr4[u1][4] == d1_off, (
+                        f"D4 did not recover durable v_repl2[u1]={d1_off} from AOF: {vr4!r}"
+                    )
+                    psync_c.cmd("REPLCONF", "aa-proto", "4", "aa-peer", u4, "deployment-id", "4")
+                    psync_c.send_raw(encode_resp("PSYNC_AA", u4, "1", f"{u1}:{d1_replid}:{d1_epoch}:{d1_off}"))
+                    reply = psync_c.read_line().decode("ascii", errors="replace")
+                    assert reply.startswith("+CONTINUE_AA "), (
+                        f"expected incremental +CONTINUE_AA on D4->D3 post-restart sync, got {reply!r}"
+                    )
+                    assert c4.cmd("AA", "PEER", "ADD", "127.0.0.1", d3.port, u3) == "OK"
+                    wait_until(lambda: c4.cmd_str("GET", "chain:post") == "after_restart", timeout=8.0, desc="D4 post-restart catchup")
+            finally:
+                d4.stop(cleanup_dir=False)
+
+
+def test_bug2_sustained_dedup_fifo_and_config_resize() -> None:
+    """Bug 2: sustained > aa-dedup-max-entries in-order (0 evictions) & out-of-order FIFO wrap + CONFIG SET resize."""
+    with ValkeyNode(deployment_id=1, extra_args=["--aa-dedup-max-entries", "1024"]) as n1:
+        u2 = make_test_uuid(21)
+        u3 = make_test_uuid(22)
+        r2 = "a" * AA_REPLID_SIZE
+        r3 = "b" * AA_REPLID_SIZE
+        r3_orphan = "c" * AA_REPLID_SIZE
+
+        with n1.client() as c1:
+            # Config validation: reject out-of-range values, accept [1024, 16777216].
+            for bad, expect_msg in (
+                ("0", "between 1024 and 16777216 inclusive"),
+                ("1023", "between 1024 and 16777216 inclusive"),
+                ("16777217", "between 1024 and 16777216 inclusive"),
+                ("18446744073709551615", "CONFIG SET failed"),
+            ):
+                expect_resp_error(
+                    lambda bad=bad: c1.cmd("CONFIG", "SET", "aa-dedup-max-entries", bad),
+                    expect_msg,
+                    f"CONFIG SET aa-dedup-max-entries {bad}",
+                )
+            assert c1.cmd("CONFIG", "SET", "aa-dedup-max-entries", "16777216") == "OK"
+            assert c1.cmd("CONFIG", "SET", "aa-dedup-max-entries", "1024") == "OK"
+
+        # Part (a): > 2,500 contiguous in-order frames on live icr_peer -> 0 evictions, 0 disconnects.
+        p_in, _ = open_authenticated_aa_peer(n1, u2, peer_deployment_id=2, replid=r2, epoch=1)
+        try:
+            with n1.client() as c1:
+                base_hlc = hlc_pack(int(time.time() * 1000), 1)
+                off = 0
+                batch = bytearray()
+                for i in range(2600):
+                    _, raw, off = _build_canon_lww_frame(2, 0, base_hlc + i, u2, r2, 1, off, "SET", f"io:{i}", f"v{i}")
+                    batch.extend(raw)
+                    if (i + 1) % 200 == 0:
+                        p_in.send_raw(bytes(batch))
+                        batch.clear()
+                if batch:
+                    p_in.send_raw(bytes(batch))
+                wait_until(
+                    lambda: c1.cmd_str("GET", "io:2599") == "v2599"
+                    and parse_v_repl2(c1.aa_info().get("v_repl2", "")).get(u2, (0, "", 0, 0, 0))[3] == off,
+                    timeout=10.0,
+                    desc="2600 in-order frames applied",
+                )
+                assert int(c1.aa_info()["aa_dedup_evictions_total"]) == 0
+                _, raw_last, off_last = _build_canon_lww_frame(2, 0, base_hlc + 2600, u2, r2, 1, off, "SET", "io:2600", "alive")
+                p_in.send_raw(raw_last)
+                wait_until(lambda: c1.cmd_str("GET", "io:2600") == "alive", timeout=5.0, desc="in-order peer stayed connected")
+                assert int(c1.aa_info()["aa_dedup_evictions_total"]) == 0
+        finally:
+            p_in.close()
+
+        # Part (b): > 2,500 out-of-order / SPLIT_RECONCILED / foreign-orphan frames past cap=1024 -> FIFO evict, 0 disconnects.
+        p_ooo, _ = open_authenticated_aa_peer(n1, u3, peer_deployment_id=3, replid=r3, epoch=1)
+        try:
+            with n1.client() as c1:
+                base_hlc = hlc_pack(int(time.time() * 1000), 1)
+                off = 0
+                last_offs: list[tuple[str, int, int]] = []
+                batch = bytearray()
+                total_ooo = 2601
+                for i in range(total_ooo):
+                    # +1 byte gap before every frame keeps v->offset == 0 so every frame enters the FIFO ring.
+                    if i % 10 == 3:
+                        flags, repl = AA_FLAG_SPLIT_RECONCILED, r3
+                    elif i % 10 == 7:
+                        flags, repl = 0, r3_orphan
+                    else:
+                        flags, repl = 0, r3
+                    _, raw, off = _build_canon_lww_frame(3, flags, base_hlc + i, u3, repl, 1, off + 1, "SET", f"ooo:{i}", f"v{i}")
+                    last_offs.append((repl, flags, off))
+                    batch.extend(raw)
+                    if (i + 1) % 200 == 0:
+                        p_ooo.send_raw(bytes(batch))
+                        batch.clear()
+                if batch:
+                    p_ooo.send_raw(bytes(batch))
+                wait_until(lambda: c1.cmd_str("GET", f"ooo:{total_ooo - 1}") == f"v{total_ooo - 1}", timeout=10.0, desc="2601 ooo frames applied")
+                info_b = c1.aa_info()
+                expected_ev = total_ooo - 1024
+                assert int(info_b["aa_dedup_evictions_total"]) == expected_ev, (
+                    f"expected {expected_ev} FIFO evictions, got {info_b['aa_dedup_evictions_total']}"
+                )
+                assert int(info_b["fork_detected_total"]) > 0, (
+                    f"expected foreign-orphan frames (i % 10 == 7) to bump fork_detected_total, got {info_b.get('fork_detected_total')}"
+                )
+                assert "Dedup table cap reached" not in n1.read_log()
+
+                # Part (c): runtime CONFIG SET grow (1024 -> 2048, lazy: 0 evictions) and shrink (2048 -> 1024, +1024 evictions).
+                assert c1.cmd("CONFIG", "SET", "aa-dedup-max-entries", "2048") == "OK"
+                assert int(c1.aa_info()["aa_dedup_evictions_total"]) == expected_ev
+
+                ev_before_grow = expected_ev
+                batch.clear()
+                for i in range(total_ooo, total_ooo + 1024):
+                    _, raw, off = _build_canon_lww_frame(3, 0, base_hlc + i, u3, r3, 1, off + 1, "SET", f"ooo:{i}", f"v{i}")
+                    last_offs.append((r3, 0, off))
+                    batch.extend(raw)
+                    if (i + 1) % 200 == 0:
+                        p_ooo.send_raw(bytes(batch))
+                        batch.clear()
+                if batch:
+                    p_ooo.send_raw(bytes(batch))
+                last_idx = total_ooo + 1024 - 1
+                wait_until(lambda: c1.cmd_str("GET", f"ooo:{last_idx}") == f"v{last_idx}", timeout=10.0, desc="1024 grow frames applied")
+                assert int(c1.aa_info()["aa_dedup_evictions_total"]) == ev_before_grow
+
+                assert c1.cmd("CONFIG", "SET", "aa-dedup-max-entries", "1024") == "OK"
+                assert int(c1.aa_info()["aa_dedup_evictions_total"]) == ev_before_grow + 1024
+
+                # Newest entry (last_idx) survives shrink -> duplicate dropped.
+                s_repl, s_flags, s_off = last_offs[last_idx]
+                p_ooo.send_raw(encode_resp(
+                    "AAFRAME",
+                    pack_aaframe_hdr_v4(AA_OP_LWW_BLIND, 3, 0, s_flags, base_hlc + last_idx,
+                                        shard_id=u3, failover_epoch=1, origin_offset=s_off, origin_replid=s_repl),
+                    "SET", "ooo:survive_dup", "bad",
+                ))
+                # Entry total_ooo - 1 was the newest entry evicted by shrinking 2048 -> 1024 -> retry applies!
+                e_repl, e_flags, e_off = last_offs[total_ooo - 1]
+                p_ooo.send_raw(encode_resp(
+                    "AAFRAME",
+                    pack_aaframe_hdr_v4(AA_OP_LWW_BLIND, 3, 0, e_flags, base_hlc + last_idx + 1,
+                                        shard_id=u3, failover_epoch=1, origin_offset=e_off, origin_replid=e_repl),
+                    "SET", "ooo:evicted_reapply", "yes",
+                ))
+                wait_until(lambda: c1.cmd_str("GET", "ooo:evicted_reapply") == "yes", timeout=5.0, desc="evicted entry reapplied & peer alive")
+                assert c1.cmd("GET", "ooo:survive_dup") is None
+        finally:
+            p_ooo.close()
+
+
 def _can_ping(port: int) -> bool:
     try:
         with RespClient("127.0.0.1", port, timeout=0.5) as c:
@@ -6478,6 +6878,8 @@ TESTS: List[Tuple[str, Callable[[], None]]] = [
     ("cross-mode-cme-standalone", test_cross_mode_cme_and_standalone_peering),
     ("v3-contract-edge-regressions", test_v3_contract_edge_regressions),
     ("deployment-id-compat-conflicts", test_deployment_id_compat_and_conflicts),
+    ("bug1-relayed-hub-diamond-fsync", test_bug1_relayed_hub_and_spoke_diamond_and_fsync_chain),
+    ("bug2-dedup-fifo-resize", test_bug2_sustained_dedup_fifo_and_config_resize),
 ]
 
 

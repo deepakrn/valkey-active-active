@@ -2774,6 +2774,7 @@ struct valkeyServer {
     list *aa_fullsync_senders;
     int aa_sim_fsync_hold;
     unsigned long long aa_dedup_max_entries;
+    uint64_t aa_dedup_evictions_total;
     aaLineageHistEntry aa_lineage_history[AA_LINEAGE_HISTORY_CAP];
     int aa_lineage_hist_head;
     int aa_lineage_hist_count;

@@ -7352,6 +7352,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                             "aa_peer_tls_failures_total:%llu\r\n"
                             "aa_backlog_oversize_reset_total:%llu\r\n"
                             "aa_router_reroutes_total:%llu\r\n"
+                            "aa_dedup_evictions_total:%llu\r\n"
                             "type_clash_total:%llu\r\n"
                             "same_deployment_tie_total:%llu\r\n"
                             "same_region_tie_total:%llu\r\n"
@@ -7399,6 +7400,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                             (unsigned long long)server.aa_peer_tls_failures_total,
                             (unsigned long long)server.aa_backlog_oversize_reset_total,
                             (unsigned long long)server.aa_router_reroutes_total,
+                            (unsigned long long)server.aa_dedup_evictions_total,
                             (unsigned long long)server.aa_type_clash_total,
                             (unsigned long long)server.aa_same_deployment_tie_total,
                             (unsigned long long)server.aa_same_deployment_tie_total,

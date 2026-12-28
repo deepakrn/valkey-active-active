@@ -396,6 +396,7 @@ int aaOnClusterReset(int hard) {
             aaOriginOffset *v = ln->value;
             if (v) {
                 zfree(v->seen_entries);
+                zfree(v->seen_idx);
                 zfree(v);
             }
             listDelNode(server.aa_v_repl, ln);
@@ -587,6 +588,7 @@ void aaInitServer(void) {
     if (server.aa_origin_backlog_size == 0) server.aa_origin_backlog_size = AA_ORIGIN_BACKLOG_SIZE_DEFAULT;
     if (server.aa_max_total_backlog_bytes == 0) server.aa_max_total_backlog_bytes = AA_MAX_TOTAL_BACKLOG_BYTES_DEFAULT;
     if (server.aa_dedup_max_entries == 0) server.aa_dedup_max_entries = AA_DEDUP_MAX_ENTRIES_DEFAULT;
+    server.aa_dedup_evictions_total = 0;
     memset(&server.aa_shard_id, 0, sizeof(server.aa_shard_id));
     server.aa_topology_fenced = 0;
     server.aa_failover_grace_until = 0;
@@ -838,6 +840,7 @@ void aaFreeServerState(void) {
             aaOriginOffset *v = ln->value;
             if (v) {
                 zfree(v->seen_entries);
+                zfree(v->seen_idx);
                 zfree(v);
             }
             listDelNode(server.aa_v_repl, ln);
@@ -2498,6 +2501,7 @@ void aaDropStreamState(const aaShardId *shard_uuid) {
             aaOriginOffset *v = ln->value;
             if (aaShardIdEq(&v->shard_id, shard_uuid)) {
                 zfree(v->seen_entries);
+                zfree(v->seen_idx);
                 zfree(v);
                 listDelNode(server.aa_v_repl, ln);
             }
@@ -2543,62 +2547,214 @@ static inline size_t aaDedupHash(uint64_t rhash, uint64_t offset, uint8_t is_spl
     return (size_t)(x & (cap - 1));
 }
 
+static size_t aaDedupEffectiveMaxEntries(void) {
+    unsigned long long cfg = server.aa_dedup_max_entries;
+    if (cfg == 0) return AA_DEDUP_MAX_ENTRIES_DEFAULT;
+    if (cfg > AA_DEDUP_MAX_ENTRIES_LIMIT) return (size_t)AA_DEDUP_MAX_ENTRIES_LIMIT;
+    return (size_t)cfg;
+}
+
+static size_t aaDedupIndexCapFor(size_t ring_cap) {
+    /* Keep open-addressed load factor <= 0.5 (at least 1 empty UINT32_MAX slot
+     * even when ring_cap == 1) so probe and backward-shift loops always terminate. */
+    size_t need = ring_cap * 2;
+    size_t p = 2;
+    while (p < need) p *= 2;
+    return p;
+}
+
+static void aaDedupIndexInsert(aaOriginOffset *v, uint32_t ring_pos) {
+    const aaDedupEntry *e = &v->seen_entries[ring_pos];
+    size_t mask = v->seen_idx_cap - 1;
+    size_t slot = aaDedupHash(e->replid_hash, e->offset, e->is_split_reconciled, v->seen_idx_cap);
+    while (v->seen_idx[slot] != UINT32_MAX) {
+        slot = (slot + 1) & mask;
+    }
+    v->seen_idx[slot] = ring_pos;
+}
+
+int aaIsCoveredByContigOffset(const aaOriginOffset *v,
+                              const char *replid,
+                              uint64_t epoch,
+                              uint64_t offset,
+                              uint8_t is_split,
+                              int is_orphan) {
+    /* Contiguous-offset fast path: only exact-lineage non-split, non-orphan frames
+     * with offset <= v->offset are proven already applied, letting steady-state
+     * in-order streams skip allocating the dedup ring entirely (0 B). */
+    if (!v || !replid || offset == 0 || is_split || is_orphan) return 0;
+    if (v->origin_replid[0] == '\0' || aaIsAllZeroHex40(v->origin_replid)) return 0;
+    if (strcmp(v->origin_replid, replid) != 0) return 0;
+    if (epoch > v->epoch) return 0;
+    return offset <= v->offset;
+}
+
 int aaDedupContains(const aaOriginOffset *v, const char *replid, uint64_t offset, uint8_t is_split) {
-    if (!v || !v->seen_entries || v->seen_cap == 0 || offset == 0) return 0;
+    if (!v || !v->seen_entries || !v->seen_idx || v->seen_cap == 0 ||
+        v->seen_idx_cap == 0 || v->seen_count == 0 || offset == 0) {
+        return 0;
+    }
     uint64_t rh = aaReplidHash64(replid);
-    size_t idx = aaDedupHash(rh, offset, is_split, v->seen_cap);
-    for (size_t step = 0; step < v->seen_cap; step++) {
-        const aaDedupEntry *e = &v->seen_entries[idx];
-        if (!e->used) return 0;
+    size_t mask = v->seen_idx_cap - 1;
+    size_t slot = aaDedupHash(rh, offset, is_split, v->seen_idx_cap);
+    for (size_t step = 0; step < v->seen_idx_cap; step++) {
+        uint32_t pos = v->seen_idx[slot];
+        if (pos == UINT32_MAX) return 0;
+        const aaDedupEntry *e = &v->seen_entries[pos];
+        /* Compare fields individually rather than memcmp (struct has trailing padding). */
         if (e->replid_hash == rh && e->offset == offset && e->is_split_reconciled == is_split) return 1;
-        idx = (idx + 1) & (v->seen_cap - 1);
+        slot = (slot + 1) & mask;
     }
     return 0;
 }
 
+static void aaDedupEvictOldest(aaOriginOffset *v) {
+    if (!v || !v->seen_entries || !v->seen_idx || v->seen_cap == 0 ||
+        v->seen_idx_cap == 0 || v->seen_count == 0) {
+        return;
+    }
+    uint32_t victim_pos = (uint32_t)v->seen_head;
+    const aaDedupEntry *victim = &v->seen_entries[victim_pos];
+    size_t mask = v->seen_idx_cap - 1;
+    size_t hole = aaDedupHash(victim->replid_hash, victim->offset,
+                              victim->is_split_reconciled, v->seen_idx_cap);
+    while (v->seen_idx[hole] != UINT32_MAX && v->seen_idx[hole] != victim_pos) {
+        hole = (hole + 1) & mask;
+    }
+    serverAssert(v->seen_idx[hole] == victim_pos);
+
+    /* Knuth TAOCP §6.4 Algorithm R backward-shift deletion: avoids tombstones so
+     * sustained FIFO wraparound never degrades linear-probe chains or leaks slots. */
+    size_t cur = (hole + 1) & mask;
+    while (v->seen_idx[cur] != UINT32_MAX) {
+        uint32_t cur_pos = v->seen_idx[cur];
+        const aaDedupEntry *ce = &v->seen_entries[cur_pos];
+        size_t home = aaDedupHash(ce->replid_hash, ce->offset,
+                                  ce->is_split_reconciled, v->seen_idx_cap);
+        /* Shift cur into hole iff hole lies strictly before cur in cyclic probe order from home. */
+        if (((hole - home) & mask) < ((cur - home) & mask)) {
+            v->seen_idx[hole] = cur_pos;
+            hole = cur;
+        }
+        cur = (cur + 1) & mask;
+    }
+    v->seen_idx[hole] = UINT32_MAX;
+    if (++v->seen_head == v->seen_cap) v->seen_head = 0;
+    v->seen_count--;
+    server.aa_dedup_evictions_total++;
+}
+
+static void aaDedupResize(aaOriginOffset *v, size_t new_cap) {
+    if (!v) return;
+    if (new_cap == 0) {
+        zfree(v->seen_entries);
+        zfree(v->seen_idx);
+        v->seen_entries = NULL;
+        v->seen_idx = NULL;
+        v->seen_cap = 0;
+        v->seen_idx_cap = 0;
+        v->seen_head = 0;
+        v->seen_count = 0;
+        return;
+    }
+    if (new_cap > AA_DEDUP_MAX_ENTRIES_LIMIT) new_cap = (size_t)AA_DEDUP_MAX_ENTRIES_LIMIT;
+
+    size_t keep = v->seen_count;
+    size_t drop = 0;
+    if (keep > new_cap) {
+        drop = keep - new_cap;
+        keep = new_cap;
+    }
+    size_t nidx_cap = aaDedupIndexCapFor(new_cap);
+    aaDedupEntry *nentries = zmalloc(new_cap * sizeof(aaDedupEntry));
+    uint32_t *nidx = zmalloc(nidx_cap * sizeof(uint32_t));
+    /* UINT32_MAX marks empty index slots because 0 is a valid ring index. */
+    memset(nidx, 0xff, nidx_cap * sizeof(uint32_t));
+
+    if (v->seen_entries && v->seen_cap > 0 && keep > 0) {
+        /* Linearize surviving newest entries into [0..keep-1] so seen_head resets to 0. */
+        for (size_t i = 0; i < keep; i++) {
+            size_t old_pos = (v->seen_head + drop + i) % v->seen_cap;
+            nentries[i] = v->seen_entries[old_pos];
+        }
+    }
+    zfree(v->seen_entries);
+    zfree(v->seen_idx);
+    v->seen_entries = nentries;
+    v->seen_idx = nidx;
+    v->seen_cap = new_cap;
+    v->seen_idx_cap = nidx_cap;
+    v->seen_head = 0;
+    v->seen_count = keep;
+    if (drop > 0) server.aa_dedup_evictions_total += drop;
+
+    for (uint32_t i = 0; i < (uint32_t)keep; i++) {
+        aaDedupIndexInsert(v, i);
+    }
+}
+
 int aaDedupInsert(aaOriginOffset *v, const char *replid, uint64_t offset, uint8_t is_split) {
     if (!v || offset == 0) return C_OK;
-    if (aaDedupContains(v, replid, offset, is_split)) return C_OK;
-    size_t max_entries = (size_t)server.aa_dedup_max_entries;
-    if (max_entries == 0) max_entries = AA_DEDUP_MAX_ENTRIES_DEFAULT;
-    if (v->seen_count >= max_entries) return C_ERR;
+    size_t max_entries = aaDedupEffectiveMaxEntries();
 
-    if (!v->seen_entries || (v->seen_count + 1) * 2 >= v->seen_cap) {
-        size_t ncap = v->seen_cap ? v->seen_cap * 2 : 1024;
-        if (ncap > max_entries * 2) {
-            size_t pow2 = 1024;
-            while (pow2 < max_entries * 2) pow2 *= 2;
-            ncap = pow2;
-        }
-        aaDedupEntry *ntab = zcalloc(ncap * sizeof(aaDedupEntry));
-        for (size_t i = 0; i < v->seen_cap; i++) {
-            const aaDedupEntry *e = &v->seen_entries[i];
-            if (!e->used) continue;
-            size_t j = aaDedupHash(e->replid_hash, e->offset, e->is_split_reconciled, ncap);
-            while (ntab[j].used) j = (j + 1) & (ncap - 1);
-            ntab[j] = *e;
-        }
-        zfree(v->seen_entries);
-        v->seen_entries = ntab;
-        v->seen_cap = ncap;
+    /* Handle direct-mutation shrink before duplicate lookup so surviving-window
+     * semantics stay exact; empty oversized tables shrink to min(max_entries, INIT_CAP). */
+    if (v->seen_entries && (v->seen_count > max_entries || v->seen_cap > max_entries)) {
+        size_t ncap = (v->seen_count == 0 && max_entries > AA_DEDUP_INIT_CAP)
+                          ? AA_DEDUP_INIT_CAP
+                          : max_entries;
+        aaDedupResize(v, ncap);
     }
-    uint64_t rh = aaReplidHash64(replid);
-    size_t idx = aaDedupHash(rh, offset, is_split, v->seen_cap);
-    while (v->seen_entries[idx].used) idx = (idx + 1) & (v->seen_cap - 1);
-    v->seen_entries[idx].replid_hash = rh;
-    v->seen_entries[idx].offset = offset;
-    v->seen_entries[idx].is_split_reconciled = is_split;
-    v->seen_entries[idx].used = 1;
+    if (aaDedupContains(v, replid, offset, is_split)) return C_OK;
+
+    if (!v->seen_entries || !v->seen_idx) {
+        size_t ncap = (max_entries < AA_DEDUP_INIT_CAP) ? max_entries : AA_DEDUP_INIT_CAP;
+        aaDedupResize(v, ncap);
+    } else if (v->seen_count == v->seen_cap && v->seen_cap < max_entries) {
+        size_t ncap = (v->seen_cap <= max_entries / 2) ? v->seen_cap * 2 : max_entries;
+        aaDedupResize(v, ncap);
+    } else if (v->seen_count >= v->seen_cap) {
+        aaDedupEvictOldest(v);
+    }
+
+    size_t pos = v->seen_head + v->seen_count;
+    if (pos >= v->seen_cap) pos -= v->seen_cap;
+    v->seen_entries[pos].replid_hash = aaReplidHash64(replid);
+    v->seen_entries[pos].offset = offset;
+    v->seen_entries[pos].is_split_reconciled = is_split;
+    aaDedupIndexInsert(v, (uint32_t)pos);
     v->seen_count++;
-    return C_OK;
+    return C_OK; /* Bounded FIFO eviction always succeeds; never drop peer links on cap. */
 }
 
 void aaDedupReset(aaOriginOffset *v) {
     if (!v) return;
-    if (v->seen_entries && v->seen_cap > 0) {
-        memset(v->seen_entries, 0, v->seen_cap * sizeof(aaDedupEntry));
+    if (!v->seen_entries || !v->seen_idx || v->seen_cap > 4096) {
+        aaDedupResize(v, 0);
+        return;
     }
+    if (v->seen_idx_cap > 0) {
+        memset(v->seen_idx, 0xff, v->seen_idx_cap * sizeof(uint32_t));
+    }
+    v->seen_head = 0;
     v->seen_count = 0;
+}
+
+void aaResizeAllDedupTables(void) {
+    if (!server.aa_v_repl) return;
+    size_t max_entries = aaDedupEffectiveMaxEntries();
+    listIter li;
+    listNode *ln;
+    listRewind(server.aa_v_repl, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        aaOriginOffset *v = ln->value;
+        if (!v || !v->seen_entries || v->seen_cap == 0) continue;
+        if (v->seen_count == 0 && v->seen_cap > max_entries) {
+            aaDedupResize(v, 0);
+        } else if (v->seen_cap > max_entries || v->seen_count > max_entries) {
+            aaDedupResize(v, max_entries);
+        }
+    }
 }
 
 void aaAdvanceVReplEx(const aaShardId *shard_uuid,
@@ -2611,8 +2767,23 @@ void aaAdvanceVReplEx(const aaShardId *shard_uuid,
                       int advance_offset) {
     aaOriginOffset *v = aaGetOrCreateVRepl(shard_uuid, deployment_id);
     if (origin_replid && aaIsHex40(origin_replid, strlen(origin_replid))) {
-        if (epoch > v->epoch ||
-            (epoch == v->epoch && (v->origin_replid[0] == '\0' || aaIsAllZeroHex40(v->origin_replid)))) {
+        int new_valid = !aaIsAllZeroHex40(origin_replid);
+        int had_valid = (v->origin_replid[0] != '\0' && !aaIsAllZeroHex40(v->origin_replid));
+        if (epoch > v->epoch) {
+            if (new_valid && had_valid && strcmp(v->origin_replid, origin_replid) != 0) {
+                /* C1: new failover run restarts origin byte offsets from 0. Mirror
+                 * FULLSYNC_AA by keeping monotonic last_applied_hlc / last_durable_hlc
+                 * while resetting contiguous offset and HLC cursors so the new run is
+                 * not stuck behind the prior run's higher offset. */
+                v->offset = 0;
+                v->durable_offset = 0;
+                v->last_contig_hlc = 0;
+                v->last_contig_durable_hlc = 0;
+            }
+            /* Guard copy so synthetic all-zero replids cannot clobber a valid
+             * origin_replid while v->epoch still advances below. */
+            if (new_valid) aaCopyReplid(v->origin_replid, origin_replid);
+        } else if (epoch == v->epoch && !had_valid) {
             aaCopyReplid(v->origin_replid, origin_replid);
         }
     }
@@ -5560,6 +5731,7 @@ void aaCommand(client *c) {
                                 "fullsync_load_slices:%llu\r\n"
                                 "fullsync_load_keys:%llu\r\n"
                                 "fullsync_load_max_slice_us:%llu\r\n"
+                                "aa_dedup_evictions_total:%llu\r\n"
                                 "v_repl:%s\r\n"
                                 "v_repl_fsync:%s\r\n"
                                 "v_repl2:%s\r\n",
@@ -5617,6 +5789,7 @@ void aaCommand(client *c) {
                                 (unsigned long long)aa_fullsync_load_slices,
                                 (unsigned long long)aa_fullsync_load_keys,
                                 (unsigned long long)aa_fullsync_load_max_slice_us,
+                                (unsigned long long)server.aa_dedup_evictions_total,
                                 vr,
                                 vrd,
                                 vr2);
@@ -6761,7 +6934,10 @@ void aaframeCommand(client *c) {
                 server.aa_fork_detected_total++;
             }
         }
-        if (hdr.origin_offset != 0 && aaDedupContains(v, replid_str, hdr.origin_offset, is_split)) {
+        if (hdr.origin_offset != 0 &&
+            (aaIsCoveredByContigOffset(v, replid_str, hdr.failover_epoch, hdr.origin_offset,
+                                       is_split, is_self_orphan || is_foreign_orphan) ||
+             aaDedupContains(v, replid_str, hdr.origin_offset, is_split))) {
             sdsfree(canon_frame);
             goto done;
         }
@@ -7313,13 +7489,11 @@ relay_and_aof:
     if (!is_aof_replay && !is_slot_migration && !is_local_ha_repl) {
         uint8_t is_split = (hdr.flags & AA_FLAG_SPLIT_RECONCILED) ? 1 : 0;
         if (is_self_orphan) {
-            /* Never poison v_repl[self] or self backlog with a foreign origin_replid. */
+            /* Never poison v_repl[self] or self backlog with a foreign origin_replid;
+             * orphan frames stay isolated in the bounded FIFO dedup ring. */
             aaOriginOffset *self_v = aaGetOrCreateVRepl(&server.aa_shard_id, (uint16_t)server.aa_deployment_id);
-            if (hdr.origin_offset != 0 && aaDedupInsert(self_v, replid_str, hdr.origin_offset, is_split) != C_OK) {
-                serverLog(LL_WARNING, "AA: Dedup table cap reached for self orphan; resetting peer link");
-                freeClientAsync(c);
-                sdsfree(canon_frame);
-                return;
+            if (hdr.origin_offset != 0) {
+                (void)aaDedupInsert(self_v, replid_str, hdr.origin_offset, is_split);
             }
             if (!lost_frame) {
                 server.aa_fork_sibling_merged_total++;
@@ -7330,21 +7504,10 @@ relay_and_aof:
             sdsfree(canon_frame);
             goto done;
         }
-        aaOriginOffset *dv = aaGetOrCreateVRepl(&hdr_sid, hdr.deployment_id);
-        if (dv->origin_replid[0] && strcmp(dv->origin_replid, replid_str) != 0 && hdr.failover_epoch > dv->epoch) {
-            aaDedupReset(dv);
-        }
-        if (hdr.origin_offset != 0 && aaDedupInsert(dv, replid_str, hdr.origin_offset, is_split) != C_OK) {
-            char us[AA_SHARD_ID_STR_MAX + 1];
-            aaShardIdToStr(&hdr_sid, us);
-            serverLog(LL_WARNING, "AA: Dedup table cap reached for stream=%s; resetting peer link", us);
-            freeClientAsync(c);
-            sdsfree(canon_frame);
-            return;
-        }
         if (is_split) {
             /* Only clear persisted force_fullsync when the peer already carries it,
-             * avoiding per-frame fsync churn and unknown-UUID entries in aa-lineage.conf. */
+             * avoiding per-frame fsync churn and unknown-UUID entries in aa-lineage.conf.
+             * Hoisted above is_foreign_orphan so orphan and normal reconciles share one path. */
             aaKnownPeer *kp = aaFindKnownPeer(&hdr_sid);
             if (kp != NULL && kp->force_fullsync_persisted && !kp->reintegration_fenced && !kp->retired) {
                 if (aaLineageSetPeerForceFullsync(&hdr_sid, hdr.deployment_id, 0) == C_OK) {
@@ -7358,6 +7521,12 @@ relay_and_aof:
             }
         }
         if (is_foreign_orphan) {
+            /* Foreign orphans must never advance contiguous v_repl cursors; keep them
+             * isolated in the bounded FIFO dedup ring so duplicate deliveries drop. */
+            aaOriginOffset *dv = aaGetOrCreateVRepl(&hdr_sid, hdr.deployment_id);
+            if (hdr.origin_offset != 0) {
+                (void)aaDedupInsert(dv, replid_str, hdr.origin_offset, is_split);
+            }
             if (!lost_frame && !is_split) {
                 aaReemitOrphanFrame(db, &canon_hdr, prev_hlc, val_hlc, sub_argv, sub_argc);
             }
@@ -7365,9 +7534,17 @@ relay_and_aof:
             goto done;
         }
         if (c->flag.icr_peer && canon_len > 0) {
-            int direct_origin = (c->aa && c->aa->has_peer_uuid && aaShardIdEq(&c->aa->peer_shard_id, &hdr_sid));
+            /* Bug 1 Option A: hdr.origin_offset is canonical in hdr_sid's stream
+             * regardless of whether this frame arrived directly or via a relay hop,
+             * so advance_offset is always 1. Advancing before the coverage check
+             * lets contiguous in-order streams skip allocating the dedup ring (0 B). */
             aaAdvanceVReplEx(&hdr_sid, hdr.deployment_id, replid_str, hdr.failover_epoch,
-                             hdr.origin_offset, (uint64_t)canon_len, hdr.hlc, direct_origin);
+                             hdr.origin_offset, (uint64_t)canon_len, hdr.hlc, 1);
+        }
+        aaOriginOffset *dv = aaGetOrCreateVRepl(&hdr_sid, hdr.deployment_id);
+        if (hdr.origin_offset != 0 &&
+            !aaIsCoveredByContigOffset(dv, replid_str, hdr.failover_epoch, hdr.origin_offset, is_split, 0)) {
+            (void)aaDedupInsert(dv, replid_str, hdr.origin_offset, is_split);
         }
     } else if (is_aof_replay || is_local_ha_repl) {
         aaAdvanceVReplEx(&hdr_sid, hdr.deployment_id, replid_str, hdr.failover_epoch,
