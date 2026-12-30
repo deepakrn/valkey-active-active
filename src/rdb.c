@@ -4436,6 +4436,218 @@ eoferr:
     return RDB_ITEM_ERR;
 }
 
+static int rdbSkipModuleValueAA(rio *rdb) {
+    uint64_t opcode;
+    while ((opcode = rdbLoadLen(rdb, NULL)) != RDB_MODULE_OPCODE_EOF) {
+        if (opcode == RDB_MODULE_OPCODE_SINT || opcode == RDB_MODULE_OPCODE_UINT) {
+            uint64_t len;
+            if (rdbLoadLenByRef(rdb, NULL, &len) == -1) return C_ERR;
+        } else if (opcode == RDB_MODULE_OPCODE_STRING) {
+            sds s = rdbGenericLoadStringObject(rdb, RDB_LOAD_SDS, NULL);
+            if (!s) return C_ERR;
+            sdsfree(s);
+        } else if (opcode == RDB_MODULE_OPCODE_FLOAT) {
+            float val;
+            if (rdbLoadBinaryFloatValue(rdb, &val) == -1) return C_ERR;
+        } else if (opcode == RDB_MODULE_OPCODE_DOUBLE) {
+            double val;
+            if (rdbLoadBinaryDoubleValue(rdb, &val) == -1) return C_ERR;
+        } else {
+            return C_ERR;
+        }
+    }
+    return C_OK;
+}
+
+static int rdbAaIsLowerHex40(const unsigned char *s) {
+    for (int i = 0; i < AA_REPLID_SIZE; i++) {
+        unsigned char ch = s[i];
+        if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))) return 0;
+    }
+    return 1;
+}
+
+static inline void rdbAaGetShardId(const unsigned char *src, aaShardId *out) {
+    out->kind = src[0];
+    memcpy(out->raw, src + 1, AA_SHARD_ID_RAW_BYTES);
+}
+
+/* Non-mutating peek over leading AUX / MODULE_AUX / FUNCTION2 / opcode 236 so destructive
+ * FULLSYNC_AA can validate DUPLICATE_SHARD_ID, zombie fence, and has_slot_filter BEFORE clearing DB state. */
+int rdbPeekPreambleAA(rio *rdb,
+                             int *out_has_236,
+                             int *out_dup_shard_id,
+                             uint16_t *out_src_deployment,
+                             aaShardId *out_src_id,
+                             uint64_t *out_failover_epoch,
+                             int *out_has_slot_filter,
+                             uint8_t out_filter_bmp[AA_SLOT_BITMAP_BYTES]) {
+    *out_has_236 = 0;
+    *out_dup_shard_id = 0;
+    *out_src_deployment = 0;
+    memset(out_src_id, 0, sizeof(*out_src_id));
+    *out_failover_epoch = 0;
+    *out_has_slot_filter = 0;
+
+    while (1) {
+        int type = rdbLoadType(rdb);
+        if (type == -1) return C_ERR;
+        if (type == RDB_OPCODE_AUX) {
+            sds k = rdbGenericLoadStringObject(rdb, RDB_LOAD_SDS, NULL);
+            if (!k) return C_ERR;
+            sdsfree(k);
+            sds v = rdbGenericLoadStringObject(rdb, RDB_LOAD_SDS, NULL);
+            if (!v) return C_ERR;
+            sdsfree(v);
+            continue;
+        }
+        if (type == RDB_OPCODE_MODULE_AUX) {
+            uint64_t moduleid = rdbLoadLen(rdb, NULL);
+            uint64_t when_opcode = rdbLoadLen(rdb, NULL);
+            uint64_t when = rdbLoadLen(rdb, NULL);
+            UNUSED(moduleid);
+            UNUSED(when);
+            if (rioGetReadError(rdb) || when_opcode != RDB_MODULE_OPCODE_UINT) return C_ERR;
+            if (rdbSkipModuleValueAA(rdb) == C_ERR) return C_ERR;
+            continue;
+        }
+        if (type == RDB_OPCODE_FUNCTION2) {
+            sds payload = rdbGenericLoadStringObject(rdb, RDB_LOAD_SDS, NULL);
+            if (!payload) return C_ERR;
+            sdsfree(payload);
+            continue;
+        }
+        if (type == RDB_OPCODE_AA_ORIGIN_LINEAGE) {
+            unsigned char hdr[AA_LINEAGE_RDB_V4_HDR_BYTES];
+            if (rioRead(rdb, &hdr[0], 1) == 0) return C_ERR;
+            uint8_t ver = hdr[0];
+            if (ver != AA_LINEAGE_RDB_VER_V3 && ver != AA_LINEAGE_RDB_VER) return C_ERR;
+            size_t hdr_len = (ver == AA_LINEAGE_RDB_VER_V3)
+                                 ? AA_LINEAGE_RDB_V3_HDR_BYTES
+                                 : AA_LINEAGE_RDB_V4_HDR_BYTES;
+            if (rioRead(rdb, hdr + 1, hdr_len - 1) == 0) return C_ERR;
+            uint16_t src_deployment = rdbAaGetLE16(hdr + 1);
+            aaShardId src_id;
+            rdbAaGetShardId(hdr + 3, &src_id);
+            uint8_t epoch_mode = hdr[3 + AA_SHARD_ID_WIRE_BYTES];
+            if (src_deployment == 0 || src_deployment > 65534 ||
+                !aaShardIdIsValid(&src_id) ||
+                (epoch_mode != AA_EPOCH_MODE_STANDALONE && epoch_mode != AA_EPOCH_MODE_CLUSTER)) {
+                return C_ERR;
+            }
+            size_t r1_off = 3 + AA_SHARD_ID_WIRE_BYTES + 1 + 16;
+            if (!rdbAaIsLowerHex40(hdr + r1_off) ||
+                !rdbAaIsLowerHex40(hdr + r1_off + AA_REPLID_SIZE)) {
+                return C_ERR;
+            }
+            if (ver == AA_LINEAGE_RDB_VER) {
+                uint64_t ghlc = rdbAaGetLE64(hdr + 137);
+                uint16_t gdep = rdbAaGetLE16(hdr + 145);
+                if (!aaValidateLineageRdbGlobalFlush(epoch_mode, ghlc, gdep)) return C_ERR;
+            }
+            if (server.aa_enabled) {
+                aaKnownPeer *src_kp = aaFindKnownPeer(&src_id);
+                if ((aaShardIdEq(&src_id, &server.aa_shard_id) && src_deployment != (uint16_t)server.aa_deployment_id) ||
+                    (src_kp && src_kp->deployment_id != 0 && src_kp->deployment_id != src_deployment)) {
+                    *out_dup_shard_id = 1;
+                    *out_src_deployment = src_deployment;
+                    *out_src_id = src_id;
+                    *out_has_236 = 1;
+                    return C_OK;
+                }
+            }
+            *out_src_deployment = src_deployment;
+            *out_src_id = src_id;
+            *out_failover_epoch = rdbAaGetLE64(hdr + 3 + AA_SHARD_ID_WIRE_BYTES + 1);
+            uint8_t hist_cnt = hdr[hdr_len - 1];
+            if (hist_cnt > AA_LINEAGE_HISTORY_CAP) return C_ERR;
+            for (uint8_t i = 0; i < hist_cnt; i++) {
+                unsigned char hb[AA_LINEAGE_RDB_HIST_BYTES];
+                if (rioRead(rdb, hb, sizeof(hb)) == 0) return C_ERR;
+                if (!rdbAaIsLowerHex40(hb)) return C_ERR;
+            }
+            unsigned char cnt_buf[4];
+            if (rioRead(rdb, cnt_buf, sizeof(cnt_buf)) == 0) return C_ERR;
+            uint32_t peer_cnt = rdbAaGetLE32(cnt_buf);
+            if (peer_cnt > AA_MAX_RDB_VECTOR_ENTRIES) return C_ERR;
+            for (uint32_t i = 0; i < peer_cnt; i++) {
+                unsigned char pb[AA_LINEAGE_RDB_PEER_BYTES];
+                if (rioRead(rdb, pb, sizeof(pb)) == 0) return C_ERR;
+                aaShardId pid;
+                rdbAaGetShardId(pb, &pid);
+                if (!aaShardIdIsValid(&pid)) return C_ERR;
+                uint16_t preg = rdbAaGetLE16(pb + AA_SHARD_ID_WIRE_BYTES);
+                if (preg == 0 || preg > 65534) return C_ERR;
+                size_t flg_off = AA_SHARD_ID_WIRE_BYTES + 2 + 8;
+                if (pb[flg_off] > 1 || pb[flg_off + 1] > 1 || pb[flg_off + 2] > 1) {
+                    return C_ERR;
+                }
+                if (server.aa_enabled) {
+                    aaKnownPeer *ekp = aaFindKnownPeer(&pid);
+                    if ((aaShardIdEq(&pid, &server.aa_shard_id) && preg != (uint16_t)server.aa_deployment_id) ||
+                        (ekp && ekp->deployment_id != 0 && ekp->deployment_id != preg)) {
+                        *out_dup_shard_id = 1;
+                        *out_src_deployment = preg;
+                        *out_src_id = pid;
+                        *out_has_236 = 1;
+                        return C_OK;
+                    }
+                }
+            }
+            if (rioRead(rdb, cnt_buf, sizeof(cnt_buf)) == 0) return C_ERR;
+            uint32_t vrepl_cnt = rdbAaGetLE32(cnt_buf);
+            if (vrepl_cnt > AA_MAX_RDB_VECTOR_ENTRIES) return C_ERR;
+            size_t vrepl_len = (ver == AA_LINEAGE_RDB_VER_V3)
+                                   ? AA_LINEAGE_RDB_V3_VREPL_BYTES
+                                   : AA_LINEAGE_RDB_V4_VREPL_BYTES;
+            for (uint32_t i = 0; i < vrepl_cnt; i++) {
+                unsigned char vb[AA_LINEAGE_RDB_V4_VREPL_BYTES];
+                if (rioRead(rdb, vb, vrepl_len) == 0) return C_ERR;
+                aaShardId vid;
+                rdbAaGetShardId(vb, &vid);
+                if (!aaShardIdIsValid(&vid)) return C_ERR;
+                uint16_t vreg = rdbAaGetLE16(vb + AA_SHARD_ID_WIRE_BYTES);
+                if (vreg == 0 || vreg > 65534) return C_ERR;
+                if (!rdbAaIsLowerHex40(vb + AA_SHARD_ID_WIRE_BYTES + 2)) return C_ERR;
+                if (server.aa_enabled) {
+                    aaKnownPeer *ekp = aaFindKnownPeer(&vid);
+                    if ((aaShardIdEq(&vid, &server.aa_shard_id) && vreg != (uint16_t)server.aa_deployment_id) ||
+                        (ekp && ekp->deployment_id != 0 && ekp->deployment_id != vreg)) {
+                        *out_dup_shard_id = 1;
+                        *out_src_deployment = vreg;
+                        *out_src_id = vid;
+                        *out_has_236 = 1;
+                        return C_OK;
+                    }
+                }
+            }
+            if (rioRead(rdb, cnt_buf, sizeof(cnt_buf)) == 0) return C_ERR;
+            uint32_t rw_cnt = rdbAaGetLE32(cnt_buf);
+            uint32_t rw_cap = (ver == AA_LINEAGE_RDB_VER_V3)
+                                  ? AA_MAX_RETIRED_WRITERS_V3
+                                  : AA_MAX_RETIRED_WRITERS_HARD;
+            if (rw_cnt > rw_cap) return C_ERR;
+            for (uint32_t i = 0; i < rw_cnt; i++) {
+                unsigned char rb[AA_LINEAGE_RDB_RETIRED_WRITER_BYTES];
+                if (rioRead(rdb, rb, sizeof(rb)) == 0) return C_ERR;
+                uint16_t rw_reg = rdbAaGetLE16(rb);
+                uint64_t rw_tag = rdbAaGetLE64(rb + 10);
+                uint8_t rw_owned = rb[26];
+                if (rw_reg == 0 || rw_reg > 65534 || rw_tag == 0 || rw_owned > 1) return C_ERR;
+            }
+            uint8_t has_filter = 0;
+            if (rioRead(rdb, &has_filter, 1) == 0 || has_filter > 1) return C_ERR;
+            *out_has_slot_filter = has_filter;
+            if (has_filter == 1) {
+                if (rioRead(rdb, out_filter_bmp, AA_SLOT_BITMAP_BYTES) == 0) return C_ERR;
+            }
+            *out_has_236 = 1;
+            return C_OK;
+        }
+        return C_OK;
+    }
+}
+
 /* Load an RDB file from the rio stream 'rdb'. We return one of the following:
  * - RDB_OK On success
  * - RDB_INCOMPATIBLE If the RDB has an invalid signature or version
