@@ -98,6 +98,7 @@ int aaAdvanceLocalHlcPast(uint64_t max_hlc);
 int aaHlcBorrowExhausted(void);
 int aaGetSlotFlushMeta(struct serverDb *db, int slot, aaSlotFlushMeta *out);
 int aaSetSlotFlushMeta(struct serverDb *db, int slot, uint64_t hlc, uint16_t deployment_id, uint64_t epoch);
+void aaPurgeSupersededInSlots(struct serverDb *db, const uint8_t *slot_bmp, uint64_t flush_hlc, uint16_t flush_reg);
 void aaMaxFlushMetaForKey(struct serverDb *db, sds key, uint64_t *out_hlc, uint16_t *out_deployment);
 
 /* Tombstone & TTL-meta APIs */
@@ -442,6 +443,12 @@ void aaParseStreamStartHeader(aaPeerLink *link, const char *line_after_uuid, int
 void aaPeerTriggerOverflowCapBackoff(aaPeerLink *link, const char *detail);
 void aaConnectPeerLink(aaPeerLink *link);
 void aaCron(void);
+
+int aaRdbSaveDbExtras(rio *rdb, struct serverDb *db, int rdbver, const uint8_t *slot_filter_bmp);
+int aaRdbSaveReplVector(rio *rdb);
+int aaRdbLoadTombstone(rio *rdb, struct serverDb *db, int rdbflags);
+int aaRdbLoadDbEpoch(rio *rdb, struct serverDb *db, int rdbflags, int is_v2);
+int aaRdbLoadReplVector(rio *rdb, int rdbflags);
 
 sds aaFormatVReplString(int durable_only);
 sds aaFormatVRepl2String(int durable_only);

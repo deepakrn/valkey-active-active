@@ -1570,6 +1570,7 @@ static void aaApplyMergedVRepl(const aaPendingMergeVRepl *mv, int fsync_gated) {
 }
 
 void aaRdbCommitPendingGlobalFlush(void) {
+    int is_merge = aa_pending_global_flush.is_merge;
     uint64_t hlc = aa_pending_global_flush.hlc;
     uint16_t dep = aa_pending_global_flush.deployment_id;
     int has_flush = aa_pending_global_flush.pending;
@@ -1617,6 +1618,18 @@ void aaRdbCommitPendingGlobalFlush(void) {
     if (aaHlcCompare(hlc, dep, server.aa_global_hlc_flush, server.aa_global_flush_deployment) > 0) {
         server.aa_global_hlc_flush = hlc;
         server.aa_global_flush_deployment = dep;
+        if (is_merge) {
+            for (int i = 0; i < server.dbnum; i++) {
+                serverDb *db = server.db[i];
+                if (!db) continue;
+                aaPurgeSupersededInSlots(db, NULL, hlc, dep);
+                if (aaHlcCompare(hlc, dep, db->aa_hlc_flush, db->aa_flush_deployment) > 0) {
+                    db->aa_hlc_flush = hlc;
+                    db->aa_flush_deployment = dep;
+                    db->aa_db_epoch++;
+                }
+            }
+        }
     }
 }
 
