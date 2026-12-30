@@ -3,6 +3,35 @@
 
 #include "aa_contract.h"
 
+/* Lineage CSV parser record types (exported for direct unit testing). */
+typedef struct tmpShardIdRec {
+    aaShardId id;
+} tmpShardIdRec;
+
+typedef struct tmpRetiredStreamRec {
+    aaShardId id;
+    uint16_t deployment_id;
+    uint64_t retired_hlc;
+} tmpRetiredStreamRec;
+
+typedef struct tmpRetiredWriterRec {
+    uint16_t deployment_id;
+    uint64_t writer_epoch;
+    uint64_t replid_tag;
+    uint64_t retired_hlc;
+    uint8_t self_owned;
+} tmpRetiredWriterRec;
+
+int aaIsValidHex40(const char *s, size_t len);
+int aaParseLowerHexU64Fixed16(const char *s, size_t len, uint64_t *out);
+void aaCopyReplId40(char out[AA_REPLID_SIZE], const char *in);
+int aaParsePeerShardIdCsv(const char *s, size_t len, tmpShardIdRec **out_ids, size_t *out_cnt);
+int aaParseRetiredStreamsCsv(const char *s, size_t len, tmpRetiredStreamRec **out_arr, size_t *out_cnt);
+int aaParseRetiredWritersCsv(const char *s, size_t len, tmpRetiredWriterRec **out_arr, size_t *out_cnt);
+
+/* Data directory check shared by startup and lineage reconciliation. */
+int aaCheckNonEmptyDataDir(void);
+
 /* RLE slot bitmap helpers (16384 slots; canonical grammar). */
 sds aaSlotBitmapEncodeRle(const uint8_t bmp[AA_SLOT_BITMAP_BYTES]);
 int aaSlotBitmapDecodeRle(const char *rle, size_t len, uint8_t out_bmp[AA_SLOT_BITMAP_BYTES]);
