@@ -85,6 +85,7 @@ void aaPropagateLocalOnly(struct serverDb *db, robj **argv, int argc);
 int aaIsAuthorizedAaFrameClient(struct client *c);
 int aaIsInboundTlsAllowed(struct client *c);
 void aaframeCommand(struct client *c);
+void aaHandleExpiredKey(struct serverDb *db, robj *keyobj, const aaKeyMeta *meta, uint64_t ttl_hlc, uint16_t ttl_deployment_id);
 
 /* Key metadata and HLC wrappers */
 aaKeyMeta *aaGetKeyMeta(const robj *o);
