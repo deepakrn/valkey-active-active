@@ -3812,6 +3812,7 @@ void receiveChildInfo(void);
 
 /* Fork helpers */
 void setupChildSignalHandlers(void);
+void closeChildUnusedResourceAfterFork(void);
 int serverFork(int purpose);
 int hasActiveChildProcess(void);
 int isSaveInProgress(void);
