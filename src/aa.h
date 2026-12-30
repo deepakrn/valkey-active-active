@@ -123,6 +123,7 @@ int aaValidateAllowedSansConfig(const char *allowed_csv, const char **err);
 int aaIsAuthorizedAaFrameClient(struct client *c);
 int aaIsAllowedOutboundPeerCommand(struct client *c);
 int aaCheckInboundPeerPrincipal(struct client *c, const char *cmdname);
+sds aaFormatAuthReq(sds user, sds pass);
 int aaIsInboundTlsAllowed(struct client *c);
 void aaframeCommand(struct client *c);
 void aaHandleExpiredKey(struct serverDb *db, robj *keyobj, const aaKeyMeta *meta, uint64_t ttl_hlc, uint16_t ttl_deployment_id);
@@ -425,7 +426,9 @@ typedef enum aaPeerConnState {
     AA_PEER_STATE_RECV_RDB,
     AA_PEER_STATE_WAIT_LOAD_SLOT,
     AA_PEER_STATE_LOADING_RDB,
-    AA_PEER_STATE_ONLINE
+    AA_PEER_STATE_ONLINE,
+    /* Append new state at end so AA_PEER_STATE_ONLINE stays 9 and WAIT_PROBE stays 10. */
+    AA_PEER_STATE_WAIT_CAPS = 11
 } aaPeerConnState;
 
 typedef struct aaPeerLink {
@@ -541,6 +544,8 @@ ssize_t aaRespNextMultibulkLen(const char *buf, size_t len);
 int aaPeerDrainOnlineRecvBuf(aaPeerLink *link);
 void aaParseStreamStartHeader(aaPeerLink *link, const char *line_after_uuid, int is_fullsync);
 void aaPeerTriggerOverflowCapBackoff(aaPeerLink *link, const char *detail);
+void aaConnectPeerLink(aaPeerLink *link);
+void aaCron(void);
 
 void psyncAACommand(client *c);
 

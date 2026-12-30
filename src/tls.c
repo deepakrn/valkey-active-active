@@ -2214,6 +2214,23 @@ static sds connTLSGetPeerCert(connection *conn_) {
     return cert_pem;
 }
 
+static int connTLSSetVerifyHostImpl(connection *conn_, const char *host) {
+    if (!conn_ || conn_->type != connectionTypeTls() || !host || host[0] == '\0') return C_ERR;
+    tls_connection *conn = (tls_connection *)conn_;
+    if (!conn->ssl) return C_ERR;
+    char host_buf[NET_HOST_STR_LEN];
+    const char *norm = tlsStripIpv6Brackets(host, host_buf, sizeof(host_buf));
+    if (!norm || norm[0] == '\0') return C_ERR;
+    X509_VERIFY_PARAM *param = SSL_get0_param(conn->ssl);
+    if (!param) return C_ERR;
+    X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+    unsigned char addr_buf[sizeof(struct in6_addr)];
+    if (inet_pton(AF_INET, norm, addr_buf) == 1 || inet_pton(AF_INET6, norm, addr_buf) == 1) {
+        return X509_VERIFY_PARAM_set1_ip_asc(param, norm) == 1 ? C_OK : C_ERR;
+    }
+    return SSL_set1_host(conn->ssl, norm) == 1 ? C_OK : C_ERR;
+}
+
 static int connTLSHasVerifiedPeerCertImpl(connection *conn_) {
     if (!conn_ || conn_->type != connectionTypeTls()) return 0;
     tls_connection *conn = (tls_connection *)conn_;
@@ -2398,6 +2415,7 @@ static ConnectionType CT_TLS = {
 
     /* TLS specified methods */
     .get_peer_cert = connTLSGetPeerCert,
+    .set_verify_host = connTLSSetVerifyHostImpl,
     .has_verified_peer_cert = connTLSHasVerifiedPeerCertImpl,
     .peer_cert_matches_any_san = connTLSPeerCertMatchesAnySanImpl,
     .get_peer_user = tlsGetPeerUser,
