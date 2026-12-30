@@ -375,10 +375,22 @@ def main() -> int:
             assert len(f_ok2) == ok2_len
             pf7.send_raw(f_ok1 + f_fail + f_ok2)
             with node_f7.client() as cf7:
+                # Under fail-closed icr_peer apply handling, f_fail closes pf7 before pipelined f_ok2.
+                wait_until(
+                    lambda: int(cf7.aa_info()["aa_crdt_apply_fail_total"]) >= 1,
+                    timeout=3.0,
+                    desc="FAIL-07 icr_peer apply failure recorded",
+                )
+                time.sleep(0.15)
+                assert (cf7.cmd_str("widget.stat", "fk") or [None])[0] == "ok1", "pipelined f_ok2 leaked past f_fail"
+                pf7.close()
+                # Reconnect and send gap frame f_ok2 directly; durable_offset must still stay held at off1.
+                pf7, _ = open_authenticated_aa_peer(node_f7, f7_sid, peer_deployment_id=7, replid=f7_replid)
+                pf7.send_raw(f_ok2)
                 wait_until(
                     lambda: (cf7.cmd_str("widget.stat", "fk") or [None])[0] == "ok2",
                     timeout=3.0,
-                    desc="FAIL-07 gap frame ok2 applied",
+                    desc="FAIL-07 gap frame ok2 applied after reconnect",
                 )
                 wait_until(
                     lambda: f7_sid in parse_v_repl2(cf7.aa_info()["v_repl2"])

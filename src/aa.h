@@ -7,6 +7,7 @@
 #include "kvstore.h"
 
 struct client;
+struct serverCommand;
 struct serverDb;
 struct serverObject;
 typedef struct serverObject robj;
@@ -192,6 +193,23 @@ sds aaBuildFrameResp(uint8_t op_type,
                      int sub_argc);
 
 /* Wire-only seen-region overflow helpers (regions >= 65) */
+typedef struct aaDeploymentOverflowSet {
+    uint16_t list[AA_MAX_DEPLOYMENT_OVERFLOW]; /* Used when !is_bitmap (0..64 entries) */
+    size_t len;                                /* 0..64 when !is_bitmap; popcount (>=65) when is_bitmap */
+    uint8_t *bitmap;                           /* Heap 8,192 B when is_bitmap == 1; byte = id>>3, bit = 1<<(id&7) */
+    int is_bitmap;
+} aaDeploymentOverflowSet;
+
+void aaOverflowSetInit(aaDeploymentOverflowSet *set);
+void aaOverflowSetFree(aaDeploymentOverflowSet *set);
+int aaOverflowSetContains(const aaDeploymentOverflowSet *set, uint16_t target);
+int aaOverflowSetMerge(const aaDeploymentOverflowSet *a,
+                       const uint16_t *b_list,
+                       size_t b_len,
+                       uint16_t extra_reg,
+                       aaDeploymentOverflowSet *out);
+void aaOverflowSetRemove(aaDeploymentOverflowSet *set, uint16_t target);
+int aaOverflowParseWire(const uint8_t *buf, size_t len, aaDeploymentOverflowSet *out);
 int aaDeploymentOverflowContains(const uint16_t *ov, size_t count, uint16_t target);
 int aaDeploymentOverflowMerge(const uint16_t *a,
                           size_t a_len,
@@ -201,12 +219,22 @@ int aaDeploymentOverflowMerge(const uint16_t *a,
                           uint16_t out[AA_MAX_DEPLOYMENT_OVERFLOW],
                           size_t *out_len);
 int aaExtractHdrFromRawFrame(const char *buf, size_t len, size_t *out_hdr_off, aaFrameHdrV4 *out_hdr);
+int aaAppendDeploymentOverflowSetToFrame(const char *canon,
+                                         size_t len,
+                                         const aaDeploymentOverflowSet *in_ov,
+                                         uint16_t extra_reg,
+                                         sds *out_wire);
 int aaAppendDeploymentOverflowToFrame(const char *canon,
                                   size_t len,
                                   const uint16_t *in_overflow,
                                   size_t in_count,
                                   uint16_t extra_reg,
                                   sds *out_wire);
+size_t aaEstimateCommandHoldBytes(struct serverCommand *cmd,
+                                  robj **argv,
+                                  int argc,
+                                  size_t argv_len_sum,
+                                  struct serverDb *db);
 
 /* Rolling canonical frame backlog per origin shard stream */
 typedef struct aaOriginBacklog {
@@ -224,16 +252,27 @@ typedef struct aaOriginBacklog {
     uint64_t latest_hlc;
     uint64_t *bounds;
     uint16_t **bound_overflow;   /* Lazily allocated on first >=65-deployment frame (0 B for <=64 deployments) */
-    uint8_t *bound_overflow_len; /* Parallel counts (0..AA_MAX_DEPLOYMENT_OVERFLOW) */
+    uint8_t *bound_overflow_len; /* Parallel counts (0..AA_MAX_DEPLOYMENT_OVERFLOW) or 0xFF bitmap sentinel */
     size_t bound_head;
     size_t bound_count;
     size_t bound_cap;
+    size_t tracked_bytes;        /* Exact requested sum: cap + bounds + overflow arrays + overflow_entry_bytes */
+    size_t overflow_entry_bytes; /* Sum of per-slot bytes (mlen*2 or 8192 for bitmap sentinel) */
 } aaOriginBacklog;
 
 aaOriginBacklog *aaFindOriginBacklog(const aaShardId *shard_uuid);
 aaOriginBacklog *aaGetOrCreateOriginBacklog(const aaShardId *shard_uuid, uint16_t deployment_id);
 int aaBacklogMatchesLineage(const aaOriginBacklog *b, const char *replid, uint64_t epoch, uint64_t off);
 int aaBacklogHasBoundary(const aaOriginBacklog *b, uint64_t off);
+void aaBacklogAppendSetEx(const aaShardId *shard_uuid,
+                          uint16_t deployment_id,
+                          const char *data,
+                          size_t len,
+                          uint64_t hlc,
+                          uint64_t canon_end_offset,
+                          const char *origin_replid,
+                          uint64_t failover_epoch,
+                          const aaDeploymentOverflowSet *overflow);
 void aaBacklogAppendEx(const aaShardId *shard_uuid,
                        uint16_t deployment_id,
                        const char *data,
@@ -319,6 +358,10 @@ void aaWritePeerProto(client *c, const char *buf, size_t len);
 void aaPeerOnDisconnect(client *c);
 
 /* Outbound relay, backlog replay, and canonical frame emission */
+void aaSendSingleFrameToPeersSetEx(const char *frame,
+                                   size_t len,
+                                   uint64_t hdr_seen_mask,
+                                   const aaDeploymentOverflowSet *in_ov);
 void aaSendSingleFrameToPeers(const char *frame,
                               size_t len,
                               uint64_t hdr_seen_mask,
@@ -439,9 +482,11 @@ typedef struct aaKnownPeer {
     int fwd_overflow;           /* 1 iff latest ack carried "fwd overflow:<src>|<hops>" */
     aaShardId fwd_overflow_src; /* Originator of active overflow sentinel */
     uint8_t fwd_overflow_hops;  /* 1..AA_MAX_ACK_HOPS (16) */
-    long long last_fwd_mstime;  /* Last time an active direct sender reported this peer in fwd */
-    hashtable *fwd_acks;        /* Lazily allocated on ack-ver 2 fwd; key = aaFwdPairKey */
-    hashtable *obs_deps;        /* Lazily allocated on ack-ver 2 obs-deps; key = aaShardId */
+    long long last_fwd_mstime;      /* Last time an active direct sender reported this peer in fwd */
+    long long last_progress_mstime; /* Updated strictly on forward progress or caught-up state */
+    int pending_gc;                 /* Step 5 save-first flag before deleting retired stream */
+    hashtable *fwd_acks;            /* Lazily allocated on ack-ver 2 fwd; key = aaFwdPairKey */
+    hashtable *obs_deps;            /* Lazily allocated on ack-ver 2 obs-deps; key = aaShardId */
 } aaKnownPeer;
 
 /* Outbound-initiated TCP connection to pull from a remote AA primary */
@@ -479,6 +524,11 @@ typedef struct aaPeerLink {
     long long next_connect_mstime;
     long long auth_backoff_ms;
     long long skew_backoff_ms;
+    long long apply_fail_backoff_ms;
+    long long last_online_mstime;
+    aaShardId last_fail_shard_id;
+    uint64_t last_fail_offset;
+    uint32_t consecutive_apply_fails;
     long long last_ack_sent;
     sds auth_user;
     sds auth_pass;
@@ -614,6 +664,11 @@ typedef struct aaFullSyncSender {
     sds header_buf;
     size_t header_sent_bytes;
     int aborted;
+    long long last_progress_mstime;
+    int tail_fd;
+    sds tail_tmpfile;
+    uint64_t tail_bytes;
+    int tail_failed;
 } aaFullSyncSender;
 
 void aaAbortActiveFullSyncSenders(void);

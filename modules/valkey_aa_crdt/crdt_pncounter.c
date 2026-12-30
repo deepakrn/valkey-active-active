@@ -305,11 +305,19 @@ int pnParseFixed128(const char *s, size_t len, crdt_i128 *out_scaled) {
     return 1;
 }
 
+static const char *pnSlotErrMsg(int slot_err) {
+    return (slot_err == PN_SLOT_ERR_CAP)
+               ? "PN-Counter writer slot cap (65535) reached"
+               : "out of memory";
+}
+
 static aaPNSlot *pnFindOrAddSlot(aaPNCounter *c,
                                  uint16_t deployment_id,
                                  uint64_t writer_epoch,
                                  uint64_t replid_tag,
-                                 int create) {
+                                 int create,
+                                 int *out_err) {
+    if (out_err) *out_err = PN_SLOT_OK;
     for (uint16_t i = 0; i < c->num_slots; i++) {
         if (c->slots[i].deployment_id == deployment_id &&
             c->slots[i].writer_epoch == writer_epoch &&
@@ -318,13 +326,19 @@ static aaPNSlot *pnFindOrAddSlot(aaPNCounter *c,
         }
     }
     if (!create) return NULL;
-    if ((uint32_t)c->num_slots >= AA_MAX_PN_SLOTS) return NULL;
+    if ((uint32_t)c->num_slots >= AA_MAX_PN_SLOTS_HARD) {
+        if (out_err) *out_err = PN_SLOT_ERR_CAP;
+        return NULL;
+    }
     if (c->num_slots == c->cap_slots) {
         uint32_t ncap32 = c->cap_slots ? ((uint32_t)c->cap_slots * 2U) : 4U;
-        if (ncap32 > AA_MAX_PN_SLOTS) ncap32 = AA_MAX_PN_SLOTS;
+        if (ncap32 > AA_MAX_PN_SLOTS_HARD) ncap32 = AA_MAX_PN_SLOTS_HARD;
         uint16_t ncap = (uint16_t)ncap32;
         aaPNSlot *ns = (aaPNSlot *)crdt_realloc(c->slots, (size_t)ncap * sizeof(aaPNSlot));
-        if (!ns) return NULL;
+        if (!ns) {
+            if (out_err) *out_err = PN_SLOT_ERR_OOM;
+            return NULL;
+        }
         c->slots = ns;
         c->cap_slots = ncap;
     }
@@ -887,9 +901,10 @@ int pnCounterApplyInt(aaPNCounter *c,
             if (err_msg) *err_msg = "increment or decrement would overflow";
             return 0;
         }
-        aaPNSlot *slot = pnFindOrAddSlot(c, deployment_id, writer_epoch, replid_tag, 1);
+        int slot_err = PN_SLOT_OK;
+        aaPNSlot *slot = pnFindOrAddSlot(c, deployment_id, writer_epoch, replid_tag, 1, &slot_err);
         if (!slot) {
-            if (err_msg) *err_msg = "out of memory";
+            if (err_msg) *err_msg = pnSlotErrMsg(slot_err);
             return 0;
         }
         int is_neg = (scaled_delta < 0);
@@ -915,9 +930,10 @@ int pnCounterApplyInt(aaPNCounter *c,
         if (err_msg) *err_msg = "increment or decrement would overflow";
         return 0;
     }
-    aaPNSlot *slot = pnFindOrAddSlot(c, deployment_id, writer_epoch, replid_tag, 1);
+    int slot_err = PN_SLOT_OK;
+    aaPNSlot *slot = pnFindOrAddSlot(c, deployment_id, writer_epoch, replid_tag, 1, &slot_err);
     if (!slot) {
-        if (err_msg) *err_msg = "out of memory";
+        if (err_msg) *err_msg = pnSlotErrMsg(slot_err);
         return 0;
     }
     int is_neg = (delta < 0);
@@ -973,7 +989,7 @@ int pnCounterApplyFloatStr(aaPNCounter *c,
     }
     int is_neg = (delta < 0);
     crdt_u128 mag = is_neg ? ((crdt_u128)0 - (crdt_u128)delta) : (crdt_u128)delta;
-    aaPNSlot *existing = pnFindOrAddSlot(c, deployment_id, writer_epoch, replid_tag, 0);
+    aaPNSlot *existing = pnFindOrAddSlot(c, deployment_id, writer_epoch, replid_tag, 0, NULL);
     crdt_u128 cur_acc = 0;
     if (existing) {
         cur_acc = is_neg ? existing->n_val : existing->p_val;
@@ -988,9 +1004,10 @@ int pnCounterApplyFloatStr(aaPNCounter *c,
         if (err_msg) *err_msg = "increment would overflow";
         return 0;
     }
-    aaPNSlot *slot = pnFindOrAddSlot(c, deployment_id, writer_epoch, replid_tag, 1);
+    int slot_err = PN_SLOT_OK;
+    aaPNSlot *slot = pnFindOrAddSlot(c, deployment_id, writer_epoch, replid_tag, 1, &slot_err);
     if (!slot) {
-        if (err_msg) *err_msg = "out of memory";
+        if (err_msg) *err_msg = pnSlotErrMsg(slot_err);
         return 0;
     }
     if (is_neg) {
@@ -1326,7 +1343,8 @@ aaPNCounter *pnCounterDecodeState(const char *buf, size_t len) {
         c->archived_base = (crdt_i128)ab;
     }
     uint16_t n = 0;
-    if (!crdtReadU16(&r, &n) || (uint32_t)n > AA_MAX_PN_SLOTS) goto err;
+    _Static_assert(AA_MAX_PN_SLOTS_HARD == UINT16_MAX, "PN_STATE_VERSION 3 num_slots is uint16_t");
+    if (!crdtReadU16(&r, &n)) goto err;
     for (uint16_t i = 0; i < n; i++) {
         uint16_t rid = 0;
         uint64_t wepoch = 0, rtag = 0;
@@ -1345,8 +1363,8 @@ aaPNCounter *pnCounterDecodeState(const char *buf, size_t len) {
             pv = p64;
             nv = n64;
         }
-        if (ver >= 3 && pnFindOrAddSlot(c, rid, wepoch, rtag, 0) != NULL) goto err;
-        aaPNSlot *s = pnFindOrAddSlot(c, rid, wepoch, rtag, 1);
+        if (ver >= 3 && pnFindOrAddSlot(c, rid, wepoch, rtag, 0, NULL) != NULL) goto err;
+        aaPNSlot *s = pnFindOrAddSlot(c, rid, wepoch, rtag, 1, NULL);
         if (!s) goto err;
         s->p_hlc = ph;
         s->n_hlc = nh;
@@ -1370,7 +1388,7 @@ aaPNCounter *pnCounterDecodeState(const char *buf, size_t len) {
                 goto err;
             }
             if (pnFindFolded(c, fk.deployment_id, fk.writer_epoch, fk.replid_tag) != NULL) goto err;
-            if (pnFindOrAddSlot(c, fk.deployment_id, fk.writer_epoch, fk.replid_tag, 0) != NULL) goto err;
+            if (pnFindOrAddSlot(c, fk.deployment_id, fk.writer_epoch, fk.replid_tag, 0, NULL) != NULL) goto err;
             pnAppendFoldedReserved(c, &fk);
         }
     }
@@ -1555,7 +1573,7 @@ static int pnMergeArchiveDelta(aaPNCounter *c,
         changed = 1;
     }
 
-    aaPNSlot *s = pnFindOrAddSlot(c, writer_deployment_id, writer_epoch, replid_tag, 0);
+    aaPNSlot *s = pnFindOrAddSlot(c, writer_deployment_id, writer_epoch, replid_tag, 0, NULL);
     crdt_u128 eff_p = s ? s->p_val : frame_p;
     crdt_u128 eff_n = s ? s->n_val : frame_n;
     if (!s && !frame_is_float && c->is_float) {
@@ -1601,13 +1619,15 @@ static int pnMergeArchiveDelta(aaPNCounter *c,
     return 1;
 }
 
-int pnCounterMergeDelta(aaPNCounter *c,
-                        const char *delta,
-                        size_t delta_len,
-                        uint64_t remote_hlc,
-                        uint16_t remote_deployment,
-                        uint64_t writer_epoch,
-                        uint64_t replid_tag) {
+int pnCounterMergeDeltaEx(aaPNCounter *c,
+                          const char *delta,
+                          size_t delta_len,
+                          uint64_t remote_hlc,
+                          uint16_t remote_deployment,
+                          uint64_t writer_epoch,
+                          uint64_t replid_tag,
+                          int *out_err) {
+    if (out_err) *out_err = PN_SLOT_OK;
     if (!c || !delta || delta_len == 0) return -1;
     crdtReader r;
     crdtReaderInit(&r, delta, delta_len);
@@ -1703,8 +1723,10 @@ int pnCounterMergeDelta(aaPNCounter *c,
         incoming_val *= PN_FP_SCALE;
     }
 
-    aaPNSlot *s = pnFindOrAddSlot(c, remote_deployment, eff_epoch, eff_tag, 1);
+    int slot_err = PN_SLOT_OK;
+    aaPNSlot *s = pnFindOrAddSlot(c, remote_deployment, eff_epoch, eff_tag, 1, &slot_err);
     if (!s) {
+        if (out_err) *out_err = slot_err;
         pnSnapshotRestore(c, &hdr_bak, slots_bak, folded_bak);
         return -1;
     }
@@ -1733,7 +1755,19 @@ int pnCounterMergeDelta(aaPNCounter *c,
     return changed;
 }
 
-int pnCounterMergeObject(aaPNCounter *dst, const aaPNCounter *src) {
+int pnCounterMergeDelta(aaPNCounter *c,
+                        const char *delta,
+                        size_t delta_len,
+                        uint64_t remote_hlc,
+                        uint16_t remote_deployment,
+                        uint64_t writer_epoch,
+                        uint64_t replid_tag) {
+    return pnCounterMergeDeltaEx(c, delta, delta_len, remote_hlc, remote_deployment,
+                                 writer_epoch, replid_tag, NULL);
+}
+
+int pnCounterMergeObjectEx(aaPNCounter *dst, const aaPNCounter *src, int *out_err) {
+    if (out_err) *out_err = PN_SLOT_OK;
     if (!dst || !src) return -1;
     if (src->is_float && !dst->is_float && !pnCanUpgradeToFloat(dst, NULL, NULL)) return -1;
 
@@ -1985,7 +2019,7 @@ int pnCounterMergeObject(aaPNCounter *dst, const aaPNCounter *src) {
     for (uint16_t i = 0; i < src->num_folded; i++) {
         const aaPNFoldedKey *sfk = &src->folded[i];
         if (skip_folded_le_hlc > 0 && sfk->folded_at_hlc <= skip_folded_le_hlc) {
-            aaPNSlot *ds = pnFindOrAddSlot(dst, sfk->deployment_id, sfk->writer_epoch, sfk->replid_tag, 0);
+            aaPNSlot *ds = pnFindOrAddSlot(dst, sfk->deployment_id, sfk->writer_epoch, sfk->replid_tag, 0, NULL);
             if (ds) {
                 pnRemoveSlotAt(dst, (uint16_t)(ds - dst->slots));
                 changed = 1;
@@ -2012,7 +2046,7 @@ int pnCounterMergeObject(aaPNCounter *dst, const aaPNCounter *src) {
             pnSnapshotRestore(dst, &hdr_bak, slots_bak, folded_bak);
             return -1;
         }
-        aaPNSlot *ds = pnFindOrAddSlot(dst, sfk->deployment_id, sfk->writer_epoch, sfk->replid_tag, 0);
+        aaPNSlot *ds = pnFindOrAddSlot(dst, sfk->deployment_id, sfk->writer_epoch, sfk->replid_tag, 0, NULL);
         crdt_u128 eff_p = 0, eff_n = 0;
         uint64_t eff_max_hlc = sfk->max_writer_hlc;
         if (ds) {
@@ -2065,8 +2099,10 @@ int pnCounterMergeObject(aaPNCounter *dst, const aaPNCounter *src) {
                 }
                 pv *= PN_FP_SCALE;
             }
-            aaPNSlot *ds = pnFindOrAddSlot(dst, ss->deployment_id, ss->writer_epoch, ss->replid_tag, 1);
+            int slot_err = PN_SLOT_OK;
+            aaPNSlot *ds = pnFindOrAddSlot(dst, ss->deployment_id, ss->writer_epoch, ss->replid_tag, 1, &slot_err);
             if (!ds) {
+                if (out_err) *out_err = slot_err;
                 pnSnapshotRestore(dst, &hdr_bak, slots_bak, folded_bak);
                 return -1;
             }
@@ -2086,8 +2122,10 @@ int pnCounterMergeObject(aaPNCounter *dst, const aaPNCounter *src) {
                 }
                 nv *= PN_FP_SCALE;
             }
-            aaPNSlot *ds = pnFindOrAddSlot(dst, ss->deployment_id, ss->writer_epoch, ss->replid_tag, 1);
+            int slot_err = PN_SLOT_OK;
+            aaPNSlot *ds = pnFindOrAddSlot(dst, ss->deployment_id, ss->writer_epoch, ss->replid_tag, 1, &slot_err);
             if (!ds) {
+                if (out_err) *out_err = slot_err;
                 pnSnapshotRestore(dst, &hdr_bak, slots_bak, folded_bak);
                 return -1;
             }
@@ -2108,16 +2146,30 @@ int pnCounterMergeObject(aaPNCounter *dst, const aaPNCounter *src) {
     return changed;
 }
 
+int pnCounterMergeObject(aaPNCounter *dst, const aaPNCounter *src) {
+    return pnCounterMergeObjectEx(dst, src, NULL);
+}
+
+int pnCounterMergeStateEx(aaPNCounter *c,
+                          const char *state,
+                          size_t state_len,
+                          uint64_t remote_hlc,
+                          uint16_t remote_deployment,
+                          int *out_err) {
+    (void)remote_hlc;
+    (void)remote_deployment;
+    if (out_err) *out_err = PN_SLOT_OK;
+    aaPNCounter *src = pnCounterDecodeState(state, state_len);
+    if (!src) return -1;
+    int res = pnCounterMergeObjectEx(c, src, out_err);
+    pnCounterFree(src);
+    return res;
+}
+
 int pnCounterMergeState(aaPNCounter *c,
                         const char *state,
                         size_t state_len,
                         uint64_t remote_hlc,
                         uint16_t remote_deployment) {
-    (void)remote_hlc;
-    (void)remote_deployment;
-    aaPNCounter *src = pnCounterDecodeState(state, state_len);
-    if (!src) return -1;
-    int res = pnCounterMergeObject(c, src);
-    pnCounterFree(src);
-    return res;
+    return pnCounterMergeStateEx(c, state, state_len, remote_hlc, remote_deployment, NULL);
 }

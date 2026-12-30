@@ -210,6 +210,7 @@ enum RdbType {
 #define RDBFLAGS_AOF_INTEGRITY (1 << 7) /* Load an AOF base written with integrity: a zero checksum is an error. */
 #define RDBFLAGS_AA_MERGE (1 << 8)      /* Non-destructive Active-Active merge load (no emptyData). */
 #define RDBFLAGS_AA_SENDER (1 << 9)     /* Forked FULLSYNC_AA sender (skip sendChildInfo). */
+#define RDBFLAGS_AA_PREVERIFY_CRC (1 << 10) /* Verify CRC64 before streaming keys or clearing DB. */
 
 /* When rdbLoadObject() returns NULL, the err flag is
  * set to hold the type of error that occurred */
@@ -312,6 +313,12 @@ typedef struct rdbIncrLoadState {
     int clear_subtable;      /* 0=keys, 1=tombstones, 2=ttl_meta, 3=flush_meta */
     off_t post_hdr_off;      /* Saved ftello() immediately after 9-byte RDB header */
     uint64_t post_hdr_cksum; /* Saved CRC64 immediately after 9-byte RDB header */
+    /* Cooperative pre-apply CRC64 verification state (RDBFLAGS_AA_PREVERIFY_CRC) */
+    int verify_pending;
+    int is_destructive_deferred;
+    uint64_t verify_bytes_total;
+    uint64_t verify_bytes_done;
+    uint64_t verify_running_cksum;
 } rdbIncrLoadState;
 
 /* Initializes incremental AA merge load. Takes ownership of fd on all paths
@@ -323,6 +330,9 @@ rdbIncrLoadState *rdbInitIncrLoadAA(int fd,
                                     const uint8_t *filter_slots_bmp,
                                     char *errbuf,
                                     size_t errbuf_len);
+/* Cooperatively verifies the trailing CRC64 before applying preamble or DB changes.
+ * Returns RDB_INCR_MORE (yield), RDB_INCR_EOF (verified & rewound), or RDB_INCR_ERR. */
+int rdbVerifyStepAA(rdbIncrLoadState *s, size_t max_bytes, char *errbuf, size_t errbuf_len);
 /* Advances pending destructive filtered-slot clear within budget_us/max_ops.
  * Rewinds fp to post_hdr_off and clears clear_pending upon completion.
  * Returns RDB_INCR_MORE (yield), RDB_INCR_EOF (clear done, ready to load), or RDB_INCR_ERR. */

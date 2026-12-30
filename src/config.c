@@ -3832,6 +3832,7 @@ standardConfig static_configs[] = {
     createLongLongConfig("repl-backlog-size", NULL, MODIFIABLE_CONFIG, 1, LLONG_MAX, server.repl_backlog_size, 10 * 1024 * 1024, MEMORY_CONFIG, NULL, updateReplBacklogSize), /* Default: 10mb */
     createLongLongConfig("cluster-manual-failover-timeout", NULL, MODIFIABLE_CONFIG, 1, INT_MAX, server.cluster_mf_timeout, 5000, INTEGER_CONFIG, NULL, NULL),
     createLongLongConfig("aa-fullsync-load-budget-us", NULL, MODIFIABLE_CONFIG, 100, LLONG_MAX, server.aa_fullsync_load_budget_us, AA_FULLSYNC_LOAD_BUDGET_US_DEFAULT, INTEGER_CONFIG, NULL, NULL),
+    createLongLongConfig("aa-fullsync-stall-timeout-ms", NULL, MODIFIABLE_CONFIG, 0, 86400000LL, server.aa_fullsync_stall_timeout_ms, AA_FULLSYNC_STALL_TIMEOUT_MS_DEFAULT, INTEGER_CONFIG, NULL, NULL),
     createLongLongConfig("aa-max-hlc-borrow-ms", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.aa_max_hlc_borrow_ms, AA_MAX_BORROW_MS_DEFAULT, INTEGER_CONFIG, NULL, NULL),
     createLongLongConfig("aa-max-clock-skew-ms", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.aa_max_clock_skew_ms, AA_MAX_SKEW_MS_DEFAULT, INTEGER_CONFIG, NULL, NULL),
     createLongLongConfig("aa-expire-grace-ms", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.aa_expire_grace_ms, 10000, INTEGER_CONFIG, NULL, NULL),

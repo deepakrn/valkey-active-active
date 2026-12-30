@@ -4911,6 +4911,45 @@ rdbIncrLoadState *rdbInitIncrLoadAA(int fd,
         return NULL;
     }
 
+    s->loading_ctx.dbarray = server.db;
+    s->loading_ctx.functions_lib_ctx = functionsLibCtxGetCurrent();
+    s->loading_ctx.update_client = NULL;
+
+    if ((rdbflags & RDBFLAGS_AA_PREVERIFY_CRC) &&
+        s->rdbver >= 5 &&
+        (server.rdb_checksum || (s->rdb.flags & RIO_FLAG_AOF_INTEGRITY)) &&
+        !server.skip_checksum_validation &&
+        !(s->rdb.flags & RIO_FLAG_SKIP_RDB_CHECKSUM)) {
+        struct stat st;
+        if (fstat(fileno(s->fp), &st) != 0 || !S_ISREG(st.st_mode)) {
+            rdbSetErrBuf(errbuf, errbuf_len, "RDB temp file is not a regular file");
+            rdbFreeIncrLoadAA(s);
+            return NULL;
+        }
+        if (st.st_size < 17) {
+            rdbSetErrBuf(errbuf, errbuf_len, "truncated RDB temp file");
+            rdbFreeIncrLoadAA(s);
+            return NULL;
+        }
+        off_t after_hdr_off = ftello(s->fp);
+        if (after_hdr_off < 0 || (uint64_t)st.st_size < (uint64_t)after_hdr_off + 8ULL) {
+            rdbSetErrBuf(errbuf, errbuf_len, "truncated RDB temp file after header");
+            rdbFreeIncrLoadAA(s);
+            return NULL;
+        }
+        /* Save exact CRC64 seeded with the 9-byte magic/version header so rewind
+         * restores the true running checksum rather than 0. */
+        s->post_hdr_off = after_hdr_off;
+        s->post_hdr_cksum = s->rdb.cksum;
+        s->is_destructive_deferred = is_destructive ? 1 : 0;
+        s->verify_pending = 1;
+        s->verify_bytes_total = (uint64_t)st.st_size - (uint64_t)after_hdr_off - 8ULL;
+        s->verify_bytes_done = 0;
+        s->verify_running_cksum = s->post_hdr_cksum;
+        s->header_done = 1;
+        return s;
+    }
+
     if (is_destructive) {
         off_t after_hdr_off = ftello(s->fp);
         uint64_t after_hdr_cksum = s->rdb.cksum;
@@ -4996,16 +5035,140 @@ rdbIncrLoadState *rdbInitIncrLoadAA(int fd,
         }
     }
 
-    s->loading_ctx.dbarray = server.db;
-    s->loading_ctx.functions_lib_ctx = functionsLibCtxGetCurrent();
-    s->loading_ctx.update_client = NULL;
     s->db = createDatabaseInArrayIfNeeded(s->loading_ctx.dbarray, 0);
     s->header_done = 1;
     return s;
 }
 
+int rdbVerifyStepAA(rdbIncrLoadState *s, size_t max_bytes, char *errbuf, size_t errbuf_len) {
+    if (!s || !s->fp) {
+        rdbSetErrBuf(errbuf, errbuf_len, "invalid incremental RDB verify state");
+        return RDB_INCR_ERR;
+    }
+    if (!s->verify_pending) return RDB_INCR_EOF;
+
+    unsigned char buf[65536];
+    size_t processed = 0;
+    size_t budget = (max_bytes > 0) ? max_bytes : (1024 * 1024);
+    while (s->verify_bytes_done < s->verify_bytes_total && processed < budget) {
+        uint64_t rem = s->verify_bytes_total - s->verify_bytes_done;
+        size_t want = sizeof(buf);
+        if (rem < want) want = (size_t)rem;
+        if (budget - processed < want) want = budget - processed;
+        size_t n = fread(buf, 1, want, s->fp);
+        if (n == 0) {
+            rdbSetErrBuf(errbuf, errbuf_len, "truncated RDB body during CRC64 pre-verify");
+            return RDB_INCR_ERR;
+        }
+        s->verify_running_cksum = crc64(s->verify_running_cksum, buf, n);
+        s->verify_bytes_done += (uint64_t)n;
+        processed += n;
+    }
+    if (s->verify_bytes_done < s->verify_bytes_total) {
+        return RDB_INCR_MORE;
+    }
+
+    uint64_t trailer = 0;
+    if (fread(&trailer, 1, sizeof(trailer), s->fp) != sizeof(trailer)) {
+        rdbSetErrBuf(errbuf, errbuf_len, "truncated RDB CRC64 trailer during pre-verify");
+        return RDB_INCR_ERR;
+    }
+    memrev64ifbe(&trailer);
+    if (trailer == 0) {
+        rdbSetErrBuf(errbuf, errbuf_len, "zero RDB checksum disallowed for FULLSYNC_AA");
+        return RDB_INCR_ERR;
+    }
+    if (trailer != s->verify_running_cksum) {
+        serverLog(LL_WARNING,
+                  "AA: Pre-verify RDB CRC64 mismatch expected=(%llx) got=(%llx)",
+                  (unsigned long long)s->verify_running_cksum,
+                  (unsigned long long)trailer);
+        rdbSetErrBuf(errbuf, errbuf_len, "RDB CRC64 mismatch (checksum)");
+        return RDB_INCR_ERR;
+    }
+
+    /* Rewind to post_hdr_off and restore CRC64 seeded with the 9-byte header. */
+    if (fseeko(s->fp, s->post_hdr_off, SEEK_SET) == -1) {
+        rdbSetErrBuf(errbuf, errbuf_len, "fseeko failed rewinding RDB after CRC64 pre-verify");
+        return RDB_INCR_ERR;
+    }
+    clearerr(s->fp);
+    s->rdb.cksum = s->post_hdr_cksum;
+    s->rdb.processed_bytes = 9;
+    s->verify_pending = 0;
+
+    if (s->is_destructive_deferred) {
+        int has_236 = 0, dup_shard_id = 0, peek_has_filter = 0;
+        uint16_t src_deployment = 0;
+        aaShardId src_id;
+        uint64_t incoming_epoch = 0;
+        uint8_t peek_bmp[AA_SLOT_BITMAP_BYTES];
+        if (rdbPeekPreambleAA(&s->rdb, &has_236, &dup_shard_id, &src_deployment, &src_id, &incoming_epoch,
+                              &peek_has_filter, peek_bmp) == C_ERR) {
+            rdbSetErrBuf(errbuf, errbuf_len, "corrupt AA preamble in RDB");
+            return RDB_INCR_ERR;
+        }
+        if (has_236 && (dup_shard_id ||
+                        (aaShardIdEq(&src_id, &server.aa_shard_id) &&
+                         src_deployment != (uint16_t)server.aa_deployment_id))) {
+            char id_str[AA_SHARD_ID_STR_MAX + 1];
+            aaShardIdToStr(&src_id, id_str);
+            server.aa_duplicate_shard_id_total++;
+            serverLog(LL_WARNING,
+                      "AA: DUPLICATE_SHARD_ID in FULLSYNC_AA preamble "
+                      "(shard_id=%s deployment=%u != local=%d).",
+                      id_str, (unsigned)src_deployment, server.aa_deployment_id);
+            rdbSetErrBuf(errbuf, errbuf_len, "duplicate-shard-id");
+            return RDB_INCR_ERR;
+        }
+        uint64_t cur_ep = aaCurrentEpoch();
+        if (has_236 && aaShardIdEq(&src_id, &server.aa_shard_id) &&
+            src_deployment == (uint16_t)server.aa_deployment_id &&
+            incoming_epoch > cur_ep) {
+            char id_str[AA_SHARD_ID_STR_MAX + 1];
+            aaShardIdToStr(&src_id, id_str);
+            serverLog(LL_WARNING,
+                      "AA: Zombie fence triggered before destructive FULLSYNC_AA clear "
+                      "(shard_id=%s deployment=%u, incoming epoch=%llu > local=%llu).",
+                      id_str, (unsigned)src_deployment,
+                      (unsigned long long)incoming_epoch,
+                      (unsigned long long)cur_ep);
+            server.aa_zombie_fenced = 1;
+            server.aa_zombie_write_fenced = 1;
+            aaCheckFencedClients();
+            if (aaLineageConfSaveAtomic() == C_ERR) {
+                serverLog(LL_WARNING, "AA: Failed persisting zombie fence state from FULLSYNC_AA preamble.");
+            }
+            rdbSetErrBuf(errbuf, errbuf_len, "zombie-fenced");
+            return RDB_INCR_ERR;
+        }
+        if (has_236 && peek_has_filter && !s->has_filter_slots) {
+            s->has_filter_slots = 1;
+            memcpy(s->filter_slots, peek_bmp, AA_SLOT_BITMAP_BYTES);
+        }
+        if (s->has_filter_slots && server.cluster_enabled) {
+            s->clear_pending = 1;
+            s->clear_db_idx = 0;
+            s->clear_slot_idx = 0;
+            s->clear_subtable = 0;
+        } else {
+            emptyData(-1, EMPTYDB_ASYNC, replicationEmptyDbCallback);
+            if (fseeko(s->fp, s->post_hdr_off, SEEK_SET) == -1) {
+                rdbSetErrBuf(errbuf, errbuf_len, "fseeko failed rewinding RDB after preamble peek");
+                return RDB_INCR_ERR;
+            }
+            clearerr(s->fp);
+            s->rdb.cksum = s->post_hdr_cksum;
+            s->rdb.processed_bytes = 9;
+        }
+    }
+
+    s->db = createDatabaseInArrayIfNeeded(s->loading_ctx.dbarray, 0);
+    return RDB_INCR_EOF;
+}
+
 int rdbLoadSingleEntryAA(rdbIncrLoadState *s, int *out_was_key) {
-    if (!s || !s->header_done || s->eof_reached || s->clear_pending) return RDB_INCR_ERR;
+    if (!s || !s->header_done || s->eof_reached || s->verify_pending || s->clear_pending) return RDB_INCR_ERR;
     int err_kind = RDB_ITEM_ERR_NONE;
     return rdbLoadOneItem(&s->rdb, s, NULL, mstime(), 0, out_was_key, &err_kind);
 }
@@ -5045,7 +5208,7 @@ int rdbFinishIncrLoadAA(rdbIncrLoadState *s, char *errbuf, size_t errbuf_len) {
                               (unsigned long long)expected, (unsigned long long)cksum);
                     aaRdbDiscardPendingGlobalFlush();
                     aaRdbDiscardPendingPostSyncPromote();
-                    rdbSetErrBuf(errbuf, errbuf_len, "RDB CRC64 mismatch");
+                    rdbSetErrBuf(errbuf, errbuf_len, "RDB CRC64 mismatch (checksum)");
                     return C_ERR;
                 }
             }

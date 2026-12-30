@@ -1977,6 +1977,7 @@ typedef struct aaHoldBatch {
     uint64_t hlc_watermark;
     uint16_t *deployment_overflow;
     size_t deployment_overflow_len;
+    uint8_t *deployment_overflow_bmp; /* Non-NULL only when >=65 distinct IDs >=65 (8,192 B) */
     sds frame;
 } aaHoldBatch;
 
@@ -2756,6 +2757,7 @@ struct valkeyServer {
     unsigned long long aa_max_total_backlog_bytes;
     unsigned long long aa_max_outbound_hold_bytes;
     int aa_max_concurrent_fullsyncs;
+    long long aa_fullsync_stall_timeout_ms;
     unsigned long long aa_max_fullsync_rdb_bytes;
     long long aa_fullsync_load_budget_us;
     int aa_fullsync_load_max_keys;
@@ -2778,6 +2780,13 @@ struct valkeyServer {
     unsigned long long aa_dedup_max_entries;
     unsigned long long aa_max_retired_writers;
     uint64_t aa_dedup_evictions_total;
+    uint64_t aa_backlog_budget_exhausted_total;
+    uint64_t aa_hold_cap_reject_total;
+    uint64_t aa_hold_cap_overshoot_total;
+    uint64_t aa_fullsync_stalled_total;
+    uint64_t aa_crdt_apply_fail_total;
+    uint64_t aa_fullsync_backlog_evicted_total;
+    int aa_lineage_save_dirty;
     uint64_t aa_global_hlc_flush;
     uint16_t aa_global_flush_deployment;
     aaLineageHistEntry aa_lineage_history[AA_LINEAGE_HISTORY_CAP];

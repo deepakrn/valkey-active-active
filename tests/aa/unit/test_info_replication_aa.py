@@ -152,10 +152,35 @@ def main():
                 "region_stable_horizon",
                 "aa_backlog_total_bytes",
                 "aa_peer_tls_failures_total",
+                "aa_dedup_evictions_total",
+                "aa_backlog_budget_exhausted_total",
+                "aa_hold_cap_reject_total",
+                "aa_hold_cap_overshoot_total",
+                "aa_fullsync_stalled_total",
+                "aa_crdt_apply_fail_total",
+                "aa_fullsync_backlog_evicted_total",
                 "frames_recv_total",
                 "aa_slot_filtered_total",
             ):
                 assert info_kv[field] == aa_kv[field], (field, info_kv[field], aa_kv[field])
+            # Verify strict adjacency after aa_dedup_evictions_total in both formatters.
+            for raw_text in (info_raw.decode(), cmd(s, "AA", "INFO")[1].decode()):
+                keys = [line.split(":", 1)[0] for line in raw_text.splitlines() if ":" in line]
+                idx = keys.index("aa_dedup_evictions_total")
+                assert keys[idx + 1 : idx + 7] == [
+                    "aa_backlog_budget_exhausted_total",
+                    "aa_hold_cap_reject_total",
+                    "aa_hold_cap_overshoot_total",
+                    "aa_fullsync_stalled_total",
+                    "aa_crdt_apply_fail_total",
+                    "aa_fullsync_backlog_evicted_total",
+                ], keys[idx : idx + 8]
+                oh_idx = keys.index("outbound_hold_bytes")
+                assert keys[oh_idx : oh_idx + 3] == [
+                    "outbound_hold_bytes",
+                    "aa_backlog_total_bytes",
+                    "aa_active_fullsyncs",
+                ], keys[oh_idx : oh_idx + 3]
             assert info_kv["aa_deployment_id"] == info_kv["aa_region_id"] == "1"
             assert info_kv["same_deployment_tie_total"] == info_kv["same_region_tie_total"]
             assert info_kv["deployment_stable_horizon"] == info_kv["region_stable_horizon"]

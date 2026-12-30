@@ -518,7 +518,7 @@ static sds aaFormatRetiredStreamsList(void) {
         listRewind(server.aa_known_peers, &li);
         while ((ln = listNext(&li)) != NULL) {
             aaKnownPeer *p = ln->value;
-            if (!p->retired || !aaShardIdIsValid(&p->shard_id) || p->deployment_id == 0) continue;
+            if (!p->retired || p->pending_gc || !aaShardIdIsValid(&p->shard_id) || p->deployment_id == 0) continue;
             char ids[AA_SHARD_ID_STR_MAX + 1];
             aaShardIdToStr(&p->shard_id, ids);
             if (!first) out = sdscatlen(out, ",", 1);
@@ -1549,6 +1549,7 @@ typedef struct aaPendingMergeVRepl {
 static aaPendingMergeRw *aa_pending_merge_rws = NULL;
 static size_t aa_pending_merge_rw_cnt = 0;
 static size_t aa_pending_merge_rw_cap = 0;
+static int aa_pending_merge_rw_is_merge = 0;
 
 static aaPendingMergeVRepl *aa_pending_merge_vrepls = NULL;
 static size_t aa_pending_merge_vrepl_cnt = 0;
@@ -1678,9 +1679,11 @@ void aaRdbCommitPendingGlobalFlush(void) {
 
     aaPendingMergeRw *rws = aa_pending_merge_rws;
     size_t rw_cnt = aa_pending_merge_rw_cnt;
+    int rws_from_merge = aa_pending_merge_rw_is_merge;
     aa_pending_merge_rws = NULL;
     aa_pending_merge_rw_cnt = 0;
     aa_pending_merge_rw_cap = 0;
+    aa_pending_merge_rw_is_merge = 0;
 
     if (server.aa_enabled && gc_floor > server.aa_gc_floor_hlc) {
         server.aa_gc_floor_hlc = gc_floor;
@@ -1693,17 +1696,31 @@ void aaRdbCommitPendingGlobalFlush(void) {
     }
     zfree(vrepls);
 
+    int registered_any = 0;
     if (server.aa_enabled && rws && rw_cnt > 0) {
         for (size_t i = 0; i < rw_cnt; i++) {
+            aaRetiredWriter *prev = aaFindRetiredWriter(rws[i].deployment_id, rws[i].writer_epoch,
+                                                        rws[i].replid_tag);
+            uint64_t prev_hlc = prev ? prev->retired_hlc : 0;
             if (aaRegisterRetiredWriter(rws[i].deployment_id, rws[i].writer_epoch,
                                         rws[i].replid_tag, rws[i].retired_hlc,
                                         AA_RW_CAP_HARD, 0) != C_OK) {
                 serverLog(LL_WARNING,
                           "AA: Failed committing deferred remote retired_writer after RDB 236 CRC64.");
+            } else if (!prev || rws[i].retired_hlc > prev_hlc) {
+                registered_any = 1;
             }
         }
     }
     zfree(rws);
+
+    if (rws_from_merge && registered_any > 0 && aaShardIdIsValid(&server.aa_shard_id)) {
+        if (aaLineageConfSaveAtomic() != C_OK) {
+            serverLog(LL_WARNING,
+                      "AA: Failed persisting deferred remote retired_writers to aa-lineage.conf; scheduling retry.");
+            server.aa_lineage_save_dirty = 1;
+        }
+    }
 
     if (!has_flush || !server.aa_enabled || server.cluster_enabled || hlc == 0) return;
     if (aaHlcCompare(hlc, dep, server.aa_global_hlc_flush, server.aa_global_flush_deployment) > 0) {
@@ -1739,6 +1756,7 @@ void aaRdbDiscardPendingGlobalFlush(void) {
     }
     aa_pending_merge_rw_cnt = 0;
     aa_pending_merge_rw_cap = 0;
+    aa_pending_merge_rw_is_merge = 0;
 }
 
 /* ---------- RDB opcode 236 v4 (RDB_OPCODE_AA_ORIGIN_LINEAGE) ---------- */
@@ -2308,6 +2326,7 @@ int aaRdbLoadOriginLineage(rio *rdb, int rdbflags) {
             }
             for (uint32_t i = 0; i < rw_cnt; i++) {
                 if (rws[i].self_owned != 0) continue;
+                aa_pending_merge_rw_is_merge = 1;
                 aaStagePendingMergeRw(rws[i].deployment_id, rws[i].writer_epoch,
                                       rws[i].replid_tag, rws[i].retired_hlc);
             }

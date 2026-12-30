@@ -361,6 +361,18 @@ static void *hashCopy2(ValkeyModuleKeyOptCtx *ctx, const void *val) {
 
 /* ======================== PN-Counter CRDT Handlers ======================== */
 
+static void pnMaybeWarnSlotThreshold(ValkeyModuleCtx *ctx, size_t nslots) {
+    static int64_t last_warn_ms = 0;
+    if (nslots <= AA_PN_SLOTS_WARN_THRESHOLD) return;
+    int64_t now_ms = (int64_t)ValkeyModule_Milliseconds();
+    if (last_warn_ms == 0 || (now_ms - last_warn_ms) >= 60000 || nslots == AA_PN_SLOTS_WARN_THRESHOLD + 1) {
+        last_warn_ms = now_ms;
+        ValkeyModule_Log(ctx, VALKEYMODULE_LOGLEVEL_WARNING,
+                         "PN-Counter writer slot count (%zu) exceeded advisory threshold (%u; hard cap %u)",
+                         nslots, AA_PN_SLOTS_WARN_THRESHOLD, AA_MAX_PN_SLOTS_HARD);
+    }
+}
+
 static int pnInterceptCmd(ValkeyModuleCtx *ctx,
                           ValkeyModuleKey *key,
                           ValkeyModuleString **argv,
@@ -484,6 +496,7 @@ static int pnInterceptCmd(ValkeyModuleCtx *ctx,
         return AA_INTERCEPT_HANDLED_NO_SYNC;
     }
 
+    pnMaybeWarnSlotThreshold(ctx, pnCounterSlotCount(c));
     if (ktype == VALKEYMODULE_KEYTYPE_EMPTY || promoted_from_string) {
         ValkeyModule_ModuleTypeSetValue(key, PNType, c);
         if (saved_exp != VALKEYMODULE_NO_EXPIRE) ValkeyModule_SetAbsExpire(key, saved_exp);
@@ -513,6 +526,20 @@ static int pnInterceptCmd(ValkeyModuleCtx *ctx,
     return promoted_from_string ? AA_INTERCEPT_EMIT_STATE : AA_INTERCEPT_EMIT_DELTA;
 }
 
+static void pnLogSlotErr(ValkeyModuleCtx *ctx, int slot_err, const char *op) {
+    if (slot_err == PN_SLOT_ERR_CAP) {
+        ValkeyModule_Log(ctx, VALKEYMODULE_LOGLEVEL_WARNING,
+                         "PN-Counter writer slot cap (%u) reached during %s",
+                         AA_MAX_PN_SLOTS_HARD, op);
+    } else if (slot_err == PN_SLOT_ERR_OOM) {
+        ValkeyModule_Log(ctx, VALKEYMODULE_LOGLEVEL_WARNING,
+                         "Out of memory growing PN-Counter writer slots during %s", op);
+    } else {
+        ValkeyModule_Log(ctx, VALKEYMODULE_LOGLEVEL_WARNING,
+                         "PN-Counter merge rejected invalid payload or overflow during %s", op);
+    }
+}
+
 static int pnMergeImpl(ValkeyModuleCtx *ctx,
                        ValkeyModuleKey *key,
                        const char *payload,
@@ -539,9 +566,13 @@ static int pnMergeImpl(ValkeyModuleCtx *ctx,
         }
         aaPNCounter *c = (aaPNCounter *)ValkeyModule_ModuleTypeGetValue(key);
         uint64_t replid_tag = crdtReplidTag64(origin_replid);
-        int changed = pnCounterMergeDelta(c, payload, payload_len, remote_hlc, remote_deployment,
-                                          failover_epoch, replid_tag);
-        if (changed < 0) return VALKEYMODULE_ERR;
+        int slot_err = PN_SLOT_OK;
+        int changed = pnCounterMergeDeltaEx(c, payload, payload_len, remote_hlc, remote_deployment,
+                                            failover_epoch, replid_tag, &slot_err);
+        if (changed < 0) {
+            pnLogSlotErr(ctx, slot_err, "archive-delta merge");
+            return VALKEYMODULE_ERR;
+        }
         if (changed && key_name) ValkeyModule_SignalModifiedKey(ctx, key_name);
         return VALKEYMODULE_OK;
     }
@@ -577,9 +608,11 @@ static int pnMergeImpl(ValkeyModuleCtx *ctx,
                  aaHlcCompare(cur_meta.hlc, cur_meta.deployment_id, src->base_hlc, src->base_deployment) > 0)) {
                 pnCounterOnReset(c, cur_meta.hlc, cur_meta.deployment_id);
             }
-            int mres = pnCounterMergeObject(c, src);
+            int slot_err = PN_SLOT_OK;
+            int mres = pnCounterMergeObjectEx(c, src, &slot_err);
             pnCounterFree(src);
             if (mres < 0) {
+                pnLogSlotErr(ctx, slot_err, "state merge onto string");
                 pnCounterFree(c);
                 return VALKEYMODULE_ERR;
             }
@@ -612,13 +645,16 @@ static int pnMergeImpl(ValkeyModuleCtx *ctx,
     }
 
     uint64_t replid_tag = crdtReplidTag64(origin_replid);
-    int changed = is_state ? pnCounterMergeState(c, payload, payload_len, remote_hlc, remote_deployment)
-                           : pnCounterMergeDelta(c, payload, payload_len, remote_hlc, remote_deployment,
-                                                 failover_epoch, replid_tag);
+    int slot_err = PN_SLOT_OK;
+    int changed = is_state ? pnCounterMergeStateEx(c, payload, payload_len, remote_hlc, remote_deployment, &slot_err)
+                           : pnCounterMergeDeltaEx(c, payload, payload_len, remote_hlc, remote_deployment,
+                                                   failover_epoch, replid_tag, &slot_err);
     if (changed < 0) {
+        pnLogSlotErr(ctx, slot_err, is_state ? "state merge" : "delta merge");
         if (created_new) pnCounterFree(c);
         return VALKEYMODULE_ERR;
     }
+    pnMaybeWarnSlotThreshold(ctx, pnCounterSlotCount(c));
     if (created_new) {
         if (pnCounterIsEmptyAfterReset(c)) {
             pnCounterFree(c);

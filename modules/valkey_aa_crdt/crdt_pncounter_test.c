@@ -125,9 +125,52 @@ static void test_pn_local_apply_upgrade_and_format(void) {
     printf("[PASS] test_pn_local_apply_upgrade_and_format\n");
 }
 
+static void test_pn_slot_threshold_and_hard_cap(void) {
+    aaPNCounter *c = pnCounterCreate();
+    crdtBuf d;
+    const char *err = NULL;
+    for (uint32_t i = 0; i < AA_PN_SLOTS_WARN_THRESHOLD + 1U; i++) {
+        crdtBufInit(&d);
+        assert(pnCounterApplyInt(c, 1, 100 + i, (uint16_t)((i % 65534U) + 1U),
+                                 1, (uint64_t)(i + 1U), &d, &err));
+        crdtBufFree(&d);
+    }
+    assert(pnCounterSlotCount(c) == AA_PN_SLOTS_WARN_THRESHOLD + 1U);
+    char buf[128];
+    pnCounterFormatValue(c, buf, sizeof(buf));
+    assert(strcmp(buf, "4097") == 0);
+
+    c->slots = (aaPNSlot *)crdt_realloc(c->slots, (size_t)AA_MAX_PN_SLOTS_HARD * sizeof(aaPNSlot));
+    assert(c->slots != NULL);
+    c->cap_slots = (uint16_t)AA_MAX_PN_SLOTS_HARD;
+    for (uint32_t i = c->num_slots; i < AA_MAX_PN_SLOTS_HARD; i++) {
+        memset(&c->slots[i], 0, sizeof(aaPNSlot));
+        c->slots[i].deployment_id = 1;
+        c->slots[i].writer_epoch = 2;
+        c->slots[i].replid_tag = (uint64_t)(i + 100000U);
+    }
+    c->num_slots = (uint16_t)AA_MAX_PN_SLOTS_HARD;
+
+    err = NULL;
+    crdtBufInit(&d);
+    assert(!pnCounterApplyInt(c, 1, 900000, 1, 99, 0xfeedULL, &d, &err));
+    assert(err != NULL && strcmp(err, "PN-Counter writer slot cap (65535) reached") == 0);
+    crdtBufFree(&d);
+
+    err = NULL;
+    crdtBufInit(&d);
+    assert(!pnCounterApplyFloatStr(c, "0.5", 3, 900001, 1, 99, 0xfeedULL, &d, &err));
+    assert(err != NULL && strcmp(err, "PN-Counter writer slot cap (65535) reached") == 0);
+    crdtBufFree(&d);
+
+    pnCounterFree(c);
+    printf("[PASS] test_pn_slot_threshold_and_hard_cap\n");
+}
+
 int main(void) {
     test_pn_lifecycle_and_parse();
     test_pn_local_apply_upgrade_and_format();
+    test_pn_slot_threshold_and_hard_cap();
     printf("All PN-Counter local/parse tests passed!\n");
     return 0;
 }

@@ -162,7 +162,39 @@ int main(void) {
     rdbFreeIncrLoadAA(s);
     sdsfree(bad_db);
 
+    /* 7. Pre-verify CRC64 pass: corrupt destructive RDB keeps existing DB unwiped and unfenced;
+     * valid pre-verify restores non-zero post_hdr_cksum and completes cleanly. */
+    sds bad_destr = build_rdb82(1, "ik7_bad", "v7", 999, 2, 1);
+    fd = write_temp_rdb(bad_destr, sdslen(bad_destr));
+    s = rdbInitIncrLoadAA(fd, RDBFLAGS_AA_MERGE | RDBFLAGS_AA_PREVERIFY_CRC | RDBFLAGS_EMPTY_DATA,
+                          1, 0, NULL, err, sizeof(err));
+    assert(s != NULL && s->verify_pending == 1 && s->post_hdr_cksum != 0);
+    assert(rdbVerifyStepAA(s, 1024 * 1024, err, sizeof(err)) == RDB_INCR_ERR);
+    assert(strstr(err, "CRC64 mismatch") != NULL);
+    rdbFreeIncrLoadAA(s);
+    sdsfree(bad_destr);
+    k1 = sdsnew("ik1");
+    assert(dbFind(db, k1) != NULL);
+    sdsfree(k1);
+    assert(server.aa_zombie_fenced == 0);
+
+    sds good_pre = build_rdb82(1, "ik7_ok", "v7_ok", 1000, 2, 0);
+    fd = write_temp_rdb(good_pre, sdslen(good_pre));
+    s = rdbInitIncrLoadAA(fd, RDBFLAGS_AA_MERGE | RDBFLAGS_AA_PREVERIFY_CRC, 0, 0, NULL, err, sizeof(err));
+    assert(s != NULL && s->verify_pending == 1 && s->post_hdr_cksum != 0);
+    assert(rdbVerifyStepAA(s, 1024 * 1024, err, sizeof(err)) == RDB_INCR_EOF);
+    assert(s->verify_pending == 0 && s->rdb.cksum == s->post_hdr_cksum);
+    while ((rc = rdbLoadSingleEntryAA(s, &was_key)) == RDB_INCR_MORE) {
+    }
+    assert(rc == RDB_INCR_EOF);
+    assert(rdbFinishIncrLoadAA(s, err, sizeof(err)) == C_OK);
+    rdbFreeIncrLoadAA(s);
+    sdsfree(good_pre);
+    sds k7 = sdsnew("ik7_ok");
+    assert(dbFind(db, k7) != NULL);
+    sdsfree(k7);
+
     aaFreeServerState();
-    printf("PASS test_rdb_incr_load (6/6)\n");
+    printf("PASS test_rdb_incr_load (7/7)\n");
     return 0;
 }

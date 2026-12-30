@@ -12,8 +12,13 @@ typedef unsigned __int128 crdt_u128;
 #endif
 
 #define PN_FP_SCALE 1000000000000000000ULL /* 10^18 fixed-point scale */
-#define AA_MAX_PN_SLOTS  4096U
-#define AA_MAX_PN_FOLDED 4096U
+#define AA_PN_SLOTS_WARN_THRESHOLD 4096U
+#define AA_MAX_PN_SLOTS_HARD       65535U
+#define AA_MAX_PN_FOLDED           4096U
+
+#define PN_SLOT_OK       0
+#define PN_SLOT_ERR_OOM  1
+#define PN_SLOT_ERR_CAP  2
 
 #define PN_DELTA_OP_ARCHIVE    7
 #define PN_DELTA_ARCHIVE_BYTES 78U
@@ -167,7 +172,15 @@ aaPNCounter *pnCounterDecodeState(const char *buf, size_t len);
  * returns -1 (INVALID), 0 (MUTATION), or 1 (MAINTENANCE). */
 int pnClassifyDelta(const char *delta, size_t delta_len);
 
-/* Merge incoming OP_CRDT_DELTA or OP_CRDT_STATE; returns 1 if state changed, 0 if no-op/stale, -1 on corrupt. */
+/* Merge incoming OP_CRDT_DELTA or OP_CRDT_STATE; returns 1 if state changed, 0 if no-op/stale, -1 on corrupt/error. */
+int pnCounterMergeDeltaEx(aaPNCounter *c,
+                          const char *delta,
+                          size_t delta_len,
+                          uint64_t remote_hlc,
+                          uint16_t remote_deployment,
+                          uint64_t writer_epoch,
+                          uint64_t replid_tag,
+                          int *out_err);
 int pnCounterMergeDelta(aaPNCounter *c,
                         const char *delta,
                         size_t delta_len,
@@ -175,11 +188,18 @@ int pnCounterMergeDelta(aaPNCounter *c,
                         uint16_t remote_deployment,
                         uint64_t writer_epoch,
                         uint64_t replid_tag);
+int pnCounterMergeStateEx(aaPNCounter *c,
+                          const char *state,
+                          size_t state_len,
+                          uint64_t remote_hlc,
+                          uint16_t remote_deployment,
+                          int *out_err);
 int pnCounterMergeState(aaPNCounter *c,
                         const char *state,
                         size_t state_len,
                         uint64_t remote_hlc,
                         uint16_t remote_deployment);
+int pnCounterMergeObjectEx(aaPNCounter *dst, const aaPNCounter *src, int *out_err);
 int pnCounterMergeObject(aaPNCounter *dst, const aaPNCounter *src);
 
 /* Causal reset epoch (DEL@200 vs INCR@250 / SET@105 vs INCR@110). Returns 1 if anything changed. */

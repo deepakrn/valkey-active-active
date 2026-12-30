@@ -1345,9 +1345,10 @@ def test_primary_non_suppression_and_atomic_exec() -> None:
             assert c_tx.cmd("SET", "exec:atomic", "should_not_exist") == "QUEUED"
             for i in range(15):
                 try:
-                    c_fill.cmd("SET", f"fill:{i}", "y" * 320)
+                    c_fill.cmd("SET", f"fill:{i}", "y" * 160)
                 except RespError:
                     break
+            assert int(c_fill.aa_info()["outbound_hold_bytes"]) > 0
             expect_resp_error(lambda: c_tx.cmd("EXEC"), "hold cap", "EXEC at hold cap")
             assert c_fill.cmd("GET", "exec:atomic") is None
             # Also verify a write queued after cap is hit fails immediately inside MULTI.
@@ -3976,8 +3977,8 @@ def test_deployment_mask_1_64_and_overflow_65_plus_offset_invariance() -> None:
         finally:
             cap2.close()
 
-    # Part C: 65th overflow region fails closed (-AAOVERFLOW_CAP) on all non-same-region-sibling
-    # peers (including 1..64) so omitted self_reg cannot bounce back (e.g., R129 -> R2 -> R129).
+    # Part C: 65th overflow region auto-upgrades to the canonical 8,192-byte bitmap trailer
+    # and relays cleanly to both 1..64 and >=65 peers without disconnecting or dropping frames.
     with ValkeyNode(deployment_id=129) as n129:
         cap_low, _ = open_authenticated_aa_peer(n129, make_test_uuid(2), peer_deployment_id=2)
         cap_high, _ = open_authenticated_aa_peer(n129, make_test_uuid(130), peer_deployment_id=130)
@@ -3990,13 +3991,18 @@ def test_deployment_mask_1_64_and_overflow_65_plus_offset_invariance() -> None:
                     shard_id=make_test_uuid(200), origin_offset=1, origin_replid="a" * AA_REPLID_SIZE,
                 )
                 assert c129.cmd("AAFRAME", hdr_cap, ov64, "SET", "cap:k", "val") == "OK"
-                cap_low.sock.settimeout(2.0)
-                low_line = cap_low.read_line().decode("utf-8", errors="replace")
-                assert low_line.startswith("-AAOVERFLOW_CAP"), f"expected -AAOVERFLOW_CAP on 1..64 peer, got {low_line!r}"
-                cap_high.sock.settimeout(2.0)
-                high_line = cap_high.read_line().decode("utf-8", errors="replace")
-                assert high_line.startswith("-AAOVERFLOW_CAP"), f"expected -AAOVERFLOW_CAP on >=65 peer, got {high_line!r}"
-                assert int(c129.aa_info()["aa_overflow_drop_total"]) >= 2
+                for peer_sock, label in ((cap_low, "1..64 peer"), (cap_high, ">=65 peer")):
+                    peer_sock.sock.settimeout(2.0)
+                    rargs = peer_sock.read_reply()
+                    assert isinstance(rargs, list) and rargs[0] == b"AAFRAME", f"{label}: got {rargs!r}"
+                    rh = unpack_aaframe_hdr_v4(rargs[1])
+                    assert (rh["flags"] & AA_FLAG_HAS_DEPLOYMENT_OVERFLOW) != 0, label
+                    bmp = rargs[2]
+                    assert len(bmp) == 8192, f"{label}: expected 8192 B bitmap, got {len(bmp)}"
+                    assert (bmp[129 >> 3] & (1 << (129 & 7))) != 0, f"{label}: self bit 129 missing"
+                    assert (bmp[65 >> 3] & (1 << (65 & 7))) != 0, f"{label}: origin bit 65 missing"
+                assert int(c129.aa_info()["aa_overflow_drop_total"]) == 0
+                assert c129.cmd_str("GET", "cap:k") == "val"
         finally:
             cap_low.close()
             cap_high.close()

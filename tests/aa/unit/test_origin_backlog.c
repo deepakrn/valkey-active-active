@@ -48,7 +48,8 @@ static void reset_server(uint16_t deployment_id, unsigned long long ring_sz, uns
 }
 
 static void case_lazy_overflow_and_wraparound(void) {
-    reset_server(2, 1024, 4096);
+    /* Include bounds[] (256 * 8 = 2048 B) and lazy overflow arrays (256 * 9 = 2304 B) in budget. */
+    reset_server(2, 1024, 8192);
     aaShardId sid = make_sid(10);
 
     char f1[300], f2[300], f3[300], f4[300];
@@ -80,6 +81,9 @@ static void case_lazy_overflow_and_wraparound(void) {
     assert(b->bound_overflow != NULL);
     size_t last = (b->bound_head + b->bound_count - 1) % b->bound_cap;
     assert(b->bound_overflow_len[last] == 1 && b->bound_overflow[last][0] == 65);
+    assert(b->tracked_bytes == server.aa_backlog_total_bytes);
+    assert(b->overflow_entry_bytes == sizeof(uint16_t));
+    assert(server.aa_backlog_total_bytes <= 8192);
 
     /* Read wrapped tail frame (bytes 900..1200 span ring offset 900..1024 + 0..176). */
     char out[300];
@@ -98,11 +102,13 @@ static void case_lazy_overflow_and_wraparound(void) {
 }
 
 static void case_lineage_cap_and_foreign_build(void) {
-    reset_server(2, 2048, 3072);
+    /* 5376 B = sb(cap 2048 + bounds 2048) + fb(cap 1024 + min bounds 256). */
+    reset_server(2, 2048, 5376);
     aaShardId self = server.aa_shard_id;
     aaOriginBacklog *sb = aaGetOrCreateOriginBacklog(&self, 2);
     assert(sb != NULL);
-    assert(server.aa_backlog_total_bytes == 2048);
+    assert(sb->cap == 2048 && sb->bound_cap == AA_ORIGIN_BACKLOG_INIT_BOUND_CAP);
+    assert(server.aa_backlog_total_bytes == 4096);
 
     /* Active replid matches epoch <= current and rejects higher epoch. */
     char r_cur[AA_REPLID_SIZE + 1];
@@ -128,11 +134,17 @@ static void case_lineage_cap_and_foreign_build(void) {
     assert(aaBacklogMatchesLineage(sb, r_old, 2, 99) == 0);
     assert(aaBacklogMatchesLineage(sb, r_old, 3, 200) == 0);
 
-    /* Second stream is clamped to remaining 1024 B under aa_max_total_backlog_bytes=3072. */
+    /* Second stream is clamped to remaining 1024 B ring + 256 B min bounds under total=5376. */
     aaShardId foreign = make_sid(20);
     aaOriginBacklog *fb = aaGetOrCreateOriginBacklog(&foreign, 3);
-    assert(fb->cap == 1024);
-    assert(server.aa_backlog_total_bytes == 3072);
+    assert(fb->cap == 1024 && fb->bound_cap == AA_ORIGIN_BACKLOG_MIN_BOUND_CAP);
+    assert(server.aa_backlog_total_bytes == 5376);
+    /* Third stream hits zero-buffer metadata-only fallback without exceeding budget. */
+    aaShardId third = make_sid(21);
+    aaOriginBacklog *tb = aaGetOrCreateOriginBacklog(&third, 4);
+    assert(tb != NULL && tb->cap == 0 && tb->buf == NULL && tb->bound_cap == 0 && tb->bounds == NULL);
+    assert(server.aa_backlog_total_bytes == 5376);
+    assert(server.aa_backlog_budget_exhausted_total == 1);
     memcpy(fb->active_replid, r_old, AA_REPLID_SIZE + 1);
     fb->failover_epoch = 7;
 

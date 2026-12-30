@@ -180,15 +180,19 @@ static void case_overflow_sibling_replay_and_cap(void) {
     assert(aaExtractHdrFromRawFrame(f67.buf, f67.bufpos, NULL, &h67) == 1);
     assert((h67.flags & AA_FLAG_HAS_DEPLOYMENT_OVERFLOW) != 0);
 
-    /* Overflow saturation (64 distinct >=65 regions + self=65 not present) fails closed. */
+    /* 64 distinct >=65 regions + self=65 auto-upgrades to canonical 8,192 B bitmap trailer. */
     uint16_t full[AA_MAX_DEPLOYMENT_OVERFLOW];
     for (size_t i = 0; i < AA_MAX_DEPLOYMENT_OVERFLOW; i++) full[i] = (uint16_t)(100 + i);
     f66.flag.close_asap = 1;
     f67.bufpos = 0;
     aaSendSingleFrameToPeers(raw_frame, raw_len, 0, full, AA_MAX_DEPLOYMENT_OVERFLOW);
-    assert(server.aa_overflow_drop_total == 1);
-    assert(f67.flag.close_after_reply == 1);
-    assert(strncmp(f67.buf, "-AAOVERFLOW_CAP", 15) == 0);
+    assert(server.aa_overflow_drop_total == 0);
+    assert(f67.flag.close_after_reply == 0);
+    assert(f67.bufpos > AA_DEPLOYMENT_OVERFLOW_BITMAP_BYTES);
+    aaFrameHdrV4 hbmp = {0};
+    assert(aaExtractHdrFromRawFrame(f67.buf, f67.bufpos, NULL, &hbmp) == 1);
+    assert((hbmp.flags & AA_FLAG_HAS_DEPLOYMENT_OVERFLOW) != 0);
+    assert(memmem(f67.buf, f67.bufpos, "$8192\r\n", 7) != NULL);
 
     free_peer_client(&sib);
     free_peer_client(&f66);

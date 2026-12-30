@@ -1713,13 +1713,67 @@ static void test_archived_base_compaction_and_tiebreak(void) {
             crdtBufFree(&bad);
         }
 
-        /* num_slots > 4096 rejected */
-        crdtBufInit(&bad);
-        crdtBufPutU8(&bad, 3); crdtBufPutU8(&bad, 0);
-        crdtBufPutU64(&bad, 0); crdtBufPutU16(&bad, 0);
-        crdtBufPutU16(&bad, AA_MAX_PN_SLOTS + 1);
-        assert(pnCounterDecodeState((const char *)bad.data, bad.len) == NULL);
-        crdtBufFree(&bad);
+        /* num_slots == 4097 decodes cleanly (advisory threshold raised to uint16_t hard cap 65535);
+         * slot #65536 fails with PN_SLOT_ERR_CAP and an explicit non-OOM error message. */
+        {
+            aaPNCounter *wide = pnCounterCreate();
+            crdtBuf delta;
+            const char *emsg = NULL;
+            for (uint32_t i = 0; i < AA_PN_SLOTS_WARN_THRESHOLD + 1; i++) {
+                crdtBufInit(&delta);
+                assert(pnCounterApplyInt(wide, 1, 100 + i, (uint16_t)((i % 65534U) + 1U),
+                                         1, (uint64_t)(i + 1U), &delta, &emsg));
+                crdtBufFree(&delta);
+            }
+            assert(pnCounterSlotCount(wide) == AA_PN_SLOTS_WARN_THRESHOLD + 1);
+            crdtBuf enc;
+            assert(pnCounterEncodeState(wide, &enc));
+            aaPNCounter *dec = pnCounterDecodeState((const char *)enc.data, enc.len);
+            assert(dec != NULL && pnCounterSlotCount(dec) == AA_PN_SLOTS_WARN_THRESHOLD + 1);
+            char vbuf[128];
+            size_t vlen = pnCounterFormatValue(dec, vbuf, sizeof(vbuf));
+            assert(vlen == 4 && memcmp(vbuf, "4097", 4) == 0);
+            pnCounterFree(dec);
+            crdtBufFree(&enc);
+
+            /* Verify slot #65536 returns explicit cap error (not "out of memory") on local & merge paths. */
+            wide->slots = (aaPNSlot *)crdt_realloc(wide->slots, (size_t)AA_MAX_PN_SLOTS_HARD * sizeof(aaPNSlot));
+            assert(wide->slots != NULL);
+            wide->cap_slots = (uint16_t)AA_MAX_PN_SLOTS_HARD;
+            for (uint32_t i = wide->num_slots; i < AA_MAX_PN_SLOTS_HARD; i++) {
+                aaPNSlot *sl = &wide->slots[i];
+                memset(sl, 0, sizeof(*sl));
+                sl->deployment_id = 1;
+                sl->writer_epoch = 2;
+                sl->replid_tag = (uint64_t)(i + 100000U);
+            }
+            wide->num_slots = (uint16_t)AA_MAX_PN_SLOTS_HARD;
+            emsg = NULL;
+            crdtBufInit(&delta);
+            assert(!pnCounterApplyInt(wide, 1, 900000, 1, 99, 0xdeadbeefULL, &delta, &emsg));
+            assert(emsg != NULL && strcmp(emsg, "PN-Counter writer slot cap (65535) reached") == 0);
+            crdtBufFree(&delta);
+
+            emsg = NULL;
+            crdtBufInit(&delta);
+            assert(!pnCounterApplyFloatStr(wide, "1.5", 3, 900001, 1, 99, 0xdeadbeefULL, &delta, &emsg));
+            assert(emsg != NULL && strcmp(emsg, "PN-Counter writer slot cap (65535) reached") == 0);
+            crdtBufFree(&delta);
+
+            aaPNCounter *tmp_src = pnCounterCreate();
+            crdtBufInit(&delta);
+            assert(pnCounterApplyInt(tmp_src, 1, 900002, 1, 99, 0xdeadbeefULL, &delta, NULL));
+            int slot_err = PN_SLOT_OK;
+            assert(pnCounterMergeDeltaEx(wide, (const char *)delta.data, delta.len,
+                                         900002, 1, 99, 0xdeadbeefULL, &slot_err) == -1);
+            assert(slot_err == PN_SLOT_ERR_CAP);
+            crdtBufFree(&delta);
+            slot_err = PN_SLOT_OK;
+            assert(pnCounterMergeObjectEx(wide, tmp_src, &slot_err) == -1);
+            assert(slot_err == PN_SLOT_ERR_CAP);
+            pnCounterFree(tmp_src);
+            pnCounterFree(wide);
+        }
 
         /* Truncated (77 B), overlong (79 B), invalid is_float (2), and zero region/fold_hlc rejected */
         aaPNCounter *tc = pnCounterCreate();
