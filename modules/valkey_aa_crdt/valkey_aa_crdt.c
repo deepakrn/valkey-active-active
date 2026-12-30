@@ -65,9 +65,29 @@ crdtAllocators g_crdt_alloc = {
 };
 
 
+static int strEqCase(ValkeyModuleString *s, const char *lit) {
+    size_t len = 0;
+    const char *p = ValkeyModule_StringPtrLen(s, &len);
+    return len == strlen(lit) && strncasecmp(p, lit, len) == 0;
+}
+
 static void stampCrdtMeta(ValkeyModuleKey *key, uint64_t hlc, uint16_t orig, uint8_t crdt_id) {
     if (!AA_SetKeyAAMeta || !key) return;
     AA_SetKeyAAMeta(key, hlc, orig, (uint16_t)(AA_KEY_FLAG_IS_CRDT | (crdt_id & AA_KEY_CRDT_TYPE_MASK)));
+}
+
+static uint64_t getActiveResetEpoch(ValkeyModuleCtx *ctx, ValkeyModuleString *key_name, uint16_t *out_orig) {
+    if (out_orig) *out_orig = 0;
+    if (!AA_GetKeyAAMeta) return 0;
+    aaKeyMeta meta;
+    uint64_t tomb_hlc = 0;
+    uint16_t tomb_orig = 0;
+    int rc = AA_GetKeyAAMeta(ctx, key_name, &meta, &tomb_hlc, &tomb_orig);
+    if (rc == 2 || tomb_hlc > 0) {
+        if (out_orig) *out_orig = tomb_orig;
+        return tomb_hlc;
+    }
+    return 0;
 }
 
 /* ==================== Module Type Serialization Callbacks ================= */
@@ -225,6 +245,13 @@ static void crdtCommonAofRewrite(ValkeyModuleIO *io,
 static void pnAofRewrite(ValkeyModuleIO *aof, ValkeyModuleString *key, void *value) {
     crdtCommonAofRewrite(aof, key, value, CRDT_TYPE_PNCOUNTER);
 }
+static void crdtCommonSlotExportMeta(ValkeyModuleIO *io, void *crdt_val, uint8_t crdt_id) {
+    ValkeyModuleString *key = io ? (ValkeyModuleString *)ValkeyModule_GetKeyNameFromIO(io) : NULL;
+    if (key && crdt_val) crdtCommonAofRewrite(io, key, crdt_val, crdt_id);
+}
+static void pnSlotExportMeta(ValkeyModuleIO *io, void *val) {
+    crdtCommonSlotExportMeta(io, val, CRDT_TYPE_PNCOUNTER);
+}
 static size_t pnMemUsage(const void *value) { return pnCounterMemUsage((const aaPNCounter *)value); }
 static void pnFree(void *value) { pnCounterFree((aaPNCounter *)value); }
 static void *pnCopy(ValkeyModuleString *fk, ValkeyModuleString *tk, const void *val) {
@@ -235,6 +262,187 @@ static void *pnCopy(ValkeyModuleString *fk, ValkeyModuleString *tk, const void *
 static void *pnCopy2(ValkeyModuleKeyOptCtx *ctx, const void *val) {
     VALKEYMODULE_NOT_USED(ctx);
     return pnCounterClone((const aaPNCounter *)val);
+}
+
+/* ======================== PN-Counter CRDT Handlers ======================== */
+
+static void pnMaybeWarnSlotThreshold(ValkeyModuleCtx *ctx, size_t nslots) {
+    static int64_t last_warn_ms = 0;
+    if (nslots <= AA_PN_SLOTS_WARN_THRESHOLD) return;
+    int64_t now_ms = (int64_t)ValkeyModule_Milliseconds();
+    if (last_warn_ms == 0 || (now_ms - last_warn_ms) >= 60000 || nslots == AA_PN_SLOTS_WARN_THRESHOLD + 1) {
+        last_warn_ms = now_ms;
+        ValkeyModule_Log(ctx, VALKEYMODULE_LOGLEVEL_WARNING,
+                         "PN-Counter writer slot count (%zu) exceeded advisory threshold (%u; hard cap %u)",
+                         nslots, AA_PN_SLOTS_WARN_THRESHOLD, AA_MAX_PN_SLOTS_HARD);
+    }
+}
+
+static int pnInterceptCmd(ValkeyModuleCtx *ctx,
+                          ValkeyModuleKey *key,
+                          ValkeyModuleString **argv,
+                          int argc,
+                          uint64_t hlc,
+                          uint16_t deployment_id,
+                          uint64_t failover_epoch,
+                          const char *origin_replid,
+                          ValkeyModuleString **out_delta_frame) {
+    *out_delta_frame = NULL;
+    if (argc < 2) {
+        ValkeyModule_WrongArity(ctx);
+        return AA_INTERCEPT_HANDLED_NO_SYNC;
+    }
+
+    int is_get = strEqCase(argv[0], "GET");
+    int ktype = ValkeyModule_KeyType(key);
+
+    if (is_get) {
+        if (ktype != VALKEYMODULE_KEYTYPE_MODULE || ValkeyModule_ModuleTypeGetType(key) != PNType) {
+            return AA_INTERCEPT_PASSTHROUGH;
+        }
+        if (argc != 2) {
+            ValkeyModule_WrongArity(ctx);
+            return AA_INTERCEPT_HANDLED_NO_SYNC;
+        }
+        aaPNCounter *c = (aaPNCounter *)ValkeyModule_ModuleTypeGetValue(key);
+        char buf[128];
+        size_t len = pnCounterFormatValue(c, buf, sizeof(buf));
+        if (len == 0) {
+            ValkeyModule_ReplyWithError(ctx, "ERR increment or decrement would overflow");
+            return AA_INTERCEPT_HANDLED_NO_SYNC;
+        }
+        ValkeyModule_ReplyWithStringBuffer(ctx, buf, len);
+        return AA_INTERCEPT_HANDLED_NO_SYNC;
+    }
+
+    int is_incr = strEqCase(argv[0], "INCR");
+    int is_decr = strEqCase(argv[0], "DECR");
+    int is_incrby = strEqCase(argv[0], "INCRBY");
+    int is_decrby = strEqCase(argv[0], "DECRBY");
+    int is_float = strEqCase(argv[0], "INCRBYFLOAT");
+
+    if ((is_incr || is_decr) && argc != 2) {
+        ValkeyModule_WrongArity(ctx);
+        return AA_INTERCEPT_HANDLED_NO_SYNC;
+    }
+    if ((is_incrby || is_decrby || is_float) && argc != 3) {
+        ValkeyModule_WrongArity(ctx);
+        return AA_INTERCEPT_HANDLED_NO_SYNC;
+    }
+
+    long long delta_ll = 1;
+    if (is_decr) delta_ll = -1;
+    if (is_incrby || is_decrby) {
+        if (ValkeyModule_StringToLongLong(argv[2], &delta_ll) != VALKEYMODULE_OK) {
+            ValkeyModule_ReplyWithError(ctx, "ERR value is not an integer or out of range");
+            return AA_INTERCEPT_HANDLED_NO_SYNC;
+        }
+        if (is_decrby) {
+            if (delta_ll == LLONG_MIN) {
+                ValkeyModule_ReplyWithError(ctx, "ERR decrement would overflow");
+                return AA_INTERCEPT_HANDLED_NO_SYNC;
+            }
+            delta_ll = -delta_ll;
+        }
+    }
+
+    if (ktype != VALKEYMODULE_KEYTYPE_EMPTY &&
+        ktype != VALKEYMODULE_KEYTYPE_STRING &&
+        !(ktype == VALKEYMODULE_KEYTYPE_MODULE && ValkeyModule_ModuleTypeGetType(key) == PNType)) {
+        ValkeyModule_ReplyWithError(ctx, VALKEYMODULE_ERRORMSG_WRONGTYPE);
+        return AA_INTERCEPT_HANDLED_NO_SYNC;
+    }
+
+    aaPNCounter *c = NULL;
+    int promoted_from_string = 0;
+    mstime_t saved_exp = VALKEYMODULE_NO_EXPIRE;
+    uint64_t replid_tag = crdtReplidTag64(origin_replid);
+    uint16_t tomb_orig = 0;
+    uint64_t tomb_hlc = getActiveResetEpoch(ctx, argv[1], &tomb_orig);
+
+    if (ktype == VALKEYMODULE_KEYTYPE_EMPTY) {
+        c = pnCounterCreate();
+        if (tomb_hlc > 0) pnCounterOnReset(c, tomb_hlc, tomb_orig);
+    } else if (ktype == VALKEYMODULE_KEYTYPE_STRING) {
+        size_t slen = 0;
+        const char *sptr = ValkeyModule_StringDMA(key, &slen, VALKEYMODULE_READ);
+        aaKeyMeta base_meta = {0};
+        if (AA_GetKeyAAMeta) AA_GetKeyAAMeta(ctx, argv[1], &base_meta, NULL, NULL);
+        saved_exp = ValkeyModule_GetAbsExpire(key);
+
+        c = pnCounterCreate();
+        if (!pnCounterInitFromString(c, sptr, slen, base_meta.hlc, base_meta.deployment_id, is_float)) {
+            pnCounterFree(c);
+            ValkeyModule_ReplyWithError(ctx, is_float ? "ERR value is not a valid float"
+                                                     : "ERR value is not an integer or out of range");
+            return AA_INTERCEPT_HANDLED_NO_SYNC;
+        }
+        promoted_from_string = 1;
+    } else {
+        c = (aaPNCounter *)ValkeyModule_ModuleTypeGetValue(key);
+    }
+
+    crdtBuf delta_buf;
+    crdtBufInit(&delta_buf);
+    const char *err_msg = NULL;
+    int ok = 0;
+    if (is_float) {
+        size_t flen = 0;
+        const char *fptr = ValkeyModule_StringPtrLen(argv[2], &flen);
+        ok = pnCounterApplyFloatStr(c, fptr, flen, hlc, deployment_id, failover_epoch, replid_tag, &delta_buf, &err_msg);
+    } else {
+        ok = pnCounterApplyInt(c, (int64_t)delta_ll, hlc, deployment_id, failover_epoch, replid_tag, &delta_buf, &err_msg);
+    }
+
+    if (!ok) {
+        crdtBufFree(&delta_buf);
+        if (ktype == VALKEYMODULE_KEYTYPE_EMPTY || promoted_from_string) pnCounterFree(c);
+        ValkeyModule_ReplyWithErrorFormat(ctx, "ERR %s", err_msg ? err_msg : "counter error");
+        return AA_INTERCEPT_HANDLED_NO_SYNC;
+    }
+
+    pnMaybeWarnSlotThreshold(ctx, pnCounterSlotCount(c));
+    if (ktype == VALKEYMODULE_KEYTYPE_EMPTY || promoted_from_string) {
+        ValkeyModule_ModuleTypeSetValue(key, PNType, c);
+        if (saved_exp != VALKEYMODULE_NO_EXPIRE) ValkeyModule_SetAbsExpire(key, saved_exp);
+    }
+    stampCrdtMeta(key, hlc, deployment_id, CRDT_TYPE_PNCOUNTER);
+    ValkeyModule_SignalModifiedKey(ctx, argv[1]);
+
+    char outbuf[128];
+    size_t outlen = pnCounterFormatValue(c, outbuf, sizeof(outbuf));
+    if (is_float) {
+        ValkeyModule_ReplyWithStringBuffer(ctx, outbuf, outlen);
+    } else {
+        int64_t iv = 0;
+        pnParseInt64(outbuf, outlen, &iv);
+        ValkeyModule_ReplyWithLongLong(ctx, (long long)iv);
+    }
+
+    if (promoted_from_string) {
+        crdtBuf st;
+        pnCounterEncodeState(c, &st);
+        *out_delta_frame = ValkeyModule_CreateString(ctx, (const char *)st.data, st.len);
+        crdtBufFree(&st);
+    } else {
+        *out_delta_frame = ValkeyModule_CreateString(ctx, (const char *)delta_buf.data, delta_buf.len);
+    }
+    crdtBufFree(&delta_buf);
+    return promoted_from_string ? AA_INTERCEPT_EMIT_STATE : AA_INTERCEPT_EMIT_DELTA;
+}
+
+static void pnLogSlotErr(ValkeyModuleCtx *ctx, int slot_err, const char *op) {
+    if (slot_err == PN_SLOT_ERR_CAP) {
+        ValkeyModule_Log(ctx, VALKEYMODULE_LOGLEVEL_WARNING,
+                         "PN-Counter writer slot cap (%u) reached during %s",
+                         AA_MAX_PN_SLOTS_HARD, op);
+    } else if (slot_err == PN_SLOT_ERR_OOM) {
+        ValkeyModule_Log(ctx, VALKEYMODULE_LOGLEVEL_WARNING,
+                         "Out of memory growing PN-Counter writer slots during %s", op);
+    } else {
+        ValkeyModule_Log(ctx, VALKEYMODULE_LOGLEVEL_WARNING,
+                         "PN-Counter merge rejected invalid payload or overflow during %s", op);
+    }
 }
 
 static int pnMergeImpl(ValkeyModuleCtx *ctx,
@@ -263,9 +471,13 @@ static int pnMergeImpl(ValkeyModuleCtx *ctx,
         }
         aaPNCounter *c = (aaPNCounter *)ValkeyModule_ModuleTypeGetValue(key);
         uint64_t replid_tag = crdtReplidTag64(origin_replid);
-        int changed = pnCounterMergeDelta(c, payload, payload_len, remote_hlc, remote_deployment,
-                                          failover_epoch, replid_tag);
-        if (changed < 0) return VALKEYMODULE_ERR;
+        int slot_err = PN_SLOT_OK;
+        int changed = pnCounterMergeDeltaEx(c, payload, payload_len, remote_hlc, remote_deployment,
+                                            failover_epoch, replid_tag, &slot_err);
+        if (changed < 0) {
+            pnLogSlotErr(ctx, slot_err, "archive-delta merge");
+            return VALKEYMODULE_ERR;
+        }
         if (changed && key_name) ValkeyModule_SignalModifiedKey(ctx, key_name);
         return VALKEYMODULE_OK;
     }
@@ -301,9 +513,11 @@ static int pnMergeImpl(ValkeyModuleCtx *ctx,
                  aaHlcCompare(cur_meta.hlc, cur_meta.deployment_id, src->base_hlc, src->base_deployment) > 0)) {
                 pnCounterOnReset(c, cur_meta.hlc, cur_meta.deployment_id);
             }
-            int mres = pnCounterMergeObject(c, src);
+            int slot_err = PN_SLOT_OK;
+            int mres = pnCounterMergeObjectEx(c, src, &slot_err);
             pnCounterFree(src);
             if (mres < 0) {
+                pnLogSlotErr(ctx, slot_err, "state merge onto string");
                 pnCounterFree(c);
                 return VALKEYMODULE_ERR;
             }
@@ -336,13 +550,16 @@ static int pnMergeImpl(ValkeyModuleCtx *ctx,
     }
 
     uint64_t replid_tag = crdtReplidTag64(origin_replid);
-    int changed = is_state ? pnCounterMergeState(c, payload, payload_len, remote_hlc, remote_deployment)
-                           : pnCounterMergeDelta(c, payload, payload_len, remote_hlc, remote_deployment,
-                                                 failover_epoch, replid_tag);
+    int slot_err = PN_SLOT_OK;
+    int changed = is_state ? pnCounterMergeStateEx(c, payload, payload_len, remote_hlc, remote_deployment, &slot_err)
+                           : pnCounterMergeDeltaEx(c, payload, payload_len, remote_hlc, remote_deployment,
+                                                   failover_epoch, replid_tag, &slot_err);
     if (changed < 0) {
+        pnLogSlotErr(ctx, slot_err, is_state ? "state merge" : "delta merge");
         if (created_new) pnCounterFree(c);
         return VALKEYMODULE_ERR;
     }
+    pnMaybeWarnSlotThreshold(ctx, pnCounterSlotCount(c));
     if (created_new) {
         if (pnCounterIsEmptyAfterReset(c)) {
             pnCounterFree(c);
@@ -358,6 +575,132 @@ static int pnMergeImpl(ValkeyModuleCtx *ctx,
         stampCrdtMeta(key, new_hlc, new_deployment, CRDT_TYPE_PNCOUNTER);
         if (key_name) ValkeyModule_SignalModifiedKey(ctx, key_name);
     }
+    return VALKEYMODULE_OK;
+}
+
+static int pnMergeDelta(ValkeyModuleCtx *ctx, ValkeyModuleKey *key, const char *d, size_t l,
+                        uint64_t h, uint16_t r, uint64_t epoch, const char *replid) {
+    return pnMergeImpl(ctx, key, d, l, h, r, epoch, replid, 0);
+}
+static int pnMergeState(ValkeyModuleCtx *ctx, ValkeyModuleKey *key, const char *s, size_t l,
+                        uint64_t h, uint16_t r, uint64_t epoch, const char *replid) {
+    return pnMergeImpl(ctx, key, s, l, h, r, epoch, replid, 1);
+}
+
+typedef struct vmGcAdaptCtx {
+    const ValkeyModuleAAGcHorizon *horizon;
+    uint8_t crdt_type_id;
+} vmGcAdaptCtx;
+
+static uint64_t vmAdaptQueryGlobalFloor(const void *ctx) {
+    const vmGcAdaptCtx *ac = (const vmGcAdaptCtx *)ctx;
+    return (ac && ac->horizon && ac->horizon->query_global_floor)
+               ? ac->horizon->query_global_floor(ac->horizon->ctx)
+               : 0;
+}
+static uint64_t vmAdaptQueryWriterRetired(const void *ctx,
+                                          uint16_t deployment_id,
+                                          uint64_t writer_epoch,
+                                          uint64_t replid_tag) {
+    const vmGcAdaptCtx *ac = (const vmGcAdaptCtx *)ctx;
+    return (ac && ac->horizon && ac->horizon->query_writer_retired)
+               ? ac->horizon->query_writer_retired(ac->horizon->ctx, deployment_id, writer_epoch, replid_tag)
+               : 0;
+}
+static int vmAdaptIsCanonicalFolder(const void *ctx) {
+    const vmGcAdaptCtx *ac = (const vmGcAdaptCtx *)ctx;
+    return (ac && ac->horizon && ac->horizon->is_canonical_folder)
+               ? ac->horizon->is_canonical_folder(ac->horizon->ctx)
+               : 0;
+}
+static int vmAdaptIsCanonicalForWriter(const void *ctx,
+                                       uint16_t deployment_id,
+                                       uint64_t writer_epoch,
+                                       uint64_t replid_tag) {
+    const vmGcAdaptCtx *ac = (const vmGcAdaptCtx *)ctx;
+    return (ac && ac->horizon && ac->horizon->is_canonical_for_writer)
+               ? ac->horizon->is_canonical_for_writer(ac->horizon->ctx, deployment_id, writer_epoch, replid_tag)
+               : 0;
+}
+static void vmAdaptMarkFoldIncomplete(const void *ctx) {
+    const vmGcAdaptCtx *ac = (const vmGcAdaptCtx *)ctx;
+    if (ac && ac->horizon && ac->horizon->mark_fold_incomplete) {
+        ac->horizon->mark_fold_incomplete();
+    }
+}
+static void vmAdaptMarkWriterFoldIncomplete(const void *ctx,
+                                            uint16_t deployment_id,
+                                            uint64_t writer_epoch,
+                                            uint64_t replid_tag) {
+    const vmGcAdaptCtx *ac = (const vmGcAdaptCtx *)ctx;
+    if (!ac || !ac->horizon) return;
+    if (ac->horizon->version >= 2 && ac->horizon->mark_writer_fold_incomplete) {
+        ac->horizon->mark_writer_fold_incomplete(ac->horizon->ctx,
+                                                 deployment_id,
+                                                 writer_epoch,
+                                                 replid_tag);
+    } else if (ac->horizon->mark_fold_incomplete) {
+        ac->horizon->mark_fold_incomplete();
+    }
+}
+static int vmAdaptAllocFoldHlc(const void *ctx, uint64_t *out_fold_hlc) {
+    const vmGcAdaptCtx *ac = (const vmGcAdaptCtx *)ctx;
+    return (ac && ac->horizon && ac->horizon->alloc_fold_hlc)
+               ? ac->horizon->alloc_fold_hlc(ac->horizon->ctx, out_fold_hlc)
+               : -1;
+}
+static int vmAdaptEmitArchiveDelta(const void *ctx,
+                                   const char *delta,
+                                   size_t delta_len,
+                                   uint64_t fold_hlc) {
+    const vmGcAdaptCtx *ac = (const vmGcAdaptCtx *)ctx;
+    if (!ac || !ac->horizon || !ac->horizon->emit_archive_delta) return -1;
+    /* Pass (0, NULL, 0) so core module.c adapter supplies per-key {dbid, key, key_len}. */
+    return ac->horizon->emit_archive_delta(ac->horizon->ctx, 0, NULL, 0,
+                                             ac->crdt_type_id, delta, delta_len, fold_hlc);
+}
+
+static size_t pnGcCB(void *val, const ValkeyModuleAAGcHorizon *horizon) {
+    if (!val || !horizon) return 0;
+    vmGcAdaptCtx ac = {.horizon = horizon, .crdt_type_id = CRDT_TYPE_PNCOUNTER};
+    aaPNCounterGcOps ops = {
+        .query_global_floor = horizon->query_global_floor ? vmAdaptQueryGlobalFloor : NULL,
+        .query_writer_retired = horizon->query_writer_retired ? vmAdaptQueryWriterRetired : NULL,
+        .is_canonical_folder = horizon->is_canonical_folder ? vmAdaptIsCanonicalFolder : NULL,
+        .is_canonical_for_writer = horizon->is_canonical_for_writer ? vmAdaptIsCanonicalForWriter : NULL,
+        .alloc_fold_hlc = horizon->alloc_fold_hlc ? vmAdaptAllocFoldHlc : NULL,
+        .emit_archive_delta = horizon->emit_archive_delta ? vmAdaptEmitArchiveDelta : NULL,
+        .mark_fold_incomplete = horizon->mark_fold_incomplete ? vmAdaptMarkFoldIncomplete : NULL,
+        .mark_writer_fold_incomplete = (horizon->version >= 2 && horizon->mark_writer_fold_incomplete)
+                                           ? vmAdaptMarkWriterFoldIncomplete
+                                           : NULL,
+        .ctx = &ac,
+    };
+    return pnCounterGcArchive((aaPNCounter *)val, &ops);
+}
+static int pnOnTombstoneReset(ValkeyModuleCtx *ctx, ValkeyModuleKey *key, uint64_t del_hlc,
+                              uint16_t remote_deployment, uint64_t epoch, const char *replid) {
+    VALKEYMODULE_NOT_USED(epoch);
+    VALKEYMODULE_NOT_USED(replid);
+    if (ValkeyModule_ModuleTypeGetType(key) != PNType) return VALKEYMODULE_OK;
+    aaPNCounter *c = (aaPNCounter *)ValkeyModule_ModuleTypeGetValue(key);
+    /* Guard > 0 so a fail-closed (-1) reset is never treated as truthy. */
+    if (pnCounterOnReset(c, del_hlc, remote_deployment) > 0) {
+        ValkeyModuleString *kn = (ValkeyModuleString *)ValkeyModule_GetKeyNameFromModuleKey(key);
+        if (pnCounterIsEmptyAfterReset(c)) {
+            ValkeyModule_DeleteKey(key);
+        }
+        if (kn) ValkeyModule_SignalModifiedKey(ctx, kn);
+    }
+    return VALKEYMODULE_OK;
+}
+static int pnEncodeStateCB(ValkeyModuleCtx *ctx, ValkeyModuleKey *key, ValkeyModuleString **out_state) {
+    if (ValkeyModule_ModuleTypeGetType(key) != PNType) return VALKEYMODULE_ERR;
+    aaPNCounter *c = (aaPNCounter *)ValkeyModule_ModuleTypeGetValue(key);
+    crdtBuf b;
+    if (!pnCounterEncodeState(c, &b)) return VALKEYMODULE_ERR;
+    *out_state = ValkeyModule_CreateString(ctx, (const char *)b.data, b.len);
+    crdtBufFree(&b);
     return VALKEYMODULE_OK;
 }
 
@@ -466,8 +809,27 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
     (void)ValkeyModule_GetApi("ValkeyModule_UnregisterAACRDTType", (void **)&AA_UnregisterAACRDTType);
     (void)ValkeyModule_GetApi("ValkeyModule_GetKeyAAMetaDb", (void **)&AA_GetKeyAAMetaDb);
 
+    static const char *pn_writes[] = {"INCR", "DECR", "INCRBY", "DECRBY", "INCRBYFLOAT"};
+    ValkeyModuleAACRDTMethodsV3 pn_m = {
+        .version = VALKEYMODULE_AACRDT_VERSION,
+        .crdt_type_id = CRDT_TYPE_PNCOUNTER,
+        .capabilities = VALKEYMODULE_AACRDT_CAP_REQUIRES_DESTRUCTIVE_REJOIN |
+                        VALKEYMODULE_AACRDT_CAP_LAZY_GET_REPLY,
+        .type_name = "string",
+        .intercept_cmd = pnInterceptCmd,
+        .merge_delta = pnMergeDelta,
+        .merge_state = pnMergeState,
+        .classify_delta = pnClassifyDelta,
+        .gc_tombstones = pnGcCB,
+        .slot_export_meta = pnSlotExportMeta,
+        .on_tombstone_reset = pnOnTombstoneReset,
+        .encode_state = pnEncodeStateCB,
+    };
+    /* GET/MGET are routed lazily only when key->type == OBJ_MODULE so baseline GET pays 0 overhead. */
+    if (AA_RegisterAACRDTType(ctx, PNType, &pn_m, pn_writes, 5, NULL, 0) != VALKEYMODULE_OK) return VALKEYMODULE_ERR;
+
     ValkeyModule_Log(ctx, VALKEYMODULE_LOGLEVEL_NOTICE,
-                     "Loaded valkey_aa_crdt.so (CRDT module core + PN-Counter replay)");
+                     "Loaded valkey_aa_crdt.so (PN-Counter)");
     return VALKEYMODULE_OK;
 }
 
