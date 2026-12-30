@@ -1439,6 +1439,96 @@ int aaOnNonSyncReloadLineageRotate(const char *reason) {
 }
 
 
+/* ---------- Deferred standby shard_id adoption ---------- */
+
+static struct {
+    int pending;
+    int persist_lineage;
+    aaShardId old_id;
+    aaShardId new_id;
+} aa_pending_standby_adopt;
+
+int aaRdbHasPendingStandbyAdopt(void) {
+    return aa_pending_standby_adopt.pending || aa_pending_standby_adopt.persist_lineage;
+}
+
+/* Commit deferred standby shard_id adoption and inherited retired_writers strictly
+ * after full RDB EOF and CRC64 verification; in CME, persist nodes.conf before aa-lineage.conf. */
+int aaRdbCommitPendingStandbyAdopt(void) {
+    if (!aa_pending_standby_adopt.pending) {
+        if (!aa_pending_standby_adopt.persist_lineage) return C_OK;
+        aa_pending_standby_adopt.persist_lineage = 0;
+        if (aaLineageConfSaveAtomic() == C_ERR) {
+            serverLog(LL_WARNING, "AA: Failed persisting inherited standby lineage after RDB EOF/CRC.");
+            return C_ERR;
+        }
+        return C_OK;
+    }
+    aaShardId prev_id = server.aa_shard_id;
+    aaShardId old_id = aa_pending_standby_adopt.old_id;
+    aaShardId new_id = aa_pending_standby_adopt.new_id;
+
+    if (server.cluster_enabled) {
+        if (new_id.kind != AA_SHARD_ID_CLUSTER_HEX40 || !aaShardIdIsValid(&new_id)) {
+            aaRdbDiscardPendingStandbyAdopt();
+            serverLog(LL_WARNING, "AA: Refusing standby adoption with non-cluster shard_id kind=%u.",
+                      (unsigned)new_id.kind);
+            return C_ERR;
+        }
+        char old_hex[CLUSTER_NAMELEN + 1], new_hex[CLUSTER_NAMELEN + 1];
+        aaShardIdToStr(&prev_id, old_hex);
+        aaShardIdToStr(&new_id, new_hex);
+        if (server.cluster && server.cluster->myself && server.cluster->myself->replicaof) {
+            const char *psid = server.cluster->myself->replicaof->shard_id;
+            aaShardId p_id;
+            if (aaShardIdFromStr(psid, CLUSTER_NAMELEN, &p_id) == C_OK && !aaShardIdEq(&p_id, &new_id)) {
+                aaRdbDiscardPendingStandbyAdopt();
+                serverLog(LL_WARNING,
+                          "AA: Standby RDB shard_id=%s contradicts primary shard_id=%.*s.",
+                          new_hex, CLUSTER_NAMELEN, psid);
+                return C_ERR;
+            }
+        }
+        if (clusterSetMyShardIdFromSync(new_hex) != C_OK) {
+            aaRdbDiscardPendingStandbyAdopt();
+            serverLog(LL_WARNING, "AA: Failed updating cluster shard_id=%s on standby adoption.", new_hex);
+            return C_ERR;
+        }
+        if (clusterSaveConfigSync() != C_OK) {
+            clusterSetMyShardIdFromSync(old_hex);
+            aaRdbDiscardPendingStandbyAdopt();
+            serverLog(LL_WARNING, "AA: Failed syncing nodes.conf for standby shard_id=%s; rolled back.", new_hex);
+            return C_ERR;
+        }
+    }
+
+    server.aa_shard_id = new_id;
+    aaMirrorSelfLineageToBacklog();
+    if (aaLineageConfSaveAtomic() == C_ERR) {
+        server.aa_shard_id = prev_id;
+        aaMirrorSelfLineageToBacklog();
+        if (server.cluster_enabled) {
+            char old_hex[CLUSTER_NAMELEN + 1];
+            aaShardIdToStr(&prev_id, old_hex);
+            clusterSetMyShardIdFromSync(old_hex);
+            clusterSaveConfigSync();
+        }
+        aaRdbDiscardPendingStandbyAdopt();
+        serverLog(LL_WARNING, "AA: Failed persisting adopted standby shard_id after RDB EOF/CRC; rolled back.");
+        return C_ERR;
+    }
+    if (aaShardIdIsValid(&old_id) && !aaShardIdEq(&old_id, &server.aa_shard_id)) {
+        aaDropStreamState(&old_id);
+    }
+    aa_pending_standby_adopt.pending = 0;
+    aa_pending_standby_adopt.persist_lineage = 0;
+    return C_OK;
+}
+
+void aaRdbDiscardPendingStandbyAdopt(void) {
+    memset(&aa_pending_standby_adopt, 0, sizeof(aa_pending_standby_adopt));
+}
+
 /* ---------- Deferred standalone global_hlc_flush & merge lineage commit ---------- */
 
 static struct {
@@ -2304,16 +2394,38 @@ int aaRdbLoadOriginLineageEx(rio *rdb, int rdbflags, int *out_has_filter, uint8_
                 rc = C_ERR;
                 goto cleanup;
             }
+        } else if (is_repl_sync && !iAmPrimary()) {
+            if (aa_pending_standby_adopt.pending &&
+                !aaShardIdEq(&src_shard_id, &aa_pending_standby_adopt.new_id)) {
+                char prev_s[AA_SHARD_ID_STR_MAX + 1], new_s[AA_SHARD_ID_STR_MAX + 1];
+                aaShardIdToStr(&aa_pending_standby_adopt.new_id, prev_s);
+                aaShardIdToStr(&src_shard_id, new_s);
+                serverLog(LL_WARNING,
+                          "AA: Refusing duplicate RDB 236 load with conflicting shard_id=%s (pending=%s).",
+                          new_s, prev_s);
+                rc = C_ERR;
+                goto cleanup;
+            }
+            if (!aaShardIdEq(&src_shard_id, &server.aa_shard_id)) {
+                aa_pending_standby_adopt.pending = 1;
+                aa_pending_standby_adopt.old_id = server.aa_shard_id;
+                aa_pending_standby_adopt.new_id = src_shard_id;
+            }
         }
-        const aaShardId *effective_self_id = &server.aa_shard_id;
+        const aaShardId *effective_self_id = aa_pending_standby_adopt.pending
+                                                 ? &aa_pending_standby_adopt.new_id
+                                                 : &server.aa_shard_id;
+        int lineage_advanced = 0;
         if (!server.cluster_enabled && failover_epoch > server.aa_failover_epoch) {
             server.aa_failover_epoch = failover_epoch;
             if (!aaIsAllZeroHex40(origin_replid)) {
                 memcpy(server.replid, origin_replid, AA_REPLID_SIZE + 1);
             }
+            lineage_advanced = 1;
         }
         if (!server.cluster_enabled && prev_failover_epoch > server.aa_prev_failover_epoch) {
             server.aa_prev_failover_epoch = prev_failover_epoch;
+            lineage_advanced = 1;
         }
         if (gc_floor_hlc > aa_pending_merge_gc_floor_hlc) {
             aa_pending_merge_gc_floor_hlc = gc_floor_hlc;
@@ -2357,6 +2469,11 @@ int aaRdbLoadOriginLineageEx(rio *rdb, int rdbflags, int *out_has_filter, uint8_
                     rc = C_ERR;
                     goto cleanup;
                 }
+            }
+            /* Persist inherited retired_writers or advanced standalone lineage after
+             * EOF/CRC64 even when shard_id already matches before FULLRESYNC. */
+            if (is_repl_sync && !iAmPrimary() && (rw_cnt > 0 || lineage_advanced)) {
+                aa_pending_standby_adopt.persist_lineage = 1;
             }
         }
         int covers_self = !has_slot_filter || aaSlotBitmapCoversSelf(bmp);

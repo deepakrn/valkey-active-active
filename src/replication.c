@@ -2987,6 +2987,8 @@ void clearReplicationId2(void) {
  * so that it can serve PSYNC requests performed using the primary
  * replication ID. */
 void shiftReplicationId(void) {
+    char prev_replid[CONFIG_RUN_ID_SIZE + 1];
+    memcpy(prev_replid, server.replid, sizeof(prev_replid));
     memcpy(server.replid2, server.replid, sizeof(server.replid));
     /* We set the second replid offset to the primary offset + 1, since
      * the replica will ask for the first byte it has not yet received, so
@@ -2997,6 +2999,16 @@ void shiftReplicationId(void) {
      * byte, and is asking for the new bytes starting at offset 51. */
     server.second_replid_offset = server.primary_repl_offset + 1;
     changeReplicationId();
+    if (server.aa_enabled && !aaIsResetInProgress()) {
+        aaOriginBacklog *self_b = aaFindOriginBacklog(&server.aa_shard_id);
+        uint64_t cutover = self_b ? self_b->end_offset : 0;
+        uint64_t base_epoch = aaIsTakeoverPending() ? aaGetTakeoverPrevEpoch() : aaCurrentEpoch();
+        if (aaOnLocalPromotionPersist(base_epoch, prev_replid, cutover, server.replid) != C_OK) {
+            serverLog(LL_WARNING,
+                      "AA: Fatal: failed to persist aa-lineage.conf on local promotion; exiting to prevent split-brain");
+            exit(1);
+        }
+    }
     serverLog(LL_NOTICE, "Setting secondary replication ID to %s, valid up to offset: %lld. New replication ID is %s",
               server.replid2, server.second_replid_offset, server.replid);
 }
@@ -6611,8 +6623,10 @@ void replicationCron(void) {
              *    primary that will accept our PSYNC request by second
              *    replication ID, but there will be data inconsistency
              *    because we received writes. */
-            changeReplicationId();
-            clearReplicationId2();
+            if (!server.aa_enabled) {
+                changeReplicationId();
+                clearReplicationId2();
+            }
             freeReplicationBacklog();
             serverLog(LL_NOTICE,
                       "Replication backlog freed after %d seconds "
