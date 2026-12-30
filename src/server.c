@@ -3081,6 +3081,7 @@ serverDb *createDatabase(int id) {
     db->watched_keys = dictCreate(&keylistDictType);
     db->id = id;
 
+    aaInitDb(db);
     replyBlockingInitDatabase(db);
     resetDbExpiryState(db);
     return db;
@@ -5582,6 +5583,8 @@ int finishShutdown(void) {
 
     /* Module unloading may drain IO queues, so stop workers afterward. */
     killIOThreads();
+
+    aaFreeServerState();
 
     serverLog(LL_WARNING, "%s is now ready to exit, bye bye...", server.sentinel_mode ? "Sentinel" : "Valkey");
     return C_OK;

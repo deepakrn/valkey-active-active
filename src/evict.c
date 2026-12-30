@@ -408,6 +408,19 @@ static long long evictSingleKey(serverDb *db, robj *keyobj, int slot) {
     enterExecutionUnit(1, 0);
     delta = (long long)zmalloc_used_memory();
     latencyStartMonitor(eviction_latency);
+    if (server.aa_enabled) {
+        static mstime_t last_evict_warn_ms = 0;
+        sds ksds = objectGetVal(keyobj);
+        aaTtlMetaDelete(db, ksds, sdslen(ksds));
+        server.aa_unexpected_evict_blocked_total++;
+        mstime_t now = mstime();
+        if (now - last_evict_warn_ms >= 5000) {
+            last_evict_warn_ms = now;
+            serverLog(LL_WARNING,
+                      "AA: Defensive ttl_meta cleanup during unexpected evictSingleKey() (count=%llu)",
+                      (unsigned long long)server.aa_unexpected_evict_blocked_total);
+        }
+    }
     int deleted = dbGenericDelete(db, keyobj, server.lazyfree_lazy_eviction, DB_FLAG_KEY_EVICTED);
     serverAssertWithInfo(NULL, keyobj, deleted);
     latencyEndMonitor(eviction_latency);
