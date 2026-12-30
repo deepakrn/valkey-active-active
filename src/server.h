@@ -2757,6 +2757,14 @@ struct valkeyServer {
     unsigned long long aa_max_fullsync_rdb_bytes;
     long long aa_fullsync_load_budget_us;
     int aa_fullsync_load_max_keys;
+    long long aa_peer_eject_timeout_ms;
+    long long aa_eject_cooldown_ms;
+    long long aa_emergency_eject_min_silence_ms;
+    int aa_self_fence_on_quorum_loss;
+    int aa_self_fenced_quorum_loss;
+    long long aa_quorum_loss_since_mstime;
+    int aa_gc_drain_in_progress;
+    long long aa_last_eject_mstime;
     int aa_fenced_rejoin_policy;
     char *aa_fenced_rejoin_dump_path;
     struct aaIncrRdbLoadState *aa_incr_load;
