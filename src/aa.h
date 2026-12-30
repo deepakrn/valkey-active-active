@@ -74,6 +74,7 @@ void aaCheckPreClusterStartupConfig(void);
 void aaCheckStartupConfig(void);
 uint64_t aaCurrentEpoch(void);
 int aaIsNodeFenced(void);
+void aaMarkPeerForceFullsyncDirty(void);
 int aaIsTopologyFenced(void);
 void aaCheckFencedClients(void);
 int aaIsFencedCommandBlocked(struct client *c);
@@ -273,15 +274,18 @@ void aaSendSingleFrameToPeers(const char *frame,
                               uint64_t hdr_seen_mask,
                               const uint16_t *in_overflow,
                               size_t in_overflow_len);
+struct aaKnownPeer;
 int aaReplayFrameWithOverflow(const aaOriginBacklog *b,
                               size_t slot_idx,
                               const char *raw,
                               size_t flen,
                               client *c,
+                              struct aaKnownPeer *kp,
                               int is_self,
                               uint16_t peer_reg);
 int aaBacklogReplayOtherUnseen(const aaOriginBacklog *b,
                                client *c,
+                               struct aaKnownPeer *kp,
                                uint16_t peer_reg,
                                uint64_t max_end_off);
 int aaEmitFrame(uint8_t op_type,

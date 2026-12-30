@@ -1790,8 +1790,145 @@ def test_non_empty_boot_mismatch_deployment_shard_id_and_epoch_mode() -> None:
         assert rc_aof == 1, "swapped AOF 0x07 shard_id booted instead of exiting 1"
 
 
+
+
+def test_persisted_force_fullsync_across_restart() -> None:
+    with tempfile.TemporaryDirectory(prefix="valkey_aa_case_") as td:
+        d2 = Path(td) / "n2"
+        with ValkeyNode(deployment_id=1) as n1:
+            u1 = n1.fetch_shard_id()
+            n2 = ValkeyNode(data_dir=d2, deployment_id=2)
+            try:
+                n2.start()
+                u2 = n2.fetch_shard_id()
+                with n1.client() as c1, n2.client() as c2:
+                    c1.cmd("SET", "boot:k", "hello")
+                    assert c2.cmd("AA", "PEER", "ADD", "127.0.0.1", n1.port, u1) == "OK"
+                    wait_until(lambda: c2.cmd_str("GET", "boot:k") == "hello", desc="initial sync")
+                    assert c1.cmd("AA", "PEER", "ADD", "127.0.0.1", n2.port, u2) == "OK"
+                    wait_until(lambda: c1.cmd("AA", "EJECT", u2) == "OK", desc="eject peer 2")
+                    assert u2 in parse_lineage_conf(n1.lineage_path()).get("fenced_peers", "").split(",")
+
+                # Restart n2 and force a reconnect against fenced peer 1 so n2 hits -AAFENCED.
+                n2.stop(cleanup_dir=False)
+                n2 = ValkeyNode(data_dir=d2, deployment_id=2)
+                n2.start()
+                with n1.client() as cr, n2.client() as c2_info:
+                    r2 = c2_info.aa_info()["aa_origin_replid"]
+                    replconf_aa_handshake(cr, u2, 2)
+                    cr.send_raw(encode_resp("PSYNC_AA", u2, r2, "0", "0"))
+                    err = cr.read_line().decode("utf-8")
+                    assert err.startswith("-AAFENCED"), f"expected -AAFENCED, got {err!r}"
+
+                with n1.client() as c1_seed:
+                    c1_seed.cmd("SET", "sync:marker", "loaded_once")
+                seen_cmds: list[list[bytes]] = []
+                marker_loaded = threading.Event()
+                got_incremental_before_fence = threading.Event()
+
+                def fenced_handler(conn, idx: int) -> None:
+                    buf = bytearray()
+                    while True:
+                        argv = read_resp_command_from_sock(conn, buf)
+                        cmd = argv[0].decode("ascii", errors="replace").upper()
+                        seen_cmds.append(argv)
+                        if cmd == "PING":
+                            conn.sendall(b"+PONG\r\n")
+                        elif cmd == "REPLCONF":
+                            conn.sendall(b"+OK\r\n")
+                        elif cmd == "PSYNC_AA":
+                            if idx == 1:
+                                hdr, rdb = fetch_fullsync_rdb(n1, u2, 2)
+                                conn.sendall(f"{hdr}\r\n${len(rdb)}\r\n".encode("ascii") + rdb)
+                                marker_loaded.wait(timeout=5.0)
+                                return
+                            else:
+                                if b"?" not in argv:
+                                    got_incremental_before_fence.set()
+                                conn.sendall(b"-AAFENCED FULLSYNC_AA required\r\n")
+                                return
+                        else:
+                            conn.sendall(b"+OK\r\n")
+
+                with WirePeerServer(fenced_handler) as wp:
+                    with n2.client() as c2:
+                        assert c2.cmd("AA", "PEER", "ADD", "127.0.0.1", wp.port, u1) == "OK"
+                        wait_until(
+                            lambda: c2.cmd_str("GET", "sync:marker") == "loaded_once",
+                            timeout=6.0,
+                            desc="sync:marker loaded (proves has_synced_once == 1)",
+                        )
+                        marker_loaded.set()
+                        wait_until(
+                            lambda: got_incremental_before_fence.is_set()
+                            and n2.lineage_path().exists()
+                            and u1
+                            in parse_lineage_conf(n2.lineage_path()).get("force_fullsync_peers", "").split(","),
+                            timeout=6.0,
+                            desc="incremental PSYNC_AA hit -AAFENCED and persisted force_fullsync_peers",
+                        )
+                n2.stop(cleanup_dir=False)
+                seen_cmds.clear()
+
+                post_sync_hold = threading.Event()
+
+                def post_restart_handler(conn, _idx: int) -> None:
+                    buf = bytearray()
+                    while True:
+                        argv = read_resp_command_from_sock(conn, buf)
+                        cmd = argv[0].decode("ascii", errors="replace").upper()
+                        seen_cmds.append(argv)
+                        if cmd == "PING":
+                            conn.sendall(b"+PONG\r\n")
+                        elif cmd == "REPLCONF":
+                            conn.sendall(b"+OK\r\n")
+                        elif cmd == "PSYNC_AA":
+                            hdr, rdb = fetch_fullsync_rdb(n1, u2, 2)
+                            conn.sendall(f"{hdr}\r\n${len(rdb)}\r\n".encode("ascii") + rdb)
+                            post_sync_hold.wait(timeout=5.0)
+                            return
+                        else:
+                            conn.sendall(b"+OK\r\n")
+
+                try:
+                    with WirePeerServer(post_restart_handler) as wp_after:
+                        n2 = ValkeyNode(data_dir=d2, deployment_id=2)
+                        n2.start()
+                        conf = parse_lineage_conf(n2.lineage_path())
+                        assert u1 in conf.get("force_fullsync_peers", "").split(","), f"lost after restart: {conf}"
+                        with n2.client() as c2:
+                            ff_before = c2.aa_info().get("force_fullsync_peers", "")
+                            assert u1 in ff_before.split(","), (
+                                f"AA INFO force_fullsync_peers missing peer {u1} post-restart: {ff_before!r}"
+                            )
+                            assert c2.cmd("AA", "PEER", "ADD", "127.0.0.1", wp_after.port, u1) == "OK"
+                            wait_until(
+                                lambda: any(
+                                    argv[0].upper() == b"PSYNC_AA" and b"?" in argv
+                                    for argv in seen_cmds
+                                ),
+                                timeout=5.0,
+                                desc="persisted force_fullsync triggered PSYNC_AA ? after restart",
+                            )
+                            wait_until(
+                                lambda: any("state=9 " in s for s in c2.cmd_str("AA", "PEER", "LIST")),
+                                timeout=6.0,
+                                desc="post-restart FULLSYNC_AA reached ONLINE",
+                            )
+                            wait_until(
+                                lambda: c2.aa_info().get("force_fullsync_peers") == "-",
+                                timeout=3.0,
+                                desc="force_fullsync_peers cleared to '-' after FULLSYNC_AA completion",
+                            )
+                finally:
+                    post_sync_hold.set()
+            finally:
+                n2.stop(cleanup_dir=False)
+
+
 TESTS: List[Tuple[str, Callable[[], None]]] = [
     ("mesh-hop-v1", test_mesh_v2_hop_overflow_and_v1_gate),
+    ("force-fullsync", test_persisted_force_fullsync_across_restart),
     ("fence-reject", test_fenced_primary_rejects_writes_scripts_and_exec),
     ("hlc-borrow-dedup", test_hlc_borrow_exhaustion_and_dedup_key),
     ("hlc-skew", test_skew_rejection_emits_aa_skew_and_preserves_cursor),
