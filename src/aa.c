@@ -1,5 +1,6 @@
 #include "server.h"
 #include "cluster.h"
+#include "cluster_migrateslots.h"
 #include "rdb.h"
 #include <stdlib.h>
 
@@ -409,6 +410,8 @@ void aaInitServer(void) {
     server.aa_pfcount_suppressed_total = 0;
     server.aa_unsafe_fallback_total = 0;
     server.aa_frames_recv_total = 0;
+    server.aa_frames_sent_total = 0;
+    server.aa_overflow_drop_total = 0;
     server.aa_lww_remote_won_total = 0;
     server.aa_lww_remote_lost_total = 0;
     server.aa_type_clash_total = 0;
@@ -2521,6 +2524,448 @@ int aaAppendDeploymentOverflowToFrame(const char *canon,
     int rc = aaAppendDeploymentOverflowSetToFrame(canon, len, &set, extra_reg, out_wire);
     aaOverflowSetFree(&set);
     return rc;
+}
+
+static void aaFailClosedOverflowPeer(client *peer, const char *ctx) {
+    static const char err_msg[] = "-AAOVERFLOW_CAP path exceeds 64 deployments >=65\r\n";
+    server.aa_overflow_drop_total++;
+    serverLog(LL_WARNING, "AA: %s hit overflow cap (%u deployments >=65); closing peer link",
+              ctx, AA_MAX_DEPLOYMENT_OVERFLOW);
+    if (peer) {
+        aaWritePeerProto(peer, err_msg, sizeof(err_msg) - 1);
+        peer->flag.close_after_reply = 1;
+    }
+}
+
+void aaSendSingleFrameToPeersSetEx(const char *frame,
+                                   size_t len,
+                                   uint64_t hdr_seen_mask,
+                                   const aaDeploymentOverflowSet *in_ov) {
+    if (!server.aa_outbound_peers || listLength(server.aa_outbound_peers) == 0) return;
+
+    aaFrameHdrV4 hdr;
+    size_t hdr_off = 0;
+    int has_hdr = aaExtractHdrFromRawFrame(frame, len, &hdr_off, &hdr);
+    uint64_t base_mask = has_hdr ? hdr.seen_mask : hdr_seen_mask;
+    aaShardId msg_id;
+    memset(&msg_id, 0, sizeof(msg_id));
+    if (has_hdr) aaShardIdFromHdrV4(&hdr, &msg_id);
+    uint16_t self_reg = (uint16_t)server.aa_deployment_id;
+    int is_self_origin = (has_hdr && aaShardIdEq(&msg_id, &server.aa_shard_id) &&
+                          !(hdr.flags & AA_FLAG_SPLIT_RECONCILED));
+    size_t in_ov_len = in_ov ? in_ov->len : 0;
+
+    uint64_t wire_mask = base_mask;
+    int any_peer = 0;
+    listIter li;
+    listNode *ln;
+    listRewind(server.aa_outbound_peers, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        client *peer = ln->value;
+        if (peer->flag.close_asap || peer->flag.close_after_reply) continue;
+        if (!peer->aa || !peer->aa->has_peer_uuid) continue;
+        const aaShardId *pid = &peer->aa->peer_shard_id;
+        if (aaShardIdIsValid(&msg_id) && aaShardIdEq(pid, &msg_id)) continue;
+        uint16_t peer_reg = peer->aa->peer_deployment_id;
+        int to_same_reg_sibling = (is_self_origin && peer_reg == self_reg);
+        if (!to_same_reg_sibling) {
+            if (self_reg > AA_SEEN_MASK_MAX_DEPLOYMENT && peer_reg == self_reg) continue;
+            if (AA_DEPLOYMENT_HAS_MASK_BIT(peer_reg) && (base_mask & AA_DEPLOYMENT_MASK_BIT(peer_reg)) != 0) continue;
+            if (peer_reg > AA_SEEN_MASK_MAX_DEPLOYMENT && aaOverflowSetContains(in_ov, peer_reg)) continue;
+        }
+        any_peer = 1;
+        if (AA_DEPLOYMENT_HAS_MASK_BIT(peer_reg)) wire_mask |= AA_DEPLOYMENT_MASK_BIT(peer_reg);
+    }
+    if (!any_peer) return;
+
+    const char *send_base = frame;
+    size_t send_len = len;
+    sds ov_wire = NULL;
+    int ov_capped_for_high_reg = 0;
+    if (has_hdr && (self_reg > AA_SEEN_MASK_MAX_DEPLOYMENT || in_ov_len > 0)) {
+        if (aaAppendDeploymentOverflowSetToFrame(frame, len, in_ov, self_reg, &ov_wire) != C_OK) {
+            ov_capped_for_high_reg = 1;
+        } else {
+            send_base = ov_wire;
+            send_len = sdslen(ov_wire);
+            has_hdr = aaExtractHdrFromRawFrame(send_base, send_len, &hdr_off, &hdr);
+        }
+    }
+
+    char stack_buf[512];
+    char *heap_buf = NULL;
+    char *copy = (send_len <= sizeof(stack_buf)) ? stack_buf : (heap_buf = zmalloc(send_len));
+    memcpy(copy, send_base, send_len);
+    if (ov_wire) sdsfree(ov_wire);
+
+    listRewind(server.aa_outbound_peers, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        client *peer = ln->value;
+        if (peer->flag.close_asap || peer->flag.close_after_reply) continue;
+        if (!peer->aa || !peer->aa->has_peer_uuid) continue;
+        const aaShardId *pid = &peer->aa->peer_shard_id;
+        if (aaShardIdIsValid(&msg_id) && aaShardIdEq(pid, &msg_id)) continue;
+        uint16_t peer_reg = peer->aa->peer_deployment_id;
+        int to_same_reg_sibling = (is_self_origin && peer_reg == self_reg);
+        if (!to_same_reg_sibling) {
+            if (self_reg > AA_SEEN_MASK_MAX_DEPLOYMENT && peer_reg == self_reg) continue;
+            if (AA_DEPLOYMENT_HAS_MASK_BIT(peer_reg) && (base_mask & AA_DEPLOYMENT_MASK_BIT(peer_reg)) != 0) continue;
+            if (peer_reg > AA_SEEN_MASK_MAX_DEPLOYMENT && aaOverflowSetContains(in_ov, peer_reg)) continue;
+            if (ov_capped_for_high_reg) {
+                aaFailClosedOverflowPeer(peer, "relay");
+                continue;
+            }
+        }
+        if (to_same_reg_sibling && self_reg > AA_SEEN_MASK_MAX_DEPLOYMENT) {
+            aaWritePeerProto(peer, frame, len);
+            server.aa_frames_sent_total++;
+            continue;
+        }
+        if (has_hdr) {
+            uint64_t pmask = wire_mask;
+            if (AA_DEPLOYMENT_HAS_MASK_BIT(peer_reg)) pmask &= ~AA_DEPLOYMENT_MASK_BIT(peer_reg);
+            hdr.seen_mask = pmask;
+            hdr.flags &= (uint16_t)~AA_FLAG_LOCAL_HA_REPL;
+            aaEncodeFrameHdrV4(&hdr, (uint8_t *)(copy + hdr_off));
+        }
+        aaWritePeerProto(peer, copy, send_len);
+        server.aa_frames_sent_total++;
+    }
+    if (heap_buf) zfree(heap_buf);
+}
+
+void aaSendSingleFrameToPeers(const char *frame,
+                              size_t len,
+                              uint64_t hdr_seen_mask,
+                              const uint16_t *in_overflow,
+                              size_t in_overflow_len) {
+    if (in_overflow && in_overflow_len > 0) {
+        aaDeploymentOverflowSet set;
+        aaOverflowSetInit(&set);
+        if (aaOverflowSetMerge(NULL, in_overflow, in_overflow_len, 0, &set) == C_OK) {
+            aaSendSingleFrameToPeersSetEx(frame, len, hdr_seen_mask, &set);
+            aaOverflowSetFree(&set);
+            return;
+        }
+        aaOverflowSetFree(&set);
+    }
+    aaSendSingleFrameToPeersSetEx(frame, len, hdr_seen_mask, NULL);
+}
+
+int aaReplayFrameWithOverflow(const aaOriginBacklog *b,
+                              size_t slot_idx,
+                              const char *raw,
+                              size_t flen,
+                              client *c,
+                              int is_self,
+                              uint16_t peer_reg) {
+    aaFrameHdrV4 hdr;
+    size_t hdr_off = 0;
+    int has_hdr = aaExtractHdrFromRawFrame(raw, flen, &hdr_off, &hdr);
+    uint16_t self_reg = (uint16_t)server.aa_deployment_id;
+    aaDeploymentOverflowSet side_set;
+    aaOverflowSetInit(&side_set);
+    const aaDeploymentOverflowSet *side_ov = NULL;
+    if (b->bound_overflow && b->bound_overflow[slot_idx] && b->bound_overflow_len &&
+        b->bound_overflow_len[slot_idx] > 0) {
+        if (b->bound_overflow_len[slot_idx] == AA_OV_SLOT_BITMAP_SENTINEL) {
+            side_set.bitmap = zmalloc(AA_DEPLOYMENT_OVERFLOW_BITMAP_BYTES);
+            memcpy(side_set.bitmap, b->bound_overflow[slot_idx], AA_DEPLOYMENT_OVERFLOW_BITMAP_BYTES);
+            side_set.is_bitmap = 1;
+            side_set.len = AA_MAX_DEPLOYMENT_OVERFLOW + 1;
+            side_ov = &side_set;
+        } else if (aaOverflowSetMerge(NULL, b->bound_overflow[slot_idx],
+                                      b->bound_overflow_len[slot_idx], 0, &side_set) == C_OK) {
+            side_ov = &side_set;
+        }
+    }
+    int same_reg_self_origin = (is_self && has_hdr && peer_reg == self_reg &&
+                                !(hdr.flags & AA_FLAG_SPLIT_RECONCILED));
+
+    if (!is_self) {
+        if (has_hdr && peer_reg > 0 && peer_reg == hdr.deployment_id) { aaOverflowSetFree(&side_set); return C_OK; }
+        if (peer_reg > 0 && peer_reg == self_reg) { aaOverflowSetFree(&side_set); return C_OK; }
+        if (has_hdr && AA_DEPLOYMENT_HAS_MASK_BIT(peer_reg) && (hdr.seen_mask & AA_DEPLOYMENT_MASK_BIT(peer_reg)) != 0) {
+            aaOverflowSetFree(&side_set);
+            return C_OK;
+        }
+    }
+
+    if (same_reg_self_origin) {
+        /* Clear self_reg from wire loop guard so a same-deployment sibling accepts replayed self frames. */
+        if (AA_DEPLOYMENT_HAS_MASK_BIT(self_reg) && (hdr.seen_mask & AA_DEPLOYMENT_MASK_BIT(self_reg)) != 0) {
+            sds copy = sdsnewlen(raw, flen);
+            hdr.seen_mask &= ~AA_DEPLOYMENT_MASK_BIT(self_reg);
+            aaEncodeFrameHdrV4(&hdr, (uint8_t *)(copy + hdr_off));
+            aaWritePeerProto(c, copy, flen);
+            sdsfree(copy);
+        } else {
+            aaWritePeerProto(c, raw, flen);
+        }
+        aaOverflowSetFree(&side_set);
+        return C_OK;
+    }
+
+    if (!is_self && peer_reg > AA_SEEN_MASK_MAX_DEPLOYMENT && aaOverflowSetContains(side_ov, peer_reg)) {
+        aaOverflowSetFree(&side_set);
+        return C_OK;
+    }
+    aaDeploymentOverflowSet merged;
+    aaOverflowSetInit(&merged);
+    uint16_t hdr_ov[1] = {0};
+    size_t hdr_ov_len = 0;
+    if (has_hdr && hdr.deployment_id > AA_SEEN_MASK_MAX_DEPLOYMENT) {
+        hdr_ov[0] = hdr.deployment_id;
+        hdr_ov_len = 1;
+    }
+    if (aaOverflowSetMerge(side_ov, hdr_ov, hdr_ov_len, self_reg, &merged) != C_OK) {
+        if (!is_self) {
+            aaFailClosedOverflowPeer(c, "backlog-replay");
+            aaOverflowSetFree(&merged);
+            aaOverflowSetFree(&side_set);
+            return C_ERR;
+        }
+        aaOverflowSetMerge(side_ov, NULL, 0, 0, &merged);
+    }
+    if (!is_self && peer_reg > AA_SEEN_MASK_MAX_DEPLOYMENT && aaOverflowSetContains(&merged, peer_reg)) {
+        aaOverflowSetFree(&merged);
+        aaOverflowSetFree(&side_set);
+        return C_OK;
+    }
+    if (merged.len > 0) {
+        sds wire = NULL;
+        if (aaAppendDeploymentOverflowSetToFrame(raw, flen, &merged, 0, &wire) != C_OK) {
+            aaFailClosedOverflowPeer(c, "backlog-replay");
+            aaOverflowSetFree(&merged);
+            aaOverflowSetFree(&side_set);
+            return C_ERR;
+        }
+        aaWritePeerProto(c, wire, sdslen(wire));
+        sdsfree(wire);
+    } else {
+        aaWritePeerProto(c, raw, flen);
+    }
+    aaOverflowSetFree(&merged);
+    aaOverflowSetFree(&side_set);
+    return C_OK;
+}
+
+int aaBacklogReplayOtherUnseen(const aaOriginBacklog *b,
+                               client *c,
+                               uint16_t peer_reg,
+                               uint64_t max_end_off) {
+    if (!b || !c || b->bound_count == 0 || b->start_offset >= b->end_offset) return C_OK;
+    uint64_t frame_start = b->start_offset;
+    for (size_t i = 0; i < b->bound_count; i++) {
+        size_t slot_idx = (b->bound_head + i) % b->bound_cap;
+        uint64_t frame_end = b->bounds[slot_idx];
+        if (frame_end <= frame_start || frame_end > b->end_offset || frame_end > max_end_off) break;
+        size_t flen = (size_t)(frame_end - frame_start);
+        sds raw = sdsnewlen(NULL, flen);
+        aaBacklogCopyBytes(b, frame_start, raw, flen);
+        int rc = aaReplayFrameWithOverflow(b, slot_idx, raw, flen, c, 0, peer_reg);
+        sdsfree(raw);
+        if (rc != C_OK) return C_ERR;
+        frame_start = frame_end;
+    }
+    return C_OK;
+}
+
+static int aaExtractFrameSlot(uint8_t op_type, robj **sub_argv, int sub_argc) {
+    if (!server.cluster_enabled || !sub_argv || sub_argc < 2) return -1;
+    if (op_type == AA_OP_DB_EPOCH) {
+        if (aaStrEq(sub_argv[0], "flushslot")) {
+            long long slot = -1;
+            if (getLongLongFromObject(sub_argv[1], &slot) == C_OK &&
+                slot >= 0 && slot < CLUSTER_SLOTS) {
+                return (int)slot;
+            }
+        }
+        return -1;
+    }
+    robj *key_obj = (op_type == AA_OP_CRDT_DELTA || op_type == AA_OP_CRDT_STATE)
+                        ? sub_argv[0]
+                        : sub_argv[1];
+    if (!key_obj) return -1;
+    robj *kdec = sdsEncodedObject(key_obj) ? key_obj : getDecodedObject(key_obj);
+    int slot = keyHashSlot(objectGetVal(kdec), (int)sdslen(objectGetVal(kdec)));
+    if (kdec != key_obj) decrRefCount(kdec);
+    return slot;
+}
+
+static void aaFeedLocalHaReplicasFrame(uint16_t dbid,
+                                       const aaFrameHdrV4 *canon_hdr,
+                                       uint64_t prev_hlc,
+                                       uint64_t val_hlc,
+                                       robj **sub_argv,
+                                       int sub_argc,
+                                       int allow_slot_export) {
+    if (!iAmPrimary()) return;
+    int feed_ha = (server.repl_backlog || (server.replicas && listLength(server.replicas) != 0));
+    int slot = (allow_slot_export && clusterIsAnySlotExporting())
+                   ? aaExtractFrameSlot(canon_hdr->op_type, sub_argv, sub_argc)
+                   : -1;
+    int feed_mig = (slot >= 0 && clusterIsSlotExporting(slot));
+    if (!feed_ha && !feed_mig) return;
+
+    aaFrameHdrV4 ha_hdr = *canon_hdr;
+    ha_hdr.flags |= AA_FLAG_LOCAL_HA_REPL;
+    ha_hdr.flags &= (uint16_t)~AA_FLAG_HAS_DEPLOYMENT_OVERFLOW;
+    uint8_t enc_hdr[sizeof(aaFrameHdrV4)];
+    aaEncodeFrameHdrV4(&ha_hdr, enc_hdr);
+
+    int extra = ((ha_hdr.flags & AA_FLAG_HAS_PREV_HLC) ? 1 : 0) +
+                ((ha_hdr.flags & AA_FLAG_HAS_VAL_HLC) ? 1 : 0);
+    int total = 2 + extra + sub_argc;
+    robj *stack_argv[16];
+    robj **argv = (total <= 16) ? stack_argv : zmalloc(sizeof(robj *) * (size_t)total);
+
+    robj *cmd_obj = createStringObject("AAFRAME", 7);
+    robj *hdr_obj = createStringObject((const char *)enc_hdr, sizeof(enc_hdr));
+    robj *prev_obj = NULL, *val_obj = NULL;
+    int pos = 0;
+    argv[pos++] = cmd_obj;
+    argv[pos++] = hdr_obj;
+    if (ha_hdr.flags & AA_FLAG_HAS_PREV_HLC) {
+        uint8_t le[8];
+        aaPutLE64(le, prev_hlc);
+        prev_obj = createStringObject((const char *)le, sizeof(le));
+        argv[pos++] = prev_obj;
+    }
+    if (ha_hdr.flags & AA_FLAG_HAS_VAL_HLC) {
+        uint8_t le[8];
+        aaPutLE64(le, val_hlc);
+        val_obj = createStringObject((const char *)le, sizeof(le));
+        argv[pos++] = val_obj;
+    }
+    for (int i = 0; i < sub_argc; i++) argv[pos++] = sub_argv[i];
+
+    if (feed_ha) replicationFeedReplicas(dbid, argv, pos);
+    if (feed_mig) clusterFeedSlotExportJobs(dbid, argv, pos, slot);
+
+    decrRefCount(cmd_obj);
+    decrRefCount(hdr_obj);
+    if (prev_obj) decrRefCount(prev_obj);
+    if (val_obj) decrRefCount(val_obj);
+    if (argv != stack_argv) zfree(argv);
+}
+
+int aaEmitFrame(uint8_t op_type,
+                uint16_t dbid,
+                uint16_t flags,
+                uint64_t hlc,
+                uint16_t deployment_id,
+                const aaShardId *shard_id,
+                uint64_t seen_mask,
+                uint64_t prev_hlc,
+                uint64_t val_hlc,
+                robj **sub_argv,
+                int sub_argc) {
+    if (!server.aa_enabled) return C_OK;
+    if (flags & AA_FLAG_LOCAL_REPL_ONLY) return C_OK;
+
+    const aaShardId *eff_id = (shard_id && aaShardIdIsValid(shard_id)) ? shard_id : &server.aa_shard_id;
+    uint16_t eff_deployment = deployment_id ? deployment_id : (uint16_t)server.aa_deployment_id;
+    uint16_t self_reg = (uint16_t)server.aa_deployment_id;
+    uint16_t self_ov[1];
+    size_t self_ov_len = 0;
+    /* Always mark server.aa_deployment_id (never eff_deployment) so orphan re-emit does not loop back to self. */
+    if (AA_DEPLOYMENT_HAS_MASK_BIT(self_reg)) {
+        seen_mask |= AA_DEPLOYMENT_MASK_BIT(self_reg);
+    } else if (self_reg > AA_SEEN_MASK_MAX_DEPLOYMENT && self_reg <= 65534) {
+        self_ov[0] = self_reg;
+        self_ov_len = 1;
+    }
+
+    aaFrameHdrV4 hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.ver = AA_FRAME_HDR_VERSION_V4;
+    hdr.op_type = op_type;
+    hdr.deployment_id = eff_deployment;
+    hdr.dbid = dbid;
+    hdr.flags = (uint16_t)(flags & ~(AA_FLAG_LOCAL_HA_REPL | AA_FLAG_HAS_DEPLOYMENT_OVERFLOW));
+    hdr.hlc = hlc;
+    hdr.seen_mask = seen_mask;
+    hdr.shard_id_kind = eff_id->kind;
+    memcpy(hdr.shard_id_raw, eff_id->raw, AA_SHARD_ID_RAW_BYTES);
+    uint64_t cur_ep = aaCurrentEpoch();
+    int is_self_stream = aaShardIdEq(eff_id, &server.aa_shard_id);
+    if (is_self_stream) {
+        hdr.failover_epoch = cur_ep;
+        aaCopyReplidWire(hdr.origin_replid, server.replid);
+    } else {
+        aaOriginBacklog *eb = aaFindOriginBacklog(eff_id);
+        hdr.failover_epoch = eb ? eb->failover_epoch : 0;
+        aaCopyReplidWire(hdr.origin_replid, eb ? eb->active_replid : NULL);
+    }
+
+    sds frame = aaBuildFrameRespV4(&hdr, prev_hlc, val_hlc, NULL, 0, sub_argv, sub_argc);
+    aaOriginBacklog *b = aaGetOrCreateOriginBacklog(eff_id, eff_deployment);
+    uint64_t end_off = b->end_offset + sdslen(frame);
+    hdr.origin_offset = end_off;
+
+    size_t hdr_off = 0;
+    if (aaExtractHdrFromRawFrame(frame, sdslen(frame), &hdr_off, NULL)) {
+        uint8_t enc_hdr[sizeof(aaFrameHdrV4)];
+        aaEncodeFrameHdrV4(&hdr, enc_hdr);
+        memcpy(frame + hdr_off, enc_hdr, sizeof(enc_hdr));
+    }
+
+    char replid_z[AA_REPLID_SIZE + 1];
+    memcpy(replid_z, hdr.origin_replid, AA_REPLID_SIZE);
+    replid_z[AA_REPLID_SIZE] = '\0';
+    aaBacklogAppendEx(eff_id, eff_deployment, frame, sdslen(frame), hlc,
+                      end_off, replid_z, hdr.failover_epoch, self_ov, self_ov_len);
+    if (is_self_stream) {
+        server.aa_last_emitted_epoch = cur_ep;
+        server.aa_emitted_at_epoch = 1;
+        b->failover_epoch = cur_ep;
+        aaOriginOffset *v = aaGetOrCreateVRepl(eff_id, eff_deployment);
+        aaCopyReplid(v->origin_replid, server.replid);
+        if (cur_ep > v->epoch) v->epoch = cur_ep;
+        if (end_off >= v->offset) {
+            v->offset = end_off;
+        } else {
+            serverLog(LL_WARNING,
+                      "AA: Preventing self v_repl offset regression (%llu < %llu)",
+                      (unsigned long long)end_off, (unsigned long long)v->offset);
+        }
+        if (hlc > v->last_applied_hlc) v->last_applied_hlc = hlc;
+        if (hlc > v->last_contig_hlc) v->last_contig_hlc = hlc;
+        if (hlc > server.aa_applied_hlc_watermark) server.aa_applied_hlc_watermark = hlc;
+        if (!aaIsFsyncGated()) {
+            v->durable_offset = v->offset;
+            if (v->last_applied_hlc > v->last_durable_hlc) v->last_durable_hlc = v->last_applied_hlc;
+            if (v->last_contig_hlc > v->last_contig_durable_hlc) v->last_contig_durable_hlc = v->last_contig_hlc;
+            if (server.aa_applied_hlc_watermark > server.aa_durable_hlc_watermark) {
+                server.aa_durable_hlc_watermark = server.aa_applied_hlc_watermark;
+            }
+        }
+    }
+    aaSendSingleFrameToPeers(frame, sdslen(frame), seen_mask, self_ov, self_ov_len);
+    aaFeedLocalHaReplicasFrame(dbid, &hdr, prev_hlc, val_hlc, sub_argv, sub_argc, 1);
+
+    /* Persist canonical AAFRAME into local AOF. */
+    if ((server.aof_state == AOF_ON ||
+         (server.aof_state == AOF_WAIT_REWRITE && server.child_type == CHILD_TYPE_AOF)) &&
+        (!server.current_client || server.current_client->id != CLIENT_ID_AOF)) {
+        server.aof_buf = sdscatlen(server.aof_buf, frame, sdslen(frame));
+    }
+
+    sdsfree(frame);
+    return C_OK;
+}
+
+int aaEmitSlotFlushEpoch(serverDb *db, int slot, uint64_t hlc, uint16_t deployment_id, uint64_t epoch) {
+    if (!server.aa_enabled || !db || slot < 0 || slot >= CLUSTER_SLOTS) return C_OK;
+    aaSetSlotFlushMeta(db, slot, hlc, deployment_id, epoch);
+    robj *cmd_obj = createStringObject("FLUSHSLOT", 9);
+    robj *slot_obj = createStringObjectFromLongLong(slot);
+    robj *sub[2] = {cmd_obj, slot_obj};
+    int res = aaEmitFrame(AA_OP_DB_EPOCH, (uint16_t)db->id, 0, hlc, deployment_id, &server.aa_shard_id, 0, 0, 0, sub, 2);
+    decrRefCount(cmd_obj);
+    decrRefCount(slot_obj);
+    return res;
 }
 
 void aaframeCommand(client *c) {
