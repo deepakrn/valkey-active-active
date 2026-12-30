@@ -1805,6 +1805,7 @@ static int aaCmdIsOptinExcluded(const struct serverCommand *cmd) {
 
 static int aaCmdUsesGenericOptinSnapshot(const struct serverCommand *cmd) {
     if (!cmd || aaCmdIsGateExempt(cmd) || aaCmdIsOptinExcluded(cmd)) return 0;
+    if (cmd->aa_crdt_write_id != 0) return 0;
     if (cmd->proc == setCommand || cmd->proc == setexCommand || cmd->proc == psetexCommand ||
         cmd->proc == delCommand || cmd->proc == unlinkCommand || cmd->proc == msetCommand ||
         cmd->proc == flushdbCommand || cmd->proc == flushallCommand ||
@@ -1903,6 +1904,7 @@ static uint64_t aaEstimateMigrateTicks(struct serverCommand *cmd, robj **argv, i
 
 static uint64_t aaEstimateCmdHlcTicksFor(struct serverCommand *cmd, robj **argv, int argc) {
     if (!cmd || aaCmdIsGateExempt(cmd)) return 0;
+    if (cmd->aa_crdt_write_id != 0) return 1;
     if (cmd->proc == delCommand || cmd->proc == unlinkCommand) {
         return (uint64_t)(argc > 1 ? argc - 1 : 0);
     }
@@ -2321,7 +2323,7 @@ int aaCanEmitMultiBatch(client *c) {
             ok = 0;
             break;
         }
-        uint8_t crdt_id = 0; /* Enabled in #84 when cmd->aa_crdt_write_id lands. */
+        uint8_t crdt_id = cmd->aa_crdt_write_id;
         if (crdt_id == 0 && aaCmdIsGateExempt(cmd)) continue;
         if (crdt_id != 0) {
             if (!aa_hooks.has_explicit_classify || !aa_hooks.has_explicit_classify(crdt_id)) {
