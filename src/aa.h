@@ -38,6 +38,7 @@ typedef struct aaClientState {
     uint16_t peer_deployment_id;
     int has_peer_uuid;
     long long prev_expire;
+    struct aaPeerLink *peer_link;
     char peer_replid[AA_REPLID_SIZE + 1];
     uint64_t peer_epoch;
     uint8_t peer_slots[AA_SLOT_BITMAP_BYTES];
@@ -283,6 +284,137 @@ int aaEmitFrame(uint8_t op_type,
                 robj **sub_argv,
                 int sub_argc);
 int aaEmitSlotFlushEpoch(struct serverDb *db, int slot, uint64_t hlc, uint16_t deployment_id, uint64_t epoch);
+/* Retired CRDT writer identity persisted until post-retirement GC sweep completes */
+typedef struct aaRetiredWriter {
+    uint16_t deployment_id;
+    uint64_t writer_epoch;
+    uint64_t replid_tag;
+    uint64_t retired_hlc;
+    uint64_t sweep_gen;           /* 0 while awaiting a full CRDT GC sweep generation */
+    uint64_t fold_incomplete_gen; /* == next_sweep_gen while this writer failed to fold */
+    uint8_t self_owned;           /* 1 when locally retired; owning primary may fold without global canonicality */
+} aaRetiredWriter;
+
+/* Per-stream acknowledged watermark received from a specific peer */
+typedef struct aaPeerOriginAck {
+    aaShardId shard_id;
+    uint16_t deployment_id;
+    uint64_t acked_offset;
+    uint64_t acked_hlc;
+} aaPeerOriginAck;
+
+/* Known active/fenced/retired peer shard state for stable-horizon GC and ejection */
+typedef struct aaKnownPeer {
+    aaShardId shard_id;
+    uint16_t deployment_id;
+    uint64_t last_acked_hlc;
+    long long last_ack_mstime;
+    int active_in_quorum;
+    int reintegration_fenced;
+    int retired;
+    uint64_t retired_hlc;
+    uint64_t sync_gen;
+    uint64_t pending_sync_gen;
+    uint64_t last_ack_epoch;
+    char last_ack_replid[AA_REPLID_SIZE + 1];
+    int force_fullsync_persisted;
+    long long last_error_mstime;
+    sds last_error;
+    aaPeerOriginAck *acked_origins;
+    size_t acked_origin_count;
+    size_t acked_origin_cap;
+} aaKnownPeer;
+
+/* Outbound-initiated TCP connection to pull from a remote AA primary */
+typedef enum aaPeerConnState {
+    AA_PEER_STATE_NONE = 0,
+    AA_PEER_STATE_CONNECTING,
+    AA_PEER_STATE_WAIT_PING,
+    AA_PEER_STATE_WAIT_AUTH,
+    AA_PEER_STATE_WAIT_REPLCONF,
+    AA_PEER_STATE_WAIT_PSYNC,
+    AA_PEER_STATE_RECV_RDB,
+    AA_PEER_STATE_WAIT_LOAD_SLOT,
+    AA_PEER_STATE_LOADING_RDB,
+    AA_PEER_STATE_ONLINE
+} aaPeerConnState;
+
+typedef struct aaPeerLink {
+    sds host;
+    int port;
+    aaShardId peer_shard_id;
+    uint16_t peer_deployment_id;
+    int has_peer_uuid;
+    int retired;
+    aaPeerConnState state;
+    struct connection *conn;
+    struct client *icr_client;
+    sds recv_buf;
+    off_t rdb_expected;
+    off_t rdb_read;
+    int rdb_fd;
+    sds rdb_tmpfile;
+    int force_fullsync;
+    int has_synced_once;
+    long long last_connect_try;
+    long long next_connect_mstime;
+    long long auth_backoff_ms;
+    long long skew_backoff_ms;
+    long long last_ack_sent;
+    sds auth_user;
+    sds auth_pass;
+    uint64_t remote_epoch;
+    char remote_replid[AA_REPLID_SIZE + 1];
+    uint8_t filter_slots[AA_SLOT_BITMAP_BYTES];
+    int has_filter_slots;
+    uint64_t awaiting_sync_gen;
+    uint64_t sync_gen_counter;
+    sds last_error;
+    uint64_t *stream_origins;
+    uint64_t *stream_start_offsets;
+    size_t stream_origin_count;
+    /* Non-blocking handshake send buffer */
+    sds send_buf;
+    size_t send_off;
+    /* Stashed +FULLRESYNC_AA start vector committed post-EOF */
+    aaShardId *pending_sync_ids;
+    uint16_t *pending_sync_deployments;
+    char (*pending_sync_replids)[AA_REPLID_SIZE + 1];
+    uint64_t *pending_sync_epochs;
+    uint64_t *pending_sync_offsets;
+    size_t pending_sync_count;
+} aaPeerLink;
+
+/* Retired writer registry */
+typedef enum aaRwCapMode {
+    AA_RW_CAP_SOFT = 0,       /* server.aa_max_retired_writers (0 = HARD) */
+    AA_RW_CAP_PROMOTION = 1,  /* soft + AA_RETIRED_WRITERS_PROMO_HEADROOM, capped at HARD */
+    AA_RW_CAP_HARD = 2        /* AA_MAX_RETIRED_WRITERS_HARD (load/restore) */
+} aaRwCapMode;
+
+size_t aaGetRetiredWriterSoftCap(void);
+aaRetiredWriter *aaFindRetiredWriter(uint16_t deployment_id, uint64_t writer_epoch, uint64_t replid_tag);
+int aaRegisterRetiredWriter(uint16_t deployment_id,
+                            uint64_t writer_epoch,
+                            uint64_t replid_tag,
+                            uint64_t retired_hlc,
+                            aaRwCapMode cap_mode,
+                            uint8_t self_owned);
+int aaDeleteRetiredWriter(uint16_t deployment_id, uint64_t writer_epoch, uint64_t replid_tag);
+int aaIsShardIdRetired(const aaShardId *shard_id);
+
+/* Known peer & outbound peer-link lifecycle */
+aaKnownPeer *aaFindKnownPeer(const aaShardId *shard_uuid);
+aaKnownPeer *aaGetOrCreateKnownPeer(const aaShardId *shard_uuid, uint16_t deployment_id, int activate_in_quorum);
+void aaRegisterPeerMeta(const aaShardId *shard_id, uint16_t deployment_id);
+void aaFreeKnownPeer(aaKnownPeer *p);
+void aaFreePendingSync(aaPeerLink *link);
+void aaPeerLinkResetConn(aaPeerLink *link);
+void aaFreePeerLink(aaPeerLink *link);
+void aaSeedClusterPeersConfig(void);
+void aaSetLinkError(aaPeerLink *link, aaKnownPeer *kp, const char *msg);
+long long aaNextJitteredBackoff(long long *cur_ms);
+
 void psyncAACommand(client *c);
 
 #endif /* VALKEY_AA_H */
