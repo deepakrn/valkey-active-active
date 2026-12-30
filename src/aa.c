@@ -6391,3 +6391,226 @@ void aaApplyAofLineageHeader(const char *vrepl, size_t vrepl_len, const char *vr
     sdsfreesplitres(parts, cnt);
     sdsfree(copy);
 }
+
+int aaMergeRdbEntry(serverDb *db,
+                    sds key,
+                    robj **valref,
+                    long long expiretime,
+                    const aaKeyMeta *meta,
+                    int has_meta,
+                    const aaTtlMeta *ttl_meta,
+                    int has_ttl_meta) {
+    robj *val = *valref;
+    /* Fail closed on missing metadata during merge: never fabricate deployment_id or mint HLC. */
+    if (!has_meta || !meta || meta->hlc == 0 || meta->deployment_id == 0) {
+        serverLog(LL_WARNING, "AA: Rejecting RDB merge entry '%s' missing valid aaKeyMeta", key);
+        decrRefCount(val);
+        *valref = NULL;
+        return -1;
+    }
+    uint64_t remote_hlc = meta->hlc;
+    uint16_t remote_reg = meta->deployment_id;
+    uint16_t remote_flags = meta->flags;
+    size_t key_len = sdslen(key);
+    mstime_t now = mstime();
+
+    uint64_t flush_hlc = 0;
+    uint16_t flush_reg = 0;
+    aaMaxFlushMetaForKey(db, key, &flush_hlc, &flush_reg);
+    if (flush_hlc != 0 && aaHlcCompare(remote_hlc, remote_reg, flush_hlc, flush_reg) <= 0) {
+        decrRefCount(val);
+        *valref = NULL;
+        return 0;
+    }
+
+    uint64_t tomb_hlc = 0;
+    uint16_t tomb_reg = 0;
+    if (aaTombstoneFind(db, key, key_len, &tomb_hlc, &tomb_reg, NULL)) {
+        int tcmp = aaHlcCompare(remote_hlc, remote_reg, tomb_hlc, tomb_reg);
+        if (tcmp <= 0) {
+            if (tcmp == 0) {
+                aaLogSameDeploymentTie("rdb-vs-tombstone", NULL, remote_reg, 0, NULL, remote_hlc, key);
+            }
+            server.aa_lww_remote_lost_total++;
+            decrRefCount(val);
+            *valref = NULL;
+            return 0;
+        }
+        aaTombstoneRemove(db, key, key_len);
+    }
+
+    robj *cur = dbFind(db, key);
+    aaKeyMeta *cur_meta = cur ? aaGetKeyMeta(cur) : NULL;
+    int val_is_crdt = (val->type == OBJ_MODULE && (remote_flags & AA_KEY_FLAG_IS_CRDT));
+    int cur_is_crdt = (cur && cur->type == OBJ_MODULE && cur_meta && (cur_meta->flags & AA_KEY_FLAG_IS_CRDT));
+
+    if (expiretime != -1 && expiretime < now) {
+        uint64_t exp_hlc = (has_ttl_meta && ttl_meta->ttl_hlc > remote_hlc) ? ttl_meta->ttl_hlc : remote_hlc;
+        uint16_t exp_reg = (has_ttl_meta && ttl_meta->ttl_hlc > remote_hlc) ? ttl_meta->deployment_id : remote_reg;
+        if (cur != NULL && cur_meta && cur_meta->hlc != 0 &&
+            aaHlcCompare(exp_hlc, exp_reg, cur_meta->hlc, cur_meta->deployment_id) < 0) {
+            server.aa_lww_remote_lost_total++;
+            decrRefCount(val);
+            *valref = NULL;
+            return 0;
+        }
+        if (cur_is_crdt && aa_hooks.on_tombstone_apply) {
+            aa_hooks.on_tombstone_apply(db, key, key_len, exp_hlc, exp_reg);
+        }
+        if (cur != NULL) {
+            robj keyobj;
+            initStaticStringObject(keyobj, key);
+            dbSyncDelete(db, &keyobj);
+            signalModifiedKey(NULL, db, &keyobj);
+        }
+        aaTombstoneRecord(db, key, key_len, exp_hlc, exp_reg, 0);
+        aaTtlMetaDelete(db, key, key_len);
+        decrRefCount(val);
+        *valref = NULL;
+        return 0;
+    }
+
+    /* Handle non-CRDT incoming values against an existing CRDT directly so
+     * on_fullsync_merge() never receives an OBJ_STRING and aborts FULLSYNC_AA. */
+    if (!val_is_crdt && cur_is_crdt) {
+        if (cur_meta && cur_meta->hlc != 0) {
+            int hcmp = aaHlcCompare(remote_hlc, remote_reg, cur_meta->hlc, cur_meta->deployment_id);
+            if (hcmp < 0) {
+                /* Mirror aaframeCommand(): apply losing non-CRDT write as a CRDT
+                 * reset at remote_hlc so live AAFRAME and FULLSYNC_AA stay symmetric. */
+                server.aa_type_clash_total++;
+                if (aa_hooks.on_tombstone_apply) {
+                    int crdt_survived = aa_hooks.on_tombstone_apply(db, key, key_len, remote_hlc, remote_reg);
+                    if (crdt_survived == 1) {
+                        robj *surv = dbFind(db, key);
+                        if (surv) {
+                            aaClearSupersededExpiryOnCrdtReset(db, key, key_len, surv, aaGetKeyMeta(surv),
+                                                               remote_hlc, remote_reg, 1);
+                        }
+                    }
+                    robj keyobj;
+                    initStaticStringObject(keyobj, key);
+                    signalModifiedKey(NULL, db, &keyobj);
+                    server.dirty++;
+                }
+                server.aa_lww_remote_lost_total++;
+                decrRefCount(val);
+                *valref = NULL;
+                return 0;
+            }
+            if (hcmp == 0) {
+                /* CRDT (rank 2) beats LIVE_STR (rank 1) on equal (hlc, deployment_id). */
+                aaLogSameDeploymentTie("rdb-str-vs-crdt", NULL, remote_reg, 0, NULL, remote_hlc, key);
+                server.aa_lww_remote_lost_total++;
+                decrRefCount(val);
+                *valref = NULL;
+                return 0;
+            }
+        }
+        /* hcmp > 0 (or uninitialized cur_meta): fall through to replace CRDT with string. */
+    } else if (val_is_crdt && aa_hooks.on_fullsync_merge) {
+        if (cur != NULL && !cur_is_crdt && cur_meta && cur_meta->hlc != 0 &&
+            aaHlcCompare(remote_hlc, remote_reg, cur_meta->hlc, cur_meta->deployment_id) == 0) {
+            aaLogSameDeploymentTie("rdb-crdt-vs-str", NULL, remote_reg, 0, NULL, remote_hlc, key);
+        }
+        int ttl_superseded_by_tomb =
+            (has_ttl_meta && tomb_hlc != 0 &&
+             aaHlcCompare(ttl_meta->ttl_hlc, ttl_meta->deployment_id, tomb_hlc, tomb_reg) <= 0);
+        aaKeyMeta eff_meta = {.hlc = remote_hlc, .deployment_id = remote_reg, .flags = remote_flags};
+        if (aa_hooks.on_fullsync_merge(db, key, key_len, val, &eff_meta,
+                                       ttl_superseded_by_tomb ? -1 : expiretime) != C_OK) {
+            serverLog(LL_WARNING, "AA: CRDT fullsync merge failed for key '%s'; rejecting fail-closed", key);
+            decrRefCount(val);
+            *valref = NULL;
+            return -1;
+        }
+        if (tomb_hlc != 0 && aa_hooks.on_tombstone_apply) {
+            int crdt_survived = aa_hooks.on_tombstone_apply(db, key, key_len, tomb_hlc, tomb_reg);
+            if (crdt_survived == 1) {
+                robj *merged = dbFind(db, key);
+                if (merged) {
+                    aaClearSupersededExpiryOnCrdtReset(db, key, key_len, merged, aaGetKeyMeta(merged),
+                                                       tomb_hlc, tomb_reg, 1);
+                }
+            }
+        }
+        if (has_ttl_meta && !ttl_superseded_by_tomb && dbFind(db, key)) {
+            uint64_t cur_ttl_hlc = 0;
+            uint16_t cur_ttl_reg = 0;
+            if (!aaTtlMetaFind(db, key, key_len, &cur_ttl_hlc, &cur_ttl_reg, NULL) ||
+                aaHlcCompare(ttl_meta->ttl_hlc, ttl_meta->deployment_id, cur_ttl_hlc, cur_ttl_reg) > 0) {
+                aaTtlMetaSet(db, key, key_len, ttl_meta->ttl_hlc, ttl_meta->deployment_id, ttl_meta->persisted);
+            }
+        }
+        server.aa_lww_remote_won_total++;
+        decrRefCount(val);
+        *valref = NULL;
+        return 1;
+    }
+
+    if (cur != NULL && cur_meta && cur_meta->hlc != 0) {
+        int hcmp = aaHlcCompare(remote_hlc, remote_reg, cur_meta->hlc, cur_meta->deployment_id);
+        if (hcmp < 0) {
+            server.aa_lww_remote_lost_total++;
+            decrRefCount(val);
+            *valref = NULL;
+            return 0;
+        }
+        if (hcmp == 0) {
+            int pcmp = 0;
+            if (val->type == OBJ_STRING && cur->type == OBJ_STRING) {
+                char sb_a[LONG_STR_SIZE], sb_b[LONG_STR_SIZE];
+                const char *pa, *pb;
+                size_t la, lb;
+                aaObjBytesForTie(val, sb_a, &pa, &la);
+                aaObjBytesForTie(cur, sb_b, &pb, &lb);
+                pcmp = aaCompareLivePayloadForTie(val->type, pa, la, expiretime,
+                                                  cur->type, pb, lb, objectGetExpire(cur));
+            } else {
+                robj keyobj;
+                initStaticStringObject(keyobj, key);
+                rio da, db_p;
+                createDumpPayload(&da, val, &keyobj, db->id);
+                createDumpPayload(&db_p, cur, &keyobj, db->id);
+                pcmp = aaCompareLivePayloadForTie(val->type, da.io.buffer.ptr, sdslen(da.io.buffer.ptr), expiretime,
+                                                  cur->type, db_p.io.buffer.ptr, sdslen(db_p.io.buffer.ptr),
+                                                  objectGetExpire(cur));
+                sdsfree(da.io.buffer.ptr);
+                sdsfree(db_p.io.buffer.ptr);
+            }
+            if (pcmp != 0) {
+                aaLogSameDeploymentTie("rdb-live-tie", NULL, remote_reg, 0, NULL, remote_hlc, key);
+            }
+            if (pcmp <= 0) {
+                server.aa_lww_remote_lost_total++;
+                decrRefCount(val);
+                *valref = NULL;
+                return 0;
+            }
+        }
+        if (cur_is_crdt != val_is_crdt) server.aa_type_clash_total++;
+    }
+
+    robj keyobj;
+    initStaticStringObject(keyobj, key);
+    if (cur != NULL) {
+        dbReplaceValue(db, &keyobj, &val);
+    } else {
+        dbAdd(db, &keyobj, &val);
+    }
+    if (expiretime != -1) {
+        val = setExpire(NULL, db, &keyobj, expiretime);
+    } else if (objectGetExpire(val) != EXPIRY_NONE) {
+        removeExpire(db, &keyobj);
+    }
+    aaStampKeyMeta(val, remote_hlc, remote_reg, remote_flags);
+    if (has_ttl_meta) {
+        aaTtlMetaSet(db, key, key_len, ttl_meta->ttl_hlc, ttl_meta->deployment_id, ttl_meta->persisted);
+    } else {
+        aaTtlMetaDelete(db, key, key_len);
+    }
+    signalModifiedKey(NULL, db, &keyobj);
+    server.aa_lww_remote_won_total++;
+    *valref = val;
+    return 1;
+}
