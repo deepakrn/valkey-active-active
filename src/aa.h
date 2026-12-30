@@ -407,6 +407,7 @@ typedef struct aaRetiredWriter {
     uint64_t sweep_gen;           /* 0 while awaiting a full CRDT GC sweep generation */
     uint64_t fold_incomplete_gen; /* == next_sweep_gen while this writer failed to fold */
     uint8_t self_owned;           /* 1 when locally retired; owning primary may fold without global canonicality */
+    uint8_t pending_prune;        /* 1 while awaiting save-first aaLineageConfSaveAtomic() */
 } aaRetiredWriter;
 
 /* Per-stream acknowledged watermark received from a specific peer */

@@ -3831,14 +3831,14 @@ standardConfig static_configs[] = {
     createULongLongConfig("maxmemory", NULL, MODIFIABLE_CONFIG, 0, ULLONG_MAX, server.maxmemory, 0, MEMORY_CONFIG, NULL, updateMaxmemory),
     createULongLongConfig("cluster-link-sendbuf-limit", NULL, MODIFIABLE_CONFIG, 0, ULLONG_MAX, server.cluster_link_msg_queue_limit_bytes, 0, MEMORY_CONFIG, NULL, NULL),
     createULongLongConfig("aa-max-tombstone-bytes", NULL, MODIFIABLE_CONFIG, 0, ULLONG_MAX, server.aa_max_tombstone_bytes, 268435456ULL, MEMORY_CONFIG, NULL, NULL),
-    createULongLongConfig("aa-max-known-peers", NULL, MODIFIABLE_CONFIG, 0, AA_MAX_KNOWN_PEERS_HARD, server.aa_max_known_peers, AA_MAX_KNOWN_PEERS_DEFAULT, INTEGER_CONFIG, NULL, NULL),
-    createULongLongConfig("aa-max-acked-origins", NULL, MODIFIABLE_CONFIG, 0, AA_MAX_ACKED_ORIGINS_HARD, server.aa_max_acked_origins, AA_MAX_ACKED_ORIGINS_DEFAULT, INTEGER_CONFIG, NULL, NULL),
     createULongLongConfig("aa-origin-backlog-size", NULL, MODIFIABLE_CONFIG, 1024, ULLONG_MAX, server.aa_origin_backlog_size, AA_ORIGIN_BACKLOG_SIZE_DEFAULT, MEMORY_CONFIG, NULL, NULL),
     createULongLongConfig("aa-max-total-backlog-bytes", NULL, MODIFIABLE_CONFIG, 1024, ULLONG_MAX, server.aa_max_total_backlog_bytes, AA_MAX_TOTAL_BACKLOG_BYTES_DEFAULT, MEMORY_CONFIG, NULL, NULL),
     createULongLongConfig("aa-max-fullsync-rdb-bytes", NULL, MODIFIABLE_CONFIG, 1, ULLONG_MAX, server.aa_max_fullsync_rdb_bytes, AA_MAX_FULLSYNC_RDB_BYTES_DEFAULT, MEMORY_CONFIG, NULL, NULL),
     createULongLongConfig("aa-max-outbound-hold-bytes", NULL, MODIFIABLE_CONFIG, 0, ULLONG_MAX, server.aa_max_outbound_hold_bytes, AA_MAX_OUTBOUND_HOLD_BYTES_DEFAULT, MEMORY_CONFIG, NULL, NULL),
     createULongLongConfig("aa-dedup-max-entries", NULL, MODIFIABLE_CONFIG, 1024, AA_DEDUP_MAX_ENTRIES_LIMIT, server.aa_dedup_max_entries, AA_DEDUP_MAX_ENTRIES_DEFAULT, INTEGER_CONFIG, NULL, updateAaDedupMaxEntries),
     createULongLongConfig("aa-max-retired-writers", NULL, MODIFIABLE_CONFIG, 0, AA_MAX_RETIRED_WRITERS_HARD, server.aa_max_retired_writers, AA_MAX_RETIRED_WRITERS_DEFAULT, INTEGER_CONFIG, NULL, NULL),
+    createULongLongConfig("aa-max-known-peers", NULL, MODIFIABLE_CONFIG, 0, AA_MAX_KNOWN_PEERS_HARD, server.aa_max_known_peers, AA_MAX_KNOWN_PEERS_DEFAULT, INTEGER_CONFIG, NULL, NULL),
+    createULongLongConfig("aa-max-acked-origins", NULL, MODIFIABLE_CONFIG, 0, AA_MAX_ACKED_ORIGINS_HARD, server.aa_max_acked_origins, AA_MAX_ACKED_ORIGINS_DEFAULT, INTEGER_CONFIG, NULL, NULL),
     createULongLongConfig("aa-ttl-inline-value-bytes", NULL, MODIFIABLE_CONFIG, 0, ULLONG_MAX, server.aa_ttl_inline_value_bytes, AA_TTL_INLINE_VALUE_BYTES_DEFAULT, MEMORY_CONFIG, NULL, NULL),
 
     /* Size_t configs */
