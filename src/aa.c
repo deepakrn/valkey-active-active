@@ -243,6 +243,17 @@ int aaOnClusterReset(int hard) {
     server.aa_failover_grace_until = 0;
     server.aa_failover_former_primary[0] = '\0';
     server.aa_topology_fenced = 0;
+    aaRdbDiscardPendingPostSyncPromote();
+    if (server.aa_post_sync_promote) {
+        listEmpty(server.aa_post_sync_promote);
+    }
+    if (server.aa_rewrite_promote_snap) {
+        listEmpty(server.aa_rewrite_promote_snap);
+    }
+    server.aa_post_sync_aof_rewrite_pending = 0;
+    server.aa_rewrite_promote_ready = 0;
+    server.aa_post_sync_merge_gen = 0;
+    server.aa_rewrite_promote_gen = 0;
     if (hard && !server.cluster_enabled) server.aa_failover_epoch = 0;
     changeReplicationId();
     return aaLineageConfSaveAtomic();
@@ -445,6 +456,7 @@ void aaInitServer(void) {
     server.aa_fullsync_stalled_total = 0;
     server.aa_crdt_apply_fail_total = 0;
     server.aa_fullsync_backlog_evicted_total = 0;
+    server.aa_lineage_save_dirty = 0;
     server.aa_v_repl = listCreate();
     server.aa_known_peers = listCreate();
     server.aa_retired_writers = hashtableCreate(&aaRetiredWriterHashType);
@@ -456,6 +468,12 @@ void aaInitServer(void) {
     server.aa_durable_hlc_watermark = 0;
     server.aa_router_reroutes_total = 0;
     server.aa_failover_epoch = 0;
+    server.aa_post_sync_aof_rewrite_pending = 0;
+    server.aa_rewrite_promote_ready = 0;
+    server.aa_post_sync_merge_gen = 0;
+    server.aa_rewrite_promote_gen = 0;
+    server.aa_post_sync_promote = NULL;
+    server.aa_rewrite_promote_snap = NULL;
     server.aa_prev_failover_epoch = 0;
     server.aa_origin_replid2[0] = '\0';
     server.aa_second_replid_offset = 0;
@@ -575,6 +593,19 @@ void aaFreeServerState(void) {
         listRelease(server.aa_outbound_peers);
         server.aa_outbound_peers = NULL;
     }
+    aaRdbDiscardPendingPostSyncPromote();
+    if (server.aa_post_sync_promote) {
+        listRelease(server.aa_post_sync_promote);
+        server.aa_post_sync_promote = NULL;
+    }
+    if (server.aa_rewrite_promote_snap) {
+        listRelease(server.aa_rewrite_promote_snap);
+        server.aa_rewrite_promote_snap = NULL;
+    }
+    server.aa_post_sync_aof_rewrite_pending = 0;
+    server.aa_rewrite_promote_ready = 0;
+    server.aa_post_sync_merge_gen = 0;
+    server.aa_rewrite_promote_gen = 0;
     if (server.aa_v_repl) {
         while (listLength(server.aa_v_repl) > 0) {
             listNode *ln = listFirst(server.aa_v_repl);
@@ -923,7 +954,7 @@ static int aaIsAllZeroHex40(const char *s) {
     return s[AA_REPLID_SIZE] == '\0';
 }
 
-static int aaIsFsyncGated(void) {
+int aaIsFsyncGated(void) {
     return (server.aof_state != AOF_OFF && server.aof_fsync == AOF_FSYNC_ALWAYS);
 }
 
@@ -3214,6 +3245,99 @@ static void aaFeedLocalHaReplicasFrame(uint16_t dbid,
     if (prev_obj) decrRefCount(prev_obj);
     if (val_obj) decrRefCount(val_obj);
     if (argv != stack_argv) zfree(argv);
+}
+
+static list *aa_pending_post_sync_promote = NULL;
+
+static void aaFreePromoteEntry(void *ptr) {
+    zfree(ptr);
+}
+
+static void aaEnsurePromoteList(list **lp) {
+    if (!*lp) {
+        *lp = listCreate();
+        listSetFreeMethod(*lp, aaFreePromoteEntry);
+    }
+}
+
+void aaStagePendingPostSyncPromote(const aaShardId *shard_id,
+                                   const char *origin_replid,
+                                   uint64_t epoch,
+                                   uint64_t offset,
+                                   uint64_t last_contig_hlc) {
+    if (!shard_id || !aaShardIdIsValid(shard_id) || !origin_replid) return;
+    aaEnsurePromoteList(&aa_pending_post_sync_promote);
+    listIter li;
+    listNode *ln;
+    listRewind(aa_pending_post_sync_promote, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        aaPostSyncPromoteEntry *e = ln->value;
+        if (aaShardIdEq(&e->shard_id, shard_id)) {
+            if (epoch > e->epoch) {
+                e->epoch = epoch;
+                aaCopyReplid(e->origin_replid, origin_replid);
+                e->offset = offset;
+                e->last_contig_hlc = last_contig_hlc;
+            } else if (epoch == e->epoch && strcmp(e->origin_replid, origin_replid) == 0) {
+                if (offset > e->offset) {
+                    e->offset = offset;
+                    e->last_contig_hlc = last_contig_hlc;
+                } else if (offset == e->offset && last_contig_hlc > e->last_contig_hlc) {
+                    e->last_contig_hlc = last_contig_hlc;
+                }
+            }
+            return;
+        }
+    }
+    aaPostSyncPromoteEntry *e = zcalloc(sizeof(*e));
+    e->shard_id = *shard_id;
+    aaCopyReplid(e->origin_replid, origin_replid);
+    e->epoch = epoch;
+    e->offset = offset;
+    e->last_contig_hlc = last_contig_hlc;
+    listAddNodeTail(aa_pending_post_sync_promote, e);
+}
+
+void aaRdbDiscardPendingPostSyncPromote(void) {
+    if (aa_pending_post_sync_promote) {
+        listRelease(aa_pending_post_sync_promote);
+        aa_pending_post_sync_promote = NULL;
+    }
+}
+
+void aaRdbCommitPendingPostSyncPromote(void) {
+    if (!aa_pending_post_sync_promote || listLength(aa_pending_post_sync_promote) == 0) {
+        aaRdbDiscardPendingPostSyncPromote();
+        return;
+    }
+    if (!server.aa_enabled) {
+        aaRdbDiscardPendingPostSyncPromote();
+        return;
+    }
+    server.aa_post_sync_merge_gen++;
+    aaEnsurePromoteList(&server.aa_post_sync_promote);
+    while (listLength(aa_pending_post_sync_promote) > 0) {
+        listNode *ln = listFirst(aa_pending_post_sync_promote);
+        aaPostSyncPromoteEntry *e = ln->value;
+        e->merge_gen = server.aa_post_sync_merge_gen;
+        ln->value = NULL;
+        listDelNode(aa_pending_post_sync_promote, ln);
+        listAddNodeTail(server.aa_post_sync_promote, e);
+    }
+    aaRdbDiscardPendingPostSyncPromote();
+    server.aa_post_sync_aof_rewrite_pending = 1;
+}
+
+int aaIsOriginPendingPostSyncPromote(const aaShardId *shard_id) {
+    if (!server.aa_post_sync_promote || !shard_id || !aaShardIdIsValid(shard_id)) return 0;
+    listIter li;
+    listNode *ln;
+    listRewind(server.aa_post_sync_promote, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        aaPostSyncPromoteEntry *e = ln->value;
+        if (aaShardIdEq(&e->shard_id, shard_id)) return 1;
+    }
+    return 0;
 }
 
 int aaEmitFrame(uint8_t op_type,

@@ -288,6 +288,7 @@ void aaAdvanceVReplEx(const aaShardId *shard_uuid,
                       uint64_t hlc,
                       int advance_offset);
 void aaSetVReplDurable(const aaShardId *shard_uuid, uint16_t deployment_id, uint64_t durable_offset);
+int aaIsFsyncGated(void);
 void aaWritePeerProto(client *c, const char *buf, size_t len);
 void aaPeerOnDisconnect(client *c);
 
@@ -324,6 +325,24 @@ int aaEmitFrame(uint8_t op_type,
                 robj **sub_argv,
                 int sub_argc);
 int aaEmitSlotFlushEpoch(struct serverDb *db, int slot, uint64_t hlc, uint16_t deployment_id, uint64_t epoch);
+typedef struct aaPostSyncPromoteEntry {
+    aaShardId shard_id;
+    char origin_replid[AA_REPLID_SIZE + 1];
+    uint64_t epoch;
+    uint64_t offset;
+    uint64_t last_contig_hlc;
+    uint64_t merge_gen;
+} aaPostSyncPromoteEntry;
+
+void aaStagePendingPostSyncPromote(const aaShardId *shard_id,
+                                   const char *origin_replid,
+                                   uint64_t epoch,
+                                   uint64_t offset,
+                                   uint64_t last_contig_hlc);
+void aaRdbCommitPendingPostSyncPromote(void);
+void aaRdbDiscardPendingPostSyncPromote(void);
+int aaIsOriginPendingPostSyncPromote(const aaShardId *shard_id);
+
 /* Retired CRDT writer identity persisted until post-retirement GC sweep completes */
 typedef struct aaRetiredWriter {
     uint16_t deployment_id;
