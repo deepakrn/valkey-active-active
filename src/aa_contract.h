@@ -36,6 +36,7 @@ AA_STATIC_ASSERT(sizeof(aaShardId) == AA_SHARD_ID_WIRE_BYTES, "aaShardId must be
 
 /* RDB 82 format version for Active-Active snapshots (preserves 242 RDB_OPCODE_UPDATE) */
 #define RDB_VERSION_AA 82
+#define AA_MAX_RDB_VECTOR_ENTRIES 65536U
 
 /* Metadata Slot Registry IDs (composable per-object metadata) */
 #define AA_META_SLOT_KEY 0
@@ -66,6 +67,22 @@ AA_STATIC_ASSERT(sizeof(aaShardId) == AA_SHARD_ID_WIRE_BYTES, "aaShardId must be
 
 #define AA_EPOCH_MODE_STANDALONE 1
 #define AA_EPOCH_MODE_CLUSTER    2
+
+/* Strict decimal u64 parser rejecting leading zeros (except "0"). */
+static inline int aaParseStrictU64NoLeadZero(const char *s, size_t len, uint64_t *out) {
+    if (!s || len == 0 || !out) return 0;
+    if (len > 1 && s[0] == '0') return 0;
+    uint64_t val = 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < '0' || c > '9') return 0;
+        uint64_t d = (uint64_t)(c - '0');
+        if (val > (UINT64_MAX - d) / 10ULL) return 0;
+        val = val * 10ULL + d;
+    }
+    *out = val;
+    return 1;
+}
 
 #define AA_REPLID_SIZE 40
 
