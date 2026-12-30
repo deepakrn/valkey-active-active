@@ -5,6 +5,7 @@
  */
 
 #include "cluster_migrateslots.h"
+#include "aa.h"
 #include "bio.h"
 #include "io_threads.h"
 #include "module.h"
@@ -94,6 +95,18 @@ typedef struct slotMigrationJob {
     sds response_buf;
     sds auth_user;     /* User used for AUTH of the export job. */
     sds auth_password; /* Password used for AUTH of the export job */
+
+    /* Active-Active in-band tail fence confirmation before relinquishing exported slot data. */
+    uint64_t aa_tail_fence_token;
+    uint64_t aa_last_tail_fence_seen;
+    uint64_t aa_tail_max_hlc;
+    int aa_tail_confirmed;
+    /* Active-Active pre-pause watermark barrier ensuring the source has caught up
+     * to every stream the target already applied before ownership cutover. */
+    aaVReplWatermarkEntry *aa_w_target;
+    size_t aa_w_target_count;
+    int aa_has_w_target;
+    mstime_t aa_w_target_deadline;
 } slotMigrationJob;
 
 static bool isSlotMigrationJobFinished(slotMigrationJob *job);
@@ -108,6 +121,11 @@ static const char *slotMigrationJobStateToString(slotMigrationJobState state);
 static void updateSlotMigrationJobState(slotMigrationJob *job,
                                         slotMigrationJobState state);
 static void sendSyncSlotsMessage(slotMigrationJob *job, const char *subcommand);
+static void sendSyncSlotsMessageWithU64(slotMigrationJob *job, const char *subcommand, uint64_t value);
+static void sendSyncSlotsMessageWithTwoU64(slotMigrationJob *job, const char *subcommand, uint64_t v1, uint64_t v2);
+static void sendSyncSlotsAaWatermark(slotMigrationJob *job);
+static uint64_t computeSlotRangesMaxHlcAA(list *slot_ranges);
+static int parseStrictU64AA(const char *s, size_t len, uint64_t *out);
 static void proceedWithSlotMigration(slotMigrationJob *job);
 static slotMigrationJob *createSlotExportJob(clusterNode *target_node,
                                              list *slot_ranges,
@@ -385,6 +403,7 @@ void delKeysNotOwnedByMyself(list *slot_ranges) {
         for (int i = range->start_slot; i <= range->end_slot; i++) {
             if (server.cluster->slots[i] != server.cluster->myself) {
                 delKeysInSlot(i, 1, true, false);
+                aaClearSlotAuxMeta(i);
             }
         }
     }
@@ -748,6 +767,14 @@ void clusterCommandSyncSlotsEstablish(client *c) {
         return;
     }
 
+    /* Require TLS (when tls-replication yes and plaintext override is off)
+     * before attaching c->slot_migration_job, because AAFRAME trusts the
+     * established slot-migration stream as an authenticated internal handoff. */
+    if (server.aa_enabled && !c->flag.primary && c->id != CLIENT_ID_AOF && !aaIsInboundTlsAllowed(c)) {
+        addReplyError(c, "TLS required for Active-Active peer commands");
+        return;
+    }
+
     if (!mustObeyClient(c) && validateSlotMigrationCanStartOrReply(c) == C_ERR) {
         return;
     }
@@ -837,7 +864,25 @@ void clusterCommandSyncSlotsEstablish(client *c) {
         goto cleanup;
     }
 
+    aaVReplWatermarkEntry *w_target = NULL;
+    size_t w_target_count = 0;
+    if (server.aa_enabled && !is_tracking_only) {
+        /* Capture W_target before creating the import job so a fail-closed abort
+         * never leaves slot_importing[slot] armed on the target. */
+        const char *wm_err = NULL;
+        if (aaCaptureVReplWatermark(&w_target, &w_target_count, &wm_err) != C_OK) {
+            addReplyErrorFormat(c, "Cannot establish AA slot import: %s",
+                                wm_err ? wm_err : "watermark capture failed");
+            goto cleanup;
+        }
+    }
+
     slotMigrationJob *job = createSlotImportJob(c, source_node, name, slot_ranges, server.db);
+    if (server.aa_enabled && !is_tracking_only) {
+        job->aa_w_target = w_target;
+        job->aa_w_target_count = w_target_count;
+        job->aa_has_w_target = 1;
+    }
     fireModuleSlotMigrationEvent(job, VALKEYMODULE_SUBEVENT_ATOMIC_SLOT_MIGRATION_IMPORT_STARTED);
     slotMigrationJobListAdd(job, true);
     /* A forkless sync that is still scanning would drop the migration's
@@ -879,6 +924,14 @@ void clusterCommandSyncSlotsSnapshotEof(client *c) {
               "Slot migration %s successfully received slot snapshot. "
               "Beginning incremental stream...",
               c->slot_migration_job->description);
+    if (server.aa_enabled) {
+        if (!c->slot_migration_job->aa_has_w_target) {
+            finishSlotMigrationJob(c->slot_migration_job, SLOT_MIGRATION_JOB_FAILED,
+                                   "Missing AA W_target watermark on import");
+            return;
+        }
+        sendSyncSlotsAaWatermark(c->slot_migration_job);
+    }
     sendSyncSlotsMessage(c->slot_migration_job, "REQUEST-PAUSE");
     updateSlotMigrationJobState(c->slot_migration_job,
                                 SLOT_IMPORT_WAITING_FOR_PAUSED);
@@ -902,7 +955,13 @@ void clusterCommandSyncSlotsPaused(client *c) {
                                "Unexpected state machine transition");
         return;
     }
-    sendSyncSlotsMessage(c->slot_migration_job, "REQUEST-FAILOVER");
+    if (server.aa_enabled) {
+        sendSyncSlotsMessageWithU64(c->slot_migration_job,
+                                    "REQUEST-FAILOVER",
+                                    c->slot_migration_job->aa_last_tail_fence_seen);
+    } else {
+        sendSyncSlotsMessage(c->slot_migration_job, "REQUEST-FAILOVER");
+    }
     updateSlotMigrationJobState(c->slot_migration_job,
                                 SLOT_IMPORT_FAILOVER_REQUESTED);
 }
@@ -1008,6 +1067,23 @@ void clusterCommandSyncSlotsFinish(client *c) {
      * job. Otherwise follow the primary's outcome, which is authoritative for
      * the replica's tracking job. */
     if (job->state == target_state) return;
+    if (server.aa_enabled && target_state != SLOT_MIGRATION_JOB_SUCCESS &&
+        !nodeIsPrimary(server.cluster->myself) && !server.loading) {
+        /* delKeysInSlot() only propagates DEL for live keys, so clear aborted-import
+         * tombstones and ttl_meta directly on local HA replicas. */
+        clusterNode *owner = clusterNodeGetPrimary(server.cluster->myself);
+        listIter li;
+        listNode *ln;
+        listRewind(job->slot_ranges, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            slotRange *r = ln->value;
+            for (int s = r->start_slot; s <= r->end_slot; s++) {
+                if (!owner || clusterNodeIsReplica(owner) || server.cluster->slots[s] != owner) {
+                    aaClearSlotAuxMeta(s);
+                }
+            }
+        }
+    }
     finishSlotMigrationJob(job, target_state, message);
 }
 
@@ -1723,12 +1799,55 @@ void slotExportBeginStreaming(slotMigrationJob *job) {
               job->description);
 }
 
+bool clusterIsSlotPendingAaExportDrain(int slot) {
+    if (!server.aa_enabled || !server.cluster || !server.cluster->slot_migration_jobs) return false;
+    if (slot < 0 || slot >= CLUSTER_SLOTS) return false;
+    listIter li;
+    listNode *ln;
+    listRewind(server.cluster->slot_migration_jobs, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        slotMigrationJob *job = ln->value;
+        if (job->type != SLOT_MIGRATION_EXPORT) continue;
+        if (isSlotMigrationJobFinished(job)) continue;
+        if (job->aa_tail_fence_token > 0 && !job->aa_tail_confirmed &&
+            isSlotInSlotRanges(slot, job->slot_ranges)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* Attempt to pause the provided slot export job. If we can pause, the state
  * will be updated to SLOT_EXPORT_FAILOVER_PAUSED and the PAUSED subcommand is
  * sent to the target. Otherwise, there is no effect. */
 int slotExportTryDoPause(slotMigrationJob *job) {
     serverAssert(job->type == SLOT_MIGRATION_EXPORT);
 
+    if (server.aa_enabled) {
+        if (!job->aa_has_w_target) {
+            finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_FAILED,
+                                   "Missing AA W_target watermark");
+            return C_ERR;
+        }
+        const char *wm_err = NULL;
+        aaWatermarkCheckResult wm_res =
+            aaCheckSourceCaughtUpToWatermark(job->aa_w_target, job->aa_w_target_count, &wm_err);
+        if (wm_res == AA_WM_FATAL) {
+            finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_FAILED,
+                                   (char *)(wm_err ? wm_err : "AA W_target watermark check failed"));
+            return C_ERR;
+        }
+        if (wm_res == AA_WM_WAIT) {
+            if (job->aa_w_target_deadline == 0) {
+                job->aa_w_target_deadline = mstime() + server.cluster_mf_timeout * CLUSTER_MF_PAUSE_MULT;
+            }
+            if (mstime() >= job->aa_w_target_deadline) {
+                finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_FAILED,
+                                       "Timed out waiting for AA W_target catch-up");
+            }
+            return C_ERR;
+        }
+    }
     if (server.debug_slot_migration_prevent_pause ||
         (server.slot_migration_max_failover_repl_bytes >= 0 &&
          job->client->reply_bytes > (size_t)server.slot_migration_max_failover_repl_bytes)) {
@@ -1738,9 +1857,23 @@ int slotExportTryDoPause(slotMigrationJob *job) {
               "Pausing writes (remaining_repl_size is %lld) to allow slot migration %s to finalize failover.",
               job->client->reply_bytes, job->description);
     job->mf_end = mstime() + server.cluster_mf_timeout * CLUSTER_MF_PAUSE_MULT;
+    if (server.aa_enabled) {
+        job->aa_tail_fence_token = ++server.aa_slot_fence_seq;
+        if (job->aa_tail_fence_token == 0) {
+            job->aa_tail_fence_token = ++server.aa_slot_fence_seq;
+        }
+        job->aa_tail_confirmed = 0;
+    }
     pauseActions(PAUSE_DURING_SLOT_MIGRATION, job->mf_end,
                  PAUSE_ACTIONS_CLIENT_WRITE_SET);
-    sendSyncSlotsMessage(job, "PAUSED");
+    if (server.aa_enabled) {
+        /* Emit in-band tail fence (with migrated max_hlc) on SYNCSLOTS ahead of PAUSED. */
+        uint64_t max_hlc = computeSlotRangesMaxHlcAA(job->slot_ranges);
+        sendSyncSlotsMessageWithTwoU64(job, "TAIL-FENCE", job->aa_tail_fence_token, max_hlc);
+        sendSyncSlotsMessage(job, "PAUSED");
+    } else {
+        sendSyncSlotsMessage(job, "PAUSED");
+    }
     return C_OK;
 }
 
@@ -1769,13 +1902,15 @@ void clusterCommandSyncSlotsRequestPause(client *c) {
         slotExportBeginStreaming(c->slot_migration_job);
     }
 
-    if (slotExportTryDoPause(c->slot_migration_job) == C_ERR) {
-        updateSlotMigrationJobState(c->slot_migration_job,
-                                    SLOT_EXPORT_WAITING_TO_PAUSE);
+    slotMigrationJob *job = c->slot_migration_job;
+    if (slotExportTryDoPause(job) == C_ERR) {
+        /* finishSlotMigrationJob() clears c->slot_migration_job via resetSlotMigrationJob(),
+         * so check c->slot_migration_job first to avoid dereferencing NULL on fatal failure. */
+        if (!c->slot_migration_job || !isSlotMigrationJobInProgress(job)) return;
+        updateSlotMigrationJobState(job, SLOT_EXPORT_WAITING_TO_PAUSE);
         return;
     }
-    updateSlotMigrationJobState(c->slot_migration_job,
-                                SLOT_EXPORT_FAILOVER_PAUSED);
+    updateSlotMigrationJobState(job, SLOT_EXPORT_FAILOVER_PAUSED);
 }
 
 /* Sent by the target to the source to request final authorization for
@@ -1809,6 +1944,36 @@ void clusterCommandSyncSlotsRequestFailover(client *c) {
         finishSlotMigrationJob(c->slot_migration_job, SLOT_MIGRATION_JOB_FAILED,
                                "Unpaused before failover completed");
         return;
+    }
+
+    if (server.aa_enabled) {
+        slotMigrationJob *job = c->slot_migration_job;
+        if (c->argc < 4) {
+            serverLog(LL_WARNING,
+                      "AA: Holding slot migration %s in read-only drain (missing tail-fence confirmation token).",
+                      job->description);
+            addReplyError(c, "-TRYAGAIN AA slot export tail not yet confirmed");
+            return;
+        }
+        uint64_t confirmed_token = 0;
+        sds tok_sds = objectGetVal(c->argv[3]);
+        if (parseStrictU64AA(tok_sds, sdslen(tok_sds), &confirmed_token) != C_OK) {
+            addReplyError(c, "-ERR invalid tail-fence token");
+            return;
+        }
+        /* Fail closed unless a tail-fence token was actually emitted and the
+         * target confirms the exact nonzero token. */
+        if (job->aa_tail_fence_token == 0 || confirmed_token == 0 ||
+            confirmed_token != job->aa_tail_fence_token) {
+            serverLog(LL_WARNING,
+                      "AA: Holding slot migration %s in read-only drain (confirmed_token=%llu != expected=%llu).",
+                      job->description,
+                      (unsigned long long)confirmed_token,
+                      (unsigned long long)job->aa_tail_fence_token);
+            addReplyError(c, "-TRYAGAIN AA slot export tail not yet confirmed");
+            return;
+        }
+        job->aa_tail_confirmed = 1;
     }
 
     /* Renew our pause to help ensure we don't unpause before the gossip is
@@ -2106,7 +2271,24 @@ void clusterUpdateSlotExportsOnOwnershipChange(void) {
             finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_FAILED,
                                    "Slots are no longer owned by myself");
         } else if (migration_done) {
-            finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_SUCCESS, NULL);
+            if (server.aa_enabled && job->aa_tail_fence_token > 0 && !job->aa_tail_confirmed) {
+                /* Bound the unconfirmed drain wait so a missing confirmation
+                 * never pins mf_end/slot data indefinitely after ownership moves. */
+                if ((job->mf_end > 0 && mstime() >= job->mf_end) ||
+                    (job->mf_end == 0 && (server.unixtime - job->last_update) * 1000LL >= CLUSTER_OPERATION_TIMEOUT)) {
+                    serverLog(LL_WARNING,
+                              "AA: Slot migration %s export tail confirmation timed out; failing job.",
+                              job->description);
+                    finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_FAILED,
+                                           "AA export tail confirmation timed out");
+                } else {
+                    serverLog(LL_WARNING,
+                              "AA: Slot migration %s ownership changed before export tail confirmed; keeping slot data for drain.",
+                              job->description);
+                }
+            } else {
+                finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_SUCCESS, NULL);
+            }
         }
         if (job->mf_end) {
             paused++;
@@ -2493,6 +2675,9 @@ void freeSlotMigrationJob(void *o) {
     sdsfree(job->status_msg);
     sdsfree(job->response_buf);
     sdsfree(job->description);
+    zfree(job->aa_w_target);
+    job->aa_w_target = NULL;
+    job->aa_w_target_count = 0;
     zfree(o);
 }
 
@@ -2773,6 +2958,266 @@ void sendSyncSlotsMessage(slotMigrationJob *job, const char *subcommand) {
     if (!old_flags.pushing) job->client->flag.pushing = 0;
 }
 
+static void sendSyncSlotsMessageWithU64(slotMigrationJob *job, const char *subcommand, uint64_t value) {
+    serverAssert(job->client);
+    char buf[32];
+    int len = ull2string(buf, sizeof(buf), (unsigned long long)value);
+    ClientFlags old_flags = job->client->flag;
+    if (job->type == SLOT_MIGRATION_IMPORT) {
+        job->client->flag.pushing = 1;
+    }
+    addReplyArrayLen(job->client, 4);
+    addReplyBulkCString(job->client, "CLUSTER");
+    addReplyBulkCString(job->client, "SYNCSLOTS");
+    addReplyBulkCString(job->client, subcommand);
+    addReplyBulkCBuffer(job->client, buf, (size_t)len);
+    if (!old_flags.pushing) job->client->flag.pushing = 0;
+}
+
+static uint64_t computeSlotRangesMaxHlcAA(list *slot_ranges) {
+    if (!slot_ranges) return 0;
+    uint64_t max_hlc = 0;
+    serverDb *db;
+    forEachCreatedDb(db) {
+        listIter li;
+        listNode *ln;
+        listRewind(slot_ranges, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            slotRange *r = ln->value;
+            int start = r->start_slot < 0 ? 0 : r->start_slot;
+            int end = r->end_slot >= CLUSTER_SLOTS ? CLUSTER_SLOTS - 1 : r->end_slot;
+            for (int slot = start; slot <= end; slot++) {
+                if (db->keys && kvstoreHashtableSize(db->keys, slot) > 0) {
+                    kvstoreHashtableIterator *di = kvstoreGetHashtableIterator(db->keys, slot, HASHTABLE_ITER_SAFE);
+                    void *next;
+                    while (kvstoreHashtableIteratorNext(di, &next)) {
+                        aaKeyMeta *km = aaGetKeyMeta((const robj *)next);
+                        if (km && km->hlc > max_hlc) max_hlc = km->hlc;
+                    }
+                    kvstoreReleaseHashtableIterator(di);
+                }
+                if (db->tombstones && kvstoreHashtableSize(db->tombstones, slot) > 0) {
+                    kvstoreHashtableIterator *di = kvstoreGetHashtableIterator(db->tombstones, slot, HASHTABLE_ITER_SAFE);
+                    void *next;
+                    while (kvstoreHashtableIteratorNext(di, &next)) {
+                        aaTombstone *t = next;
+                        if (t && t->delete_hlc > max_hlc) max_hlc = t->delete_hlc;
+                    }
+                    kvstoreReleaseHashtableIterator(di);
+                }
+                if (db->ttl_meta && kvstoreHashtableSize(db->ttl_meta, slot) > 0) {
+                    kvstoreHashtableIterator *di = kvstoreGetHashtableIterator(db->ttl_meta, slot, HASHTABLE_ITER_SAFE);
+                    void *next;
+                    while (kvstoreHashtableIteratorNext(di, &next)) {
+                        aaTtlMeta *m = next;
+                        if (m && m->ttl_hlc > max_hlc) max_hlc = m->ttl_hlc;
+                    }
+                    kvstoreReleaseHashtableIterator(di);
+                }
+                if (db->aa_slot_flush_meta && db->aa_slot_flush_meta[slot].flush_hlc > max_hlc) {
+                    max_hlc = db->aa_slot_flush_meta[slot].flush_hlc;
+                }
+            }
+        }
+    }
+    return max_hlc;
+}
+
+static void sendSyncSlotsAaWatermark(slotMigrationJob *job) {
+    serverAssert(job->client);
+    ClientFlags old_flags = job->client->flag;
+    if (job->type == SLOT_MIGRATION_IMPORT) {
+        /* Import clients run with reply_off=1, so push temporarily to emit control frames. */
+        job->client->flag.pushing = 1;
+    }
+    char cnt_buf[32];
+    int cnt_len = ull2string(cnt_buf, sizeof(cnt_buf), (unsigned long long)job->aa_w_target_count);
+    addReplyArrayLen(job->client, 4 + 5 * (long)job->aa_w_target_count);
+    addReplyBulkCString(job->client, "CLUSTER");
+    addReplyBulkCString(job->client, "SYNCSLOTS");
+    addReplyBulkCString(job->client, "AA-WATERMARK");
+    addReplyBulkCBuffer(job->client, cnt_buf, (size_t)cnt_len);
+    for (size_t i = 0; i < job->aa_w_target_count; i++) {
+        const aaVReplWatermarkEntry *w = &job->aa_w_target[i];
+        char sid_buf[AA_SHARD_ID_STR_MAX + 1];
+        char dep_buf[16], ep_buf[32], off_buf[32];
+        aaShardIdToStr(&w->shard_id, sid_buf);
+        int dep_len = ull2string(dep_buf, sizeof(dep_buf), (unsigned long long)w->deployment_id);
+        int ep_len = ull2string(ep_buf, sizeof(ep_buf), (unsigned long long)w->epoch);
+        int off_len = ull2string(off_buf, sizeof(off_buf), (unsigned long long)w->target_offset);
+        addReplyBulkCString(job->client, sid_buf);
+        addReplyBulkCBuffer(job->client, dep_buf, (size_t)dep_len);
+        addReplyBulkCBuffer(job->client, w->origin_replid, AA_REPLID_SIZE);
+        addReplyBulkCBuffer(job->client, ep_buf, (size_t)ep_len);
+        addReplyBulkCBuffer(job->client, off_buf, (size_t)off_len);
+    }
+    if (!old_flags.pushing) job->client->flag.pushing = 0;
+}
+
+static void clusterCommandSyncSlotsAaWatermark(client *c) {
+    if (!server.aa_enabled) {
+        addReplyError(c, "Active-Active is not enabled");
+        return;
+    }
+    slotMigrationJob *job = c->slot_migration_job;
+    if (!job || !isSlotMigrationJobInProgress(job) ||
+        job->type != SLOT_MIGRATION_EXPORT ||
+        (job->state != SLOT_EXPORT_SNAPSHOTTING && job->state != SLOT_EXPORT_STREAMING) ||
+        job->aa_has_w_target) {
+        if (job && isSlotMigrationJobInProgress(job)) {
+            finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_FAILED,
+                                   "Unexpected AA-WATERMARK state");
+        } else {
+            addReplyError(c, "CLUSTER SYNCSLOTS AA-WATERMARK should only be used by exporting slot migration clients");
+        }
+        return;
+    }
+    if (c->argc < 4) {
+        finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_FAILED, "Malformed AA-WATERMARK");
+        return;
+    }
+    uint64_t count = 0;
+    sds cnt_sds = objectGetVal(c->argv[3]);
+    if (parseStrictU64AA(cnt_sds, sdslen(cnt_sds), &count) != C_OK ||
+        count > AA_MAX_WATERMARK_ENTRIES ||
+        (size_t)c->argc != 4 + 5 * (size_t)count) {
+        finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_FAILED, "Malformed AA-WATERMARK");
+        return;
+    }
+    aaVReplWatermarkEntry *entries =
+        (count > 0) ? zcalloc((size_t)count * sizeof(*entries)) : NULL;
+    for (size_t i = 0; i < (size_t)count; i++) {
+        size_t base = 4 + 5 * i;
+        sds sid_sds = objectGetVal(c->argv[base]);
+        sds dep_sds = objectGetVal(c->argv[base + 1]);
+        sds rep_sds = objectGetVal(c->argv[base + 2]);
+        sds ep_sds = objectGetVal(c->argv[base + 3]);
+        sds off_sds = objectGetVal(c->argv[base + 4]);
+        aaVReplWatermarkEntry *ent = &entries[i];
+        uint64_t dep = 0;
+        if (aaShardIdFromStr(sid_sds, sdslen(sid_sds), &ent->shard_id) != C_OK ||
+            !aaShardIdIsValid(&ent->shard_id) ||
+            parseStrictU64AA(dep_sds, sdslen(dep_sds), &dep) != C_OK ||
+            dep == 0 || dep > 65534 ||
+            sdslen(rep_sds) != AA_REPLID_SIZE ||
+            parseStrictU64AA(ep_sds, sdslen(ep_sds), &ent->epoch) != C_OK ||
+            parseStrictU64AA(off_sds, sdslen(off_sds), &ent->target_offset) != C_OK) {
+            zfree(entries);
+            finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_FAILED, "Malformed AA-WATERMARK");
+            return;
+        }
+        for (size_t k = 0; k < AA_REPLID_SIZE; k++) {
+            char ch = rep_sds[k];
+            if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))) {
+                zfree(entries);
+                finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_FAILED, "Malformed AA-WATERMARK");
+                return;
+            }
+        }
+        for (size_t j = 0; j < i; j++) {
+            if (aaShardIdEq(&entries[j].shard_id, &ent->shard_id)) {
+                zfree(entries);
+                finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_FAILED, "Malformed AA-WATERMARK");
+                return;
+            }
+        }
+        ent->deployment_id = (uint16_t)dep;
+        memcpy(ent->origin_replid, rep_sds, AA_REPLID_SIZE);
+        ent->origin_replid[AA_REPLID_SIZE] = '\0';
+    }
+    job->aa_w_target = entries;
+    job->aa_w_target_count = (size_t)count;
+    job->aa_has_w_target = 1;
+}
+
+static void sendSyncSlotsMessageWithTwoU64(slotMigrationJob *job, const char *subcommand, uint64_t v1, uint64_t v2) {
+    serverAssert(job->client);
+    char buf1[32], buf2[32];
+    int len1 = ull2string(buf1, sizeof(buf1), (unsigned long long)v1);
+    int len2 = ull2string(buf2, sizeof(buf2), (unsigned long long)v2);
+    ClientFlags old_flags = job->client->flag;
+    if (job->type == SLOT_MIGRATION_IMPORT) {
+        job->client->flag.pushing = 1;
+    }
+    addReplyArrayLen(job->client, 5);
+    addReplyBulkCString(job->client, "CLUSTER");
+    addReplyBulkCString(job->client, "SYNCSLOTS");
+    addReplyBulkCString(job->client, subcommand);
+    addReplyBulkCBuffer(job->client, buf1, (size_t)len1);
+    addReplyBulkCBuffer(job->client, buf2, (size_t)len2);
+    if (!old_flags.pushing) job->client->flag.pushing = 0;
+}
+
+static int parseStrictU64AA(const char *s, size_t len, uint64_t *out) {
+    if (!s || len == 0 || !out) return C_ERR;
+    if (len > 1 && s[0] == '0') return C_ERR;
+    uint64_t v = 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char ch = (unsigned char)s[i];
+        if (ch < '0' || ch > '9') return C_ERR;
+        uint64_t d = (uint64_t)(ch - '0');
+        if (v > (UINT64_MAX - d) / 10ULL) return C_ERR;
+        v = v * 10ULL + d;
+    }
+    *out = v;
+    return C_OK;
+}
+
+/* Sent in-band by the source immediately before PAUSED with both the stream
+ * delivery token and the maximum HLC across all migrated slot metadata.
+ * Advancing the target's HLC strictly past max_hlc guarantees subsequent
+ * live writes on the new owner sort cleanly after migrated keys without
+ * relying on equal-(hlc, deployment_id) tie-breaking. */
+void clusterCommandSyncSlotsTailFence(client *c) {
+    if (!server.aa_enabled) {
+        addReplyError(c, "Active-Active is not enabled");
+        return;
+    }
+    if (!c->slot_migration_job) {
+        addReplyError(c, "CLUSTER SYNCSLOTS TAIL-FENCE should only be used by slot "
+                         "migration clients");
+        return;
+    }
+    serverAssert(isSlotMigrationJobInProgress(c->slot_migration_job));
+    if (c->slot_migration_job->state != SLOT_IMPORT_WAITING_FOR_PAUSED) {
+        serverLog(LL_WARNING,
+                  "Received unexpected CLUSTER SYNCSLOTS TAIL-FENCE from slot "
+                  "migration %s. Failing migration.",
+                  c->slot_migration_job->description);
+        finishSlotMigrationJob(c->slot_migration_job, SLOT_MIGRATION_JOB_FAILED,
+                               "Unexpected state machine transition");
+        return;
+    }
+    /* Fail the migration job directly on malformed TAIL-FENCE frames because
+     * the SYNCSLOTS import stream runs with reply_off=1. */
+    if (c->argc != 5) {
+        finishSlotMigrationJob(c->slot_migration_job, SLOT_MIGRATION_JOB_FAILED,
+                               "Malformed AA TAIL-FENCE");
+        return;
+    }
+    uint64_t token = 0, max_hlc = 0;
+    sds tok_sds = objectGetVal(c->argv[3]);
+    sds hlc_sds = objectGetVal(c->argv[4]);
+    if (parseStrictU64AA(tok_sds, sdslen(tok_sds), &token) != C_OK || token == 0 ||
+        parseStrictU64AA(hlc_sds, sdslen(hlc_sds), &max_hlc) != C_OK) {
+        finishSlotMigrationJob(c->slot_migration_job, SLOT_MIGRATION_JOB_FAILED,
+                               "Malformed AA TAIL-FENCE");
+        return;
+    }
+    /* Fail closed before ownership cutover on skew rejection, HLC overflow, or
+     * borrow exhaustion rather than clamping silently and creating ties. */
+    if (aaAdvanceLocalHlcPast(max_hlc) != C_OK) {
+        serverLog(LL_WARNING,
+                  "AA: Failed advancing local HLC past migrated max_hlc=%llu for slot migration %s; aborting before cutover.",
+                  (unsigned long long)max_hlc, c->slot_migration_job->description);
+        finishSlotMigrationJob(c->slot_migration_job, SLOT_MIGRATION_JOB_FAILED,
+                               "AA tail-fence HLC advance failed");
+        return;
+    }
+    c->slot_migration_job->aa_last_tail_fence_seen = token;
+    c->slot_migration_job->aa_tail_max_hlc = max_hlc;
+}
+
 /* Cleanup any finished slot migrations when we are over the max log length. */
 void clusterCleanupSlotMigrationLog(size_t max_len) {
     if (!server.cluster_enabled || !server.cluster) return;
@@ -2920,9 +3365,19 @@ void clusterCommandSyncSlots(client *c) {
         clusterCommandSyncSlotsSnapshotEof(c);
         return;
     }
+    if (!strcasecmp(objectGetVal(c->argv[2]), "aa-watermark")) {
+        /* CLUSTER SYNCSLOTS AA-WATERMARK <count> [<sid> <dep> <replid> <epoch> <off>]... */
+        clusterCommandSyncSlotsAaWatermark(c);
+        return;
+    }
     if (!strcasecmp(objectGetVal(c->argv[2]), "request-pause")) {
         /* CLUSTER SYNCSLOTS REQUEST-PAUSE */
         clusterCommandSyncSlotsRequestPause(c);
+        return;
+    }
+    if (!strcasecmp(objectGetVal(c->argv[2]), "tail-fence")) {
+        /* CLUSTER SYNCSLOTS TAIL-FENCE <token> <max_hlc> */
+        clusterCommandSyncSlotsTailFence(c);
         return;
     }
     if (!strcasecmp(objectGetVal(c->argv[2]), "paused")) {

@@ -698,6 +698,7 @@ void aaInitServer(void) {
     if (server.aa_fullsync_load_budget_us <= 0) server.aa_fullsync_load_budget_us = (long long)AA_FULLSYNC_LOAD_BUDGET_US_DEFAULT;
     if (server.aa_fullsync_load_max_keys <= 0) server.aa_fullsync_load_max_keys = (int)AA_FULLSYNC_LOAD_MAX_KEYS_DEFAULT;
     server.aa_incr_load = NULL;
+    server.aa_slot_fence_seq = 0;
     server.aa_fenced_drops_total = 0;
     server.aa_router_reroutes_total = 0;
     server.aa_failover_epoch = 0;
@@ -3813,6 +3814,7 @@ static int aaSlotIsOwnedForFrame(int slot, int is_slot_migration) {
     if (clusterIsSlotImporting(slot)) return 1;
     if (getImportingSlotSource(slot) != NULL) return 1;
     if (clusterIsSlotExporting(slot)) return 1;
+    if (clusterIsSlotPendingAaExportDrain(slot)) return 1;
     clusterNode *owner = clusterNodeGetPrimary(server.cluster->myself);
     if (!owner || clusterNodeIsReplica(owner)) return 0;
     return server.cluster->slots[slot] == owner;
@@ -10694,6 +10696,164 @@ void aaApplyAofLineageHeader(const char *vrepl, size_t vrepl_len, const char *vr
     }
     sdsfreesplitres(parts, cnt);
     sdsfree(copy);
+}
+
+/* Capture the target's per-stream cursor watermark at slot-import establish time.
+ * Includes the source shard and all foreign streams (excluding self), and fails
+ * closed if any dedup ring contains entries from a divergent origin_replid. */
+int aaCaptureVReplWatermark(aaVReplWatermarkEntry **out_entries,
+                            size_t *out_count,
+                            const char **out_err) {
+    if (out_entries) *out_entries = NULL;
+    if (out_count) *out_count = 0;
+    if (out_err) *out_err = NULL;
+    if (!out_entries || !out_count) {
+        if (out_err) *out_err = "invalid watermark output arguments";
+        return C_ERR;
+    }
+    if (!server.aa_v_repl || listLength(server.aa_v_repl) == 0) return C_OK;
+
+    aaVReplWatermarkEntry *arr = NULL;
+    size_t cap = 0, cnt = 0;
+    listIter li;
+    listNode *ln;
+    listRewind(server.aa_v_repl, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        aaOriginOffset *v = ln->value;
+        if (aaShardIdEq(&v->shard_id, &server.aa_shard_id)) continue;
+
+        int has_active_replid = (v->origin_replid[0] != '\0' && !aaIsAllZeroHex40(v->origin_replid));
+        uint64_t max_off = v->offset;
+        if (v->seen_count > 0) {
+            if (!has_active_replid) {
+                zfree(arr);
+                if (out_err) *out_err = "dedup ring non-empty with unknown origin_replid";
+                return C_ERR;
+            }
+            uint64_t active_rhash = aaReplidHash64(v->origin_replid);
+            for (size_t i = 0; i < v->seen_count; i++) {
+                size_t idx = (v->seen_head + i) % v->seen_cap;
+                const aaDedupEntry *e = &v->seen_entries[idx];
+                if (e->replid_hash != active_rhash) {
+                    zfree(arr);
+                    if (out_err) *out_err = "foreign-replid orphan entry present in dedup ring";
+                    return C_ERR;
+                }
+                if (e->offset > max_off) max_off = e->offset;
+            }
+        }
+        if (cnt >= AA_MAX_WATERMARK_ENTRIES) {
+            zfree(arr);
+            if (out_err) *out_err = "watermark stream count exceeds limit";
+            return C_ERR;
+        }
+        if (cnt == cap) {
+            size_t ncap = (cap == 0) ? 16 : cap * 2;
+            if (ncap > AA_MAX_WATERMARK_ENTRIES) ncap = AA_MAX_WATERMARK_ENTRIES;
+            arr = zrealloc(arr, ncap * sizeof(*arr));
+            cap = ncap;
+        }
+        aaVReplWatermarkEntry *ent = &arr[cnt++];
+        ent->shard_id = v->shard_id;
+        ent->deployment_id = v->deployment_id;
+        aaCopyReplid(ent->origin_replid, v->origin_replid);
+        ent->epoch = v->epoch;
+        ent->target_offset = max_off;
+    }
+    *out_entries = arr;
+    *out_count = cnt;
+    return C_OK;
+}
+
+/* Verify on the migrating source that every stream applied on the target has been
+ * applied locally up to W_target before pausing writes and cutting over ownership. */
+aaWatermarkCheckResult aaCheckSourceCaughtUpToWatermark(const aaVReplWatermarkEntry *entries,
+                                                        size_t count,
+                                                        const char **out_err) {
+    if (out_err) *out_err = NULL;
+    for (size_t i = 0; i < count; i++) {
+        const aaVReplWatermarkEntry *w = &entries[i];
+        if (aaShardIdEq(&w->shard_id, &server.aa_shard_id)) {
+            if (aaIsAllZeroHex40(w->origin_replid) && w->epoch == 0 && w->target_offset == 0) {
+                continue;
+            }
+            if (w->deployment_id != (uint16_t)server.aa_deployment_id) {
+                if (out_err) *out_err = "self stream deployment_id mismatch";
+                return AA_WM_FATAL;
+            }
+            if (aaCurrentEpoch() != w->epoch) {
+                if (out_err) *out_err = "self stream failover_epoch mismatch";
+                return AA_WM_FATAL;
+            }
+            if (strncmp(server.replid, w->origin_replid, AA_REPLID_SIZE) != 0) {
+                if (out_err) *out_err = "self stream origin_replid mismatch";
+                return AA_WM_FATAL;
+            }
+            aaOriginBacklog *sb = aaFindOriginBacklog(&server.aa_shard_id);
+            uint64_t self_end = sb ? sb->end_offset : 0;
+            if (self_end < w->target_offset) {
+                if (out_err) *out_err = "self stream origin backlog behind target watermark";
+                return AA_WM_FATAL;
+            }
+            continue;
+        }
+        if (aaIsAllZeroHex40(w->origin_replid) && w->target_offset == 0) {
+            continue;
+        }
+        aaOriginOffset *v = aaFindVRepl(&w->shard_id);
+        if (!v ||
+            ((v->origin_replid[0] == '\0' || aaIsAllZeroHex40(v->origin_replid)) &&
+             v->epoch == 0 && v->offset == 0)) {
+            return AA_WM_WAIT;
+        }
+        if (v->deployment_id != w->deployment_id) {
+            if (out_err) *out_err = "stream deployment_id mismatch";
+            return AA_WM_FATAL;
+        }
+        if (v->epoch != w->epoch) {
+            if (out_err) *out_err = "stream failover_epoch mismatch";
+            return AA_WM_FATAL;
+        }
+        if (strncmp(v->origin_replid, w->origin_replid, AA_REPLID_SIZE) != 0) {
+            if (out_err) *out_err = "stream origin_replid mismatch";
+            return AA_WM_FATAL;
+        }
+        if (v->offset < w->target_offset) {
+            return AA_WM_WAIT;
+        }
+    }
+    return AA_WM_OK;
+}
+
+/* Remove per-slot tombstones and TTL metadata after an aborted slot import while
+ * preserving the bounded aa_slot_flush_meta fence. */
+void aaClearSlotAuxMeta(int slot) {
+    if (!server.aa_enabled || slot < 0 || slot >= CLUSTER_SLOTS) return;
+    serverDb *db;
+    forEachCreatedDb(db) {
+        if (db->tombstones && kvstoreHashtableSize(db->tombstones, slot) > 0) {
+            kvstoreHashtableIterator *it =
+                kvstoreGetHashtableIterator(db->tombstones, slot, HASHTABLE_ITER_SAFE);
+            void *entry;
+            while (kvstoreHashtableIteratorNext(it, &entry)) {
+                aaTombstone *t = entry;
+                sds ksds = t->key_data + t->key_hdr_size;
+                kvstoreHashtableDelete(db->tombstones, slot, ksds);
+            }
+            kvstoreReleaseHashtableIterator(it);
+        }
+        if (db->ttl_meta && kvstoreHashtableSize(db->ttl_meta, slot) > 0) {
+            kvstoreHashtableIterator *it =
+                kvstoreGetHashtableIterator(db->ttl_meta, slot, HASHTABLE_ITER_SAFE);
+            void *entry;
+            while (kvstoreHashtableIteratorNext(it, &entry)) {
+                aaTtlMeta *m = entry;
+                sds ksds = m->key_data + m->key_hdr_size;
+                kvstoreHashtableDelete(db->ttl_meta, slot, ksds);
+            }
+            kvstoreReleaseHashtableIterator(it);
+        }
+    }
 }
 
 void aaClearSlotTtlMeta(int slot) {

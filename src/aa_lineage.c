@@ -2636,7 +2636,8 @@ int aaSlotBitmapCoversSelf(const uint8_t bmp[AA_SLOT_BITMAP_BYTES]) {
     if (server.cluster_enabled) {
         for (int s = 0; s < CLUSTER_SLOTS; s++) {
             if (clusterIsSlotImporting(s) ||
-                getImportingSlotSource(s) != NULL) {
+                getImportingSlotSource(s) != NULL ||
+                clusterIsSlotPendingAaExportDrain(s)) {
                 req_bmp[s >> 3] |= (uint8_t)(1U << (s & 7));
             }
         }
