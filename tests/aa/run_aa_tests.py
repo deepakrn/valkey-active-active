@@ -256,9 +256,101 @@ def test_inline_ttl_del_convergence() -> None:
             assert int(c1.cmd("PTTL", "ttl:sib")) > 0
 
 
+def test_rdb_version_81_default_off_parity() -> None:
+    """aa-enabled no emits VALKEY081 with zero AA opcodes (incl. 237/240); aa-enabled yes emits VALKEY082."""
+    from aa_testlib import _rdb_skip_len_or_enc, _rdb_skip_string
+
+    with ValkeyNode(aa_enabled=False) as plain:
+        with plain.client() as c:
+            c.cmd("SET", "p:s", "hello")
+            c.cmd("SET", "p:ttl", "expiring", "PX", "60000")
+            c.cmd("SET", "p:del", "gone")
+            c.cmd("DEL", "p:del")
+            c.cmd("HSET", "p:h", "f1", "v1")
+            c.cmd("SADD", "p:set", "m1", "m2")
+            c.cmd("SAVE")
+        rdb_path = plain.data_dir / "dump.rdb"
+        rdb_bytes = rdb_path.read_bytes()
+        assert rdb_bytes[:9] == b"VALKEY081", f"expected VALKEY081 magic when aa-enabled no, got {rdb_bytes[:9]!r}"
+        assert not rdb_preamble_has_opcode(rdb_bytes, RDB_OPCODE_AA_ORIGIN_LINEAGE), "unexpected opcode 236 in v81 RDB"
+        assert not rdb_find_opcode_after_preamble(rdb_bytes, RDB_OPCODE_AA_DB_EPOCH_V2), "unexpected opcode 235 in v81 RDB"
+        assert not rdb_find_opcode_after_preamble(rdb_bytes, RDB_OPCODE_AA_KEY_META), "unexpected opcode 241 in v81 RDB"
+        # Structurally walk top-level opcodes to prove none of 235..241 (incl. 237 TTL_META and 240 TOMBSTONE) appear.
+        aa_opcodes = {235, 236, 237, 238, 239, 240, 241}
+        seen_ops: list[int] = []
+        pos = 9
+        while pos < len(rdb_bytes):
+            op = rdb_bytes[pos]
+            pos += 1
+            seen_ops.append(op)
+            assert op not in aa_opcodes, f"unexpected AA opcode {op} in VALKEY081 RDB"
+            if op == 255:  # EOF
+                break
+            if op == 250:  # AUX
+                pos = _rdb_skip_string(rdb_bytes, pos)
+                pos = _rdb_skip_string(rdb_bytes, pos)
+            elif op == 254:  # SELECTDB
+                pos, _db, _ = _rdb_skip_len_or_enc(rdb_bytes, pos)
+            elif op == 251:  # RESIZEDB
+                pos, _d1, _ = _rdb_skip_len_or_enc(rdb_bytes, pos)
+                pos, _d2, _ = _rdb_skip_len_or_enc(rdb_bytes, pos)
+            elif op == 252:  # EXPIRETIME_MS
+                pos += 8
+            elif op == 253:  # EXPIRETIME
+                pos += 4
+            elif op == 0:  # STRING
+                pos = _rdb_skip_string(rdb_bytes, pos)
+                pos = _rdb_skip_string(rdb_bytes, pos)
+            elif op in (13, 16, 20):  # LISTPACK hash / LISTPACK set
+                pos = _rdb_skip_string(rdb_bytes, pos)
+                pos = _rdb_skip_string(rdb_bytes, pos)
+            elif op == 2:  # SET
+                pos = _rdb_skip_string(rdb_bytes, pos)
+                pos, cnt, _ = _rdb_skip_len_or_enc(rdb_bytes, pos)
+                assert cnt is not None
+                for _ in range(cnt):
+                    pos = _rdb_skip_string(rdb_bytes, pos)
+            elif op == 4:  # HASH
+                pos = _rdb_skip_string(rdb_bytes, pos)
+                pos, cnt, _ = _rdb_skip_len_or_enc(rdb_bytes, pos)
+                assert cnt is not None
+                for _ in range(cnt * 2):
+                    pos = _rdb_skip_string(rdb_bytes, pos)
+            else:
+                raise AssertionError(f"unexpected opcode {op} while walking VALKEY081 RDB (seen={seen_ops})")
+        assert seen_ops and seen_ops[-1] == 255, f"VALKEY081 RDB did not end with EOF (seen={seen_ops})"
+        assert RDB_OPCODE_AA_TOMBSTONE not in seen_ops and RDB_OPCODE_AA_TTL_META not in seen_ops
+        chk = subprocess.run([str(VALKEY_CHECK_RDB), str(rdb_path)], capture_output=True, text=True, check=False)
+        assert chk.returncode == 0, f"valkey-check-rdb failed on VALKEY081 RDB: {chk.stdout} {chk.stderr}"
+
+    with ValkeyNode(deployment_id=1) as aa:
+        with aa.client() as c:
+            c.cmd("SET", "a:s", "hello")
+            c.cmd("SAVE")
+        aa_rdb = (aa.data_dir / "dump.rdb").read_bytes()
+        assert aa_rdb[:9] == b"VALKEY082", f"expected VALKEY082 magic when aa-enabled yes, got {aa_rdb[:9]!r}"
+
+
+def test_valkey_check_rdb_235_236() -> None:
+    """Real RDB with opcodes 236 and 235 (even when DB is empty post-FLUSHDB) passes valkey-check-rdb."""
+    with ValkeyNode(deployment_id=1) as n1:
+        with n1.client() as c:
+            c.cmd("SET", "ck:k", "v")
+            c.cmd("FLUSHDB")
+            c.cmd("SAVE")
+        rdb_path = n1.data_dir / "dump.rdb"
+        rdb_data = rdb_path.read_bytes()
+        assert rdb_find_opcode_after_preamble(rdb_data, RDB_OPCODE_AA_ORIGIN_LINEAGE), "missing opcode 236"
+        assert rdb_find_opcode_after_preamble(rdb_data, RDB_OPCODE_AA_DB_EPOCH_V2), "missing opcode 235"
+        chk = subprocess.run([str(VALKEY_CHECK_RDB), str(rdb_path)], capture_output=True, text=True, check=False)
+        assert chk.returncode == 0, f"valkey-check-rdb failed on 236/235 RDB: {chk.stdout} {chk.stderr}"
+
+
 TESTS: List[Tuple[str, Callable[[], None]]] = [
     ("vanilla-ha-rdb81", test_vanilla_ha_replica_gets_rdb81_and_capa_aa_gets_rdb82),
     ("inline-ttl-del-convergence", test_inline_ttl_del_convergence),
+    ("rdb81-parity", test_rdb_version_81_default_off_parity),
+    ("check-rdb-235-236", test_valkey_check_rdb_235_236),
 ]
 
 
@@ -269,7 +361,7 @@ def main() -> int:
     parser.add_argument("--filter", default="", help="Only run tests whose ID or name contains this substring")
     args = parser.parse_args()
 
-    verify_binaries_exist(require_check_rdb=False, require_check_aof=False, require_crdt_module=False)
+    verify_binaries_exist(require_check_rdb=True, require_check_aof=False, require_crdt_module=False)
     selected = [
         (cid, fn)
         for cid, fn in TESTS
