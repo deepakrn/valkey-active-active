@@ -2937,6 +2937,17 @@ static int isValidAofUseRdbPreamble(int val, const char **err) {
     return 1;
 }
 
+static int updateAaSimFsyncHold(const char **err) {
+    UNUSED(err);
+    if (!server.aa_sim_fsync_hold) {
+        uint64_t seq = (server.aof_state == AOF_OFF)
+                           ? server.aa_aof_batch_seq_next
+                           : server.aa_aof_batch_seq_committed;
+        aaOnDurableCommit(seq, 0);
+    }
+    return 1;
+}
+
 static int isValidAaAllowV1Compat(int val, const char **err) {
     if (val && server.aa_enabled) {
         if (err) *err = "aa-allow-v1-compat yes is rejected when aa-enabled yes";
@@ -3621,6 +3632,7 @@ standardConfig static_configs[] = {
     createBoolConfig("aa-lww-fallback-on-collections", NULL, MODIFIABLE_CONFIG, server.aa_lww_fallback_on_collections, 0, NULL, NULL),
     createBoolConfig("aa-unsafe-nx-predicates", NULL, MODIFIABLE_CONFIG, server.aa_unsafe_nx_predicates, 0, NULL, NULL),
     createBoolConfig("aa-allow-insecure-plaintext", NULL, IMMUTABLE_CONFIG | PROTECTED_CONFIG, server.aa_allow_insecure_plaintext, 0, NULL, NULL),
+    createBoolConfig("aa-sim-fsync-hold", NULL, MODIFIABLE_CONFIG | HIDDEN_CONFIG | DEBUG_CONFIG, server.aa_sim_fsync_hold, 0, NULL, updateAaSimFsyncHold),
 
     /* String Configs */
     createStringConfig("aclfile", NULL, IMMUTABLE_CONFIG, ALLOW_EMPTY_STRING, server.acl_filename, "", NULL, NULL),
@@ -3792,6 +3804,7 @@ standardConfig static_configs[] = {
     createULongLongConfig("aa-max-tombstone-bytes", NULL, MODIFIABLE_CONFIG, 0, ULLONG_MAX, server.aa_max_tombstone_bytes, 268435456ULL, MEMORY_CONFIG, NULL, NULL),
     createULongLongConfig("aa-origin-backlog-size", NULL, MODIFIABLE_CONFIG, 1024, ULLONG_MAX, server.aa_origin_backlog_size, AA_ORIGIN_BACKLOG_SIZE_DEFAULT, MEMORY_CONFIG, NULL, NULL),
     createULongLongConfig("aa-max-total-backlog-bytes", NULL, MODIFIABLE_CONFIG, 1024, ULLONG_MAX, server.aa_max_total_backlog_bytes, AA_MAX_TOTAL_BACKLOG_BYTES_DEFAULT, MEMORY_CONFIG, NULL, NULL),
+    createULongLongConfig("aa-max-outbound-hold-bytes", NULL, MODIFIABLE_CONFIG, 0, ULLONG_MAX, server.aa_max_outbound_hold_bytes, AA_MAX_OUTBOUND_HOLD_BYTES_DEFAULT, MEMORY_CONFIG, NULL, NULL),
     createULongLongConfig("aa-dedup-max-entries", NULL, MODIFIABLE_CONFIG, 1024, AA_DEDUP_MAX_ENTRIES_LIMIT, server.aa_dedup_max_entries, AA_DEDUP_MAX_ENTRIES_DEFAULT, INTEGER_CONFIG, NULL, updateAaDedupMaxEntries),
     createULongLongConfig("aa-max-retired-writers", NULL, MODIFIABLE_CONFIG, 0, AA_MAX_RETIRED_WRITERS_HARD, server.aa_max_retired_writers, AA_MAX_RETIRED_WRITERS_DEFAULT, INTEGER_CONFIG, NULL, NULL),
     createULongLongConfig("aa-ttl-inline-value-bytes", NULL, MODIFIABLE_CONFIG, 0, ULLONG_MAX, server.aa_ttl_inline_value_bytes, AA_TTL_INLINE_VALUE_BYTES_DEFAULT, MEMORY_CONFIG, NULL, NULL),
