@@ -193,6 +193,10 @@ void aaCheckClusterTopology(void) {
 int aaOnConfigEpochBump(uint64_t old_epoch, uint64_t new_epoch) {
     if (!server.aa_enabled || old_epoch >= new_epoch) return C_OK;
     server.aa_emitted_at_epoch = 0;
+    if (aaLineageConfSaveAtomic() != C_OK) {
+        serverLog(LL_WARNING, "AA: Failed persisting aa-lineage.conf on configEpoch bump.");
+        return C_ERR;
+    }
     return C_OK;
 }
 
@@ -241,7 +245,7 @@ int aaOnClusterReset(int hard) {
     server.aa_topology_fenced = 0;
     if (hard && !server.cluster_enabled) server.aa_failover_epoch = 0;
     changeReplicationId();
-    return C_OK;
+    return aaLineageConfSaveAtomic();
 }
 
 int aaOnSelfClusterShardIdChanged(const char *old_hex40, const char *new_hex40) {
@@ -260,6 +264,10 @@ int aaOnSelfClusterShardIdChanged(const char *old_hex40, const char *new_hex40) 
     server.aa_last_emitted_epoch = 0;
     serverLog(LL_NOTICE, "AA: Adopted cluster shard_id change %.40s -> %.40s",
               old_hex40 ? old_hex40 : "-", new_hex40);
+    if (aaLineageConfSaveAtomic() != C_OK) {
+        serverLog(LL_WARNING, "AA: Failed persisting aa-lineage.conf on shard_id change.");
+        return C_ERR;
+    }
     return C_OK;
 }
 
@@ -448,6 +456,12 @@ void aaInitServer(void) {
     server.aa_durable_hlc_watermark = 0;
     server.aa_router_reroutes_total = 0;
     server.aa_failover_epoch = 0;
+    server.aa_prev_failover_epoch = 0;
+    server.aa_origin_replid2[0] = '\0';
+    server.aa_second_replid_offset = 0;
+    server.aa_gc_floor_hlc = 0;
+    server.aa_zombie_fenced = 0;
+    server.aa_zombie_write_fenced = 0;
     server.aa_duplicate_shard_id_total = 0;
     server.aa_same_deployment_tie_total = 0;
     server.aa_pfcount_suppressed_total = 0;
