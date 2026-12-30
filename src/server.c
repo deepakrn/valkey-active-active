@@ -7207,7 +7207,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
         aaShardIdToStr(&server.aa_shard_id, self_id_str);
         const char *id_kind_str = server.aa_shard_id.kind == AA_SHARD_ID_CLUSTER_HEX40 ? "cluster_hex40" :
                                   (server.aa_shard_id.kind == AA_SHARD_ID_UUID4 ? "uuid4" : "none");
-        const char *epoch_src_str = server.cluster_enabled ? "cluster_config_epoch" : "standalone_failover_epoch";
+        const char *epoch_src_str = server.cluster_enabled ? "cluster_config_epoch" : "standalone_persisted";
         info = sdscatprintf(info,
                             "# Replication_AA\r\n"
                             "aa_enabled:%d\r\n"
