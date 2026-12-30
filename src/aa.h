@@ -558,7 +558,7 @@ typedef struct aaFullSyncSender {
 
 void aaAbortActiveFullSyncSenders(void);
 int aaTryReapFullSyncChild(pid_t pid, int exitcode, int bysignal);
-void aaFullSyncPipeReadyHandler(aeEventLoop *el, int fd, void *privdata, int mask);
+void fullsyncAACommand(struct client *c);
 void aaCommand(client *c);
 void psyncAACommand(client *c);
 
