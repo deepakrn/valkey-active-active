@@ -614,8 +614,9 @@ typedef struct aaFullSyncSender {
     struct client *peer;
     pid_t child_pid;
     int status_pipe_read_fd;
-    uint8_t status_buf[9];
+    uint8_t status_buf[17];
     size_t status_read;
+    size_t cow_bytes;
     int tmp_fd;
     sds tmpfile;
     uint64_t rdb_size;
@@ -646,7 +647,7 @@ void aaFlushAllFullSyncTailSpools(void);
 void aaCleanupTempFiles(void);
 void aaAbortActiveFullSyncSenders(void);
 int aaTryReapFullSyncChild(pid_t pid, int exitcode, int bysignal);
-void aaFullSyncPipeReadyHandler(aeEventLoop *el, int fd, void *privdata, int mask);
+void fullsyncAACommand(struct client *c);
 void aaCommand(client *c);
 void psyncAACommand(client *c);
 
