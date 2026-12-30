@@ -257,4 +257,34 @@ void aaSetVReplDurable(const aaShardId *shard_uuid, uint16_t deployment_id, uint
 void aaWritePeerProto(client *c, const char *buf, size_t len);
 void aaPeerOnDisconnect(client *c);
 
+/* Outbound relay, backlog replay, and canonical frame emission */
+void aaSendSingleFrameToPeers(const char *frame,
+                              size_t len,
+                              uint64_t hdr_seen_mask,
+                              const uint16_t *in_overflow,
+                              size_t in_overflow_len);
+int aaReplayFrameWithOverflow(const aaOriginBacklog *b,
+                              size_t slot_idx,
+                              const char *raw,
+                              size_t flen,
+                              client *c,
+                              int is_self,
+                              uint16_t peer_reg);
+int aaBacklogReplayOtherUnseen(const aaOriginBacklog *b,
+                               client *c,
+                               uint16_t peer_reg,
+                               uint64_t max_end_off);
+int aaEmitFrame(uint8_t op_type,
+                uint16_t dbid,
+                uint16_t flags,
+                uint64_t hlc,
+                uint16_t deployment_id,
+                const aaShardId *shard_id,
+                uint64_t seen_mask,
+                uint64_t prev_hlc,
+                uint64_t val_hlc,
+                robj **sub_argv,
+                int sub_argc);
+int aaEmitSlotFlushEpoch(struct serverDb *db, int slot, uint64_t hlc, uint16_t deployment_id, uint64_t epoch);
+
 #endif /* VALKEY_AA_H */
