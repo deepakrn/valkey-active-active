@@ -7539,7 +7539,9 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                             "type_clash_total:%llu\r\n"
                             "same_deployment_tie_total:%llu\r\n"
                             "same_region_tie_total:%llu\r\n"
-                            "streams_retired_count:%zu\r\n",
+                            "streams_retired_count:%zu\r\n"
+                            "streams_retired_gc_total:%llu\r\n"
+                            "crdt_archived_slots_total:%llu\r\n",
                             server.aa_enabled,
                             server.aa_proto_version,
                             server.aa_deployment_id,
@@ -7592,7 +7594,9 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                             (unsigned long long)server.aa_type_clash_total,
                             (unsigned long long)server.aa_same_deployment_tie_total,
                             (unsigned long long)server.aa_same_deployment_tie_total,
-                            retired_streams);
+                            retired_streams,
+                            (unsigned long long)server.aa_streams_retired_gc_total,
+                            (unsigned long long)server.aa_crdt_archived_slots_total);
         {
             sds ffs = sdsempty();
             int ffs_first = 1;

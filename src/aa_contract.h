@@ -112,6 +112,7 @@ AA_STATIC_ASSERT(AA_LINEAGE_RDB_RETIRED_WRITER_BYTES == 2 + 8 + 8 + 8 + 1, "reti
 #define AA_MAX_ACK_HOPS                   16U
 #define AA_MAX_ACK_FWD_EMIT               4096U /* Covers full N <= 64 mesh (64 * 63 = 4,032) */
 #define AA_MAX_ACK_OBS_DEPS_EMIT          4096U /* O(N) observer -> deployment_id map */
+#define AA_MAX_RETIRE_WRITERS_CSV         16U   /* Bound for AA_OP_STREAM_RETIRE writers CSV */
 #define AA_EMBED_THRESHOLD_DEFAULT 128U
 
 #define AA_EPOCH_MODE_STANDALONE 1
@@ -177,7 +178,8 @@ typedef enum aaFrameOpType {
     AA_OP_CRDT_DELTA = 0x04,
     AA_OP_CRDT_STATE = 0x05,
     AA_OP_DB_EPOCH = 0x06,
-    AA_OP_ORIGIN_LINEAGE = 0x07
+    AA_OP_ORIGIN_LINEAGE = 0x07,
+    AA_OP_STREAM_RETIRE = 0x08
 } aaFrameOpType;
 
 /* aaFrameHdrV4 flags: bits [7:0] are core flags, bits [15:8] carry uint8_t crdt_type_id */
@@ -244,7 +246,7 @@ AA_STATIC_ASSERT(sizeof(aaFrameHdrV3) == 96, "legacy v3 reject size");
 /* Canonical 104-byte little-endian v4 header (deployment_id authorship + tagged aaShardId) */
 typedef struct __attribute__((packed)) aaFrameHdrV4 {
     uint8_t ver;                                /* Byte   0:      4 (AA_FRAME_HDR_VERSION_V4) */
-    uint8_t op_type;                            /* Byte   1:      aaFrameOpType (1..7) */
+    uint8_t op_type;                            /* Byte   1:      aaFrameOpType (1..8) */
     uint16_t deployment_id;                         /* Bytes  2..3:   Logical deployment authorship ID (1..65534) */
     uint16_t dbid;                              /* Bytes  4..5:   Target logical DB ID */
     uint16_t flags;                             /* Bytes  6..7:   [7:0] AA_FLAG_*, [15:8] crdt_type_id */
