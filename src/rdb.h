@@ -210,6 +210,7 @@ enum RdbType {
 #define RDBFLAGS_AOF_INTEGRITY (1 << 7) /* Load an AOF base written with integrity: a zero checksum is an error. */
 #define RDBFLAGS_AA_MERGE (1 << 8)      /* Non-destructive Active-Active merge load (no emptyData). */
 #define RDBFLAGS_AA_SENDER (1 << 9)     /* Forked FULLSYNC_AA sender (skip sendChildInfo). */
+#define RDBFLAGS_AA_PREVERIFY_CRC (1 << 10) /* Verify CRC64 before streaming keys or clearing DB. */
 
 /* When rdbLoadObject() returns NULL, the err flag is
  * set to hold the type of error that occurred */
@@ -267,6 +268,79 @@ int rdbPeekPreambleAA(rio *rdb,
                       uint64_t *out_failover_epoch,
                       int *out_has_slot_filter,
                       uint8_t out_filter_bmp[AA_SLOT_BITMAP_BYTES]);
+/* Incremental cooperative Active-Active RDB merge-loader API. */
+#define RDB_INCR_MORE 0
+#define RDB_INCR_EOF 1
+#define RDB_INCR_ERR (-1)
+
+typedef struct rdbIncrLoadState {
+    rio rdb;
+    FILE *fp;
+    int rdbver;
+    bool is_valkey_magic;
+    bool is_redis_magic;
+    int rdbflags;              /* Always includes RDBFLAGS_AA_MERGE */
+    int has_filter_slots;
+    uint8_t filter_slots[AA_SLOT_BITMAP_BYTES];
+    int header_done;           /* Slice 0 complete */
+    int preamble_seen;         /* 236 seen (or first DB/key seen) */
+    int eof_reached;           /* RDB_OPCODE_EOF hit */
+    uint64_t dbid;
+    uint64_t db_size;
+    uint64_t expires_size;
+    int should_expand_db;
+    serverDb *db;
+    rdbLoadingCtx loading_ctx;
+    /* Pending per-key attributes across slices (flattened TTL avoids aa.h/FAM coupling) */
+    long long lru_idle;
+    long long lfu_freq;
+    long long expiretime;
+    aaKeyMeta pending_aa_meta;
+    uint64_t pending_ttl_hlc;
+    uint16_t pending_ttl_deployment_id;
+    uint8_t pending_ttl_persisted;
+    int has_aa_meta;
+    int has_aa_ttl;
+    /* Stats & progress */
+    uint64_t keys_processed;
+    uint64_t opcodes_processed;
+    long long empty_keys_skipped;
+    long long all_fields_expired;
+    /* Resumable destructive filtered-slot clear & rewind state */
+    int clear_pending;       /* 1 while destructive filtered-slot clear is in progress */
+    int clear_db_idx;        /* Next server.db[] index to clear (0..server.dbnum-1) */
+    int clear_slot_idx;      /* Next slot index to clear (0..CLUSTER_SLOTS-1) */
+    int clear_subtable;      /* 0=keys, 1=tombstones, 2=ttl_meta, 3=flush_meta */
+    off_t post_hdr_off;      /* Saved ftello() immediately after 9-byte RDB header */
+    uint64_t post_hdr_cksum; /* Saved CRC64 immediately after 9-byte RDB header */
+    /* Cooperative pre-apply CRC64 verification state (RDBFLAGS_AA_PREVERIFY_CRC) */
+    int verify_pending;
+    int is_destructive_deferred;
+    uint64_t verify_bytes_total;
+    uint64_t verify_bytes_done;
+    uint64_t verify_running_cksum;
+} rdbIncrLoadState;
+
+/* Initializes incremental AA merge load. Takes ownership of fd on all paths
+ * (closes fd on error or during rdbFreeIncrLoadAA). */
+rdbIncrLoadState *rdbInitIncrLoadAA(int fd,
+                                    int rdbflags,
+                                    int is_destructive,
+                                    int has_filter_slots,
+                                    const uint8_t *filter_slots_bmp,
+                                    char *errbuf,
+                                    size_t errbuf_len);
+/* Cooperatively verifies the trailing CRC64 before applying preamble or DB changes.
+ * Returns RDB_INCR_MORE (yield), RDB_INCR_EOF (verified & rewound), or RDB_INCR_ERR. */
+int rdbVerifyStepAA(rdbIncrLoadState *s, size_t max_bytes, char *errbuf, size_t errbuf_len);
+/* Advances pending destructive filtered-slot clear within budget_us/max_ops.
+ * Rewinds fp to post_hdr_off and clears clear_pending upon completion.
+ * Returns RDB_INCR_MORE (yield), RDB_INCR_EOF (clear done, ready to load), or RDB_INCR_ERR. */
+int rdbClearStepAA(rdbIncrLoadState *s, long long budget_us, int max_ops, int *out_ops);
+int rdbLoadSingleEntryAA(rdbIncrLoadState *s, int *out_was_key);
+/* Verifies the EOF CRC64 trailer. Returns C_OK on success, C_ERR on failure. */
+int rdbFinishIncrLoadAA(rdbIncrLoadState *s, char *errbuf, size_t errbuf_len);
+void rdbFreeIncrLoadAA(rdbIncrLoadState *s);
 int rdbLoadRioWithLoadingCtx(rio *rdb,
                              int rdbflags,
                              rdbSaveInfo *rsi,

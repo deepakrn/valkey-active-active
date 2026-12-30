@@ -3838,12 +3838,6 @@ char *rdbRioReadLine(void *ctx, char *buf, int size) {
 }
 
 enum {
-    RDB_ITEM_MORE = 0,
-    RDB_ITEM_EOF = 1,
-    RDB_ITEM_ERR = -1
-};
-
-enum {
     RDB_ITEM_ERR_NONE = 0,
     RDB_ITEM_ERR_EOF,
     RDB_ITEM_ERR_LOAD,
@@ -3865,37 +3859,17 @@ static inline uint64_t rdbAaGetLE64(const unsigned char *src) {
     return v;
 }
 
-typedef struct rdbLoadItemState {
-    int rdbver;
-    bool is_redis_magic;
-    int rdbflags;
-    uint64_t dbid;
-    uint64_t db_size;
-    uint64_t expires_size;
-    int should_expand_db;
-    serverDb *db;
-    rdbLoadingCtx loading_ctx;
-    long long lru_idle;
-    long long lfu_freq;
-    long long expiretime;
-    aaKeyMeta pending_aa_meta;
-    uint64_t pending_ttl_hlc;
-    uint16_t pending_ttl_deployment_id;
-    uint8_t pending_ttl_persisted;
-    int has_aa_meta;
-    int has_aa_ttl;
-    long long empty_keys_skipped;
-    long long all_fields_expired;
-} rdbLoadItemState;
-
 /* Shared per-entry/opcode loader extracted from rdbLoadRioInternal().
- * Returns RDB_ITEM_MORE, RDB_ITEM_EOF, or RDB_ITEM_ERR. */
+ * Returns RDB_INCR_MORE, RDB_INCR_EOF, or RDB_INCR_ERR. */
 static int rdbLoadOneItem(rio *rdb,
-                          rdbLoadItemState *s,
+                          rdbIncrLoadState *s,
                           rdbSaveInfo *rsi,
                           mstime_t now,
+                          int allow_exit,
+                          int *out_was_key,
                           int *out_err_kind) {
     int type, error = 0;
+    if (out_was_key) *out_was_key = 0;
     sds key;
     robj *val;
     int rdbver = s->rdbver;
@@ -3940,11 +3914,11 @@ static int rdbLoadOneItem(rio *rdb,
         if (pr == RESP_PARSE_EOF) goto eoferr;
         if (pr == RESP_PARSE_FMTERR) {
             if (out_err_kind) *out_err_kind = RDB_ITEM_ERR_INLINE_FMT;
-            return RDB_ITEM_ERR;
+            return RDB_INCR_ERR;
         }
         if (pr == RESP_PARSE_OOM) {
             if (out_err_kind) *out_err_kind = RDB_ITEM_ERR_INLINE_OOM;
-            return RDB_ITEM_ERR;
+            return RDB_INCR_ERR;
         }
 
         /* Create the fake client the first time we see an inline command,
@@ -3970,7 +3944,8 @@ static int rdbLoadOneItem(rio *rdb,
         }
         fakeClient->cmd = NULL;
         /* argv was freed by loadCommandFromArgv (through the fake client). */
-        return RDB_ITEM_MORE;
+        s->opcodes_processed++;
+        return RDB_INCR_MORE;
     }
 
     /* Handle special types. */
@@ -3981,47 +3956,57 @@ static int rdbLoadOneItem(rio *rdb,
         s->expiretime = rdbLoadTime(rdb);
         s->expiretime *= 1000;
         if (rioGetReadError(rdb)) goto eoferr;
-        return RDB_ITEM_MORE; /* Read next opcode. */
+        s->opcodes_processed++;
+        return RDB_INCR_MORE; /* Read next opcode. */
     } else if (type == RDB_OPCODE_EXPIRETIME_MS) {
         /* EXPIRETIME_MS: milliseconds precision expire times introduced
          * with RDB v3. Like EXPIRETIME but no with more precision. */
         s->expiretime = rdbLoadMillisecondTime(rdb, rdbver);
         if (rioGetReadError(rdb)) goto eoferr;
-        return RDB_ITEM_MORE; /* Read next opcode. */
+        s->opcodes_processed++;
+        return RDB_INCR_MORE; /* Read next opcode. */
     } else if (type == RDB_OPCODE_FREQ) {
         /* FREQ: LFU frequency. */
         uint8_t byte;
         if (rioRead(rdb, &byte, 1) == 0) goto eoferr;
         s->lfu_freq = byte;
-        return RDB_ITEM_MORE; /* Read next opcode. */
+        s->opcodes_processed++;
+        return RDB_INCR_MORE; /* Read next opcode. */
     } else if (type == RDB_OPCODE_IDLE) {
         /* IDLE: LRU idle time. */
         uint64_t qword;
         if ((qword = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto eoferr;
         s->lru_idle = qword;
-        return RDB_ITEM_MORE; /* Read next opcode. */
+        s->opcodes_processed++;
+        return RDB_INCR_MORE; /* Read next opcode. */
     } else if (type == RDB_OPCODE_EOF) {
         /* EOF: End of file, exit the main loop. */
-        return RDB_ITEM_EOF;
+        s->eof_reached = 1;
+        return RDB_INCR_EOF;
     } else if (type == RDB_OPCODE_SELECTDB) {
         /* SELECTDB: Select the specified database. */
         if ((s->dbid = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto eoferr;
         if (s->dbid >= (unsigned)server.dbnum) {
             serverLog(LL_WARNING,
-                      "FATAL: Data file was created with a %s server configured to handle "
-                      "more than %d databases. Exiting\n",
-                      SERVER_TITLE, server.dbnum);
-            exit(1);
+                      "%sData file was created with a %s server configured to handle "
+                      "more than %d databases.%s",
+                      allow_exit ? "FATAL: " : "AA: ",
+                      SERVER_TITLE, server.dbnum,
+                      allow_exit ? " Exiting\n" : "");
+            if (allow_exit) exit(1);
+            goto loaderr;
         }
         s->db = createDatabaseInArrayIfNeeded(rdb_loading_ctx->dbarray, s->dbid);
-        return RDB_ITEM_MORE; /* Read next opcode. */
+        s->opcodes_processed++;
+        return RDB_INCR_MORE; /* Read next opcode. */
     } else if (type == RDB_OPCODE_RESIZEDB) {
         /* RESIZEDB: Hint about the size of the keys in the currently
          * selected data base, in order to avoid useless rehashing. */
         if ((s->db_size = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto eoferr;
         if ((s->expires_size = rdbLoadLen(rdb, NULL)) == RDB_LENERR) goto eoferr;
         s->should_expand_db = 1;
-        return RDB_ITEM_MORE; /* Read next opcode. */
+        s->opcodes_processed++;
+        return RDB_INCR_MORE; /* Read next opcode. */
     } else if (type == RDB_OPCODE_SLOT_INFO) {
         /* RDB slot info size annotations used in pre-8.0 and foreign RDB.
          * See the aux field "slot-info". */
@@ -4034,7 +4019,8 @@ static int rdbLoadOneItem(rio *rdb,
             if (expires_slot_size) kvstoreHashtableExpand(s->db->expires, slot_id, expires_slot_size);
             s->should_expand_db = 0;
         }
-        return RDB_ITEM_MORE; /* Read next opcode. */
+        s->opcodes_processed++;
+        return RDB_INCR_MORE; /* Read next opcode. */
     } else if (type == RDB_OPCODE_AA_KEY_META) {
         uint8_t ver = 0;
         uint64_t mlen = 0;
@@ -4056,7 +4042,8 @@ static int rdbLoadOneItem(rio *rdb,
             }
         }
         s->has_aa_meta = 1;
-        return RDB_ITEM_MORE;
+        s->opcodes_processed++;
+        return RDB_INCR_MORE;
     } else if (type == RDB_OPCODE_AA_TTL_META) {
         unsigned char tm_buf[11];
         if (rioRead(rdb, tm_buf, sizeof(tm_buf)) == 0) goto eoferr;
@@ -4064,19 +4051,25 @@ static int rdbLoadOneItem(rio *rdb,
         s->pending_ttl_deployment_id = rdbAaGetLE16(tm_buf + 8);
         s->pending_ttl_persisted = tm_buf[10];
         s->has_aa_ttl = 1;
-        return RDB_ITEM_MORE;
+        s->opcodes_processed++;
+        return RDB_INCR_MORE;
     } else if (type == RDB_OPCODE_AA_ORIGIN_LINEAGE) {
         if (aaRdbLoadOriginLineage(rdb, rdbflags) == C_ERR) goto loaderr;
-        return RDB_ITEM_MORE;
+        s->preamble_seen = 1;
+        s->opcodes_processed++;
+        return RDB_INCR_MORE;
     } else if (type == RDB_OPCODE_AA_DB_EPOCH_V2) {
         if (aaRdbLoadDbEpoch(rdb, s->db, rdbflags, 1) == C_ERR) goto eoferr;
-        return RDB_ITEM_MORE;
+        s->opcodes_processed++;
+        return RDB_INCR_MORE;
     } else if (type == RDB_OPCODE_AA_TOMBSTONE) {
         if (aaRdbLoadTombstone(rdb, s->db, rdbflags) == C_ERR) goto eoferr;
-        return RDB_ITEM_MORE;
+        s->opcodes_processed++;
+        return RDB_INCR_MORE;
     } else if (type == RDB_OPCODE_AA_DB_EPOCH) {
         if (aaRdbLoadDbEpoch(rdb, s->db, rdbflags, 0) == C_ERR) goto eoferr;
-        return RDB_ITEM_MORE;
+        s->opcodes_processed++;
+        return RDB_INCR_MORE;
     } else if (type == RDB_OPCODE_AA_REPL_VECTOR) {
         if (server.aa_proto_version >= AA_FRAME_HDR_VERSION_V3) {
             unsigned char rvb[2 + 4];
@@ -4090,10 +4083,12 @@ static int rdbLoadOneItem(rio *rdb,
         } else {
             if (aaRdbLoadReplVector(rdb, rdbflags) == C_ERR) goto eoferr;
         }
-        return RDB_ITEM_MORE;
+        s->opcodes_processed++;
+        return RDB_INCR_MORE;
     } else if (type == RDB_OPCODE_SLOT_IMPORT) {
         if (clusterRDBLoadSlotImport(rdb, rdb_loading_ctx->dbarray) == C_ERR) goto eoferr;
-        return RDB_ITEM_MORE; /* Read next opcode. */
+        s->opcodes_processed++;
+        return RDB_INCR_MORE; /* Read next opcode. */
     } else if (type == RDB_OPCODE_AUX) {
         /* AUX: generic string-string fields. Use to add state to RDB
          * which is backward compatible. Implementations of RDB loading
@@ -4199,7 +4194,8 @@ static int rdbLoadOneItem(rio *rdb,
 
         decrRefCount(auxkey);
         decrRefCount(auxval);
-        return RDB_ITEM_MORE; /* Read type again. */
+        s->opcodes_processed++;
+        return RDB_INCR_MORE; /* Read type again. */
     } else if (type == RDB_OPCODE_MODULE_AUX) {
         /* Load module data that is not related to the server key space.
          * Such data can be potentially be stored both before and after the
@@ -4209,7 +4205,7 @@ static int rdbLoadOneItem(rio *rdb,
         int when = rdbLoadLen(rdb, NULL);
         if (rioGetReadError(rdb)) goto eoferr;
         if (when_opcode != RDB_MODULE_OPCODE_UINT) {
-            rdbReportReadError("bad when_opcode");
+            if (allow_exit) rdbReportReadError("bad when_opcode");
             goto eoferr;
         }
         moduleType *mt = moduleTypeLookupModuleByID(moduleid);
@@ -4220,14 +4216,16 @@ static int rdbLoadOneItem(rio *rdb,
             /* Unknown module. */
             serverLog(LL_WARNING, "The RDB file contains AUX module data I can't load: no matching module '%s'",
                       name);
-            exit(1);
+            if (allow_exit) exit(1);
+            goto loaderr;
         } else if (!rdbCheckMode && mt != NULL) {
             if (!mt->aux_load) {
                 /* Module doesn't support AUX. */
                 serverLog(LL_WARNING,
                           "The RDB file contains module AUX data, but the module '%s' doesn't seem to support it.",
                           name);
-                exit(1);
+                if (allow_exit) exit(1);
+                goto loaderr;
             }
 
             ValkeyModuleIO io;
@@ -4255,16 +4253,22 @@ static int rdbLoadOneItem(rio *rdb,
                           name);
                 goto eoferr;
             }
-            return RDB_ITEM_MORE;
+            s->opcodes_processed++;
+            return RDB_INCR_MORE;
         } else {
             /* RDB check mode. */
             robj *aux = rdbLoadCheckModuleValue(rdb, name);
             decrRefCount(aux);
-            return RDB_ITEM_MORE; /* Read next opcode. */
+            s->opcodes_processed++;
+            return RDB_INCR_MORE; /* Read next opcode. */
         }
     } else if (type == RDB_OPCODE_FUNCTION_PRE_GA) {
-        rdbReportCorruptRDB("Pre-release function format not supported.");
-        exit(1);
+        if (allow_exit) {
+            rdbReportCorruptRDB("Pre-release function format not supported.");
+            exit(1);
+        }
+        serverLog(LL_WARNING, "AA: Pre-release function format not supported.");
+        goto loaderr;
     } else if (type == RDB_OPCODE_FUNCTION2) {
         sds err = NULL;
         if (rdbFunctionLoad(rdb, rdbver, rdb_loading_ctx->functions_lib_ctx, rdbflags, 0, &err) != C_OK) {
@@ -4272,7 +4276,8 @@ static int rdbLoadOneItem(rio *rdb,
             sdsfree(err);
             goto eoferr;
         }
-        return RDB_ITEM_MORE;
+        s->opcodes_processed++;
+        return RDB_INCR_MORE;
     }
 
     /* If there is no slot info, it means that it's either not cluster mode or we are trying to load legacy RDB
@@ -4372,7 +4377,10 @@ static int rdbLoadOneItem(rio *rdb,
                 } else {
                     serverLog(LL_WARNING, "RDB has duplicated key '%s' in DB %d", key, s->db->id);
                 }
-                serverPanic("Duplicated key found in RDB file");
+                if (allow_exit) serverPanic("Duplicated key found in RDB file");
+                sdsfree(key);
+                decrRefCount(val);
+                goto loaderr;
             }
         }
 
@@ -4414,15 +4422,187 @@ static int rdbLoadOneItem(rio *rdb,
     s->pending_ttl_hlc = 0;
     s->pending_ttl_deployment_id = 0;
     s->pending_ttl_persisted = 0;
-    return RDB_ITEM_MORE;
+    s->keys_processed++;
+    if (out_was_key) *out_was_key = 1;
+    return RDB_INCR_MORE;
 
 loaderr:
     if (out_err_kind) *out_err_kind = RDB_ITEM_ERR_LOAD;
-    return RDB_ITEM_ERR;
+    return RDB_INCR_ERR;
 
 eoferr:
     if (out_err_kind) *out_err_kind = RDB_ITEM_ERR_EOF;
-    return RDB_ITEM_ERR;
+    return RDB_INCR_ERR;
+}
+
+int rdbClearStepAA(rdbIncrLoadState *s, long long budget_us, int max_ops, int *out_ops) {
+    if (out_ops) *out_ops = 0;
+    if (!s || !s->fp) return RDB_INCR_ERR;
+    if (!s->clear_pending) return RDB_INCR_EOF;
+
+    long long start_us = ustime();
+    int ops = 0;
+    int skipped_empty = 0;
+
+    if (!server.cluster_enabled) {
+        emptyData(-1, EMPTYDB_ASYNC, replicationEmptyDbCallback);
+        s->clear_db_idx = server.dbnum;
+        s->clear_slot_idx = 0;
+        s->clear_subtable = 0;
+    }
+
+    while (s->clear_db_idx < server.dbnum) {
+        serverDb *db = server.db ? server.db[s->clear_db_idx] : NULL;
+        if (!db) {
+            s->clear_db_idx++;
+            s->clear_slot_idx = 0;
+            s->clear_subtable = 0;
+            continue;
+        }
+        while (s->clear_slot_idx < CLUSTER_SLOTS) {
+            int slot = s->clear_slot_idx;
+            if (!aaSlotBitmapTest(s->filter_slots, slot)) {
+                s->clear_slot_idx++;
+                s->clear_subtable = 0;
+                if ((++skipped_empty & 63) == 0 && budget_us > 0 && (ustime() - start_us) >= budget_us) {
+                    if (out_ops) *out_ops = ops;
+                    return RDB_INCR_MORE;
+                }
+                continue;
+            }
+            if (s->clear_subtable == 0) {
+                if (db->keys && kvstoreHashtableSize(db->keys, slot) > 0) {
+                    kvstoreHashtableIterator *di = kvstoreGetHashtableIterator(db->keys, slot, HASHTABLE_ITER_SAFE);
+                    void *next;
+                    int yield = 0;
+                    while (kvstoreHashtableIteratorNext(di, &next)) {
+                        robj *o = next;
+                        sds k = objectGetKey(o);
+                        robj *keyobj = createStringObject(k, sdslen(k));
+                        dbAsyncDelete(db, keyobj);
+                        decrRefCount(keyobj);
+                        ops++;
+                        if ((max_ops > 0 && ops >= max_ops) || (budget_us > 0 && (ustime() - start_us) >= budget_us)) {
+                            yield = 1;
+                            break;
+                        }
+                    }
+                    kvstoreReleaseHashtableIterator(di);
+                    if (kvstoreHashtableSize(db->keys, slot) == 0) {
+                        s->clear_subtable = 1;
+                    } else {
+                        yield = 1;
+                    }
+                    if (yield) {
+                        if (out_ops) *out_ops = ops;
+                        return RDB_INCR_MORE;
+                    }
+                } else {
+                    s->clear_subtable = 1;
+                    if ((++skipped_empty & 63) == 0 && budget_us > 0 && (ustime() - start_us) >= budget_us) {
+                        if (out_ops) *out_ops = ops;
+                        return RDB_INCR_MORE;
+                    }
+                }
+            }
+            if (s->clear_subtable == 1) {
+                if (db->tombstones && kvstoreHashtableSize(db->tombstones, slot) > 0) {
+                    kvstoreHashtableIterator *di = kvstoreGetHashtableIterator(db->tombstones, slot, HASHTABLE_ITER_SAFE);
+                    void *next;
+                    int yield = 0;
+                    while (kvstoreHashtableIteratorNext(di, &next)) {
+                        aaTombstone *t = next;
+                        sds k = (sds)(t->key_data + t->key_hdr_size);
+                        sds ksds = sdsnewlen(k, sdslen(k));
+                        kvstoreHashtableDelete(db->tombstones, slot, ksds);
+                        sdsfree(ksds);
+                        ops++;
+                        if ((max_ops > 0 && ops >= max_ops) || (budget_us > 0 && (ustime() - start_us) >= budget_us)) {
+                            yield = 1;
+                            break;
+                        }
+                    }
+                    kvstoreReleaseHashtableIterator(di);
+                    if (kvstoreHashtableSize(db->tombstones, slot) == 0) {
+                        s->clear_subtable = 2;
+                    } else {
+                        yield = 1;
+                    }
+                    if (yield) {
+                        if (out_ops) *out_ops = ops;
+                        return RDB_INCR_MORE;
+                    }
+                } else {
+                    s->clear_subtable = 2;
+                    if ((++skipped_empty & 63) == 0 && budget_us > 0 && (ustime() - start_us) >= budget_us) {
+                        if (out_ops) *out_ops = ops;
+                        return RDB_INCR_MORE;
+                    }
+                }
+            }
+            if (s->clear_subtable == 2) {
+                if (db->ttl_meta && kvstoreHashtableSize(db->ttl_meta, slot) > 0) {
+                    kvstoreHashtableIterator *di = kvstoreGetHashtableIterator(db->ttl_meta, slot, HASHTABLE_ITER_SAFE);
+                    void *next;
+                    int yield = 0;
+                    while (kvstoreHashtableIteratorNext(di, &next)) {
+                        aaTtlMeta *m = next;
+                        sds k = (sds)(m->key_data + m->key_hdr_size);
+                        sds ksds = sdsnewlen(k, sdslen(k));
+                        kvstoreHashtableDelete(db->ttl_meta, slot, ksds);
+                        sdsfree(ksds);
+                        ops++;
+                        if ((max_ops > 0 && ops >= max_ops) || (budget_us > 0 && (ustime() - start_us) >= budget_us)) {
+                            yield = 1;
+                            break;
+                        }
+                    }
+                    kvstoreReleaseHashtableIterator(di);
+                    if (kvstoreHashtableSize(db->ttl_meta, slot) == 0) {
+                        s->clear_subtable = 3;
+                    } else {
+                        yield = 1;
+                    }
+                    if (yield) {
+                        if (out_ops) *out_ops = ops;
+                        return RDB_INCR_MORE;
+                    }
+                } else {
+                    s->clear_subtable = 3;
+                    if ((++skipped_empty & 63) == 0 && budget_us > 0 && (ustime() - start_us) >= budget_us) {
+                        if (out_ops) *out_ops = ops;
+                        return RDB_INCR_MORE;
+                    }
+                }
+            }
+            if (s->clear_subtable == 3) {
+                if (db->aa_slot_flush_meta) {
+                    memset(&db->aa_slot_flush_meta[slot], 0, sizeof(aaSlotFlushMeta));
+                    ops++;
+                }
+                s->clear_subtable = 0;
+                s->clear_slot_idx++;
+                if ((max_ops > 0 && ops >= max_ops) || (budget_us > 0 && (ustime() - start_us) >= budget_us)) {
+                    if (out_ops) *out_ops = ops;
+                    return RDB_INCR_MORE;
+                }
+            }
+        }
+        s->clear_db_idx++;
+        s->clear_slot_idx = 0;
+        s->clear_subtable = 0;
+    }
+
+    if (fseeko(s->fp, s->post_hdr_off, SEEK_SET) == -1) {
+        if (out_ops) *out_ops = ops;
+        return RDB_INCR_ERR;
+    }
+    clearerr(s->fp);
+    s->rdb.cksum = s->post_hdr_cksum;
+    s->rdb.processed_bytes = 9;
+    s->clear_pending = 0;
+    if (out_ops) *out_ops = ops;
+    return RDB_INCR_EOF;
 }
 
 static int rdbSkipModuleValueAA(rio *rdb) {
@@ -4637,6 +4817,399 @@ int rdbPeekPreambleAA(rio *rdb,
     }
 }
 
+static void rdbSetErrBuf(char *errbuf, size_t errbuf_len, const char *msg) {
+    if (errbuf && errbuf_len > 0) {
+        snprintf(errbuf, errbuf_len, "%s", msg);
+    }
+}
+
+rdbIncrLoadState *rdbInitIncrLoadAA(int fd,
+                                    int rdbflags,
+                                    int is_destructive,
+                                    int has_filter_slots,
+                                    const uint8_t *filter_slots_bmp,
+                                    char *errbuf,
+                                    size_t errbuf_len) {
+    aaRdbDiscardPendingGlobalFlush();
+    aaRdbDiscardPendingPostSyncPromote();
+    if (fd < 0) {
+        rdbSetErrBuf(errbuf, errbuf_len, "invalid RDB temp fd");
+        return NULL;
+    }
+    if (lseek(fd, 0, SEEK_SET) == -1) {
+        close(fd);
+        rdbSetErrBuf(errbuf, errbuf_len, "failed seeking RDB temp file");
+        return NULL;
+    }
+    FILE *fp = fdopen(fd, "r");
+    if (!fp) {
+        close(fd);
+        rdbSetErrBuf(errbuf, errbuf_len, "fdopen failed on RDB temp file");
+        return NULL;
+    }
+
+    rdbIncrLoadState *s = zcalloc(sizeof(*s));
+    s->fp = fp;
+    s->rdbflags = rdbflags | RDBFLAGS_AA_MERGE;
+    s->lru_idle = -1;
+    s->lfu_freq = -1;
+    s->expiretime = -1;
+    if (has_filter_slots && filter_slots_bmp) {
+        s->has_filter_slots = 1;
+        memcpy(s->filter_slots, filter_slots_bmp, AA_SLOT_BITMAP_BYTES);
+    }
+
+    rioInitWithFile(&s->rdb, fp);
+    /* Avoid rdbLoadProgressCallback() because it calls processEventsWhileBlocked(),
+     * which can re-entrantly disconnect the peer and free this loader mid-slice. */
+    s->rdb.update_cksum = rioGenericUpdateChecksum;
+    s->rdb.max_processing_chunk = 0;
+
+    char buf[10];
+    if (rioRead(&s->rdb, buf, 9) == 0) {
+        rdbSetErrBuf(errbuf, errbuf_len, "truncated RDB header");
+        rdbFreeIncrLoadAA(s);
+        return NULL;
+    }
+    buf[9] = '\0';
+    if (memcmp(buf, "REDIS0", 6) == 0) {
+        s->is_redis_magic = true;
+    } else if (memcmp(buf, "VALKEY", 6) == 0) {
+        s->is_valkey_magic = true;
+    } else {
+        rdbSetErrBuf(errbuf, errbuf_len, "wrong RDB magic signature");
+        rdbFreeIncrLoadAA(s);
+        return NULL;
+    }
+    s->rdbver = atoi(buf + 6);
+    if (!rdbIsVersionAccepted(s->rdbver, s->is_valkey_magic, s->is_redis_magic) ||
+        s->rdbver > RDB_VERSION_AA) {
+        rdbSetErrBuf(errbuf, errbuf_len, "unsupported RDB version for FULLSYNC_AA");
+        rdbFreeIncrLoadAA(s);
+        return NULL;
+    }
+
+    s->loading_ctx.dbarray = server.db;
+    s->loading_ctx.functions_lib_ctx = functionsLibCtxGetCurrent();
+    s->loading_ctx.update_client = NULL;
+
+    if ((rdbflags & RDBFLAGS_AA_PREVERIFY_CRC) &&
+        s->rdbver >= 5 &&
+        (server.rdb_checksum || (s->rdb.flags & RIO_FLAG_AOF_INTEGRITY)) &&
+        !server.skip_checksum_validation &&
+        !(s->rdb.flags & RIO_FLAG_SKIP_RDB_CHECKSUM)) {
+        struct stat st;
+        if (fstat(fileno(s->fp), &st) != 0 || !S_ISREG(st.st_mode)) {
+            rdbSetErrBuf(errbuf, errbuf_len, "RDB temp file is not a regular file");
+            rdbFreeIncrLoadAA(s);
+            return NULL;
+        }
+        if (st.st_size < 17) {
+            rdbSetErrBuf(errbuf, errbuf_len, "truncated RDB temp file");
+            rdbFreeIncrLoadAA(s);
+            return NULL;
+        }
+        off_t after_hdr_off = ftello(s->fp);
+        if (after_hdr_off < 0 || (uint64_t)st.st_size < (uint64_t)after_hdr_off + 8ULL) {
+            rdbSetErrBuf(errbuf, errbuf_len, "truncated RDB temp file after header");
+            rdbFreeIncrLoadAA(s);
+            return NULL;
+        }
+        /* Save exact CRC64 seeded with the 9-byte magic/version header so rewind
+         * restores the true running checksum rather than 0. */
+        s->post_hdr_off = after_hdr_off;
+        s->post_hdr_cksum = s->rdb.cksum;
+        s->is_destructive_deferred = is_destructive ? 1 : 0;
+        s->verify_pending = 1;
+        s->verify_bytes_total = (uint64_t)st.st_size - (uint64_t)after_hdr_off - 8ULL;
+        s->verify_bytes_done = 0;
+        s->verify_running_cksum = s->post_hdr_cksum;
+        s->header_done = 1;
+        return s;
+    }
+
+    if (is_destructive) {
+        off_t after_hdr_off = ftello(s->fp);
+        uint64_t after_hdr_cksum = s->rdb.cksum;
+        if (after_hdr_off < 0) {
+            rdbSetErrBuf(errbuf, errbuf_len, "ftello failed after RDB header");
+            rdbFreeIncrLoadAA(s);
+            return NULL;
+        }
+        int has_236 = 0, dup_shard_id = 0, peek_has_filter = 0;
+        uint16_t src_deployment = 0;
+        aaShardId src_id;
+        uint64_t incoming_epoch = 0;
+        uint8_t peek_bmp[AA_SLOT_BITMAP_BYTES];
+        if (rdbPeekPreambleAA(&s->rdb, &has_236, &dup_shard_id, &src_deployment, &src_id, &incoming_epoch,
+                              &peek_has_filter, peek_bmp) == C_ERR) {
+            rdbSetErrBuf(errbuf, errbuf_len, "corrupt AA preamble in RDB");
+            rdbFreeIncrLoadAA(s);
+            return NULL;
+        }
+        /* Reject foreign-deployment shard_id collisions in header, peers[], or vrepls[]
+         * BEFORE emptyData() or the zombie check so a remote collision cannot wipe or fence self. */
+        if (has_236 && (dup_shard_id ||
+                        (aaShardIdEq(&src_id, &server.aa_shard_id) &&
+                         src_deployment != (uint16_t)server.aa_deployment_id))) {
+            char id_str[AA_SHARD_ID_STR_MAX + 1];
+            aaShardIdToStr(&src_id, id_str);
+            server.aa_duplicate_shard_id_total++;
+            serverLog(LL_WARNING,
+                      "AA: DUPLICATE_SHARD_ID in FULLSYNC_AA preamble "
+                      "(shard_id=%s deployment=%u != local=%d).",
+                      id_str, (unsigned)src_deployment, server.aa_deployment_id);
+            rdbSetErrBuf(errbuf, errbuf_len, "duplicate-shard-id");
+            rdbFreeIncrLoadAA(s);
+            return NULL;
+        }
+        uint64_t cur_ep = aaCurrentEpoch();
+        if (has_236 && aaShardIdEq(&src_id, &server.aa_shard_id) &&
+            src_deployment == (uint16_t)server.aa_deployment_id &&
+            incoming_epoch > cur_ep) {
+            char id_str[AA_SHARD_ID_STR_MAX + 1];
+            aaShardIdToStr(&src_id, id_str);
+            serverLog(LL_WARNING,
+                      "AA: Zombie fence triggered before destructive FULLSYNC_AA clear "
+                      "(shard_id=%s deployment=%u, incoming epoch=%llu > local=%llu).",
+                      id_str, (unsigned)src_deployment,
+                      (unsigned long long)incoming_epoch,
+                      (unsigned long long)cur_ep);
+            server.aa_zombie_fenced = 1;
+            server.aa_zombie_write_fenced = 1;
+            if (aaLineageConfSaveAtomic() == C_ERR) {
+                serverLog(LL_WARNING, "AA: Failed persisting zombie fence state from FULLSYNC_AA preamble.");
+            }
+            rdbSetErrBuf(errbuf, errbuf_len, "zombie-fenced");
+            rdbFreeIncrLoadAA(s);
+            return NULL;
+        }
+        if (has_236 && peek_has_filter && !s->has_filter_slots) {
+            s->has_filter_slots = 1;
+            memcpy(s->filter_slots, peek_bmp, AA_SLOT_BITMAP_BYTES);
+        }
+
+        if (s->has_filter_slots && server.cluster_enabled) {
+            /* Defer filtered-slot clear to cooperative rdbClearStepAA() slices;
+             * rdbClearStepAA() rewinds fp and restores cksum when complete. */
+            s->post_hdr_off = after_hdr_off;
+            s->post_hdr_cksum = after_hdr_cksum;
+            s->clear_pending = 1;
+            s->clear_db_idx = 0;
+            s->clear_slot_idx = 0;
+            s->clear_subtable = 0;
+        } else {
+            /* Clear all DB state BEFORE Slices 1..N apply FUNCTION2 / 235 / 236. */
+            emptyData(-1, EMPTYDB_ASYNC, replicationEmptyDbCallback);
+            if (fseeko(s->fp, after_hdr_off, SEEK_SET) == -1) {
+                rdbSetErrBuf(errbuf, errbuf_len, "fseeko failed rewinding RDB after preamble peek");
+                rdbFreeIncrLoadAA(s);
+                return NULL;
+            }
+            clearerr(s->fp);
+            s->rdb.cksum = after_hdr_cksum;
+            s->rdb.processed_bytes = 9;
+        }
+    }
+
+    s->db = createDatabaseInArrayIfNeeded(s->loading_ctx.dbarray, 0);
+    s->header_done = 1;
+    return s;
+}
+
+int rdbVerifyStepAA(rdbIncrLoadState *s, size_t max_bytes, char *errbuf, size_t errbuf_len) {
+    if (!s || !s->fp) {
+        rdbSetErrBuf(errbuf, errbuf_len, "invalid incremental RDB verify state");
+        return RDB_INCR_ERR;
+    }
+    if (!s->verify_pending) return RDB_INCR_EOF;
+
+    unsigned char buf[65536];
+    size_t processed = 0;
+    size_t budget = (max_bytes > 0) ? max_bytes : (1024 * 1024);
+    while (s->verify_bytes_done < s->verify_bytes_total && processed < budget) {
+        uint64_t rem = s->verify_bytes_total - s->verify_bytes_done;
+        size_t want = sizeof(buf);
+        if (rem < want) want = (size_t)rem;
+        if (budget - processed < want) want = budget - processed;
+        size_t n = fread(buf, 1, want, s->fp);
+        if (n == 0) {
+            rdbSetErrBuf(errbuf, errbuf_len, "truncated RDB body during CRC64 pre-verify");
+            return RDB_INCR_ERR;
+        }
+        s->verify_running_cksum = crc64(s->verify_running_cksum, buf, n);
+        s->verify_bytes_done += (uint64_t)n;
+        processed += n;
+    }
+    if (s->verify_bytes_done < s->verify_bytes_total) {
+        return RDB_INCR_MORE;
+    }
+
+    uint64_t trailer = 0;
+    if (fread(&trailer, 1, sizeof(trailer), s->fp) != sizeof(trailer)) {
+        rdbSetErrBuf(errbuf, errbuf_len, "truncated RDB CRC64 trailer during pre-verify");
+        return RDB_INCR_ERR;
+    }
+    memrev64ifbe(&trailer);
+    if (trailer == 0) {
+        rdbSetErrBuf(errbuf, errbuf_len, "zero RDB checksum disallowed for FULLSYNC_AA");
+        return RDB_INCR_ERR;
+    }
+    if (trailer != s->verify_running_cksum) {
+        serverLog(LL_WARNING,
+                  "AA: Pre-verify RDB CRC64 mismatch expected=(%llx) got=(%llx)",
+                  (unsigned long long)s->verify_running_cksum,
+                  (unsigned long long)trailer);
+        rdbSetErrBuf(errbuf, errbuf_len, "RDB CRC64 mismatch (checksum)");
+        return RDB_INCR_ERR;
+    }
+
+    /* Rewind to post_hdr_off and restore CRC64 seeded with the 9-byte header. */
+    if (fseeko(s->fp, s->post_hdr_off, SEEK_SET) == -1) {
+        rdbSetErrBuf(errbuf, errbuf_len, "fseeko failed rewinding RDB after CRC64 pre-verify");
+        return RDB_INCR_ERR;
+    }
+    clearerr(s->fp);
+    s->rdb.cksum = s->post_hdr_cksum;
+    s->rdb.processed_bytes = 9;
+    s->verify_pending = 0;
+
+    if (s->is_destructive_deferred) {
+        int has_236 = 0, dup_shard_id = 0, peek_has_filter = 0;
+        uint16_t src_deployment = 0;
+        aaShardId src_id;
+        uint64_t incoming_epoch = 0;
+        uint8_t peek_bmp[AA_SLOT_BITMAP_BYTES];
+        if (rdbPeekPreambleAA(&s->rdb, &has_236, &dup_shard_id, &src_deployment, &src_id, &incoming_epoch,
+                              &peek_has_filter, peek_bmp) == C_ERR) {
+            rdbSetErrBuf(errbuf, errbuf_len, "corrupt AA preamble in RDB");
+            return RDB_INCR_ERR;
+        }
+        if (has_236 && (dup_shard_id ||
+                        (aaShardIdEq(&src_id, &server.aa_shard_id) &&
+                         src_deployment != (uint16_t)server.aa_deployment_id))) {
+            char id_str[AA_SHARD_ID_STR_MAX + 1];
+            aaShardIdToStr(&src_id, id_str);
+            server.aa_duplicate_shard_id_total++;
+            serverLog(LL_WARNING,
+                      "AA: DUPLICATE_SHARD_ID in FULLSYNC_AA preamble "
+                      "(shard_id=%s deployment=%u != local=%d).",
+                      id_str, (unsigned)src_deployment, server.aa_deployment_id);
+            rdbSetErrBuf(errbuf, errbuf_len, "duplicate-shard-id");
+            return RDB_INCR_ERR;
+        }
+        uint64_t cur_ep = aaCurrentEpoch();
+        if (has_236 && aaShardIdEq(&src_id, &server.aa_shard_id) &&
+            src_deployment == (uint16_t)server.aa_deployment_id &&
+            incoming_epoch > cur_ep) {
+            char id_str[AA_SHARD_ID_STR_MAX + 1];
+            aaShardIdToStr(&src_id, id_str);
+            serverLog(LL_WARNING,
+                      "AA: Zombie fence triggered before destructive FULLSYNC_AA clear "
+                      "(shard_id=%s deployment=%u, incoming epoch=%llu > local=%llu).",
+                      id_str, (unsigned)src_deployment,
+                      (unsigned long long)incoming_epoch,
+                      (unsigned long long)cur_ep);
+            server.aa_zombie_fenced = 1;
+            server.aa_zombie_write_fenced = 1;
+            if (aaLineageConfSaveAtomic() == C_ERR) {
+                serverLog(LL_WARNING, "AA: Failed persisting zombie fence state from FULLSYNC_AA preamble.");
+            }
+            rdbSetErrBuf(errbuf, errbuf_len, "zombie-fenced");
+            return RDB_INCR_ERR;
+        }
+        if (has_236 && peek_has_filter && !s->has_filter_slots) {
+            s->has_filter_slots = 1;
+            memcpy(s->filter_slots, peek_bmp, AA_SLOT_BITMAP_BYTES);
+        }
+        if (s->has_filter_slots && server.cluster_enabled) {
+            s->clear_pending = 1;
+            s->clear_db_idx = 0;
+            s->clear_slot_idx = 0;
+            s->clear_subtable = 0;
+        } else {
+            emptyData(-1, EMPTYDB_ASYNC, replicationEmptyDbCallback);
+            if (fseeko(s->fp, s->post_hdr_off, SEEK_SET) == -1) {
+                rdbSetErrBuf(errbuf, errbuf_len, "fseeko failed rewinding RDB after preamble peek");
+                return RDB_INCR_ERR;
+            }
+            clearerr(s->fp);
+            s->rdb.cksum = s->post_hdr_cksum;
+            s->rdb.processed_bytes = 9;
+        }
+    }
+
+    s->db = createDatabaseInArrayIfNeeded(s->loading_ctx.dbarray, 0);
+    return RDB_INCR_EOF;
+}
+
+int rdbLoadSingleEntryAA(rdbIncrLoadState *s, int *out_was_key) {
+    if (!s || !s->header_done || s->eof_reached || s->verify_pending || s->clear_pending) return RDB_INCR_ERR;
+    int err_kind = RDB_ITEM_ERR_NONE;
+    return rdbLoadOneItem(&s->rdb, s, NULL, mstime(), 0, out_was_key, &err_kind);
+}
+
+int rdbFinishIncrLoadAA(rdbIncrLoadState *s, char *errbuf, size_t errbuf_len) {
+    if (!s || !s->eof_reached) {
+        aaRdbDiscardPendingGlobalFlush();
+        aaRdbDiscardPendingPostSyncPromote();
+        rdbSetErrBuf(errbuf, errbuf_len, "incremental RDB load not at EOF");
+        return C_ERR;
+    }
+    if (s->rdbver >= 5) {
+        /* Capture running CRC64 and stop updating checksum before reading trailer bytes. */
+        uint64_t expected = s->rdb.cksum;
+        uint64_t cksum = 0;
+        s->rdb.update_cksum = NULL;
+
+        if (rioRead(&s->rdb, &cksum, 8) == 0) {
+            aaRdbDiscardPendingGlobalFlush();
+            aaRdbDiscardPendingPostSyncPromote();
+            rdbSetErrBuf(errbuf, errbuf_len, "truncated RDB checksum trailer");
+            return C_ERR;
+        }
+        if ((server.rdb_checksum || (s->rdb.flags & RIO_FLAG_AOF_INTEGRITY)) &&
+            !server.skip_checksum_validation) {
+            memrev64ifbe(&cksum);
+            if (!(s->rdb.flags & RIO_FLAG_SKIP_RDB_CHECKSUM)) {
+                if (cksum == 0) {
+                    aaRdbDiscardPendingGlobalFlush();
+                    aaRdbDiscardPendingPostSyncPromote();
+                    rdbSetErrBuf(errbuf, errbuf_len, "zero RDB checksum disallowed for FULLSYNC_AA");
+                    return C_ERR;
+                }
+                if (cksum != expected) {
+                    serverLog(LL_WARNING,
+                              "AA: Wrong incremental RDB checksum expected=(%llx) got=(%llx)",
+                              (unsigned long long)expected, (unsigned long long)cksum);
+                    aaRdbDiscardPendingGlobalFlush();
+                    aaRdbDiscardPendingPostSyncPromote();
+                    rdbSetErrBuf(errbuf, errbuf_len, "RDB CRC64 mismatch (checksum)");
+                    return C_ERR;
+                }
+            }
+        }
+    }
+    aaRdbCommitPendingGlobalFlush();
+    aaRdbCommitPendingPostSyncPromote();
+    return C_OK;
+}
+
+void rdbFreeIncrLoadAA(rdbIncrLoadState *s) {
+    aaRdbDiscardPendingGlobalFlush();
+    aaRdbDiscardPendingPostSyncPromote();
+    if (!s) return;
+    if (s->loading_ctx.update_client) {
+        freeClient(s->loading_ctx.update_client);
+        s->loading_ctx.update_client = NULL;
+    }
+    if (s->fp) {
+        fclose(s->fp);
+        s->fp = NULL;
+    }
+    zfree(s);
+}
+
 /* Load an RDB file from the rio stream 'rdb'. We return one of the following:
  * - RDB_OK On success
  * - RDB_INCOMPATIBLE If the RDB has an invalid signature or version
@@ -4653,7 +5226,7 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
     int ret; /* set by each exit path, returned at the shared cleanup label */
 
     rdb->update_cksum = rdbLoadProgressCallback;
-    rdb->max_processing_chunk = server.loading_process_events_interval_bytes;
+    rdb->max_processing_chunk = (rdbflags & RDBFLAGS_AA_MERGE) ? 0 : server.loading_process_events_interval_bytes;
     if (rioRead(rdb, buf, 9) == 0) goto eoferr;
     buf[9] = '\0';
     if (memcmp(buf, "REDIS0", 6) == 0) {
@@ -4683,9 +5256,10 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
 
     serverDb *db = createDatabaseInArrayIfNeeded(rdb_loading_ctx->dbarray, 0);
 
-    rdbLoadItemState local;
+    rdbIncrLoadState local;
     memset(&local, 0, sizeof(local));
     local.rdbver = rdbver;
+    local.is_valkey_magic = is_valkey_magic;
     local.is_redis_magic = is_redis_magic;
     local.rdbflags = rdbflags;
     local.db = db;
@@ -4697,9 +5271,9 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
 
     while (1) {
         int err_kind = RDB_ITEM_ERR_NONE;
-        int rc = rdbLoadOneItem(rdb, &local, rsi, now, &err_kind);
-        if (rc == RDB_ITEM_EOF) break;
-        if (rc == RDB_ITEM_ERR) {
+        int rc = rdbLoadOneItem(rdb, &local, rsi, now, 1, NULL, &err_kind);
+        if (rc == RDB_INCR_EOF) break;
+        if (rc == RDB_INCR_ERR) {
             *rdb_loading_ctx = local.loading_ctx;
             if (err_kind == RDB_ITEM_ERR_INLINE_FMT) goto inlinefmterr;
             if (err_kind == RDB_ITEM_ERR_INLINE_OOM) goto inlineoomerr;
