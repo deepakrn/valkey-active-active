@@ -533,12 +533,55 @@ def test_aof_preamble_enforcement_and_bgrewrite_tombstones() -> None:
             n1.stop(cleanup_dir=False)
 
 
+def test_aof_fsync_always_sigkill_recovery() -> None:
+    """Non-CRDT slice: AOF_FSYNC_ALWAYS + SIGKILL crash recovery (no graceful SIGTERM)."""
+    with tempfile.TemporaryDirectory(prefix="valkey_aa_case_") as td:
+        d = Path(td)
+        aof_args = [
+            "--appendonly", "yes",
+            "--appendfsync", "always",
+            "--aof-use-rdb-preamble", "yes",
+            "--aof-integrity-check", "yes",
+        ]
+        n1 = ValkeyNode(data_dir=d, deployment_id=1, extra_args=aof_args)
+        n1.start()
+        try:
+            with n1.client() as c:
+                for i in range(200):
+                    assert c.cmd("SET", f"sk:live:{i}", f"v{i}") == "OK"
+                for i in range(20):
+                    assert c.cmd("SET", f"sk:tomb:{i}", "gone") == "OK"
+                    assert c.cmd("DEL", f"sk:tomb:{i}") == 1
+            assert n1.proc is not None
+            os.kill(n1.proc.pid, signal.SIGKILL)
+            rc = n1.proc.wait(timeout=5.0)
+            assert rc == -signal.SIGKILL, f"expected SIGKILL death, got rc={rc}"
+        finally:
+            n1.stop(cleanup_dir=False)
+
+        manifest = next((d / "appendonlydir").glob("*.manifest"))
+        chk = subprocess.run([str(VALKEY_CHECK_AOF), str(manifest)], capture_output=True, text=True, check=False)
+        assert chk.returncode == 0, f"valkey-check-aof failed post-SIGKILL: {chk.stdout} {chk.stderr}"
+
+        n1 = ValkeyNode(data_dir=d, deployment_id=1, extra_args=aof_args)
+        try:
+            n1.start()
+            with n1.client() as c:
+                for i in range(200):
+                    assert c.cmd_str("GET", f"sk:live:{i}") == f"v{i}", f"lost sk:live:{i} after SIGKILL"
+                for i in range(20):
+                    assert c.cmd("GET", f"sk:tomb:{i}") is None
+        finally:
+            n1.stop(cleanup_dir=False)
+
+
 TESTS: List[Tuple[str, Callable[[], None]]] = [
     ("vanilla-ha-rdb81", test_vanilla_ha_replica_gets_rdb81_and_capa_aa_gets_rdb82),
     ("inline-ttl-del-convergence", test_inline_ttl_del_convergence),
     ("rdb81-parity", test_rdb_version_81_default_off_parity),
     ("aof-hdr-crc-and-check-rdb", test_corrupt_aof_hdr_crc_and_valkey_check_rdb_235_236),
     ("aof-preamble-bgrewrite", test_aof_preamble_enforcement_and_bgrewrite_tombstones),
+    ("aof-always-sigkill", test_aof_fsync_always_sigkill_recovery),
 ]
 
 
