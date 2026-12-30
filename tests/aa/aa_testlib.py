@@ -1377,6 +1377,7 @@ def encode_aa_ack_v2(
     epoch: int,
     sync_gen: int | None = None,
     fwd: str | None = None,
+    obs_deps: str | None = None,
 ) -> bytes:
     args = ["REPLCONF", "aa-ack", sender_sid, str(acked_hlc), v_repl_str,
             "replid", replid, "epoch", str(epoch)]
@@ -1385,6 +1386,8 @@ def encode_aa_ack_v2(
     args.extend(["ack-ver", str(AA_ACK_VER_V2)])
     if fwd is not None:
         args.extend(["fwd", fwd])
+    if obs_deps is not None:
+        args.extend(["obs-deps", obs_deps])
     return encode_resp(*args)
 
 
