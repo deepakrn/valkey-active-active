@@ -3647,6 +3647,7 @@ int rdbLoadRioWithLoadingCtx(rio *rdb,
         (rdb->flags & RIO_FLAG_SKIP_RDB_CHECKSUM) ||
         !(server.rdb_checksum || (rdb->flags & RIO_FLAG_AOF_INTEGRITY)) ||
         server.skip_checksum_validation;
+    aaRdbDiscardPendingGlobalFlush();
     rdbStreamReaderInitResult init_rc =
         rdbInitStreamReader(rdb, &stream_reader, skip_codec_checksum_validation, &compression_algo);
     if (init_rc == RDB_STREAM_READER_INIT_INCOMPATIBLE) {
@@ -3697,6 +3698,13 @@ int rdbLoadRioWithLoadingCtx(rio *rdb,
     }
 
     rdbFreeStreamReader(rdb, &stream_reader);
+    if (retval == RDB_OK) {
+        /* Standalone global_hlc_flush commits after EOF/CRC64 on all load modes
+         * (restart, primary, AOF preamble, and replication). */
+        aaRdbCommitPendingGlobalFlush();
+    } else {
+        aaRdbDiscardPendingGlobalFlush();
+    }
     return retval;
 }
 
@@ -3946,6 +3954,9 @@ static int rdbLoadOneItem(rio *rdb,
             s->should_expand_db = 0;
         }
         return RDB_ITEM_MORE; /* Read next opcode. */
+    } else if (type == RDB_OPCODE_AA_ORIGIN_LINEAGE) {
+        if (aaRdbLoadOriginLineage(rdb, rdbflags) == C_ERR) goto loaderr;
+        return RDB_ITEM_MORE;
     } else if (type == RDB_OPCODE_SLOT_IMPORT) {
         if (clusterRDBLoadSlotImport(rdb, rdb_loading_ctx->dbarray) == C_ERR) goto eoferr;
         return RDB_ITEM_MORE; /* Read next opcode. */
@@ -4399,6 +4410,9 @@ eoferr:
 cleanup:
     /* Single exit: free the inline-command fake client (if one was created) and
      * return the result code set by the path that jumped here. */
+    if (ret != RDB_OK) {
+        aaRdbDiscardPendingGlobalFlush();
+    }
     if (rdb_loading_ctx->update_client) {
         freeClient(rdb_loading_ctx->update_client);
         rdb_loading_ctx->update_client = NULL;
@@ -4434,6 +4448,9 @@ int rdbLoad(char *filename, rdbSaveInfo *rsi, int rdbflags) {
     rioInitWithFile(&rdb, fp);
 
     retval = rdbLoadRio(&rdb, rdbflags, rsi, filename);
+    if (retval != RDB_OK) {
+        aaRdbDiscardPendingGlobalFlush();
+    }
 
     fclose(fp);
     stopLoading(retval == RDB_OK);
