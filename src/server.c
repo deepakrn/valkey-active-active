@@ -5238,6 +5238,227 @@ int processCommand(client *c) {
         return C_OK;
     }
     if (server.aa_enabled && !c->flag.icr_peer && !c->flag.primary && !c->slot_migration_job &&
+        c->id != CLIENT_ID_AOF && c->cmd->proc != aaframeCommand && c->cmd->proc != psyncAACommand &&
+        c->cmd->proc != aaCommand && c->cmd->proc != replconfCommand &&
+        (is_exec || is_write_command)) {
+        if (server.aa_max_outbound_hold_bytes > 0 &&
+            (server.aa_sim_fsync_hold || (server.aof_state != AOF_OFF && server.aof_fsync == AOF_FSYNC_ALWAYS))) {
+            size_t est_bytes = 0;
+            if (is_exec && c->mstate) {
+                typedef struct aaPendingMultiKey {
+                    robj *key;
+                    size_t val_len;
+                    int has_expire;
+                    int deleted;
+                } aaPendingMultiKey;
+                aaPendingMultiKey stack_pk[16];
+                aaPendingMultiKey *pks = stack_pk;
+                size_t pk_cnt = 0, pk_cap = 16;
+                int overflow = 0;
+                for (int mi = 0; mi < c->mstate->count && !overflow; mi++) {
+                    multiCmd *mc = &c->mstate->commands[mi];
+                    size_t cmd_base = 256;
+                    for (int ai = 0; ai < mc->argc; ai++) {
+                        robj *a = mc->argv[ai];
+                        size_t alen = (a->encoding == OBJ_ENCODING_INT) ? 24 : stringObjectLen(a);
+                        if (alen > SIZE_MAX - 16 || cmd_base > SIZE_MAX - (alen + 16)) {
+                            overflow = 1;
+                            break;
+                        }
+                        cmd_base += alen + 16;
+                    }
+                    if (overflow || est_bytes > SIZE_MAX - cmd_base) {
+                        overflow = 1;
+                        break;
+                    }
+                    est_bytes += cmd_base;
+                    if (!mc->cmd || mc->argc < 2) continue;
+                    if (mc->cmd->proc == setCommand && mc->argc >= 3) {
+                        robj *k = mc->argv[1];
+                        size_t vlen = stringObjectLen(mc->argv[2]);
+                        int has_exp = 0;
+                        int keep_ttl = 0;
+                        for (int ai = 3; ai < mc->argc; ai++) {
+                            robj *opt = getDecodedObject(mc->argv[ai]);
+                            sds os = objectGetVal(opt);
+                            if (!strcasecmp(os, "EX") || !strcasecmp(os, "PX") ||
+                                !strcasecmp(os, "EXAT") || !strcasecmp(os, "PXAT")) {
+                                has_exp = 1;
+                            } else if (!strcasecmp(os, "KEEPTTL")) {
+                                keep_ttl = 1;
+                            }
+                            decrRefCount(opt);
+                        }
+                        size_t found = pk_cnt;
+                        for (size_t pi = 0; pi < pk_cnt; pi++) {
+                            if (equalStringObjects(pks[pi].key, k)) { found = pi; break; }
+                        }
+                        if (found == pk_cnt) {
+                            if (pk_cnt == pk_cap) {
+                                if (pk_cap > SIZE_MAX / 2 / sizeof(*pks)) {
+                                    overflow = 1;
+                                    break;
+                                }
+                                size_t ncap = pk_cap * 2;
+                                aaPendingMultiKey *np = zmalloc(ncap * sizeof(*np));
+                                memcpy(np, pks, pk_cnt * sizeof(*np));
+                                if (pks != stack_pk) zfree(pks);
+                                pks = np;
+                                pk_cap = ncap;
+                            }
+                            pks[pk_cnt].key = k;
+                            pks[pk_cnt].val_len = vlen;
+                            pks[pk_cnt].has_expire = has_exp;
+                            pks[pk_cnt].deleted = 0;
+                            if (keep_ttl) {
+                                robj *kdec = sdsEncodedObject(k) ? k : getDecodedObject(k);
+                                robj *ev = dbFind(c->db, objectGetVal(kdec));
+                                if (kdec != k) decrRefCount(kdec);
+                                if (ev && objectGetExpire(ev) != EXPIRY_NONE) pks[pk_cnt].has_expire = 1;
+                            }
+                            pk_cnt++;
+                        } else {
+                            if (keep_ttl && !pks[found].deleted) {
+                                has_exp = pks[found].has_expire;
+                            }
+                            pks[found].val_len = vlen;
+                            pks[found].has_expire = has_exp;
+                            pks[found].deleted = 0;
+                        }
+                    } else if ((mc->cmd->proc == setexCommand || mc->cmd->proc == psetexCommand) && mc->argc >= 4) {
+                        robj *k = mc->argv[1];
+                        size_t vlen = stringObjectLen(mc->argv[3]);
+                        size_t found = pk_cnt;
+                        for (size_t pi = 0; pi < pk_cnt; pi++) {
+                            if (equalStringObjects(pks[pi].key, k)) { found = pi; break; }
+                        }
+                        if (found == pk_cnt) {
+                            if (pk_cnt == pk_cap) {
+                                if (pk_cap > SIZE_MAX / 2 / sizeof(*pks)) {
+                                    overflow = 1;
+                                    break;
+                                }
+                                size_t ncap = pk_cap * 2;
+                                aaPendingMultiKey *np = zmalloc(ncap * sizeof(*np));
+                                memcpy(np, pks, pk_cnt * sizeof(*np));
+                                if (pks != stack_pk) zfree(pks);
+                                pks = np;
+                                pk_cap = ncap;
+                            }
+                            pks[pk_cnt].key = k;
+                            pks[pk_cnt].val_len = vlen;
+                            pks[pk_cnt].has_expire = 1;
+                            pks[pk_cnt].deleted = 0;
+                            pk_cnt++;
+                        } else {
+                            pks[found].val_len = vlen;
+                            pks[found].has_expire = 1;
+                            pks[found].deleted = 0;
+                        }
+                    } else if (mc->cmd->proc == msetCommand) {
+                        for (int j = 1; j + 1 < mc->argc; j += 2) {
+                            robj *k = mc->argv[j];
+                            size_t vlen = stringObjectLen(mc->argv[j + 1]);
+                            size_t found = pk_cnt;
+                            for (size_t pi = 0; pi < pk_cnt; pi++) {
+                                if (equalStringObjects(pks[pi].key, k)) { found = pi; break; }
+                            }
+                            if (found == pk_cnt) {
+                                if (pk_cnt == pk_cap) {
+                                    size_t ncap = pk_cap * 2;
+                                    aaPendingMultiKey *np = zmalloc(ncap * sizeof(*np));
+                                    memcpy(np, pks, pk_cnt * sizeof(*np));
+                                    if (pks != stack_pk) zfree(pks);
+                                    pks = np;
+                                    pk_cap = ncap;
+                                }
+                                pks[pk_cnt].key = k;
+                                pks[pk_cnt].val_len = vlen;
+                                pks[pk_cnt].has_expire = 0;
+                                pks[pk_cnt].deleted = 0;
+                                pk_cnt++;
+                            } else {
+                                pks[found].val_len = vlen;
+                                pks[found].has_expire = 0;
+                                pks[found].deleted = 0;
+                            }
+                        }
+                    } else if (mc->cmd->proc == delCommand || mc->cmd->proc == unlinkCommand) {
+                        for (int j = 1; j < mc->argc; j++) {
+                            robj *k = mc->argv[j];
+                            size_t found = pk_cnt;
+                            for (size_t pi = 0; pi < pk_cnt; pi++) {
+                                if (equalStringObjects(pks[pi].key, k)) { found = pi; break; }
+                            }
+                            if (found == pk_cnt) {
+                                if (pk_cnt == pk_cap) {
+                                    size_t ncap = pk_cap * 2;
+                                    aaPendingMultiKey *np = zmalloc(ncap * sizeof(*np));
+                                    memcpy(np, pks, pk_cnt * sizeof(*np));
+                                    if (pks != stack_pk) zfree(pks);
+                                    pks = np;
+                                    pk_cap = ncap;
+                                }
+                                pks[pk_cnt].key = k;
+                                pks[pk_cnt].val_len = 0;
+                                pks[pk_cnt].has_expire = 0;
+                                pks[pk_cnt].deleted = 1;
+                                pk_cnt++;
+                            } else {
+                                pks[found].val_len = 0;
+                                pks[found].has_expire = 0;
+                                pks[found].deleted = 1;
+                            }
+                        }
+                    } else if (mc->cmd->proc == expireCommand || mc->cmd->proc == expireatCommand ||
+                               mc->cmd->proc == pexpireCommand || mc->cmd->proc == pexpireatCommand ||
+                               mc->cmd->proc == persistCommand) {
+                        robj *k = mc->argv[1];
+                        int is_persist = (mc->cmd->proc == persistCommand);
+                        size_t found = pk_cnt;
+                        for (size_t pi = 0; pi < pk_cnt; pi++) {
+                            if (equalStringObjects(pks[pi].key, k)) { found = pi; break; }
+                        }
+                        if (found < pk_cnt) {
+                            if (!pks[found].deleted) {
+                                if ((is_persist || pks[found].has_expire) &&
+                                    pks[found].val_len <= server.aa_ttl_inline_value_bytes) {
+                                    size_t add = pks[found].val_len;
+                                    if (est_bytes > SIZE_MAX - add) { overflow = 1; break; }
+                                    est_bytes += add;
+                                }
+                                pks[found].has_expire = is_persist ? 0 : 1;
+                            }
+                        } else {
+                            size_t full_cmd = aaEstimateCommandHoldBytes(mc->cmd, mc->argv, mc->argc, 0, c->db);
+                            size_t extra = (full_cmd > 256) ? (full_cmd - 256) : 0;
+                            if (est_bytes > SIZE_MAX - extra) { overflow = 1; break; }
+                            est_bytes += extra;
+                        }
+                    }
+                }
+                if (pks != stack_pk) zfree(pks);
+                if (overflow) est_bytes = SIZE_MAX;
+            } else {
+                est_bytes = aaEstimateCommandHoldBytes(c->cmd, c->argv, c->argc, c->argv_len_sum, c->db);
+            }
+            if (server.aa_outbound_hold_bytes >= server.aa_max_outbound_hold_bytes ||
+                est_bytes > server.aa_max_outbound_hold_bytes ||
+                server.aa_outbound_hold_bytes > server.aa_max_outbound_hold_bytes - est_bytes) {
+                server.aa_hold_cap_reject_total++;
+                if (is_exec) discardTransaction(c);
+                rejectCommandFormat(c, 1, "-ERR AA AOF durable hold cap exceeded");
+                return C_OK;
+            }
+        } else if (server.aa_max_outbound_hold_bytes > 0 &&
+                   server.aa_outbound_hold_bytes >= server.aa_max_outbound_hold_bytes) {
+            server.aa_hold_cap_reject_total++;
+            if (is_exec) discardTransaction(c);
+            rejectCommandFormat(c, 1, "-ERR AA AOF durable hold cap exceeded");
+            return C_OK;
+        }
+    }
+    if (server.aa_enabled && !c->flag.icr_peer && !c->flag.primary && !c->slot_migration_job &&
         c->id != CLIENT_ID_AOF && c->cmd->proc != aaframeCommand &&
         (is_exec || is_write_command) && aaHlcBorrowExhausted()) {
         server.aa_clock.borrow_stalls_total++;
@@ -7231,6 +7452,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                             "ttl_meta_count:%zu\r\n"
                             "applied_hlc_watermark:%llu\r\n"
                             "durable_hlc_watermark:%llu\r\n"
+                            "outbound_hold_bytes:%zu\r\n"
                             "aa_backlog_total_bytes:%zu\r\n"
                             "frames_sent_total:%llu\r\n"
                             "frames_recv_total:%llu\r\n"
@@ -7273,6 +7495,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                             ttl_metas,
                             (unsigned long long)server.aa_applied_hlc_watermark,
                             (unsigned long long)server.aa_durable_hlc_watermark,
+                            server.aa_outbound_hold_bytes,
                             server.aa_backlog_total_bytes,
                             (unsigned long long)server.aa_frames_sent_total,
                             (unsigned long long)server.aa_frames_recv_total,
