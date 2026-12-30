@@ -106,6 +106,7 @@ int aaAdvanceLocalHlcPast(uint64_t max_hlc);
 int aaHlcBorrowExhausted(void);
 int aaGetSlotFlushMeta(struct serverDb *db, int slot, aaSlotFlushMeta *out);
 int aaSetSlotFlushMeta(struct serverDb *db, int slot, uint64_t hlc, uint16_t deployment_id, uint64_t epoch);
+void aaClearSlotTtlMeta(int slot);
 void aaPurgeSupersededInSlots(struct serverDb *db, const uint8_t *slot_bmp, uint64_t flush_hlc, uint16_t flush_reg);
 void aaMaxFlushMetaForKey(struct serverDb *db, sds key, uint64_t *out_hlc, uint16_t *out_deployment);
 
@@ -308,6 +309,8 @@ int aaEmitFrame(uint8_t op_type,
                 uint64_t val_hlc,
                 robj **sub_argv,
                 int sub_argc);
+int aaDbHasSlotData(struct serverDb *db, int hashslot);
+int aaRewriteSlotExtrasRio(rio *aof, int db_num, int hashslot, size_t *key_count);
 int aaEmitSlotFlushEpoch(struct serverDb *db, int slot, uint64_t hlc, uint16_t deployment_id, uint64_t epoch);
 /* Retired CRDT writer identity persisted until post-retirement GC sweep completes */
 typedef struct aaRetiredWriter {

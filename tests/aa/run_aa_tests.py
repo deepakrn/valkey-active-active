@@ -334,11 +334,14 @@ def test_rdb_version_81_default_off_parity() -> None:
 
 
 def test_corrupt_aof_hdr_crc_and_valkey_check_rdb_235_236() -> None:
-    """Real RDB with opcodes 236 and 235 passes valkey-check-rdb; corrupt AOF #HDR CRC fails closed."""
-    with ValkeyNode(deployment_id=1) as n1:
+    # Part A: real RDB with opcodes 236 and 235 passes valkey-check-rdb.
+    with ValkeyNode(deployment_id=1, cluster_enabled=True) as n1:
         with n1.client() as c:
-            c.cmd("SET", "ck:k", "v")
-            c.cmd("FLUSHDB")
+            c.cmd("CLUSTER", "ADDSLOTSRANGE", "0", "16383")
+            wait_cluster_ok(c)
+            k = make_key_for_slot("ck", 42)
+            c.cmd("SET", k, "v")
+            c.cmd("CLUSTER", "FLUSHSLOT", "42")
             c.cmd("SAVE")
         rdb_path = n1.data_dir / "dump.rdb"
         rdb_data = rdb_path.read_bytes()
@@ -2779,6 +2782,147 @@ def test_stream_retire_and_gc_no_resurrection() -> None:
             assert not any(u1b in line for line in c2.cmd_str("AA", "STREAM", "LIST")), "post-GC aa-ack resurrected u1b"
 
 
+
+
+def test_lineage_conf_fail_closed_and_cluster_reset_epoch() -> None:
+    # Part A: CME mode uses `# AA-LINEAGE-V3` with `epoch_mode cluster` (no failover_epoch field),
+    # adopts native CLUSTER MYSHARDID, and CLUSTER RESET HARD assigns a new shard_id and epoch 0.
+    with tempfile.TemporaryDirectory(prefix="valkey_aa_case_") as td:
+        d = Path(td)
+        n1 = ValkeyNode(data_dir=d, deployment_id=1, cluster_enabled=True)
+        try:
+            n1.start()
+            s1 = n1.fetch_shard_id()
+            lin_path = n1.lineage_path()
+            assert lin_path.exists(), "aa-lineage.conf not created on startup"
+            parsed = parse_lineage_conf_v3(lin_path)
+            assert parsed["epoch_mode"] == "cluster"
+            assert parsed["shard_id"] == s1 and is_valid_cluster_shard_id(s1)
+            with n1.client() as c:
+                assert c.cmd_str("CLUSTER", "MYSHARDID") == s1
+                c.cmd("CLUSTER", "ADDSLOTSRANGE", "0", "16383")
+                wait_cluster_ok(c)
+                c.cmd("SET", make_key_for_slot("lin", 1), "v")
+                c.cmd("CLUSTER", "BUMPEPOCH")
+                assert int(c.aa_info()["aa_failover_epoch"]) >= 1
+                c.cmd("SAVE")
+                c.cmd("CLUSTER", "FLUSHSLOT", "1")
+                c.cmd("CLUSTER", "RESET", "HARD")
+                s1_new = c.cmd_str("CLUSTER", "MYSHARDID")
+                assert s1_new != s1 and is_valid_cluster_shard_id(s1_new)
+                assert c.aa_info()["aa_shard_id"] == s1_new
+                assert int(c.aa_info()["aa_failover_epoch"]) == 0
+                c.cmd("SAVE")
+            saved_lin = lin_path.read_bytes()
+        finally:
+            n1.stop(cleanup_dir=False)
+
+        # 1) Missing aa-lineage.conf on non-empty CME data dir must refuse boot.
+        lin_path.unlink()
+        rc_miss, log_miss = run_server_expect_exit(d, deployment_id=1, cluster_enabled=True)
+        assert rc_miss == 1, f"expected rc=1 with missing aa-lineage.conf on non-empty data dir, got {rc_miss}: {log_miss}"
+        assert "aa-lineage.conf" in log_miss.lower() or "lineage" in log_miss.lower()
+
+        # 2) Corrupt aa-lineage.conf (bad checksum / forbidden failover_epoch in cluster mode) must refuse boot.
+        corrupt = saved_lin.replace(b"epoch_mode cluster\n", b"epoch_mode cluster\nfailover_epoch 9\n")
+        lin_path.write_bytes(corrupt)
+        rc_bad, log_bad = run_server_expect_exit(d, deployment_id=1, cluster_enabled=True)
+        assert rc_bad == 1, f"expected rc=1 with corrupt aa-lineage.conf, got {rc_bad}: {log_bad}"
+
+        # 3) Non-merge RDB 236 reload with valid aa-lineage.conf must NOT self-eject shard_id.
+        lin_path.write_bytes(saved_lin)
+        n1_reload = ValkeyNode(data_dir=d, deployment_id=1, cluster_enabled=True)
+        try:
+            n1_reload.start()
+            with n1_reload.client() as c:
+                fenced = parse_lineage_conf(n1_reload.lineage_path()).get("fenced_peers", "").split(",")
+                assert s1_new not in fenced, f"non-merge RDB 236 self-ejected shard {s1_new}: {fenced}"
+                c.cmd("CLUSTER", "ADDSLOTSRANGE", "0", "16383")
+                wait_cluster_ok(c)
+                assert c.cmd("SET", make_key_for_slot("ok", 1), "alive") == "OK"
+        finally:
+            n1_reload.stop(cleanup_dir=False)
+
+    # Part B: Standalone mode uses `epoch_mode standalone`, persists failover_epoch across restart,
+    # and refuses boot on tampered failover_epoch.
+    with tempfile.TemporaryDirectory(prefix="valkey_aa_case_") as td:
+        ds = Path(td)
+        ns = ValkeyNode(data_dir=ds, deployment_id=1)
+        try:
+            ns.start()
+            with ns.client() as cs:
+                cs.cmd("SET", "st:k", "v")
+                cs.cmd("SAVE")
+                cs.cmd("DEBUG", "RELOAD")
+                ep_st = int(cs.aa_info()["aa_failover_epoch"])
+                assert ep_st > 0
+                cs.cmd("SAVE")
+            parsed_st = parse_lineage_conf_v3(ns.lineage_path())
+            assert parsed_st["epoch_mode"] == "standalone"
+            assert int(parsed_st["failover_epoch"]) == ep_st
+            saved_st = ns.lineage_path().read_bytes()
+        finally:
+            ns.stop(cleanup_dir=False)
+
+        ns = ValkeyNode(data_dir=ds, deployment_id=1)
+        try:
+            ns.start()
+            with ns.client() as cs:
+                assert int(cs.aa_info()["aa_failover_epoch"]) == ep_st
+        finally:
+            ns.stop(cleanup_dir=False)
+
+        ns.lineage_path().write_bytes(saved_st.replace(b"failover_epoch ", b"failover_epoch 9"))
+        rc_st, _ = run_server_expect_exit(ds, deployment_id=1)
+        assert rc_st == 1, f"expected rc=1 on corrupt standalone failover_epoch, got {rc_st}"
+
+def test_cluster_flushslot_scoped_and_equal_hlc_tiebreak() -> None:
+    s1, s2 = 123, 4567
+    k1 = make_key_for_slot("fsA", s1)
+    k2 = make_key_for_slot("fsB", s2)
+    with (
+        ValkeyNode(deployment_id=1, cluster_enabled=True) as n1,
+        ValkeyNode(deployment_id=2, cluster_enabled=True) as n2,
+    ):
+        with n1.client() as c1, n2.client() as c2:
+            c1.cmd("CLUSTER", "ADDSLOTSRANGE", "0", "16383")
+            c2.cmd("CLUSTER", "ADDSLOTSRANGE", "0", "16383")
+            wait_cluster_ok(c1)
+            wait_cluster_ok(c2)
+        connect_mesh([n1, n2])
+        with n1.client() as c1, n2.client() as c2:
+            c1.cmd("SET", k1, "drop_me")
+            c1.cmd("SET", k2, "keep_me")
+            wait_until(lambda: c2.cmd_str("GET", k1) == "drop_me" and c2.cmd_str("GET", k2) == "keep_me")
+
+            assert c1.cmd("CLUSTER", "FLUSHSLOT", str(s1)) == "OK"
+            assert c1.cmd("GET", k1) is None
+            assert c1.cmd_str("GET", k2) == "keep_me"
+            wait_until(lambda: c2.cmd("GET", k1) is None, timeout=6.0, desc="FLUSHSLOT replicated")
+            assert c2.cmd_str("GET", k2) == "keep_me", "FLUSHSLOT wiped unrelated slot on peer"
+
+            # Equal-HLC aaHlcCompare tie-breaking: region 10 < 15 < 20 wins deterministically.
+            tie_hlc = hlc_pack(int(time.time() * 1000) + 50, 7)
+            k_tie = make_key_for_slot("tie", s1)
+            hdr_low = pack_aaframe_hdr_v4(
+                AA_OP_DB_EPOCH, deployment_id=10, dbid=0, flags=0, hlc=tie_hlc, shard_id=make_test_uuid(10),
+                origin_replid="1" * 40, origin_offset=1,
+            )
+            hdr_key_mid = pack_aaframe_hdr_v4(
+                AA_OP_LWW_BLIND, deployment_id=15, dbid=0, flags=0, hlc=tie_hlc, shard_id=make_test_uuid(15),
+                origin_replid="3" * 40, origin_offset=2,
+            )
+            hdr_high = pack_aaframe_hdr_v4(
+                AA_OP_DB_EPOCH, deployment_id=20, dbid=0, flags=0, hlc=tie_hlc, shard_id=make_test_uuid(20),
+                origin_replid="2" * 40, origin_offset=1,
+            )
+            c1.cmd("AAFRAME", hdr_low, "flushslot", str(s1))
+            c1.cmd("AAFRAME", hdr_key_mid, "SET", k_tie, "mid")
+            assert c1.cmd_str("GET", k_tie) == "mid"
+            c1.cmd("AAFRAME", hdr_high, "flushslot", str(s1))
+            assert c1.cmd("GET", k_tie) is None, "equal-HLC higher origin flushslot did not win"
+
+
 TESTS: List[Tuple[str, Callable[[], None]]] = [
     ("mesh-hop-v1", test_mesh_v2_hop_overflow_and_v1_gate),
     ("force-fullsync", test_persisted_force_fullsync_across_restart),
@@ -2793,6 +2937,8 @@ TESTS: List[Tuple[str, Callable[[], None]]] = [
     ("primary-exec", test_primary_non_suppression_and_atomic_exec),
     ("aof-preamble", test_aof_preamble_enforcement_and_bgrewrite_tombstones),
     ("aof-crc-rdb-chk", test_corrupt_aof_hdr_crc_and_valkey_check_rdb_235_236),
+    ("lineage-conf", test_lineage_conf_fail_closed_and_cluster_reset_epoch),
+    ("flushslot-hlc", test_cluster_flushslot_scoped_and_equal_hlc_tiebreak),
     ("fullsync-fault-recovery", test_fullsync_fault_recovery_and_cleanup),
     ("vector-gc-3deployment", test_vector_gc_3deployment_anti_resurrection),
     ("vector-gc-split-socket", test_vector_gc_split_socket_anti_resurrection),
