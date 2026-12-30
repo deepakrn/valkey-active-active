@@ -66,6 +66,7 @@ static int aaMakeTempPath(const char *prefix, char *out, size_t out_len);
 static uint64_t aaBumpPendingSyncGen(aaKnownPeer *kp);
 static int aaIsHex40(const char *s, size_t len);
 static int aaIsAllZeroHex40(const char *s);
+static void aaPurgeSupersededInSlot(serverDb *db, int slot, uint64_t flush_hlc, uint16_t flush_reg, int notify);
 
 static pid_t *orphan_fullsync_pids = NULL;
 static size_t orphan_fullsync_count = 0;
@@ -1663,6 +1664,105 @@ void aaCheckFencedClients(void) {
             }
         }
     }
+}
+
+int aaDbHasSlotData(serverDb *db, int hashslot) {
+    if (!server.aa_enabled || !db) return 0;
+    if (db->tombstones && kvstoreHashtableSize(db->tombstones, hashslot) > 0) return 1;
+    if (db->ttl_meta && kvstoreHashtableSize(db->ttl_meta, hashslot) > 0) return 1;
+    if (aaGetSlotFlushMeta(db, hashslot, NULL)) return 1;
+    return 0;
+}
+
+int aaRewriteSlotExtrasRio(rio *aof, int db_num, int hashslot, size_t *key_count) {
+    if (!server.aa_enabled) return C_OK;
+    serverDb *db = server.db[db_num];
+    if (!db) return C_OK;
+
+    if (db->tombstones && kvstoreHashtableSize(db->tombstones, hashslot) > 0) {
+        kvstoreHashtableIterator *it = kvstoreGetHashtableIterator(db->tombstones, hashslot, HASHTABLE_ITER_SAFE);
+        void *entry;
+        while (kvstoreHashtableIteratorNext(it, &entry)) {
+            aaTombstone *t = entry;
+            sds k = t->key_data + t->key_hdr_size;
+            robj keyobj;
+            initStaticStringObject(keyobj, k);
+            robj *sub[2] = {shared.del, &keyobj};
+            sds frame = aaBuildFrameResp(AA_OP_TOMBSTONE, (uint16_t)db_num, 0, t->delete_hlc, t->deployment_id,
+                                         &server.aa_shard_id, 0, 0, 0, sub, 2);
+            if (!rioWrite(aof, frame, sdslen(frame))) {
+                sdsfree(frame);
+                kvstoreReleaseHashtableIterator(it);
+                return C_ERR;
+            }
+            sdsfree(frame);
+            if (key_count) (*key_count)++;
+        }
+        kvstoreReleaseHashtableIterator(it);
+    }
+
+    if (db->ttl_meta && kvstoreHashtableSize(db->ttl_meta, hashslot) > 0) {
+        kvstoreHashtableIterator *it = kvstoreGetHashtableIterator(db->ttl_meta, hashslot, HASHTABLE_ITER_SAFE);
+        void *entry;
+        while (kvstoreHashtableIteratorNext(it, &entry)) {
+            aaTtlMeta *tm = entry;
+            sds k = tm->key_data + tm->key_hdr_size;
+            robj *val = dbFind(db, k);
+            if (!val) continue;
+            robj keyobj;
+            initStaticStringObject(keyobj, k);
+            sds frame = NULL;
+            if (tm->persisted) {
+                robj *sub[2] = {shared.persist, &keyobj};
+                frame = aaBuildFrameResp(AA_OP_TTL_ONLY, (uint16_t)db_num, 0, tm->ttl_hlc, tm->deployment_id,
+                                         &server.aa_shard_id, 0, 0, 0, sub, 2);
+            } else {
+                long long exp = objectGetExpire(val);
+                if (exp == EXPIRY_NONE) continue;
+                robj *pxat = createStringObjectFromLongLong(exp);
+                robj *sub[3] = {shared.pexpireat, &keyobj, pxat};
+                frame = aaBuildFrameResp(AA_OP_TTL_ONLY, (uint16_t)db_num, 0, tm->ttl_hlc, tm->deployment_id,
+                                         &server.aa_shard_id, 0, 0, 0, sub, 3);
+                decrRefCount(pxat);
+            }
+            if (!rioWrite(aof, frame, sdslen(frame))) {
+                sdsfree(frame);
+                kvstoreReleaseHashtableIterator(it);
+                return C_ERR;
+            }
+            sdsfree(frame);
+            if (key_count) (*key_count)++;
+        }
+        kvstoreReleaseHashtableIterator(it);
+    }
+
+    aaSlotFlushMeta sm;
+    if (aaGetSlotFlushMeta(db, hashslot, &sm) && sm.flush_hlc > 0) {
+        aaFrameHdrV4 hdr;
+        memset(&hdr, 0, sizeof(hdr));
+        hdr.ver = AA_FRAME_HDR_VERSION_V4;
+        hdr.op_type = AA_OP_DB_EPOCH;
+        hdr.deployment_id = sm.flush_deployment;
+        hdr.dbid = (uint16_t)db_num;
+        hdr.hlc = sm.flush_hlc;
+        hdr.failover_epoch = sm.flush_epoch;
+        hdr.shard_id_kind = server.aa_shard_id.kind;
+        memcpy(hdr.shard_id_raw, server.aa_shard_id.raw, AA_SHARD_ID_RAW_BYTES);
+        aaCopyReplidWire(hdr.origin_replid, server.replid);
+        robj *cmd_obj = createStringObject("FLUSHSLOT", 9);
+        robj *slot_obj = createStringObjectFromLongLong(hashslot);
+        robj *sub[2] = {cmd_obj, slot_obj};
+        sds frame = aaBuildFrameRespV4(&hdr, 0, 0, NULL, 0, sub, 2);
+        decrRefCount(cmd_obj);
+        decrRefCount(slot_obj);
+        if (!rioWrite(aof, frame, sdslen(frame))) {
+            sdsfree(frame);
+            return C_ERR;
+        }
+        sdsfree(frame);
+        if (key_count) (*key_count)++;
+    }
+    return C_OK;
 }
 
 static int aaCmdIsGateExempt(const struct serverCommand *cmd) {
@@ -5964,13 +6064,16 @@ static void aaFeedLocalHaReplicasFrame(uint16_t dbid,
      * to active CLUSTER SYNCSLOTS export jobs here independently of
      * server.replicas/repl_backlog. */
     int feed_ha = (server.repl_backlog || (server.replicas && listLength(server.replicas) != 0));
+    int is_db_flush = (canon_hdr->op_type == AA_OP_DB_EPOCH &&
+                       !(sub_argc >= 2 && aaStrEq(sub_argv[0], "flushslot")));
     int slot = -1;
-    if (allow_slot_export && clusterIsAnySlotExporting()) {
+    if (!is_db_flush && allow_slot_export && clusterIsAnySlotExporting()) {
         slot = (override_slot >= -1)
                    ? override_slot
                    : aaExtractFrameSlot(canon_hdr->op_type, sub_argv, sub_argc);
     }
-    int feed_mig = (slot >= 0 && clusterIsSlotExporting(slot));
+    int feed_mig = (allow_slot_export && clusterIsAnySlotExporting() &&
+                    (is_db_flush || (slot >= 0 && clusterIsSlotExporting(slot))));
     if (!feed_ha && !feed_mig) return;
 
     aaFrameHdrV4 ha_hdr = *canon_hdr;
@@ -6006,7 +6109,7 @@ static void aaFeedLocalHaReplicasFrame(uint16_t dbid,
     for (int i = 0; i < sub_argc; i++) argv[pos++] = sub_argv[i];
 
     if (feed_ha) replicationFeedReplicas(dbid, argv, pos);
-    if (feed_mig) clusterFeedSlotExportJobs(dbid, argv, pos, slot);
+    if (feed_mig) clusterFeedSlotExportJobs(dbid, argv, pos, is_db_flush ? -1 : slot);
 
     decrRefCount(cmd_obj);
     decrRefCount(hdr_obj);
@@ -13211,7 +13314,6 @@ void aaframeCommand(client *c) {
     int lost_frame = 0;
     int slot_filtered = 0;
     int db_filtered = 0;
-    UNUSED(db_filtered);
     int ha_cursor_advanced = 0;
     /* Defer DB creation until a frame is owned (or DB_EPOCH) so unowned slots
      * never instantiate empty DB structs on a relay shard; initialize here so
@@ -13374,6 +13476,74 @@ void aaframeCommand(client *c) {
         }
         db_filtered = 1;
         slot_filtered = 1;
+        goto relay_and_aof;
+    }
+
+    if (hdr.op_type == AA_OP_DB_EPOCH) {
+        db = createDatabaseIfNeeded(hdr.dbid);
+        if (sub_argc >= 2 && aaStrEq(sub_argv[0], "flushslot")) {
+            long long slot = -1;
+            if (getLongLongFromObject(sub_argv[1], &slot) == C_OK && slot >= 0 && slot < CLUSTER_SLOTS) {
+                int owned = (is_aof_replay || is_local_ha_repl || !server.cluster_enabled ||
+                             aaSlotIsOwnedForFrame((int)slot, is_slot_migration));
+                aaSlotFlushMeta cur;
+                int has_cur = aaGetSlotFlushMeta(db, (int)slot, &cur);
+                if (!has_cur || aaHlcCompare(hdr.hlc, hdr.deployment_id, cur.flush_hlc, cur.flush_deployment) > 0) {
+                    /* Retain the fixed-size slot flush fence (384 KiB/DB max) even on
+                     * unowned slots so ownership changes cannot resurrect pre-flush writes. */
+                    aaSetSlotFlushMeta(db, (int)slot, hdr.hlc, hdr.deployment_id, hdr.failover_epoch);
+                    if (owned) {
+                        aaPurgeSupersededInSlot(db, (int)slot, hdr.hlc, hdr.deployment_id, !is_aof_replay);
+                        server.aa_lww_remote_won_total++;
+                    } else {
+                        slot_filtered = 1;
+                        server.aa_slot_filtered_total++;
+                    }
+                } else {
+                    lost_frame = 1;
+                    server.aa_lww_remote_lost_total++;
+                }
+            }
+        } else {
+            int is_all = (sub_argc >= 1 && aaStrEq(sub_argv[0], "flushall"));
+            if (!server.cluster_enabled && is_all) {
+                if (aaHlcCompare(hdr.hlc, hdr.deployment_id,
+                                 server.aa_global_hlc_flush, server.aa_global_flush_deployment) > 0) {
+                    server.aa_global_hlc_flush = hdr.hlc;
+                    server.aa_global_flush_deployment = hdr.deployment_id;
+                    for (int i = 0; i < server.dbnum; i++) {
+                        serverDb *tdb = server.db[i];
+                        if (!tdb) continue;
+                        aaPurgeSupersededInSlots(tdb, NULL, hdr.hlc, hdr.deployment_id, !is_aof_replay);
+                        if (aaHlcCompare(hdr.hlc, hdr.deployment_id,
+                                         tdb->aa_hlc_flush, tdb->aa_flush_deployment) > 0) {
+                            tdb->aa_hlc_flush = hdr.hlc;
+                            tdb->aa_flush_deployment = hdr.deployment_id;
+                            tdb->aa_db_epoch++;
+                        }
+                    }
+                    server.aa_lww_remote_won_total++;
+                } else {
+                    lost_frame = 1;
+                    server.aa_lww_remote_lost_total++;
+                }
+            } else if (aaHlcCompare(hdr.hlc, hdr.deployment_id, db->aa_hlc_flush, db->aa_flush_deployment) > 0) {
+                db->aa_hlc_flush = hdr.hlc;
+                db->aa_flush_deployment = hdr.deployment_id;
+                db->aa_db_epoch++;
+                if (server.cluster_enabled) {
+                    uint8_t self_bmp[AA_SLOT_BITMAP_BYTES];
+                    aaSlotBitmapGetSelfWithMigrations(self_bmp);
+                    aaPurgeSupersededInSlots(db, self_bmp, hdr.hlc, hdr.deployment_id, !is_aof_replay);
+                } else {
+                    aaPurgeSupersededInSlots(db, NULL, hdr.hlc, hdr.deployment_id, !is_aof_replay);
+                }
+                server.aa_lww_remote_won_total++;
+            } else {
+                lost_frame = 1;
+                server.aa_lww_remote_lost_total++;
+            }
+        }
         goto relay_and_aof;
     }
 
@@ -14113,15 +14283,24 @@ relay_and_aof:
                 if (!slot_filtered) {
                     aaFeedLocalHaReplicasFrame(canon_hdr.dbid, &canon_hdr, prev_hlc, val_hlc,
                                                sub_argv, sub_argc, !lost_frame, -1);
+                } else if (!db_filtered && hdr.op_type == AA_OP_DB_EPOCH) {
+                    /* Pass rare unowned flushslot markers through so replica flush fences
+                     * stay aligned without triggering slot-export forwarding. */
+                    aaFeedLocalHaReplicasFrame(canon_hdr.dbid, &canon_hdr, prev_hlc, val_hlc,
+                                               sub_argv, sub_argc, 0, -1);
                 } else if (ha_cursor_advanced) {
                     aaOriginOffset *hv = aaFindVRepl(&hdr_sid);
                     if (hv) aaFeedLocalHaLineageBookmark(hv, canon_hdr.hlc);
                 }
             }
+        } else if (!db_filtered && !is_local_ha_repl && !lost_frame && hdr.op_type == AA_OP_DB_EPOCH) {
+            /* Forward migrated slot flush fences (flushslot/FLUSHDB/FLUSHALL) to target's local HA replicas. */
+            aaFeedLocalHaReplicasFrame(canon_hdr.dbid, &canon_hdr, prev_hlc, val_hlc,
+                                       sub_argv, sub_argc, 0, -1);
         }
         if (server.aof_state == AOF_ON ||
             (server.aof_state == AOF_WAIT_REWRITE && server.child_type == CHILD_TYPE_AOF)) {
-            if (!slot_filtered) {
+            if (!db_filtered && (!slot_filtered || hdr.op_type == AA_OP_DB_EPOCH)) {
                 server.aof_buf = sdscatlen(server.aof_buf, canon_frame, canon_len);
             } else {
                 /* Mark dirty even when an out-of-order frame did not advance the cursor
@@ -14145,11 +14324,76 @@ cleanup_noreply:
     aaOverflowSetFree(&ov);
 }
 
+static void aaPurgeSupersededInSlot(serverDb *db,
+                                    int slot,
+                                    uint64_t flush_hlc,
+                                    uint16_t flush_reg,
+                                    int notify) {
+    if (db->keys && kvstoreHashtableSize(db->keys, slot) > 0) {
+        kvstoreHashtableIterator *it =
+            kvstoreGetHashtableIterator(db->keys, slot, HASHTABLE_ITER_SAFE);
+        void *entry;
+        while (kvstoreHashtableIteratorNext(it, &entry)) {
+            robj *o = entry;
+            aaKeyMeta *km = aaGetKeyMeta(o);
+            if (!km || aaHlcCompare(km->hlc, km->deployment_id, flush_hlc, flush_reg) <= 0) {
+                sds ksds = objectGetKey(o);
+                sds key_dup = notify ? sdsdup(ksds) : NULL;
+                robj kobj;
+                initStaticStringObject(kobj, ksds);
+                signalModifiedKey(NULL, db, &kobj);
+                dbSyncDelete(db, &kobj);
+                if (key_dup) {
+                    robj nkobj;
+                    initStaticStringObject(nkobj, key_dup);
+                    notifyKeyspaceEvent(NOTIFY_GENERIC, "del", &nkobj, db->id);
+                    sdsfree(key_dup);
+                }
+            }
+        }
+        kvstoreReleaseHashtableIterator(it);
+    }
+    if (db->tombstones && kvstoreHashtableSize(db->tombstones, slot) > 0) {
+        kvstoreHashtableIterator *tit =
+            kvstoreGetHashtableIterator(db->tombstones, slot, HASHTABLE_ITER_SAFE);
+        void *entry;
+        while (kvstoreHashtableIteratorNext(tit, &entry)) {
+            aaTombstone *t = entry;
+            sds ksds = t->key_data + t->key_hdr_size;
+            if (aaHlcCompare(t->delete_hlc, t->deployment_id, flush_hlc, flush_reg) <= 0) {
+                kvstoreHashtableDelete(db->tombstones, slot, ksds);
+            }
+        }
+        kvstoreReleaseHashtableIterator(tit);
+    }
+    if (db->ttl_meta && kvstoreHashtableSize(db->ttl_meta, slot) > 0) {
+        kvstoreHashtableIterator *mit =
+            kvstoreGetHashtableIterator(db->ttl_meta, slot, HASHTABLE_ITER_SAFE);
+        void *entry;
+        while (kvstoreHashtableIteratorNext(mit, &entry)) {
+            aaTtlMeta *m = entry;
+            sds ksds = m->key_data + m->key_hdr_size;
+            if (aaHlcCompare(m->ttl_hlc, m->deployment_id, flush_hlc, flush_reg) <= 0) {
+                kvstoreHashtableDelete(db->ttl_meta, slot, ksds);
+            }
+        }
+        kvstoreReleaseHashtableIterator(mit);
+    }
+}
+
 void aaPurgeSupersededInSlots(serverDb *db,
-                                     const uint8_t *slot_bmp,
-                                     uint64_t flush_hlc,
-                                     uint16_t flush_reg,
-                                     int notify) {
+                              const uint8_t *slot_bmp,
+                              uint64_t flush_hlc,
+                              uint16_t flush_reg,
+                              int notify) {
+    if (slot_bmp && server.cluster_enabled) {
+        /* Iterate only matching slot buckets (O(bucket)) instead of scanning the full DB. */
+        for (int slot = 0; slot < CLUSTER_SLOTS; slot++) {
+            if (!aaSlotBitmapTest(slot_bmp, slot)) continue;
+            aaPurgeSupersededInSlot(db, slot, flush_hlc, flush_reg, notify);
+        }
+        return;
+    }
     kvstoreIterator *it = kvstoreIteratorInit(db->keys, HASHTABLE_ITER_SAFE);
     void *entry;
     while (kvstoreIteratorNext(it, &entry)) {
@@ -14430,7 +14674,9 @@ int aaRdbLoadDbEpoch(rio *rdb, serverDb *db, int rdbflags, int is_v2) {
             shlc = aaGetLE64(tup + 4);
         }
         if (shlc > 0 && s < CLUSTER_SLOTS && (!server.cluster_enabled || !has_bmp || aaSlotBitmapTest(eff_bmp, (int)s))) {
-            aaSetSlotFlushMeta(db, (int)s, shlc, sreg, sepoch);
+            if (aaSetSlotFlushMeta(db, (int)s, shlc, sreg, sepoch) && (rdbflags & RDBFLAGS_AA_MERGE)) {
+                aaPurgeSupersededInSlot(db, (int)s, shlc, sreg, 1);
+            }
         }
     }
     return C_OK;
@@ -14535,6 +14781,24 @@ void aaApplyAofLineageHeader(const char *vrepl, size_t vrepl_len, const char *vr
     }
     sdsfreesplitres(parts, cnt);
     sdsfree(copy);
+}
+
+void aaClearSlotTtlMeta(int slot) {
+    if (!server.aa_enabled || slot < 0 || slot >= CLUSTER_SLOTS) return;
+    serverDb *db;
+    forEachCreatedDb(db) {
+        if (db->ttl_meta && kvstoreHashtableSize(db->ttl_meta, slot) > 0) {
+            kvstoreHashtableIterator *it =
+                kvstoreGetHashtableIterator(db->ttl_meta, slot, HASHTABLE_ITER_SAFE);
+            void *entry;
+            while (kvstoreHashtableIteratorNext(it, &entry)) {
+                aaTtlMeta *m = entry;
+                sds ksds = m->key_data + m->key_hdr_size;
+                kvstoreHashtableDelete(db->ttl_meta, slot, ksds);
+            }
+            kvstoreReleaseHashtableIterator(it);
+        }
+    }
 }
 
 int aaMergeRdbEntry(serverDb *db,

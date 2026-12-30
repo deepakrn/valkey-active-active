@@ -2019,9 +2019,9 @@ bool clusterSlotMigrationShouldInstallWriteHandler(client *c) {
 /* Feed the slot export jobs with the given argv and argc from the replication
  * log. Slot is pre-populated using the original command that was run. */
 void clusterFeedSlotExportJobs(int dbid, robj **argv, int argc, int slot) {
-    /* Keyless commands, including MULTI/EXEC, have no slot to forward.
-     * The slot migration itself is atomically visible. */
-    if (!clusterIsSlotExporting(slot)) return;
+    /* Keyless commands, including MULTI/EXEC, have no slot to forward;
+     * slot == -1 broadcasts DB-wide flush markers (FLUSHDB/FLUSHALL) to all active exports. */
+    if (slot >= 0 ? !clusterIsSlotExporting(slot) : !clusterIsAnySlotExporting()) return;
 
     /* Nothing in this loop changes the job list or refreshes the index. */
     listIter li;
@@ -2036,7 +2036,7 @@ void clusterFeedSlotExportJobs(int dbid, robj **argv, int argc, int slot) {
         if (!job->client) continue;
         if (!isSlotMigrationJobInProgress(job) ||
             job->state < SLOT_EXPORT_SNAPSHOTTING) continue;
-        if (!isSlotInSlotRanges(slot, job->slot_ranges)) continue;
+        if (slot >= 0 && !isSlotInSlotRanges(slot, job->slot_ranges)) continue;
 
         if (dbid != job->client->db->id) {
             serverAssert(selectDb(job->client, dbid) == C_OK);
