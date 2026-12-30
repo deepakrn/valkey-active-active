@@ -139,12 +139,17 @@ def main():
             for field in (
                 "aa_enabled",
                 "aa_proto_version",
+                "aa_deployment_id",
                 "aa_region_id",
                 "aa_shard_id",
                 "aa_shard_id_kind",
                 "aa_epoch_source",
                 "tombstone_count",
                 "ttl_meta_count",
+                "same_deployment_tie_total",
+                "same_region_tie_total",
+                "deployment_stable_horizon",
+                "region_stable_horizon",
                 "aa_backlog_total_bytes",
                 "aa_peer_tls_failures_total",
                 "aa_dedup_evictions_total",
@@ -176,6 +181,9 @@ def main():
                     "aa_backlog_total_bytes",
                     "aa_active_fullsyncs",
                 ], keys[oh_idx : oh_idx + 3]
+            assert info_kv["aa_deployment_id"] == info_kv["aa_region_id"] == "1"
+            assert info_kv["same_deployment_tie_total"] == info_kv["same_region_tie_total"]
+            assert info_kv["deployment_stable_horizon"] == info_kv["region_stable_horizon"]
             print("  PASS info_replication_aa_enabled_parity")
 
         with_server(

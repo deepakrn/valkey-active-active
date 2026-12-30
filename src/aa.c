@@ -6907,6 +6907,298 @@ static const aaPeerOriginAck *aaLookupAuthoritativeSelfAck(const aaShardId *orig
     return NULL;
 }
 
+static sds aaFormatVReplAckString(int fsync_gated, const hashtable *merged_fwd) {
+    static mstime_t last_zero_tag_warn = 0;
+    mstime_t now = mstime();
+    sds out = sdsempty();
+    int first = 1;
+    aaOriginOffset *self_v = aaFindVRepl(&server.aa_shard_id);
+    uint64_t self_off = self_v ? (fsync_gated ? self_v->durable_offset : self_v->offset) : 0;
+    uint64_t self_tag = aaReplidTag64(server.replid);
+    uint64_t self_hlc;
+    if (fsync_gated &&
+        ((server.aa_outbound_hold_list && listLength(server.aa_outbound_hold_list) > 0) ||
+         (self_v && self_v->offset > self_v->durable_offset))) {
+        self_hlc = self_v ? self_v->last_contig_durable_hlc : 0;
+    } else {
+        int stalled = 0;
+        self_hlc = hlcTickLocal(&server.aa_clock, now, server.aa_max_hlc_borrow_ms, &stalled);
+        if (stalled) self_hlc = server.aa_clock.last_hlc;
+    }
+    /* Always emit self shard_id (unless offset>0 has zero replid_tag) so an idle shard stays live. */
+    if (self_off > 0 && self_tag == 0) {
+        if (now - last_zero_tag_warn >= 5000) {
+            last_zero_tag_warn = now;
+            serverLog(LL_WARNING, "AA: Omitting self origin from aa-ack v2 due to zero replid_tag at offset=%llu",
+                      (unsigned long long)self_off);
+        }
+    } else {
+        char self_ustr[AA_SHARD_ID_STR_MAX + 1];
+        aaShardIdToStr(&server.aa_shard_id, self_ustr);
+        out = sdscatprintf(out, "%s:%llu:%016llx=%llu@%llu",
+                           self_ustr,
+                           (unsigned long long)aaCurrentEpoch(),
+                           (unsigned long long)self_tag,
+                           (unsigned long long)self_off,
+                           (unsigned long long)self_hlc);
+        first = 0;
+    }
+    if (server.aa_v_repl) {
+        listIter li;
+        listNode *ln;
+        listRewind(server.aa_v_repl, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            aaOriginOffset *v = ln->value;
+            if (!aaShardIdIsValid(&v->shard_id) || aaShardIdEq(&v->shard_id, &server.aa_shard_id)) continue;
+            aaKnownPeer *kp = aaFindKnownPeer(&v->shard_id);
+            if (kp && kp->retired) continue;
+            uint64_t vtag = aaReplidTag64(v->origin_replid);
+            if (v->offset > 0 && vtag == 0) {
+                if (now - last_zero_tag_warn >= 5000) {
+                    last_zero_tag_warn = now;
+                    char vustr[AA_SHARD_ID_STR_MAX + 1];
+                    aaShardIdToStr(&v->shard_id, vustr);
+                    serverLog(LL_WARNING,
+                              "AA: Omitting origin=%s from aa-ack v2 due to zero replid_tag at offset=%llu",
+                              vustr, (unsigned long long)v->offset);
+                }
+                continue;
+            }
+            uint64_t local_off = fsync_gated ? v->durable_offset : v->offset;
+            uint64_t local_hlc = fsync_gated ? v->last_contig_durable_hlc : v->last_contig_hlc;
+            uint64_t emit_off = local_off;
+            uint64_t emit_hlc = local_hlc;
+            aaPeerOriginAck fwd_tmp;
+            const aaPeerOriginAck *self_ack = aaLookupAuthoritativeSelfAck(&v->shard_id, merged_fwd, &fwd_tmp);
+            if (self_ack && !self_ack->conflict &&
+                self_ack->epoch == v->epoch &&
+                self_ack->replid_tag == vtag &&
+                local_off >= self_ack->acked_offset &&
+                self_ack->acked_hlc > local_hlc) {
+                emit_off = self_ack->acked_offset;
+                emit_hlc = self_ack->acked_hlc;
+            }
+            char vustr[AA_SHARD_ID_STR_MAX + 1];
+            aaShardIdToStr(&v->shard_id, vustr);
+            out = sdscatprintf(out, "%s%s:%llu:%016llx=%llu@%llu",
+                               first ? "" : ",",
+                               vustr,
+                               (unsigned long long)v->epoch,
+                               (unsigned long long)vtag,
+                               (unsigned long long)emit_off,
+                               (unsigned long long)emit_hlc);
+            first = 0;
+        }
+    }
+    if (server.aa_known_peers) {
+        listIter li;
+        listNode *ln;
+        listRewind(server.aa_known_peers, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            aaKnownPeer *kp = ln->value;
+            if (!kp->active_in_quorum || kp->reintegration_fenced || kp->retired ||
+                !aaShardIdIsValid(&kp->shard_id) || aaShardIdEq(&kp->shard_id, &server.aa_shard_id)) {
+                continue;
+            }
+            if (aaFindVRepl(&kp->shard_id) != NULL) continue;
+            uint64_t ktag = aaReplidTag64(kp->last_ack_replid);
+            aaPeerOriginAck fwd_tmp;
+            const aaPeerOriginAck *self_ack = aaLookupAuthoritativeSelfAck(&kp->shard_id, merged_fwd, &fwd_tmp);
+            uint64_t emit_hlc = 0;
+            if (self_ack && !self_ack->conflict &&
+                self_ack->acked_offset == 0 && self_ack->acked_hlc > 0 &&
+                self_ack->epoch == kp->last_ack_epoch &&
+                self_ack->replid_tag == ktag) {
+                emit_hlc = self_ack->acked_hlc;
+            }
+            char kustr[AA_SHARD_ID_STR_MAX + 1];
+            aaShardIdToStr(&kp->shard_id, kustr);
+            out = sdscatprintf(out, "%s%s:%llu:%016llx=0@%llu",
+                               first ? "" : ",",
+                               kustr,
+                               (unsigned long long)kp->last_ack_epoch,
+                               (unsigned long long)ktag,
+                               (unsigned long long)emit_hlc);
+            first = 0;
+        }
+    }
+    if (first) out = sdscatlen(out, "none", 4);
+    return out;
+}
+
+static sds aaFormatFwdForRecipient(const hashtable *merged_fwd, const aaShardId *recipient) {
+    if (!merged_fwd || hashtableSize((hashtable *)merged_fwd) == 0) return NULL;
+    sds out = sdsempty();
+    int first = 1;
+    hashtableIterator it;
+    hashtableInitIterator(&it, (hashtable *)merged_fwd, 0);
+    void *fe;
+    while (hashtableNext(&it, &fe)) {
+        const aaMergedFwdEntry *m = fe;
+        if (aaShardIdEq(&m->key.observer_id, &server.aa_shard_id)) continue;
+        if (recipient && aaShardIdEq(&m->key.observer_id, recipient)) continue;
+        if (recipient && m->via_peer.kind != AA_SHARD_ID_KIND_NONE &&
+            aaShardIdEq(&m->via_peer, recipient)) continue;
+        char obs_s[AA_SHARD_ID_STR_MAX + 1];
+        char orig_s[AA_SHARD_ID_STR_MAX + 1];
+        aaShardIdToStr(&m->key.observer_id, obs_s);
+        aaShardIdToStr(&m->key.origin_id, orig_s);
+        out = sdscatprintf(out, "%s%s|%s:%llu:%016llx=%llu@%llu|%u",
+                           first ? "" : ",",
+                           obs_s, orig_s,
+                           (unsigned long long)m->epoch,
+                           (unsigned long long)m->replid_tag,
+                           (unsigned long long)m->acked_offset,
+                           (unsigned long long)(m->conflict ? 0 : m->acked_hlc),
+                           (unsigned)m->hops);
+        first = 0;
+    }
+    hashtableCleanupIterator(&it);
+    if (first) {
+        sdsfree(out);
+        return NULL;
+    }
+    return out;
+}
+
+static sds aaFormatObsDepsForRecipient(const hashtable *merged_deps, const aaShardId *recipient) {
+    if (!merged_deps || hashtableSize((hashtable *)merged_deps) == 0) return NULL;
+    sds out = sdsempty();
+    int first = 1;
+    hashtableIterator it;
+    hashtableInitIterator(&it, (hashtable *)merged_deps, 0);
+    void *de;
+    while (hashtableNext(&it, &de)) {
+        const aaMergedObsDep *d = de;
+        if (d->deployment_id == 0) continue;
+        if (aaShardIdEq(&d->observer_id, &server.aa_shard_id)) continue;
+        if (recipient && aaShardIdEq(&d->observer_id, recipient)) continue;
+        if (recipient && d->via_peer.kind != AA_SHARD_ID_KIND_NONE &&
+            aaShardIdEq(&d->via_peer, recipient)) continue;
+        char obs_s[AA_SHARD_ID_STR_MAX + 1];
+        aaShardIdToStr(&d->observer_id, obs_s);
+        out = sdscatprintf(out, "%s%s=%u",
+                           first ? "" : ",",
+                           obs_s, (unsigned)d->deployment_id);
+        first = 0;
+    }
+    hashtableCleanupIterator(&it);
+    if (first) {
+        sdsfree(out);
+        return NULL;
+    }
+    return out;
+}
+
+static void aaSendPeriodicAcks(void) {
+    if (!server.aa_enabled || aaIsNodeFenced() || !server.aa_peer_links) return;
+    mstime_t now = mstime();
+    long long ack_interval = 1000;
+    hashtable *merged_fwd = NULL;
+    hashtable *merged_deps = NULL;
+    int built = 0;
+    int local_ov = 0;
+
+    listIter li;
+    listNode *ln;
+    listRewind(server.aa_peer_links, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        aaPeerLink *link = ln->value;
+        if (link->retired || link->state != AA_PEER_STATE_ONLINE || !link->icr_client ||
+            link->icr_client->flag.close_asap || !link->icr_client->conn) continue;
+        if (now - link->last_ack_sent < ack_interval) continue;
+
+        if (!built) {
+            aaBuildMergedAckState(&merged_fwd, &merged_deps, &local_ov, NULL, 1, 1);
+            server.aa_fwd_local_overflow = local_ov;
+            built = 1;
+        }
+
+        int fsync_gated = aaIsFsyncGated();
+        uint64_t ack_hlc = fsync_gated ? server.aa_durable_hlc_watermark : server.aa_applied_hlc_watermark;
+        sds v_str = aaFormatVReplAckString(fsync_gated, merged_fwd);
+        char u_buf[AA_SHARD_ID_STR_MAX + 1], a_buf[32], e_buf[32], sg_buf[32], r_buf[AA_REPLID_SIZE + 1];
+        aaShardIdToStr(&server.aa_shard_id, u_buf);
+        int ulen = (int)strlen(u_buf);
+        int alen = snprintf(a_buf, sizeof(a_buf), "%llu", (unsigned long long)ack_hlc);
+        int elen = snprintf(e_buf, sizeof(e_buf), "%llu", (unsigned long long)aaCurrentEpoch());
+        aaCopyReplid(r_buf, server.replid);
+
+        sds fwd_str = NULL;
+        sds deps_str = NULL;
+        const aaShardId *recip = link->has_peer_uuid ? &link->peer_shard_id : NULL;
+        if (server.aa_fwd_local_overflow) {
+            fwd_str = sdscatprintf(sdsempty(), "overflow:%s|1", u_buf);
+        } else {
+            int relay_ov = 0;
+            aaShardId relay_ov_src = {0};
+            uint8_t relay_ov_hops = 0;
+            if (server.aa_known_peers) {
+                listIter oli;
+                listNode *oln;
+                listRewind(server.aa_known_peers, &oli);
+                while ((oln = listNext(&oli)) != NULL) {
+                    aaKnownPeer *p = oln->value;
+                    if (!aaPeerIsActive(p)) continue;
+                    if (recip && aaShardIdEq(&p->shard_id, recip)) continue;
+                    if (!p->fwd_overflow) continue;
+                    if (aaShardIdEq(&p->fwd_overflow_src, &server.aa_shard_id)) continue;
+                    if (recip && aaShardIdEq(&p->fwd_overflow_src, recip)) continue;
+                    if (p->fwd_overflow_hops == 0 || p->fwd_overflow_hops >= AA_MAX_ACK_HOPS) continue;
+                    if (!relay_ov ||
+                        p->fwd_overflow_hops < relay_ov_hops ||
+                        (p->fwd_overflow_hops == relay_ov_hops &&
+                         aaShardIdCmp(&p->fwd_overflow_src, &relay_ov_src) < 0)) {
+                        relay_ov = 1;
+                        relay_ov_src = p->fwd_overflow_src;
+                        relay_ov_hops = p->fwd_overflow_hops;
+                    }
+                }
+            }
+            if (relay_ov) {
+                char os[AA_SHARD_ID_STR_MAX + 1];
+                aaShardIdToStr(&relay_ov_src, os);
+                fwd_str = sdscatprintf(sdsempty(), "overflow:%s|%u", os, (unsigned)(relay_ov_hops + 1U));
+            } else {
+                fwd_str = aaFormatFwdForRecipient(merged_fwd, recip);
+                deps_str = aaFormatObsDepsForRecipient(merged_deps, recip);
+            }
+        }
+
+        int argc = 11;
+        int has_sg = (link->awaiting_sync_gen > 0);
+        if (has_sg) argc += 2;
+        if (fwd_str) argc += 2;
+        if (deps_str) argc += 2;
+
+        sds msg = sdscatprintf(sdsempty(),
+                               "*%d\r\n$8\r\nREPLCONF\r\n$6\r\naa-ack\r\n"
+                               "$%d\r\n%s\r\n$%d\r\n%s\r\n$%zu\r\n%s\r\n"
+                               "$6\r\nreplid\r\n$%d\r\n%s\r\n$5\r\nepoch\r\n$%d\r\n%s\r\n",
+                               argc, ulen, u_buf, alen, a_buf, sdslen(v_str), v_str,
+                               AA_REPLID_SIZE, r_buf, elen, e_buf);
+        if (has_sg) {
+            int slen = snprintf(sg_buf, sizeof(sg_buf), "%llu", (unsigned long long)link->awaiting_sync_gen);
+            msg = sdscatprintf(msg, "$8\r\nsync-gen\r\n$%d\r\n%s\r\n", slen, sg_buf);
+        }
+        msg = sdscatlen(msg, "$7\r\nack-ver\r\n$1\r\n2\r\n", sizeof("$7\r\nack-ver\r\n$1\r\n2\r\n") - 1);
+        if (fwd_str) {
+            msg = sdscatprintf(msg, "$3\r\nfwd\r\n$%zu\r\n%s\r\n", sdslen(fwd_str), fwd_str);
+        }
+        if (deps_str) {
+            msg = sdscatprintf(msg, "$8\r\nobs-deps\r\n$%zu\r\n%s\r\n", sdslen(deps_str), deps_str);
+        }
+
+        aaWritePeerProto(link->icr_client, msg, sdslen(msg));
+        link->last_ack_sent = now;
+        sdsfree(msg);
+        sdsfree(v_str);
+        if (fwd_str) sdsfree(fwd_str);
+        if (deps_str) sdsfree(deps_str);
+    }
+    if (merged_fwd) hashtableRelease(merged_fwd);
+    if (merged_deps) hashtableRelease(merged_deps);
+}
 
 void aaCron(void) {
     if (!server.aa_enabled) return;
@@ -6964,6 +7256,7 @@ void aaCron(void) {
             }
         }
     }
+    aaSendPeriodicAcks();
     if (server.aa_rewrite_promote_ready && !server.aa_sim_fsync_hold) {
         aaDrainRewritePromoteSnap();
     }
@@ -7091,6 +7384,7 @@ void aaCommand(client *c) {
                                 "tombstone_count:%zu\r\n"
                                 "tombstone_mem_bytes:%zu\r\n"
                                 "ttl_meta_count:%zu\r\n"
+                                "stable_horizon_hlc:%llu\r\n"
                                 "applied_hlc_watermark:%llu\r\n"
                                 "durable_hlc_watermark:%llu\r\n"
                                 "lww_remote_won_total:%llu\r\n"
@@ -7152,6 +7446,7 @@ void aaCommand(client *c) {
                                 tombs,
                                 atomic_load_explicit(&server.aa_tombstone_mem, memory_order_relaxed),
                                 ttl_metas,
+                                (unsigned long long)aaComputeStableHorizon(),
                                 (unsigned long long)server.aa_applied_hlc_watermark,
                                 (unsigned long long)server.aa_durable_hlc_watermark,
                                 (unsigned long long)server.aa_lww_remote_won_total,
@@ -7207,8 +7502,66 @@ void aaCommand(client *c) {
                 }
             }
         }
-        info = sdscatprintf(info, "force_fullsync_peers:%s\r\n", ffp_first ? "-" : ffp);
+        sds osh = sdsempty();
+        sds rsh = sdsempty();
+        uint16_t seen_reg_stack[64];
+        uint16_t *seen_regs = seen_reg_stack;
+        size_t seen_reg_cnt = 0, seen_reg_cap = 64;
+        osh = sdscatprintf(osh, "%s=%llu",
+                           self_uuid_str, (unsigned long long)aaComputeOriginStableHorizon(&server.aa_shard_id));
+        if (server.aa_deployment_id > 0) {
+            seen_regs[seen_reg_cnt++] = (uint16_t)server.aa_deployment_id;
+            rsh = sdscatprintf(rsh, "%d=%llu",
+                               server.aa_deployment_id,
+                               (unsigned long long)aaComputeDeploymentStableHorizon((uint16_t)server.aa_deployment_id));
+        }
+        if (server.aa_known_peers) {
+            listIter li;
+            listNode *ln;
+            listRewind(server.aa_known_peers, &li);
+            while ((ln = listNext(&li)) != NULL) {
+                aaKnownPeer *kp = ln->value;
+                if (!aaShardIdIsValid(&kp->shard_id) || aaShardIdEq(&kp->shard_id, &server.aa_shard_id)) continue;
+                char kp_uuid[AA_SHARD_ID_STR_MAX + 1];
+                aaShardIdToStr(&kp->shard_id, kp_uuid);
+                osh = sdscatprintf(osh, ",%s=%llu",
+                                   kp_uuid, (unsigned long long)aaComputeOriginStableHorizon(&kp->shard_id));
+                if (kp->deployment_id > 0) {
+                    int found = 0;
+                    for (size_t ri = 0; ri < seen_reg_cnt; ri++) {
+                        if (seen_regs[ri] == kp->deployment_id) { found = 1; break; }
+                    }
+                    if (!found) {
+                        if (seen_reg_cnt == seen_reg_cap) {
+                            size_t ncap = seen_reg_cap * 2;
+                            uint16_t *nptr = zmalloc(ncap * sizeof(uint16_t));
+                            memcpy(nptr, seen_regs, seen_reg_cnt * sizeof(uint16_t));
+                            if (seen_regs != seen_reg_stack) zfree(seen_regs);
+                            seen_regs = nptr;
+                            seen_reg_cap = ncap;
+                        }
+                        seen_regs[seen_reg_cnt++] = kp->deployment_id;
+                        if (sdslen(rsh) > 0) rsh = sdscatlen(rsh, ",", 1);
+                        rsh = sdscatprintf(rsh, "%u=%llu",
+                                           (unsigned)kp->deployment_id,
+                                           (unsigned long long)aaComputeDeploymentStableHorizon(kp->deployment_id));
+                    }
+                }
+            }
+        }
+        if (seen_regs != seen_reg_stack) zfree(seen_regs);
+        info = sdscatprintf(info,
+                            "force_fullsync_peers:%s\r\n"
+                            "origin_stable_horizon:%s\r\n"
+                            "deployment_stable_horizon:%s\r\n"
+                            "region_stable_horizon:%s\r\n",
+                            ffp_first ? "-" : ffp,
+                            osh,
+                            sdslen(rsh) ? rsh : "-",
+                            sdslen(rsh) ? rsh : "-");
         sdsfree(ffp);
+        sdsfree(osh);
+        sdsfree(rsh);
         addReplyBulkSds(c, info);
         sdsfree(vr);
         sdsfree(vrd);
