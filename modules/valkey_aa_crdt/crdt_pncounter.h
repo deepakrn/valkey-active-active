@@ -147,6 +147,20 @@ int pnCounterApplyFloatStr(aaPNCounter *c,
 int pnCounterEncodeState(const aaPNCounter *c, crdtBuf *out);
 aaPNCounter *pnCounterDecodeState(const char *buf, size_t len);
 
+int pnCounterMergeStateEx(aaPNCounter *c,
+                          const char *state,
+                          size_t state_len,
+                          uint64_t remote_hlc,
+                          uint16_t remote_deployment,
+                          int *out_err);
+int pnCounterMergeState(aaPNCounter *c,
+                        const char *state,
+                        size_t state_len,
+                        uint64_t remote_hlc,
+                        uint16_t remote_deployment);
+int pnCounterMergeObjectEx(aaPNCounter *dst, const aaPNCounter *src, int *out_err);
+int pnCounterMergeObject(aaPNCounter *dst, const aaPNCounter *src);
+
 /* Causal reset epoch (DEL@200 vs INCR@250 / SET@105 vs INCR@110). Returns 1 if anything changed. */
 int pnCounterOnReset(aaPNCounter *c, uint64_t reset_hlc, uint16_t reset_deployment);
 
