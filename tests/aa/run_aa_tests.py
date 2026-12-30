@@ -435,6 +435,7 @@ def test_aof_preamble_enforcement_and_bgrewrite_tombstones() -> None:
                 c.cmd("SET", "aof:tomb", "gone")
                 c.cmd("DEL", "aof:tomb")
                 assert "tombstone" in c.cmd_str("AA", "META", "aof:tomb")
+                replid_pre = c.aa_info()["aa_origin_replid"]
                 c.cmd("SAVE")
                 c.cmd("DEBUG", "RELOAD")
                 epoch_bumped = int(c.aa_info()["aa_failover_epoch"])
@@ -464,9 +465,8 @@ def test_aof_preamble_enforcement_and_bgrewrite_tombstones() -> None:
             lin_hdr, lin_sub = lin_frames[-1]
             assert lin_hdr["ver"] == 4 and lin_sub[0] == b"LINEAGE", f"unexpected 0x07 frame: {lin_hdr} {lin_sub}"
             assert int(lin_sub[1]) == epoch_bumped, f"0x07 epoch mismatch: {lin_sub!r} != {epoch_bumped}"
-            # Local write emission into v_repl2 is wired later; verify empty marker '-' here.
-            assert lin_sub[2] == b"-", (
-                f"unexpected 0x07 v_repl2 payload before write emission is wired: {lin_sub[2]!r}"
+            assert f"{c1_uuid}@1={replid_pre}:0:".encode("ascii") in lin_sub[2], (
+                f"0x07 v_repl2 missing shard {c1_uuid}@1 pre-reload tuple: {lin_sub[2]!r}"
             )
 
             probe_epoch = epoch_bumped + 7
@@ -1011,19 +1011,333 @@ def test_uuid_lifecycle_and_v1_lineage_refusal() -> None:
 
 
 
+
+
+def test_mesh_v2_hop_overflow_and_v1_gate() -> None:
+    # 3-node mesh covering seen_mask bit indices (region 1, 64) and >=65 overflow relay (region 65).
+    with (
+        ValkeyNode(deployment_id=1) as n1,
+        ValkeyNode(deployment_id=64) as n2,
+        ValkeyNode(deployment_id=65) as n3,
+    ):
+        sids = connect_mesh([n1, n2, n3])
+        u1 = sids[n1]
+        u42 = make_test_uuid(42)
+        u65 = make_test_uuid(65)
+        u66 = make_test_uuid(66)
+        with n1.client() as c1, n2.client() as c2, n3.client() as c3:
+            # Verify obsolete hop-slot option is rejected as an unrecognized REPLCONF option.
+            with n1.client() as cr_chk:
+                expect_resp_error(
+                    lambda: cr_chk.cmd("REPLCONF", "hop-slot", "1"),
+                    "unrecognized",
+                    "obsolete hop-slot rejected",
+                )
+
+            # Full 3-node convergence across regions 1, 64 (bit 63), and 65 (overflow trailer).
+            c1.cmd("SET", "mesh:k1", "v1")
+            c3.cmd("SET", "mesh:k3", "v3")
+            wait_until(lambda: c2.cmd_str("GET", "mesh:k1") == "v1", desc="n1->n2 mesh:k1")
+            wait_until(lambda: c3.cmd_str("GET", "mesh:k1") == "v1", desc="n1->n3 mesh:k1")
+            wait_until(lambda: c1.cmd_str("GET", "mesh:k3") == "v3", desc="n3->n1 mesh:k3")
+            wait_until(lambda: c2.cmd_str("GET", "mesh:k3") == "v3", desc="n3->n2 mesh:k3")
+
+            # Verify +CONTINUE_AA incremental resume matches exact shard lineage tuple.
+            info1 = c1.aa_info()
+            replid1 = info1["aa_origin_replid"]
+            epoch1 = info1["aa_failover_epoch"]
+            vr2 = parse_v_repl2(info1.get("v_repl2", ""))
+            self_off = vr2[u1][3] if u1 in vr2 else 0
+            with n1.client() as cr:
+                replconf_aa_handshake(cr, u42, 42)
+                cr.send_raw(
+                    encode_resp(
+                        "PSYNC_AA", u42, replid1, epoch1, "1", f"{u1}:{replid1}:{epoch1}:{self_off}"
+                    )
+                )
+                reply = cr.read_line().decode("utf-8")
+                assert reply.startswith(f"+CONTINUE_AA {u1} {replid1} {epoch1} 1 "), f"unexpected reply: {reply}"
+
+            # Inject AAFRAME v4 with seen_mask bit 0 (self deployment_id=1) set -> must be dropped.
+            now_hlc = hlc_pack(int(time.time() * 1000) + 10, 1)
+            mask_hdr = pack_aaframe_hdr_v4(
+                AA_OP_LWW_BLIND,
+                deployment_id=65,
+                dbid=0,
+                flags=0,
+                hlc=now_hlc,
+                seen_mask=deployment_mask_bit(1),
+                shard_id=u65,
+                origin_replid="a" * AA_REPLID_SIZE,
+                origin_offset=100,
+            )
+            assert c1.cmd("AAFRAME", mask_hdr, "SET", "loop:drop", "bad") == "OK"
+            assert c1.cmd("GET", "loop:drop") is None
+
+            # Odd-length deployment_overflow trailer must close connection.
+            bad_ov_hdr = pack_aaframe_hdr_v4(
+                AA_OP_LWW_BLIND,
+                deployment_id=66,
+                dbid=0,
+                flags=AA_FLAG_HAS_DEPLOYMENT_OVERFLOW,
+                hlc=now_hlc + 1,
+                shard_id=u66,
+                origin_replid="b" * AA_REPLID_SIZE,
+                origin_offset=101,
+            )
+            with n1.client() as cb:
+                cb.send_raw(encode_resp("AAFRAME", bad_ov_hdr, b"\x01\x02\x03", "SET", "x", "y"))
+                try:
+                    cb.read_reply()
+                    raise AssertionError("Expected link close on invalid-length deployment_overflow")
+                except (ConnectionError, OSError):
+                    pass
+
+            # AAFRAME v1 (24 B), v2 (80 B), and v3 (96 B) are unconditionally rejected under proto v4.
+            v1_hdr = pack_aaframe_hdr_v1(AA_OP_LWW_BLIND, origin_id=60, dbid=0, flags=0, hlc=now_hlc + 2)
+            expect_resp_error(
+                lambda: c1.cmd("AAFRAME", v1_hdr, "SET", "v1:k", "val"),
+                "rejected under proto v4",
+                "v1 frame rejected under v4",
+            )
+            v2_hdr = pack_aaframe_hdr_v2(
+                AA_OP_LWW_BLIND, origin_id=60, dbid=0, flags=0, hlc=now_hlc + 3,
+                origin_replid="c" * AA_REPLID_SIZE, origin_offset=1,
+            )
+            expect_resp_error(
+                lambda: c1.cmd("AAFRAME", v2_hdr, "SET", "v2:k", "val"),
+                "rejected under proto v4",
+                "v2 frame rejected under v4",
+            )
+            v3_hdr = pack_aaframe_hdr_v3(
+                AA_OP_LWW_BLIND, deployment_id=60, dbid=0, flags=0, hlc=now_hlc + 4,
+                shard_uuid=u66, origin_replid="d" * AA_REPLID_SIZE, origin_offset=1,
+            )
+            expect_resp_error(
+                lambda: c1.cmd("AAFRAME", v3_hdr, "SET", "v3:k", "val"),
+                "rejected under proto v4",
+                "v3 frame rejected under v4",
+            )
+            assert c1.cmd("GET", "v1:k") is None
+            assert c1.cmd("GET", "v2:k") is None
+            assert c1.cmd("GET", "v3:k") is None
+
+def test_hlc_borrow_exhaustion_and_dedup_key() -> None:
+    with ValkeyNode(
+        deployment_id=1,
+        extra_args=[
+            "--aa-max-hlc-borrow-ms", "0",
+            "--aa-max-clock-skew-ms", "5000",
+        ],
+    ) as n1:
+        u2 = make_test_uuid(2)
+        with n1.client() as c:
+            ahead_hlc = hlc_pack(int(time.time() * 1000) + 2500, 65534)
+            hdr = pack_aaframe_hdr_v4(
+                AA_OP_LWW_BLIND,
+                deployment_id=2,
+                dbid=0,
+                flags=0,
+                hlc=ahead_hlc,
+                shard_id=u2,
+                origin_replid="d" * AA_REPLID_SIZE,
+                origin_offset=500,
+            )
+            assert c.cmd("AAFRAME", hdr, "SET", "hlc:future", "1") == "OK"
+            err = expect_resp_error(lambda: c.cmd("SET", "hlc:local", "1"), "borrow budget", "borrow exhaustion")
+            assert err.startswith("TRYAGAIN"), f"expected TRYAGAIN, got {err!r}"
+            assert c.cmd("GET", "hlc:local") is None, "borrow-exhausted SET mutated DB"
+            assert int(c.aa_info()["borrow_stalls_total"]) >= 1
+
+            assert c.cmd("AAFRAME", hdr, "SET", "hlc:dup_drop", "bad") == "OK"
+            assert c.cmd("GET", "hlc:dup_drop") is None
+            hdr_split = pack_aaframe_hdr_v4(
+                AA_OP_LWW_BLIND,
+                deployment_id=2,
+                dbid=0,
+                flags=AA_FLAG_SPLIT_RECONCILED,
+                hlc=ahead_hlc,
+                shard_id=u2,
+                origin_replid="d" * AA_REPLID_SIZE,
+                origin_offset=500,
+            )
+            assert c.cmd("AAFRAME", hdr_split, "SET", "hlc:split_ok", "good") == "OK"
+            assert c.cmd_str("GET", "hlc:split_ok") == "good"
+            hdr_off2 = pack_aaframe_hdr_v4(
+                AA_OP_LWW_BLIND,
+                deployment_id=2,
+                dbid=0,
+                flags=0,
+                hlc=ahead_hlc,
+                shard_id=u2,
+                origin_replid="d" * AA_REPLID_SIZE,
+                origin_offset=501,
+            )
+            assert c.cmd("AAFRAME", hdr_off2, "SET", "hlc:off2_ok", "good") == "OK"
+            assert c.cmd_str("GET", "hlc:off2_ok") == "good"
+
+def test_skew_rejection_emits_aa_skew_and_preserves_cursor() -> None:
+    with ValkeyNode(
+        deployment_id=1,
+        extra_args=["--aa-max-clock-skew-ms", "2000"],
+    ) as n1:
+        u1 = n1.fetch_shard_id()
+        u2 = make_test_uuid(2)
+        with n1.client() as obs, n1.client() as peer:
+            replconf_aa_handshake(peer, u2, 2)
+            before_info = obs.aa_info()
+            before_skew = int(before_info["skew_rejections_total"])
+            before_vrepl = before_info.get("v_repl", "")
+
+            far_hlc = hlc_pack(int(time.time() * 1000) + 60000, 0)
+            hdr = pack_aaframe_hdr_v4(
+                AA_OP_LWW_BLIND,
+                deployment_id=2,
+                dbid=0,
+                flags=0,
+                hlc=far_hlc,
+                shard_id=u2,
+                origin_replid="e" * AA_REPLID_SIZE,
+                origin_offset=999,
+            )
+            peer.send_raw(encode_resp("AAFRAME", hdr, "SET", "skew:bad", "1"))
+            skew_cmd = peer.read_reply()
+            assert isinstance(skew_cmd, list) and len(skew_cmd) == 4, f"expected aa-skew cmd, got {skew_cmd!r}"
+            assert skew_cmd[0].upper() == b"REPLCONF"
+            assert skew_cmd[1].lower() == b"aa-skew"
+            assert skew_cmd[2].decode("ascii") == u1
+            assert int(skew_cmd[3]) == far_hlc
+            # Connection should be closed by server after skew rejection.
+            wait_until(
+                lambda: obs.cmd("GET", "skew:bad") is None
+                and int(obs.aa_info()["skew_rejections_total"]) > before_skew,
+                desc="skew counter incremented",
+            )
+            after_info = obs.aa_info()
+            assert after_info.get("v_repl", "") == before_vrepl, "v_repl cursor corrupted by skew frame"
+
+def test_durable_hold_bounds_and_fsync_progress() -> None:
+    # Outbound hold queue cap and release drain.
+    with (
+        ValkeyNode(
+            deployment_id=1,
+            extra_args=[
+                "--aa-sim-fsync-hold", "yes",
+                "--aa-max-outbound-hold-bytes", "1024",
+            ],
+        ) as n1,
+        ValkeyNode(deployment_id=2) as n2,
+    ):
+        connect_mesh([n1, n2])
+        with n1.client() as c1, n2.client() as c2:
+            hit_cap = False
+            for i in range(40):
+                try:
+                    c1.cmd("SET", f"hold:{i}", "x" * 120)
+                except RespError as exc:
+                    assert "hold cap" in str(exc).lower(), f"unexpected error: {exc}"
+                    hit_cap = True
+                    break
+            assert hit_cap, "expected aa_max_outbound_hold_bytes cap error"
+            assert int(c1.aa_info()["outbound_hold_bytes"]) > 0
+            # Held frames must not have reached n2 yet.
+            time.sleep(0.2)
+            assert c2.cmd("GET", "hold:0") is None
+            # Releasing hold drains queued frames cleanly to n2.
+            c1.cmd("CONFIG", "SET", "aa-sim-fsync-hold", "no")
+            wait_until(lambda: int(c1.aa_info()["outbound_hold_bytes"]) == 0, desc="hold queue drained")
+            wait_until(lambda: c2.cmd_str("GET", "hold:0") == "x" * 120, desc="held frame replicated")
+
+    # AOF fsync ALWAYS and EVERYSEC advance durable watermark without control deadlock.
+    for mode in ("always", "everysec"):
+        with (
+            ValkeyNode(
+                deployment_id=1,
+                extra_args=["--appendonly", "yes", "--appendfsync", mode, "--aof-use-rdb-preamble", "yes"],
+            ) as n1,
+            ValkeyNode(deployment_id=2) as n2,
+        ):
+            connect_mesh([n1, n2])
+            with n1.client() as c1, n2.client() as c2:
+                for i in range(20):
+                    c1.cmd("SET", f"dur:{mode}:{i}", str(i))
+                wait_until(
+                    lambda: c2.cmd_str("GET", f"dur:{mode}:19") == "19",
+                    timeout=6.0,
+                    desc=f"{mode} replication convergence",
+                )
+                wait_until(
+                    lambda: int(c1.aa_info()["durable_hlc_watermark"]) > 0
+                    and int(c1.aa_info()["outbound_hold_bytes"]) == 0,
+                    timeout=6.0,
+                    desc=f"{mode} durable watermark advanced and hold queue drained",
+                )
+                # Control socket AA INFO remains responsive (no deadlock).
+                assert c1.cmd("PING") == "PONG"
+
+def test_primary_non_suppression_and_atomic_exec() -> None:
+    # Atomic EXEC abort when outbound hold cap is hit or fenced.
+    with ValkeyNode(
+        deployment_id=1,
+        extra_args=[
+            "--aa-sim-fsync-hold", "yes",
+            "--aa-max-outbound-hold-bytes", "512",
+        ],
+    ) as n1:
+        with n1.client() as c_tx, n1.client() as c_fill:
+            # Queue MULTI+SET before filling hold cap, then verify EXEC aborts atomically.
+            assert c_tx.cmd("MULTI") == "OK"
+            assert c_tx.cmd("SET", "exec:atomic", "should_not_exist") == "QUEUED"
+            for i in range(15):
+                try:
+                    c_fill.cmd("SET", f"fill:{i}", "y" * 160)
+                except RespError:
+                    break
+            assert int(c_fill.aa_info()["outbound_hold_bytes"]) > 0
+            expect_resp_error(lambda: c_tx.cmd("EXEC"), "hold cap", "EXEC at hold cap")
+            assert c_fill.cmd("GET", "exec:atomic") is None
+            # Also verify a write queued after cap is hit fails immediately inside MULTI.
+            assert c_tx.cmd("MULTI") == "OK"
+            expect_resp_error(lambda: c_tx.cmd("SET", "exec:atomic2", "no"), "hold cap", "SET in MULTI at cap")
+            c_tx.cmd("DISCARD")
+
+    # Local primary -> replica replication keeps exact AA metadata (no HLC re-minting).
+    with (
+        ValkeyNode(deployment_id=1, extra_args=["--repl-diskless-sync-delay", "0"]) as primary,
+        ValkeyNode(deployment_id=1) as replica,
+    ):
+        with primary.client() as cp, replica.client() as cr:
+            cp.cmd("SET", "ha:k1", "ha_v1")
+            p_meta = cp.cmd_str("AA", "META", "ha:k1")
+            cr.cmd("REPLICAOF", "127.0.0.1", str(primary.port))
+            wait_until(lambda: cr.cmd_str("GET", "ha:k1") == "ha_v1", timeout=6.0, desc="HA replica sync")
+            r_meta = cr.cmd_str("AA", "META", "ha:k1")
+            assert r_meta == p_meta, f"replica re-minted meta: primary={p_meta!r} replica={r_meta!r}"
+            # Subsequent live write propagates cleanly via AAFRAME without suppression.
+            cp.cmd("SET", "ha:k2", "ha_v2")
+            p_meta2 = cp.cmd_str("AA", "META", "ha:k2")
+            wait_until(lambda: cr.cmd_str("GET", "ha:k2") == "ha_v2", timeout=6.0, desc="HA live write sync")
+            assert cr.cmd_str("AA", "META", "ha:k2") == p_meta2
+
+
 TESTS: List[Tuple[str, Callable[[], None]]] = [
-    ("vanilla-ha-rdb81", test_vanilla_ha_replica_gets_rdb81_and_capa_aa_gets_rdb82),
-    ("inline-ttl-del-convergence", test_inline_ttl_del_convergence),
-    ("rdb81-parity", test_rdb_version_81_default_off_parity),
-    ("aof-hdr-crc-and-check-rdb", test_corrupt_aof_hdr_crc_and_valkey_check_rdb_235_236),
-    ("aof-preamble-bgrewrite", test_aof_preamble_enforcement_and_bgrewrite_tombstones),
-    ("aof-always-sigkill", test_aof_fsync_always_sigkill_recovery),
+    ("mesh-hop-v1", test_mesh_v2_hop_overflow_and_v1_gate),
+    ("hlc-borrow-dedup", test_hlc_borrow_exhaustion_and_dedup_key),
+    ("hlc-skew", test_skew_rejection_emits_aa_skew_and_preserves_cursor),
+    ("durable-hold", test_durable_hold_bounds_and_fsync_progress),
     ("peer-auth", test_per_peer_isolated_auth_and_metrics),
     ("rdb-missing-meta", test_rdb_merge_rejects_missing_keymeta),
+    ("primary-exec", test_primary_non_suppression_and_atomic_exec),
+    ("aof-preamble", test_aof_preamble_enforcement_and_bgrewrite_tombstones),
+    ("aof-crc-rdb-chk", test_corrupt_aof_hdr_crc_and_valkey_check_rdb_235_236),
+    ("fullsync-fault-recovery", test_fullsync_fault_recovery_and_cleanup),
+    ("aof-always-sigkill", test_aof_fsync_always_sigkill_recovery),
+    ("rdb81-default-off", test_rdb_version_81_default_off_parity),
+    ("vanilla-ha-rdb81", test_vanilla_ha_replica_gets_rdb81_and_capa_aa_gets_rdb82),
     ("filtered-slot-nonwipe", test_filtered_slot_fullsync_non_wipe),
     ("fullsync-caps-dos", test_fullsync_concurrency_cap_and_rlen_dos_cap),
-    ("fullsync-fault-recovery", test_fullsync_fault_recovery_and_cleanup),
     ("uuid-lifecycle", test_uuid_lifecycle_and_v1_lineage_refusal),
+    ("inline-ttl-del-convergence", test_inline_ttl_del_convergence),
 ]
 
 
