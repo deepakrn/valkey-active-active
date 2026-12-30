@@ -36,7 +36,30 @@ AA_STATIC_ASSERT(sizeof(aaShardId) == AA_SHARD_ID_WIRE_BYTES, "aaShardId must be
 
 /* RDB 82 format version for Active-Active snapshots (preserves 242 RDB_OPCODE_UPDATE) */
 #define RDB_VERSION_AA 82
+#define RDB_OPCODE_AA_ORIGIN_LINEAGE 236 /* Preamble written before DBs */
 #define AA_MAX_RDB_VECTOR_ENTRIES 65536U
+#define AA_MAX_RDB_LINEAGE_SKIP_LEN (64ULL * 1024ULL * 1024ULL)
+
+/* Shared RDB 236 constants (v3 read-only legacy, v4 write format; used by aa_lineage.c, rdb.c, and valkey-check-rdb.c) */
+#define AA_LINEAGE_RDB_VER_V3 3
+#define AA_LINEAGE_RDB_VER 4
+#define AA_LINEAGE_RDB_V3_HDR_BYTES 138        /* 1+2+21+1+8+8+40+40+8+8+1 (legacy read-only) */
+#define AA_LINEAGE_RDB_V4_HDR_BYTES 148        /* 138 + 8 global_hlc_flush + 2 global_flush_deployment */
+#define AA_LINEAGE_RDB_HDR_BYTES AA_LINEAGE_RDB_V4_HDR_BYTES
+#define AA_LINEAGE_RDB_HIST_BYTES 64           /* 40+8+8+8 */
+#define AA_LINEAGE_RDB_PEER_BYTES 50           /* 21+2+8+1+1+1+8+8 */
+#define AA_LINEAGE_RDB_V3_VREPL_BYTES 87       /* 21+2+40+8+8+8 (legacy read-only) */
+#define AA_LINEAGE_RDB_V4_VREPL_BYTES 103      /* 87 + 8 last_contig_hlc + 8 last_contig_durable_hlc */
+#define AA_LINEAGE_RDB_VREPL_BYTES AA_LINEAGE_RDB_V4_VREPL_BYTES
+#define AA_LINEAGE_RDB_RETIRED_WRITER_BYTES 27 /* 2+8+8+8+1 */
+
+AA_STATIC_ASSERT(AA_LINEAGE_RDB_V3_HDR_BYTES == 1 + 2 + AA_SHARD_ID_WIRE_BYTES + 1 + 8 + 8 + 40 + 40 + 8 + 8 + 1, "v3 hdr 138 B");
+AA_STATIC_ASSERT(AA_LINEAGE_RDB_V4_HDR_BYTES == 1 + 2 + AA_SHARD_ID_WIRE_BYTES + 1 + 8 + 8 + 40 + 40 + 8 + 8 + 8 + 2 + 1, "v4 hdr 148 B");
+AA_STATIC_ASSERT(AA_LINEAGE_RDB_HIST_BYTES == 40 + 8 + 8 + 8, "hist 64 B");
+AA_STATIC_ASSERT(AA_LINEAGE_RDB_PEER_BYTES == AA_SHARD_ID_WIRE_BYTES + 2 + 8 + 1 + 1 + 1 + 8 + 8, "peer 50 B");
+AA_STATIC_ASSERT(AA_LINEAGE_RDB_V3_VREPL_BYTES == AA_SHARD_ID_WIRE_BYTES + 2 + 40 + 8 + 8 + 8, "v3 vrepl 87 B");
+AA_STATIC_ASSERT(AA_LINEAGE_RDB_V4_VREPL_BYTES == AA_SHARD_ID_WIRE_BYTES + 2 + 40 + 8 + 8 + 8 + 8 + 8, "v4 vrepl 103 B");
+AA_STATIC_ASSERT(AA_LINEAGE_RDB_RETIRED_WRITER_BYTES == 2 + 8 + 8 + 8 + 1, "retired_writer 27 B");
 
 /* Metadata Slot Registry IDs (composable per-object metadata) */
 #define AA_META_SLOT_KEY 0
@@ -87,6 +110,17 @@ static inline int aaParseStrictU64NoLeadZero(const char *s, size_t len, uint64_t
     }
     *out = val;
     return 1;
+}
+
+/* Shared RDB 236 v4 global_hlc_flush validator (aa_lineage.c, rdb.c, valkey-check-rdb.c). */
+static inline int aaValidateLineageRdbGlobalFlush(uint8_t epoch_mode,
+                                                    uint64_t global_hlc_flush,
+                                                    uint16_t global_flush_deployment) {
+    if (epoch_mode == AA_EPOCH_MODE_CLUSTER) {
+        return (global_hlc_flush == 0 && global_flush_deployment == 0);
+    }
+    if (global_hlc_flush == 0) return (global_flush_deployment == 0);
+    return (global_flush_deployment >= 1 && global_flush_deployment <= 65534);
 }
 
 #define AA_REPLID_SIZE 40
