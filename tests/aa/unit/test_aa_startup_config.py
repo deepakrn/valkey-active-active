@@ -155,7 +155,49 @@ def main():
             check_matching,
         )
 
-    print("PASS test_aa_startup_config (5/5 live server cases)")
+        # 6. Empty aa-lineage-filename stays "" (ALLOW_EMPTY_STRING), remains immutable,
+        # and is preserved (not silently omitted) by CONFIG REWRITE.
+        def check_empty_lineage_filename(s):
+            assert resp_cmd(s, "CONFIG", "GET", "aa-lineage-filename") == ("*", ["aa-lineage-filename", ""]), (
+                f"expected empty string '', got {resp_cmd(s, 'CONFIG', 'GET', 'aa-lineage-filename')}"
+            )
+            t, v = resp_cmd(s, "CONFIG", "SET", "aa-lineage-filename", "other.conf")
+            assert t == "-" and "immutable" in v.lower(), f"expected immutable error: {(t, v)}"
+            assert resp_cmd(s, "CONFIG", "REWRITE") == ("+", "OK")
+            print("  PASS empty_aa_lineage_filename_allow_empty_string_and_rewrite")
+
+        lin_dir = os.path.join(tmpdir, "empty_lineage_dir")
+        os.makedirs(lin_dir, exist_ok=True)
+        conf_path = os.path.join(lin_dir, "valkey.conf")
+        port = free_port()
+        with open(conf_path, "w", encoding="utf-8") as cf:
+            cf.write(f"port {port}\n")
+            cf.write(f"dir {lin_dir}\n")
+            cf.write('save ""\n')
+            cf.write("appendonly no\n")
+            cf.write('unixsocket ""\n')
+            cf.write("aa-enabled yes\n")
+            cf.write("aa-deployment-id 1\n")
+            cf.write('aa-lineage-filename ""\n')
+        proc = subprocess.Popen([server_bin, conf_path], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            wait_ping(port, proc)
+            with socket.create_connection(("127.0.0.1", port), timeout=2.0) as s:
+                check_empty_lineage_filename(s)
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+        with open(conf_path, encoding="utf-8") as cf:
+            rewritten = cf.read()
+        assert 'aa-lineage-filename ""' in rewritten, (
+            f"CONFIG REWRITE omitted empty aa-lineage-filename:\n{rewritten}"
+        )
+
+    print("PASS test_aa_startup_config (6/6 live server cases)")
 
 
 if __name__ == "__main__":

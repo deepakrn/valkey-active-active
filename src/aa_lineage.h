@@ -32,6 +32,9 @@ int aaParseRetiredWritersCsv(const char *s, size_t len, tmpRetiredWriterRec **ou
 /* Data directory check shared by startup and lineage reconciliation. */
 int aaCheckNonEmptyDataDir(void);
 
+/* Atomic aa-lineage.conf v3 persistence (write-tmp -> fsync -> rename -> dirfsync). */
+int aaLineageConfSaveAtomic(void);
+
 /* RLE slot bitmap helpers (16384 slots; canonical grammar). */
 sds aaSlotBitmapEncodeRle(const uint8_t bmp[AA_SLOT_BITMAP_BYTES]);
 int aaSlotBitmapDecodeRle(const char *rle, size_t len, uint8_t out_bmp[AA_SLOT_BITMAP_BYTES]);
