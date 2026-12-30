@@ -2921,6 +2921,22 @@ int updateAppendFsync(const char **err) {
     return 1;
 }
 
+static int isValidAppendOnly(int val, const char **err) {
+    if (val && server.aa_enabled && !server.aof_use_rdb_preamble) {
+        if (err) *err = "Active-Active with AOF requires aof-use-rdb-preamble yes";
+        return 0;
+    }
+    return 1;
+}
+
+static int isValidAofUseRdbPreamble(int val, const char **err) {
+    if (!val && server.aa_enabled && server.aof_enabled) {
+        if (err) *err = "Active-Active with AOF requires aof-use-rdb-preamble yes";
+        return 0;
+    }
+    return 1;
+}
+
 static int isValidAaAllowV1Compat(int val, const char **err) {
     if (val && server.aa_enabled) {
         if (err) *err = "aa-allow-v1-compat yes is rejected when aa-enabled yes";
@@ -3568,7 +3584,7 @@ standardConfig static_configs[] = {
     createBoolConfig("cluster-require-full-coverage", NULL, MODIFIABLE_CONFIG, server.cluster_require_full_coverage, 1, NULL, updateClusterState),
     createBoolConfig("rdb-save-incremental-fsync", NULL, MODIFIABLE_CONFIG, server.rdb_save_incremental_fsync, 1, NULL, NULL),
     createBoolConfig("aof-load-truncated", NULL, MODIFIABLE_CONFIG, server.aof_load_truncated, 1, NULL, NULL),
-    createBoolConfig("aof-use-rdb-preamble", NULL, MODIFIABLE_CONFIG, server.aof_use_rdb_preamble, 1, NULL, NULL),
+    createBoolConfig("aof-use-rdb-preamble", NULL, MODIFIABLE_CONFIG, server.aof_use_rdb_preamble, 1, isValidAofUseRdbPreamble, NULL),
     createBoolConfig("aof-timestamp-enabled", NULL, MODIFIABLE_CONFIG, server.aof_timestamp_enabled, 0, NULL, NULL),
     createBoolConfig("aof-integrity-check", NULL, MODIFIABLE_CONFIG | DENY_LOADING_CONFIG, server.aof_integrity_check, 0, NULL, updateAofIntegrityCheck),
     createBoolConfig("replica-lazy-flush", "slave-lazy-flush", MODIFIABLE_CONFIG, server.repl_replica_lazy_flush, 1, NULL, NULL),
@@ -3580,7 +3596,7 @@ standardConfig static_configs[] = {
     createBoolConfig("forkless-infrastructure-enabled", NULL, IMMUTABLE_CONFIG, server.forkless_infrastructure_enabled, 0, NULL, NULL),
     createBoolConfig("syslog-enabled", NULL, IMMUTABLE_CONFIG, server.syslog_enabled, 0, NULL, NULL),
     createBoolConfig("cluster-enabled", NULL, IMMUTABLE_CONFIG, server.cluster_enabled, 0, NULL, NULL),
-    createBoolConfig("appendonly", NULL, MODIFIABLE_CONFIG | DENY_LOADING_CONFIG, server.aof_enabled, 0, NULL, updateAppendOnly),
+    createBoolConfig("appendonly", NULL, MODIFIABLE_CONFIG | DENY_LOADING_CONFIG, server.aof_enabled, 0, isValidAppendOnly, updateAppendOnly),
     createBoolConfig("cluster-allow-reads-when-down", NULL, MODIFIABLE_CONFIG, server.cluster_allow_reads_when_down, 0, NULL, NULL),
     createBoolConfig("cluster-allow-pubsubshard-when-down", NULL, MODIFIABLE_CONFIG, server.cluster_allow_pubsubshard_when_down, 1, NULL, NULL),
     createBoolConfig("crash-log-enabled", NULL, MODIFIABLE_CONFIG, server.crashlog_enabled, 1, NULL, updateSighandlerEnabled),
