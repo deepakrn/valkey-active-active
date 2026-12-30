@@ -261,6 +261,19 @@ void aaAdvanceVReplEx(const aaShardId *shard_uuid,
                       uint64_t hlc,
                       int advance_offset);
 void aaSetVReplDurable(const aaShardId *shard_uuid, uint16_t deployment_id, uint64_t durable_offset);
+uint64_t aaComputeStableHorizon(void);
+uint64_t aaComputeOriginStableHorizon(const aaShardId *shard_id);
+uint64_t aaComputeDeploymentStableHorizon(uint16_t deployment_id);
+uint64_t aaComputeGlobalCausalFloor(void);
+void aaRecordPeerAck(const aaShardId *shard_id,
+                     uint16_t deployment_id,
+                     uint64_t acked_hlc,
+                     const char *v_repl_str,
+                     const char *ack_replid,
+                     uint64_t ack_epoch,
+                     uint64_t sync_gen,
+                     uint32_t ack_ver,
+                     const char *fwd_str);
 void aaWritePeerProto(client *c, const char *buf, size_t len);
 void aaPeerOnDisconnect(client *c);
 
@@ -311,8 +324,11 @@ typedef struct aaRetiredWriter {
 typedef struct aaPeerOriginAck {
     aaShardId shard_id;
     uint16_t deployment_id;
+    uint64_t epoch;
+    uint64_t replid_tag; /* 0 only when acked_offset == 0 */
     uint64_t acked_offset;
     uint64_t acked_hlc;
+    uint8_t conflict;    /* 1 on equal-epoch distinct non-zero tag (non-self) */
 } aaPeerOriginAck;
 
 /* Known active/fenced/retired peer shard state for stable-horizon GC and ejection */
