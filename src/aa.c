@@ -25,6 +25,7 @@ static int aaCanStartFullSync(client *c, const char **out_err);
 static void aaSendFullSyncRdb(client *c, const uint8_t *slot_filter_bmp, const char *mode, uint64_t sync_gen);
 static void aaTriggerReverseForkPull(const aaShardId *peer_uuid, uint16_t peer_deployment_id);
 static int aaMakeTempPath(const char *prefix, char *out, size_t out_len);
+static uint64_t aaBumpPendingSyncGen(aaKnownPeer *kp);
 
 static pid_t *orphan_fullsync_pids = NULL;
 static size_t orphan_fullsync_count = 0;
@@ -199,6 +200,12 @@ int aaShardIdFromStr(const char *s, size_t len, aaShardId *out) {
 
 uint64_t aaCurrentEpoch(void) {
     return server.cluster_enabled ? clusterGetMyShardEpoch() : server.aa_failover_epoch;
+}
+
+int aaIsNodeFenced(void) {
+    return server.aa_zombie_write_fenced ||
+           server.aa_zombie_fenced ||
+           server.aa_debug_sim_fenced;
 }
 
 int aaIsTopologyFenced(void) {
@@ -1298,6 +1305,68 @@ void aaFreeClientState(client *c) {
 
 static int aaStrEq(const robj *o, const char *s) {
     return strcasecmp(objectGetVal(o), s) == 0;
+}
+
+int aaIsFencedCommandBlocked(client *c) {
+    if (!aaIsNodeFenced()) return 0;
+    if (!c || !c->cmd) return 0;
+    if (c->flag.icr_peer || c->flag.primary || c->id == CLIENT_ID_AOF || c->slot_migration_job) return 0;
+    /* Do not blanket-exempt CMD_ADMIN: fenced nodes must reject mutating cluster
+     * commands (FLUSHSLOT, SYNCSLOTS ESTABLISH) while keeping recovery commands open. */
+    if (c->cmd->proc == readonlyCommand || c->cmd->proc == readwriteCommand ||
+        c->cmd->proc == aaCommand || c->cmd->proc == authCommand ||
+        c->cmd->proc == pingCommand || c->cmd->proc == infoCommand ||
+        c->cmd->proc == quitCommand || c->cmd->proc == resetCommand ||
+        c->cmd->proc == discardCommand || c->cmd->proc == unwatchCommand ||
+        c->cmd->proc == clientCommand || c->cmd->proc == configGetCommand ||
+        c->cmd->proc == configSetCommand || c->cmd->proc == configRewriteCommand ||
+        c->cmd->proc == configResetStatCommand || c->cmd->proc == configHelpCommand ||
+        c->cmd->proc == configInfoCommand) {
+        return 0;
+    }
+    if (c->cmd->proc == clusterCommand && c->argc >= 2 &&
+        (aaStrEq(c->argv[1], "flushslot") ||
+         aaStrEq(c->argv[1], "reset") ||
+         aaStrEq(c->argv[1], "replicate") ||
+         aaStrEq(c->argv[1], "failover") ||
+         aaStrEq(c->argv[1], "bumpepoch") ||
+         aaStrEq(c->argv[1], "set-config-epoch") ||
+         aaStrEq(c->argv[1], "setslot") ||
+         (c->argc >= 3 && aaStrEq(c->argv[1], "syncslots") && aaStrEq(c->argv[2], "establish")))) {
+        return 1;
+    }
+    if (c->cmd->proc == execCommand || c->cmd->proc == evalCommand ||
+        c->cmd->proc == evalShaCommand || c->cmd->proc == fcallCommand) {
+        return 1;
+    }
+    if (c->cmd->flags & (CMD_WRITE | CMD_MAY_REPLICATE)) return 1;
+    return 0;
+}
+
+void aaCheckFencedClients(void) {
+    if (!server.aa_enabled || !aaIsNodeFenced()) return;
+    listIter li;
+    listNode *ln;
+    listRewind(server.clients, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        client *c = listNodeValue(ln);
+        if (c->flag.close_asap || c->flag.close_after_reply) continue;
+        if (c->flag.icr_peer || c->slot_migration_job != NULL) {
+            server.aa_fenced_drops_total++;
+            freeClientAsync(c);
+        }
+    }
+    if (server.aa_peer_links) {
+        listRewind(server.aa_peer_links, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            aaPeerLink *link = ln->value;
+            if (link->icr_client && !link->icr_client->flag.close_asap &&
+                !link->icr_client->flag.close_after_reply) {
+                server.aa_fenced_drops_total++;
+                freeClientAsync(link->icr_client);
+            }
+        }
+    }
 }
 
 aaCmdGateAction aaCommandGateCore(client *c, bool is_multi_queue, uint8_t *out_crdt_type_id) {
@@ -3694,6 +3763,10 @@ static void aaSendFrameToOutboundPeersSetEx(const char *frame,
                                             uint64_t end_offset,
                                             uint64_t hlc,
                                             const aaDeploymentOverflowSet *in_ov) {
+    if (aaIsNodeFenced()) {
+        aaCheckFencedClients();
+        return;
+    }
     if (aaIsFsyncGated()) {
         if (!server.aa_outbound_hold_list) server.aa_outbound_hold_list = listCreate();
         size_t ov_bytes = (in_ov && in_ov->is_bitmap) ? AA_DEPLOYMENT_OVERFLOW_BITMAP_BYTES : 0;
@@ -3981,17 +4054,19 @@ void aaOnDurableCommit(uint64_t committed_seq, int partial_err) {
             listNode *head = listFirst(server.aa_outbound_hold_list);
             aaHoldBatch *batch = head->value;
             if (batch->seq > committed_seq) break;
-            if (batch->deployment_overflow_bmp) {
-                aaDeploymentOverflowSet bmp_ov;
-                aaOverflowSetInit(&bmp_ov);
-                if (aaOverflowParseWire(batch->deployment_overflow_bmp,
-                                        AA_DEPLOYMENT_OVERFLOW_BITMAP_BYTES, &bmp_ov) == C_OK) {
-                    aaSendSingleFrameToPeersSetEx(batch->frame, sdslen(batch->frame), 0, &bmp_ov);
+            if (!aaIsNodeFenced()) {
+                if (batch->deployment_overflow_bmp) {
+                    aaDeploymentOverflowSet bmp_ov;
+                    aaOverflowSetInit(&bmp_ov);
+                    if (aaOverflowParseWire(batch->deployment_overflow_bmp,
+                                            AA_DEPLOYMENT_OVERFLOW_BITMAP_BYTES, &bmp_ov) == C_OK) {
+                        aaSendSingleFrameToPeersSetEx(batch->frame, sdslen(batch->frame), 0, &bmp_ov);
+                    }
+                    aaOverflowSetFree(&bmp_ov);
+                } else {
+                    aaSendSingleFrameToPeers(batch->frame, sdslen(batch->frame), 0,
+                                             batch->deployment_overflow, batch->deployment_overflow_len);
                 }
-                aaOverflowSetFree(&bmp_ov);
-            } else {
-                aaSendSingleFrameToPeers(batch->frame, sdslen(batch->frame), 0,
-                                         batch->deployment_overflow, batch->deployment_overflow_len);
             }
             aaOriginOffset *v = aaFindVRepl(&batch->shard_id);
             if (v && !aaIsOriginPendingPostSyncPromote(&v->shard_id)) {
@@ -4595,7 +4670,7 @@ static void aaPromoteLinkToOnline(aaPeerLink *link);
 static int aaStartIncrRdbLoad(aaPeerLink *link);
 
 static void aaStartNextWaitingLoader(void) {
-    if (server.aa_incr_load != NULL || !server.aa_peer_links) return;
+    if (server.aa_incr_load != NULL || !server.aa_peer_links || aaIsNodeFenced()) return;
     listIter li;
     listNode *ln;
     listRewind(server.aa_peer_links, &li);
@@ -4630,6 +4705,14 @@ static long long aaIncrRdbLoadTimerProc(aeEventLoop *el, long long id, void *cli
             aaFreeIncrLoadResources(loader);
         }
         aaStartNextWaitingLoader();
+        return AE_NOMORE;
+    }
+    if (aaIsNodeFenced()) {
+        aaPeerLink *link = loader->link;
+        loader->timer_id = AE_NOMORE;
+        aaFreeIncrLoadResources(loader);
+        server.aa_fenced_drops_total++;
+        aaPeerLinkResetConn(link);
         return AE_NOMORE;
     }
 
@@ -4885,6 +4968,12 @@ static void aaPeerSyncHandler(connection *conn) {
         long long bo = aaNextJitteredBackoff(&link->auth_backoff_ms);
         link->next_connect_mstime = mstime() + bo;
         aaSetLinkError(link, aaFindKnownPeerForLink(link), connIsTLS(conn) ? "tls-error" : "connect-error");
+        aaPeerLinkResetConn(link);
+        return;
+    }
+
+    if (aaIsNodeFenced()) {
+        server.aa_fenced_drops_total++;
         aaPeerLinkResetConn(link);
         return;
     }
@@ -5331,7 +5420,7 @@ static void aaPeerSyncHandler(connection *conn) {
 void aaConnectPeerLink(aaPeerLink *link) {
     /* Refuse outbound peer dials while not primary so an HA standby never
      * advertises a throwaway pre-FULLRESYNC shard_id. */
-    if (!link || link->state != AA_PEER_STATE_NONE || !iAmPrimary() || link->retired) return;
+    if (!link || link->state != AA_PEER_STATE_NONE || aaIsNodeFenced() || !iAmPrimary() || link->retired) return;
     if (!server.tls_replication && !server.aa_allow_insecure_plaintext) {
         server.aa_peer_tls_failures_total++;
         long long bo = aaNextJitteredBackoff(&link->auth_backoff_ms);
@@ -5362,6 +5451,8 @@ void aaCron(void) {
     if (!server.aa_enabled) return;
     mstime_t now = mstime();
     aaCheckClusterTopology();
+    aaCheckFencedClients();
+    if (aaIsNodeFenced()) return;
     if (server.aa_fullsync_senders && server.aa_fullsync_stall_timeout_ms > 0) {
         listIter fs_li;
         listNode *fs_ln;
@@ -5521,6 +5612,7 @@ void aaCommand(client *c) {
                                 "aa_topology_fenced:%d\r\n"
                                 "aa_duplicate_shard_id_total:%llu\r\n"
                                 "aa_overflow_drop_total:%llu\r\n"
+                                "aa_zombie_write_fenced:%d\r\n"
                                 "last_hlc:%llu\r\n"
                                 "local_borrowed_ms:%lld\r\n"
                                 "borrow_stalls_total:%llu\r\n"
@@ -5578,6 +5670,7 @@ void aaCommand(client *c) {
                                 server.aa_topology_fenced,
                                 (unsigned long long)server.aa_duplicate_shard_id_total,
                                 (unsigned long long)server.aa_overflow_drop_total,
+                                server.aa_zombie_write_fenced,
                                 (unsigned long long)server.aa_clock.last_hlc,
                                 (long long)server.aa_clock.local_borrowed_ms,
                                 (unsigned long long)server.aa_clock.borrow_stalls_total,
@@ -5765,7 +5858,57 @@ void aaCommand(client *c) {
         }
     }
 
-    addReplyError(c, "unknown AA subcommand or wrong number of arguments");
+    if (c->argc >= 3 && aaStrEq(c->argv[1], "eject") && c->argc == 3) {
+        aaShardId uuid;
+        sds us = objectGetVal(c->argv[2]);
+        if (aaShardIdFromStr(us, sdslen(us), &uuid) != C_OK || !aaShardIdIsValid(&uuid)) {
+            addReplyError(c, "invalid peer shard_uuid");
+            return;
+        }
+        if (aaShardIdEq(&uuid, &server.aa_shard_id)) {
+            addReplyError(c, "cannot eject self shard_uuid");
+            return;
+        }
+        aaKnownPeer *kp = aaFindKnownPeer(&uuid);
+        if (kp) {
+            int prev_active = kp->active_in_quorum;
+            int prev_fenced = kp->reintegration_fenced;
+            kp->active_in_quorum = 0;
+            kp->reintegration_fenced = 1;
+            if (aaLineageConfSaveAtomic() != C_OK) {
+                kp->active_in_quorum = prev_active;
+                kp->reintegration_fenced = prev_fenced;
+                addReplyError(c, "failed to persist peer ejection to aa-lineage.conf");
+                return;
+            }
+            addReply(c, shared.ok);
+        } else {
+            addReply(c, shared.czero);
+        }
+        return;
+    }
+
+    if (c->argc == 3 && aaStrEq(c->argv[1], "reset-lineage") && aaStrEq(c->argv[2], "force")) {
+        /* Snapshot all 5 fence flags so a failed atomic save leaves RAM fenced
+         * in agreement with disk instead of unfencing a zombie node. */
+        int prev_zwf = server.aa_zombie_write_fenced;
+        int prev_dsf = server.aa_debug_sim_fenced;
+        int prev_zf = server.aa_zombie_fenced;
+        server.aa_zombie_write_fenced = 0;
+        server.aa_debug_sim_fenced = 0;
+        server.aa_zombie_fenced = 0;
+        if (aaLineageConfSaveAtomic() != C_OK) {
+            server.aa_zombie_write_fenced = prev_zwf;
+            server.aa_debug_sim_fenced = prev_dsf;
+            server.aa_zombie_fenced = prev_zf;
+            addReplyError(c, "failed to persist aa-lineage.conf");
+            return;
+        }
+        addReply(c, shared.ok);
+        return;
+    }
+
+    addReplyErrorObject(c, shared.syntaxerr);
 }
 
 void psyncAACommand(client *c) {
@@ -5779,6 +5922,10 @@ void psyncAACommand(client *c) {
     }
     if (!iAmPrimary()) {
         addReplyError(c, "PSYNC_AA is only allowed on primary");
+        return;
+    }
+    if (aaIsNodeFenced()) {
+        freeClientAsync(c);
         return;
     }
     aaCheckClusterTopology();
@@ -5810,22 +5957,44 @@ void psyncAACommand(client *c) {
 
     int count_idx = 2;
     uint64_t peer_epoch = 0;
+    int has_peer_epoch = 0;
     if (c->argc >= 5 && aaIsHex40(objectGetVal(c->argv[2]), sdslen(objectGetVal(c->argv[2]))) &&
         aaParseU64(objectGetVal(c->argv[3]), sdslen(objectGetVal(c->argv[3])), &peer_epoch) == C_OK) {
         aaCopyReplid(aas->peer_replid, objectGetVal(c->argv[2]));
         aas->peer_epoch = peer_epoch;
+        has_peer_epoch = 1;
         count_idx = 4;
     }
+    /* Check cross-deployment shard_id collisions before self zombie-epoch fencing.
+     * Zombie-fence checks compare shard_id (never deployment_id) because multiple
+     * active shards in the same deployment legitimately share deployment_id with
+     * independent failover epochs. */
+    aaKnownPeer *existing_kp = aaFindKnownPeer(&peer_uuid);
+    if ((aaShardIdEq(&peer_uuid, &server.aa_shard_id) && aas->peer_deployment_id != (uint16_t)server.aa_deployment_id) ||
+        (existing_kp && existing_kp->deployment_id != 0 && existing_kp->deployment_id != aas->peer_deployment_id)) {
+        server.aa_duplicate_shard_id_total++;
+        char pstr[AA_SHARD_ID_STR_MAX + 1];
+        aaShardIdToStr(&peer_uuid, pstr);
+        serverLog(LL_WARNING, "AA: Rejecting sync due to cross-deployment duplicate shard_id=%s deployment=%u",
+                  pstr, (unsigned)aas->peer_deployment_id);
+        static const char dup_msg[] = "-DUPLICATE_SHARD_ID cross-deployment shard_id collision\r\n";
+        aaWritePeerProto(c, dup_msg, sizeof(dup_msg) - 1);
+        c->flag.close_after_reply = 1;
+        return;
+    }
     if (aaShardIdEq(&peer_uuid, &server.aa_shard_id)) {
-        if (aas->peer_deployment_id != (uint16_t)server.aa_deployment_id) {
-            server.aa_duplicate_shard_id_total++;
-            char pstr[AA_SHARD_ID_STR_MAX + 1];
-            aaShardIdToStr(&peer_uuid, pstr);
-            serverLog(LL_WARNING, "AA: Rejecting sync due to cross-deployment duplicate shard_id=%s deployment=%u",
-                      pstr, (unsigned)aas->peer_deployment_id);
-            static const char dup_msg[] = "-DUPLICATE_SHARD_ID cross-deployment shard_id collision\r\n";
-            aaWritePeerProto(c, dup_msg, sizeof(dup_msg) - 1);
+        if (has_peer_epoch && peer_epoch > aaCurrentEpoch()) {
+            server.aa_zombie_write_fenced = 1;
+            server.aa_zombie_fenced = 1;
+            sds zerr = sdscatprintf(sdsempty(), "-AAFENCED_ZOMBIE %d %llu\r\n",
+                                    server.aa_deployment_id, (unsigned long long)peer_epoch);
+            aaWritePeerProto(c, zerr, sdslen(zerr));
+            sdsfree(zerr);
             c->flag.close_after_reply = 1;
+            aaCheckFencedClients();
+            if (aaLineageConfSaveAtomic() != C_OK) {
+                serverLog(LL_WARNING, "AA: Failed to persist zombie fence to aa-lineage.conf");
+            }
             return;
         }
         addReplyError(c, "cannot sync with self shard_id");
@@ -5836,16 +6005,37 @@ void psyncAACommand(client *c) {
         return;
     }
 
+    aaKnownPeer *kp = aaGetOrCreateKnownPeer(&peer_uuid, aas->peer_deployment_id, 1);
+
+
     if (!strcasecmp(objectGetVal(c->argv[count_idx]), "?")) {
         const char *fs_err = NULL;
         if (!aaCanStartFullSync(c, &fs_err)) {
-            if (fs_err) aaWritePeerProto(c, fs_err, strlen(fs_err));
-            else if (!c->conn) freeClientAsync(c);
+            if (fs_err) {
+                aaWritePeerProto(c, fs_err, strlen(fs_err));
+            } else if (!c->conn) {
+                freeClientAsync(c);
+            }
             return;
         }
+        uint64_t sync_gen = 0;
+        if (kp->reintegration_fenced) {
+            sync_gen = aaBumpPendingSyncGen(kp);
+            if (sync_gen == 0) {
+                freeClientAsync(c);
+                return;
+            }
+        }
+        kp->last_ack_mstime = mstime();
         c->flag.icr_peer = 1;
         c->flag.reply_off = 1;
-        aaSendFullSyncRdb(c, aas->peer_has_slots ? aas->peer_slots : NULL, "SYNC", 0);
+        aaSendFullSyncRdb(c, aas->peer_has_slots ? aas->peer_slots : NULL, "SYNC", sync_gen);
+        return;
+    }
+
+    if (kp->reintegration_fenced || kp->force_fullsync_persisted) {
+        const char *fenced_msg = "-AAFENCED FULLSYNC_AA required\r\n";
+        aaWritePeerProto(c, fenced_msg, strlen(fenced_msg));
         return;
     }
 
@@ -5870,7 +6060,7 @@ void psyncAACommand(client *c) {
     char req_self_replid[AA_REPLID_SIZE + 1] = {0};
     int found_self = 0;
     int need_fullsync = 0;
-    int fork_detected = 0;
+    const char *fs_mode = "SYNC";
 
     typedef struct aaPsyncOriginReq {
         aaShardId shard_id;
@@ -5891,6 +6081,7 @@ void psyncAACommand(client *c) {
         if (aaShardIdEq(&u, &server.aa_shard_id)) {
             if (found_self) {
                 need_fullsync = 1;
+                fs_mode = "SYNC";
                 break;
             }
             req_self_off = off;
@@ -5907,6 +6098,7 @@ void psyncAACommand(client *c) {
             }
             if (dup_origin) {
                 need_fullsync = 1;
+                fs_mode = "SYNC";
                 break;
             }
             if (req_origin_cnt >= req_origin_cap) {
@@ -5926,7 +6118,7 @@ void psyncAACommand(client *c) {
                     need_fullsync = 1;
                 } else if (r[0] && !aaBacklogMatchesLineage(ob, r, ep, off)) {
                     need_fullsync = 1;
-                    fork_detected = 1;
+                    fs_mode = "FORK";
                     server.aa_fork_detected_total++;
                 }
             } else {
@@ -5941,6 +6133,7 @@ void psyncAACommand(client *c) {
                         if (fv->offset > 0 || fv->epoch != ep || r_mismatch) {
                             need_fullsync = 1;
                             if (fv->epoch == ep && r_mismatch) {
+                                fs_mode = "FORK";
                                 server.aa_fork_detected_total++;
                             }
                         }
@@ -5953,6 +6146,7 @@ void psyncAACommand(client *c) {
                                (r_nonzero != fv_nonzero)) {
                         need_fullsync = 1;
                         if (fv->epoch == ep && r_nonzero && fv_nonzero && strcmp(r, fv->origin_replid) != 0) {
+                            fs_mode = "FORK";
                             server.aa_fork_detected_total++;
                         }
                     } else if (fv->offset != off) {
@@ -5985,6 +6179,7 @@ void psyncAACommand(client *c) {
             }
             if (!seen) {
                 need_fullsync = 1;
+                fs_mode = "SYNC";
                 break;
             }
         }
@@ -6007,6 +6202,7 @@ void psyncAACommand(client *c) {
             }
             if (!seen) {
                 need_fullsync = 1;
+                fs_mode = "SYNC";
                 break;
             }
         }
@@ -6018,7 +6214,7 @@ void psyncAACommand(client *c) {
         } else if (req_self_replid[0] &&
                    !aaBacklogMatchesLineage(self_b, req_self_replid, req_self_epoch, req_self_off)) {
             need_fullsync = 1;
-            fork_detected = 1;
+            fs_mode = "FORK";
             server.aa_fork_detected_total++;
         }
     } else if (found_self && req_self_off > 0) {
@@ -6033,16 +6229,27 @@ void psyncAACommand(client *c) {
             else if (!c->conn) freeClientAsync(c);
             return;
         }
-        if (fork_detected) aaTriggerReverseForkPull(&peer_uuid, aas->peer_deployment_id);
+        if (!strcmp(fs_mode, "FORK")) aaTriggerReverseForkPull(&peer_uuid, aas->peer_deployment_id);
+        uint64_t sync_gen = 0;
+        if (kp->reintegration_fenced) {
+            sync_gen = aaBumpPendingSyncGen(kp);
+            if (sync_gen == 0) {
+                freeClientAsync(c);
+                return;
+            }
+        }
+        kp->last_ack_mstime = mstime();
         c->flag.icr_peer = 1;
         c->flag.reply_off = 1;
-        aaSendFullSyncRdb(c, aas->peer_has_slots ? aas->peer_slots : NULL, fork_detected ? "FORK" : "SYNC", 0);
+        aaSendFullSyncRdb(c, aas->peer_has_slots ? aas->peer_slots : NULL, fs_mode, sync_gen);
         return;
     }
 
     c->flag.icr_peer = 1;
     c->flag.aa_outbound_peer = 1;
     c->flag.reply_off = 1;
+    kp->active_in_quorum = 1;
+    kp->last_ack_mstime = mstime();
     char self_uuid_str[AA_SHARD_ID_STR_MAX + 1];
     aaShardIdToStr(&server.aa_shard_id, self_uuid_str);
     sds reply = sdscatprintf(sdsempty(), "+CONTINUE_AA %s %s %llu 1 %s:%s:%llu:%llu\r\n",
@@ -6065,7 +6272,7 @@ void psyncAACommand(client *c) {
             if (replay_cap > self_b->end_offset) replay_cap = self_b->end_offset;
         }
         if (replay_cap > req_self_off) {
-            if (aaReplayBacklogFromOffset(self_b, c, req_self_off, replay_cap, 1, aas->peer_deployment_id) != C_OK) {
+            if (aaReplayBacklogFromOffset(self_b, c, req_self_off, replay_cap, 1, kp->deployment_id) != C_OK) {
                 if (req_origins != req_origins_stack) zfree(req_origins);
                 return;
             }
@@ -6104,9 +6311,9 @@ void psyncAACommand(client *c) {
             }
             int rrc;
             if (in_req) {
-                rrc = aaReplayBacklogFromOffset(b, c, req_off, replay_cap, 0, aas->peer_deployment_id);
+                rrc = aaReplayBacklogFromOffset(b, c, req_off, replay_cap, 0, kp->deployment_id);
             } else {
-                rrc = aaBacklogReplayOtherUnseen(b, c, aas->peer_deployment_id, replay_cap);
+                rrc = aaBacklogReplayOtherUnseen(b, c, kp->deployment_id, replay_cap);
             }
             if (rrc != C_OK) {
                 if (req_origins != req_origins_stack) zfree(req_origins);
@@ -6133,6 +6340,17 @@ void aaframeCommand(client *c) {
     preventCommandPropagation(c);
     if (c->argc < 3) {
         addReplyError(c, "invalid AAFRAME header");
+        return;
+    }
+
+    if (c->id != CLIENT_ID_AOF && aaIsNodeFenced()) {
+        server.aa_fenced_drops_total++;
+        if (c->flag.icr_peer) {
+            freeClientAsync(c);
+        } else if (!c->flag.reply_off) {
+            addReplyErrorFormat(c, "-AAFENCED_ZOMBIE %d %llu",
+                                server.aa_deployment_id, (unsigned long long)aaCurrentEpoch());
+        }
         return;
     }
 
@@ -6317,7 +6535,33 @@ void aaframeCommand(client *c) {
 
     if (!is_aof_replay && !is_slot_migration && !is_local_ha_repl) {
         server.aa_frames_recv_total++;
+        /* Cross-deployment duplicate shard_id check runs before zombie-epoch fencing. */
+        if (aaShardIdEq(&hdr_sid, &server.aa_shard_id) && hdr.deployment_id != self_reg) {
+            server.aa_duplicate_shard_id_total++;
+            char ss[AA_SHARD_ID_STR_MAX + 1];
+            aaShardIdToStr(&hdr_sid, ss);
+            serverLog(LL_WARNING,
+                      "AA: Dropping AAFRAME with cross-deployment duplicate shard_id=%s deployment=%u (local=%u)",
+                      ss, (unsigned)hdr.deployment_id, (unsigned)self_reg);
+            freeClientAsync(c);
+            sdsfree(canon_frame);
+            return;
+        }
         if (aaShardIdEq(&hdr_sid, &server.aa_shard_id)) {
+            if (hdr.failover_epoch > aaCurrentEpoch()) {
+                char ss[AA_SHARD_ID_STR_MAX + 1];
+                aaShardIdToStr(&hdr_sid, ss);
+                serverLog(LL_WARNING, "AA: Received higher failover_epoch=%llu for self stream=%s; fencing",
+                          (unsigned long long)hdr.failover_epoch, ss);
+                server.aa_zombie_write_fenced = 1;
+                server.aa_zombie_fenced = 1;
+                aaCheckFencedClients();
+                if (aaLineageConfSaveAtomic() != C_OK) {
+                    serverLog(LL_WARNING, "AA: Failed to persist zombie fence to aa-lineage.conf");
+                }
+                sdsfree(canon_frame);
+                return;
+            }
             sdsfree(canon_frame);
             goto done;
         }
@@ -8497,6 +8741,10 @@ void fullsyncAACommand(client *c) {
         addReplyError(c, "FULLSYNC_AA is only allowed on primary");
         return;
     }
+    if (aaIsNodeFenced()) {
+        freeClientAsync(c);
+        return;
+    }
     aaCheckClusterTopology();
     if (aaIsTopologyFenced()) {
         static const char topo_msg[] = "-DUPLICATE_SHARD_ID intra-deployment multi-primary\r\n";
@@ -8563,6 +8811,7 @@ void fullsyncAACommand(client *c) {
             aaWritePeerProto(c, zerr, sdslen(zerr));
             sdsfree(zerr);
             c->flag.close_after_reply = 1;
+            aaCheckFencedClients();
             if (aaLineageConfSaveAtomic() != C_OK) {
                 serverLog(LL_WARNING, "AA: Failed to persist zombie fence to aa-lineage.conf");
             }

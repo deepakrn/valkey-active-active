@@ -36,6 +36,7 @@
  */
 
 #include "server.h"
+#include "aa.h"
 #include "cluster.h"
 #include "cluster_migrateslots.h"
 #include "util.h"
@@ -469,6 +470,7 @@ ustime_t activeExpireCycle(int type) {
      * Typically, at the end of the pause we will properly expire the key OR we
      * will have failed over and the new primary will send us the expire. */
     if (isPausedActionsWithUpdate(PAUSE_ACTION_EXPIRE)) return 0;
+    if (server.aa_enabled && aaIsNodeFenced()) return 0;
 
     /* Adjust the running parameters according to the configured expire
      * effort. The default effort is 1, and the maximum configurable effort

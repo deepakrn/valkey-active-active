@@ -1560,8 +1560,240 @@ def test_cme_failover_force_and_takeover_epoch_history() -> None:
                 os.kill(p2.proc.pid, signal.SIGCONT)
 
 
+
+
+def rewrite_rdb_with_crc64(rdb_bytes: bytes, new_body: bytes) -> bytes:
+    """Replace RDB payload before trailing 8-byte CRC64 and recompute checksum."""
+    assert len(rdb_bytes) >= 17 and rdb_bytes[:9] == b"VALKEY082"
+    ck = crc64_valkey(new_body, 0)
+    return new_body + struct.pack("<Q", ck)
+
+def encode_rdb_len(val: int) -> bytes:
+    if val < 64:
+        return bytes([val])
+    if val < 16384:
+        return bytes([0x40 | ((val >> 8) & 0x3F), val & 0xFF])
+    if val < (1 << 32):
+        return b"\x80" + struct.pack(">I", val)
+    return b"\x81" + struct.pack(">Q", val)
+
+def patch_rdb_236_v3(
+    rdb_bytes: bytes,
+    *,
+    src_deployment_id: int | None = None,
+    src_shard_id: str | None = None,
+    epoch_mode: int | None = None,
+    failover_epoch: int | None = None,
+    extra_peers: list[bytes] | None = None,
+    extra_vrepls: list[bytes] | None = None,
+) -> bytes:
+    """Patch selected opcode 236 (v3) fields in a real VALKEY082 RDB and recompute CRC64."""
+    meta = parse_rdb_opcode_236_v3(rdb_bytes)
+    body = bytearray(rdb_bytes[:-8])
+    start = int(meta["start"])
+    if src_deployment_id is not None:
+        struct.pack_into("<H", body, start + 1, src_deployment_id)
+    if src_shard_id is not None:
+        kind, raw = shard_id_to_kind_raw(src_shard_id)
+        body[start + 3] = kind
+        body[start + 4 : start + 24] = raw
+    if epoch_mode is not None:
+        body[start + 24] = epoch_mode
+    if failover_epoch is not None:
+        struct.pack_into("<Q", body, start + 25, failover_epoch)
+    if extra_vrepls:
+        v_off = int(meta["vrepl_cnt_off"])
+        v_end = int(meta["vrepls_off"]) + int(meta["vrepl_cnt"]) * int(meta["vrepl_bytes"])
+        struct.pack_into("<I", body, v_off, int(meta["vrepl_cnt"]) + len(extra_vrepls))
+        body[v_end:v_end] = b"".join(extra_vrepls)
+    if extra_peers:
+        p_off = int(meta["peer_cnt_off"])
+        p_end = int(meta["peers_off"]) + int(meta["peer_cnt"]) * AA_LINEAGE_RDB_PEER_BYTES
+        struct.pack_into("<I", body, p_off, int(meta["peer_cnt"]) + len(extra_peers))
+        body[p_end:p_end] = b"".join(extra_peers)
+    if extra_peers or extra_vrepls:
+        # Preserve skip_len when 0 (unset); otherwise adjust it by the inserted byte delta.
+        delta = len(body) - (len(rdb_bytes) - 8)
+        if int(meta["skip_val"] or 0) > 0:
+            new_meta = parse_rdb_opcode_236_v3(bytes(body) + b"\x00" * 8)
+            ss = int(new_meta["skip_start"])
+            sl = int(new_meta["skip_len_bytes"])
+            body[ss : ss + sl] = encode_rdb_len(int(meta["skip_val"]) + delta)
+    return rewrite_rdb_with_crc64(rdb_bytes, bytes(body))
+
+def _replace_shard_id_in_nodes_conf(nodes_conf: Path, old_sid: str, new_sid: str) -> None:
+    txt = nodes_conf.read_text(encoding="utf-8")
+    assert old_sid in txt, f"old shard_id {old_sid} not found in {nodes_conf}:\n{txt}"
+    nodes_conf.write_text(txt.replace(old_sid, new_sid), encoding="utf-8")
+
+def test_fenced_primary_rejects_writes_scripts_and_exec() -> None:
+    with ValkeyNode(deployment_id=1) as n1:
+        with n1.client() as c:
+            c.cmd("CONFIG", "SET", "aa-debug-sim-fenced", "yes")
+            # Writes and scripts must be rejected specifically by the AA fence.
+            expect_resp_error(lambda: c.cmd("SET", "f:1", "v"), "AAFENCED_ZOMBIE", "fenced SET")
+            expect_resp_error(lambda: c.cmd("EVAL", "return 1", "0"), "AAFENCED_ZOMBIE", "fenced EVAL")
+            expect_resp_error(lambda: c.cmd("EVALSHA", "0" * 40, "0"), "AAFENCED_ZOMBIE", "fenced EVALSHA")
+            expect_resp_error(lambda: c.cmd("FCALL", "nofunc", "0"), "AAFENCED_ZOMBIE", "fenced FCALL")
+            # Queue MULTI+SET while unfenced, then fence on a second connection and verify EXEC aborts.
+            with n1.client() as c_admin:
+                c_admin.cmd("CONFIG", "SET", "aa-debug-sim-fenced", "no")
+                assert c.cmd("MULTI") == "OK"
+                assert c.cmd("SET", "f:exec", "bad") == "QUEUED"
+                c_admin.cmd("CONFIG", "SET", "aa-debug-sim-fenced", "yes")
+                expect_resp_error(lambda: c.cmd("EXEC"), "AAFENCED_ZOMBIE", "fenced EXEC")
+                assert c.cmd("GET", "f:exec") is None
+                # Also verify SET queued inside MULTI while already fenced is rejected immediately.
+                assert c.cmd("MULTI") == "OK"
+                expect_resp_error(lambda: c.cmd("SET", "f:exec2", "bad"), "AAFENCED_ZOMBIE", "fenced SET inside MULTI")
+                c.cmd("DISCARD")
+            # Verify MULTI was discarded (next command executes immediately, not QUEUED).
+            assert c.cmd("PING") == "PONG"
+            # Read-only and admin inspection commands still succeed.
+            assert c.cmd_str("CONFIG", "GET", "aa-debug-sim-fenced") == ["aa-debug-sim-fenced", "yes"]
+            assert "aa_zombie_write_fenced:0" in c.cmd_str("AA", "INFO")
+            assert "server" in c.cmd_str("INFO", "server").lower()
+            # READONLY must not be blocked by the AA fence (standalone returns cluster-disabled).
+            try:
+                assert c.cmd("READONLY") == "OK"
+            except RespError as exc:
+                assert "cluster support disabled" in str(exc).lower(), f"unexpected READONLY error: {exc}"
+            # Unfencing restores writes.
+            c.cmd("CONFIG", "SET", "aa-debug-sim-fenced", "no")
+            assert c.cmd("SET", "f:ok", "1") == "OK"
+
+def test_non_empty_boot_mismatch_deployment_shard_id_and_epoch_mode() -> None:
+    """Standalone/CME boot mismatch matrix, retired self, pre-cluster flags, and DEBUG RELOAD."""
+    with tempfile.TemporaryDirectory(prefix="valkey_aa_case_") as td:
+        root = Path(td)
+
+        # 1) cluster-enabled yes + --aa-shard-uuid exits BEFORE writing nodes.conf.
+        d_pre = root / "pre_cluster"
+        rc, _ = run_server_expect_exit(d_pre, deployment_id=1, cluster_enabled=True, shard_uuid=make_test_uuid(1))
+        assert rc == 1 and not (d_pre / "nodes.conf").exists(), "aa-shard-uuid wrote nodes.conf before exit!"
+
+        # 2) --aa-proto-version 1/2/3, --aa-allow-v1-compat yes, unknown --aa-hop-slot.
+        for bad_args in (
+            ["--aa-proto-version", "1"],
+            ["--aa-proto-version", "2"],
+            ["--aa-proto-version", "3"],
+            ["--aa-allow-v1-compat", "yes"],
+            ["--aa-hop-slot", "0"],
+        ):
+            rc_b, _ = run_server_expect_exit(root / f"bad_{'_'.join(bad_args).replace('-', '')}", deployment_id=1, extra_args=bad_args)
+            assert rc_b == 1, f"expected rc=1 for {bad_args}, got {rc_b}"
+
+        # 3) Standalone epoch_mode standalone refused under cluster-enabled yes.
+        d_st = root / "st"
+        ns = ValkeyNode(data_dir=d_st, deployment_id=1)
+        try:
+            ns.start()
+            with ns.client() as cs:
+                cs.cmd("SET", "k", "v")
+                cs.cmd("SAVE")
+                st_sid = cs.aa_info()["aa_shard_id"]
+                st_rid = cs.aa_info()["aa_origin_replid"]
+                st_ep = int(cs.aa_info()["aa_failover_epoch"])
+            st_rdb = (d_st / "dump.rdb").read_bytes()
+            st_lin = (d_st / "aa-lineage.conf").read_bytes()
+        finally:
+            ns.stop(cleanup_dir=False)
+        rc_s2c, _ = run_server_expect_exit(d_st, deployment_id=1, cluster_enabled=True)
+        assert rc_s2c == 1, "standalone lineage booted under cluster-enabled yes"
+
+        # 4) Self in retired_writers refuses boot.
+        tag = fnv1a64(st_rid.encode("ascii"))
+        rw_body = []
+        for ln in st_lin.decode("utf-8").splitlines(keepends=True):
+            if ln.startswith("checksum "):
+                continue
+            if ln.startswith("retired_writers "):
+                rw_body.append(f"retired_writers 1@{st_ep}@{tag:016x}@100@1\n")
+            else:
+                rw_body.append(ln)
+        rwb = "".join(rw_body).encode("utf-8")
+        (d_st / "aa-lineage.conf").write_bytes(rwb + f"checksum {crc64_valkey(rwb, 0):016x}\n".encode("ascii"))
+        rc_rw, _ = run_server_expect_exit(d_st, deployment_id=1)
+        assert rc_rw == 1, "boot allowed self in retired_writers"
+        (d_st / "aa-lineage.conf").write_bytes(st_lin)
+
+        # 5) Swapped RDB 236 (deployment_id, shard_id, epoch_mode) refused on boot and DEBUG RELOAD.
+        for label, kw in (
+            ("rdb_deployment", {"src_deployment_id": 9}),
+            ("rdb_shard", {"src_shard_id": make_test_uuid(999)}),
+            ("rdb_mode", {"epoch_mode": AA_EPOCH_MODE_CLUSTER}),
+        ):
+            bad_rdb = patch_rdb_236_v3(st_rdb, **kw)
+            (d_st / "dump.rdb").write_bytes(bad_rdb)
+            rc_r, _ = run_server_expect_exit(d_st, deployment_id=1)
+            assert rc_r == 1, f"expected rc=1 on swapped {label}"
+        (d_st / "dump.rdb").write_bytes(st_rdb)
+        ns = ValkeyNode(data_dir=d_st, deployment_id=1)
+        try:
+            ns.start()
+            with ns.client() as cs:
+                (d_st / "dump.rdb").write_bytes(patch_rdb_236_v3(st_rdb, src_shard_id=make_test_uuid(888)))
+                expect_resp_error(
+                    lambda: cs.cmd("DEBUG", "RELOAD", "NOSAVE"),
+                    "Error trying to load the RDB dump",
+                    "DEBUG RELOAD NOSAVE swapped RDB 236",
+                )
+                assert "Refusing RDB 236 reload with shard_id=" in ns.read_log(), (
+                    "missing shard_id refusal log on swapped RDB 236 DEBUG RELOAD NOSAVE"
+                )
+        finally:
+            ns.stop(cleanup_dir=False)
+
+        # 6) CME epoch_mode cluster refused under cluster-enabled no, and swapped nodes.conf shard_id refused.
+        d_cm = root / "cm"
+        nc = ValkeyNode(data_dir=d_cm, deployment_id=1, cluster_enabled=True)
+        try:
+            nc.start()
+            cm_sid = nc.fetch_shard_id()
+            with nc.client() as cc:
+                cc.cmd("CLUSTER", "ADDSLOTSRANGE", "0", "16383")
+                wait_cluster_ok(cc)
+                cc.cmd("SET", "k", "v")
+                cc.cmd("SAVE")
+        finally:
+            nc.stop(cleanup_dir=False)
+        rc_c2s, _ = run_server_expect_exit(d_cm, deployment_id=1, cluster_enabled=False)
+        assert rc_c2s == 1, "CME lineage booted under cluster-enabled no"
+        saved_nc = (d_cm / "nodes.conf").read_text(encoding="utf-8")
+        _replace_shard_id_in_nodes_conf(d_cm / "nodes.conf", cm_sid, make_test_cluster_shard_id(777))
+        rc_sw, _ = run_server_expect_exit(d_cm, deployment_id=1, cluster_enabled=True)
+        assert rc_sw == 1, "CME booted with mismatched nodes.conf shard_id"
+        (d_cm / "nodes.conf").write_text(saved_nc, encoding="utf-8")
+
+        # 7) Swapped AOF 0x07 (mismatched shard_id) refused on boot.
+        d_aof = root / "aof_swap"
+        na = ValkeyNode(
+            data_dir=d_aof, deployment_id=1,
+            extra_args=["--appendonly", "yes", "--appendfsync", "always", "--aof-use-rdb-preamble", "yes"],
+        )
+        try:
+            na.start()
+            with na.client() as ca:
+                ca.cmd("SET", "ak", "1")
+                aof_rid = ca.aa_info()["aa_origin_replid"]
+        finally:
+            na.stop(cleanup_dir=False)
+        incr = sorted((d_aof / "appendonlydir").glob("*.incr.aof"))[-1]
+        bad_07_hdr = pack_aaframe_hdr_v4(
+            AA_OP_ORIGIN_LINEAGE, deployment_id=1, dbid=0, flags=0, hlc=hlc_pack(int(time.time() * 1000), 1),
+            shard_id=make_test_uuid(555), failover_epoch=0, origin_offset=0, origin_replid=aof_rid,
+        )
+        incr.write_bytes(incr.read_bytes() + encode_resp("AAFRAME", bad_07_hdr, "LINEAGE", "0", ""))
+        rc_aof, _ = run_server_expect_exit(
+            d_aof, deployment_id=1,
+            extra_args=["--appendonly", "yes", "--appendfsync", "always", "--aof-use-rdb-preamble", "yes"],
+        )
+        assert rc_aof == 1, "swapped AOF 0x07 shard_id booted instead of exiting 1"
+
+
 TESTS: List[Tuple[str, Callable[[], None]]] = [
     ("mesh-hop-v1", test_mesh_v2_hop_overflow_and_v1_gate),
+    ("fence-reject", test_fenced_primary_rejects_writes_scripts_and_exec),
     ("hlc-borrow-dedup", test_hlc_borrow_exhaustion_and_dedup_key),
     ("hlc-skew", test_skew_rejection_emits_aa_skew_and_preserves_cursor),
     ("durable-hold", test_durable_hold_bounds_and_fsync_progress),
@@ -1581,6 +1813,7 @@ TESTS: List[Tuple[str, Callable[[], None]]] = [
     ("inline-ttl-del-convergence", test_inline_ttl_del_convergence),
     ("cme-native-shard-id-epoch", test_cme_native_shard_id_and_epoch_reuse),
     ("cme-failover-force-takeover", test_cme_failover_force_and_takeover_epoch_history),
+    ("non-empty-boot-mismatch", test_non_empty_boot_mismatch_deployment_shard_id_and_epoch_mode),
 ]
 
 
