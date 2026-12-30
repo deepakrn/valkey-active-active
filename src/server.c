@@ -7310,6 +7310,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                             "aa_prev_failover_epoch:%llu\r\n"
                             "aa_zombie_write_fenced:%d\r\n"
                             "aa_topology_fenced:%d\r\n"
+                            "aa_self_fenced_quorum_loss:%d\r\n"
                             "aa_duplicate_shard_id_total:%llu\r\n"
                             "aa_overflow_drop_total:%llu\r\n"
                             "last_hlc:%llu\r\n"
@@ -7356,6 +7357,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                             (unsigned long long)server.aa_prev_failover_epoch,
                             server.aa_zombie_write_fenced,
                             server.aa_topology_fenced,
+                            server.aa_self_fenced_quorum_loss,
                             (unsigned long long)server.aa_duplicate_shard_id_total,
                             (unsigned long long)server.aa_overflow_drop_total,
                             (unsigned long long)server.aa_clock.last_hlc,

@@ -68,7 +68,9 @@ from aa_testlib import (  # noqa: E402
     crc16_slot,
     crc64_valkey,
     defunct_child_pids,
+    encode_aa_ack_v2,
     encode_resp,
+    fmt_ack_v2_entry,
     find_rdb_opcode_236_skip_len_offset,
     generate_test_tls_certs,
     hlc_pack,
@@ -2034,10 +2036,652 @@ def test_t4_ring_orphan_and_split_reconciled() -> None:
                 cap.close()
 
 
+
+
+def pack_rdb_peer_v3(shard_id: str, deployment_id: int, acked_hlc: int = 0) -> bytes:
+    kind, raw = shard_id_to_kind_raw(shard_id)
+    out = struct.pack("<B20sHQBBBQ Q".replace(" ", ""), kind, raw, deployment_id, acked_hlc, 1, 0, 0, 0, 0)
+    assert len(out) == AA_LINEAGE_RDB_PEER_BYTES
+    return out
+
+def pack_rdb_vrepl_v3(
+    shard_id: str,
+    deployment_id: int,
+    replid: str,
+    epoch: int = 0,
+    offset: int = 0,
+    dur: int = 0,
+    last_contig_hlc: int = 0,
+    last_contig_durable_hlc: int = 0,
+) -> bytes:
+    kind, raw = shard_id_to_kind_raw(shard_id)
+    out = struct.pack(
+        "<B20sH40sQQQQQ",
+        kind,
+        raw,
+        deployment_id,
+        replid.encode("ascii"),
+        epoch,
+        offset,
+        dur,
+        last_contig_hlc,
+        last_contig_durable_hlc,
+    )
+    assert len(out) == AA_LINEAGE_RDB_VREPL_BYTES
+    return out
+
+def test_paced_emergency_tombstone_gc() -> None:
+    with (
+        ValkeyNode(
+            deployment_id=1,
+            extra_args=[
+                "--aa-max-tombstone-bytes", "1",
+                "--aa-eject-cooldown-ms", "8000",
+                "--aa-emergency-eject-min-silence-ms", "1500",
+                "--aa-peer-eject-timeout-ms", "600000",
+            ],
+        ) as n1,
+    ):
+        # Register peers 2 and 3 as active_in_quorum via authenticated PSYNC_AA + aa-ack, then stay silent.
+        u1 = n1.fetch_shard_id()
+        u2 = make_test_uuid(2)
+        u3 = make_test_uuid(3)
+        with n1.client() as _ic:
+            r1 = _ic.aa_info()["aa_origin_replid"]
+        r2 = f"{2:040x}"
+        r3 = f"{3:040x}"
+        now_hlc = hlc_pack(int(time.time() * 1000), 1)
+        p2, _ = open_authenticated_aa_peer(n1, u2, peer_deployment_id=2)
+        p3, _ = open_authenticated_aa_peer(n1, u3, peer_deployment_id=3)
+        try:
+            with n1.client() as c1:
+                v2_str = ",".join([
+                    fmt_ack_v2_entry(u1, 0, r1, 0, now_hlc),
+                    fmt_ack_v2_entry(u2, 0, r2, 0, now_hlc),
+                    fmt_ack_v2_entry(u3, 0, r3, 0, now_hlc),
+                ])
+                v3_str = ",".join([
+                    fmt_ack_v2_entry(u1, 0, r1, 0, now_hlc + 1),
+                    fmt_ack_v2_entry(u2, 0, r2, 0, now_hlc + 1),
+                    fmt_ack_v2_entry(u3, 0, r3, 0, now_hlc + 1),
+                ])
+                p2.send_raw(encode_aa_ack_v2(u2, now_hlc, v2_str, r2, 0))
+                p3.send_raw(encode_aa_ack_v2(u3, now_hlc + 1, v3_str, r3, 0))
+                wait_until(
+                    lambda: f"{u1}=" in c1.aa_info().get("origin_stable_horizon", "")
+                    and int(c1.aa_info()["stable_horizon_hlc"]) > 0,
+                    timeout=3.0,
+                    desc="authenticated peer acks registered",
+                )
+                c1.cmd("SET", "gc:k1", "v")
+                c1.cmd("DEL", "gc:k1")
+                assert int(c1.aa_info()["tombstone_mem_bytes"]) >= 1
+
+                # Before min-silence (1500ms), zero peers should be ejected.
+                time.sleep(0.4)
+                fenced_early = []
+                if n1.lineage_path().exists():
+                    fenced_early = [
+                        x for x in parse_lineage_conf(n1.lineage_path()).get("fenced_peers", "").split(",") if x and x != "-"
+                    ]
+                assert len(fenced_early) == 0, f"ejected before min silence: {fenced_early}"
+
+                # After min-silence (1500ms) and well within cooldown (8000ms), AT MOST ONE peer is ejected.
+                wait_until(
+                    lambda: n1.lineage_path().exists()
+                    and len(
+                        [
+                            x
+                            for x in parse_lineage_conf(n1.lineage_path()).get("fenced_peers", "").split(",")
+                            if x and x != "-"
+                        ]
+                    )
+                    >= 1,
+                    timeout=4.0,
+                    desc="first emergency ejection",
+                )
+                time.sleep(0.6)
+                fenced_after = [
+                    x for x in parse_lineage_conf(n1.lineage_path()).get("fenced_peers", "").split(",") if x and x != "-"
+                ]
+                assert len(fenced_after) == 1, f"expected <=1 peer ejected within cooldown, got {fenced_after}"
+        finally:
+            p2.close()
+            p3.close()
+
+def test_rejoin_quarantine_dump_and_self_fence_quorum_loss() -> None:
+    # Part A: self-fence on quorum loss after silence > tau_eject / 2.
+    with ValkeyNode(
+        deployment_id=1,
+        extra_args=[
+            "--aa-self-fence-on-quorum-loss", "yes",
+            "--aa-peer-eject-timeout-ms", "1000",
+        ],
+    ) as n1:
+        u1 = n1.fetch_shard_id()
+        u2 = make_test_uuid(2)
+        p2, _ = open_authenticated_aa_peer(n1, u2, peer_deployment_id=2)
+        try:
+            with n1.client() as c1:
+                r1_q = c1.aa_info()["aa_origin_replid"]
+                r2_q = f"{2:040x}"
+                now_hlc = hlc_pack(int(time.time() * 1000), 1)
+                p2.send_raw(encode_aa_ack_v2(u2, now_hlc, fmt_ack_v2_entry(u1, 0, r1_q, 0, now_hlc), r2_q, 0))
+                wait_until(
+                    lambda: f"{u1}=" in c1.aa_info().get("origin_stable_horizon", ""),
+                    timeout=3.0,
+                    desc="peer 2 ack registered",
+                )
+                assert c1.cmd("SET", "q:before", "ok") == "OK"
+                wait_until(
+                    lambda: c1.aa_info().get("aa_self_fenced_quorum_loss") == "1",
+                    timeout=5.0,
+                    desc="self-fence on quorum loss",
+                )
+                expect_resp_error(lambda: c1.cmd("SET", "q:after", "blocked"), "AAFENCED_ZOMBIE", "self-fenced SET")
+                assert c1.cmd("AA", "RESET-LINEAGE", "FORCE") == "OK"
+                assert c1.aa_info().get("aa_self_fenced_quorum_loss") == "0"
+                assert c1.cmd("SET", "q:after", "ok") == "OK"
+        finally:
+            p2.close()
+
+    # Part B: pre-wipe quarantine dump created during forced destructive rejoin.
+    with tempfile.TemporaryDirectory(prefix="valkey_aa_case_") as td:
+        dump_path = Path(td) / "quarantine.rdb"
+        with ValkeyNode(deployment_id=1) as n1:
+            u1 = n1.fetch_shard_id()
+            u2 = make_test_uuid(2)
+            with n1.client() as c1:
+                c1.cmd("SET", "src:k", "from_src")
+            hdr, rdb_bytes = fetch_fullsync_rdb(n1, u2, 2, peer_replid="c" * 40, peer_epoch=0)
+            assert hdr.startswith("+FULLRESYNC_AA")
+
+            def rejoin_handler(conn, idx: int) -> None:
+                buf = bytearray()
+                while True:
+                    argv = read_resp_command_from_sock(conn, buf)
+                    cmd = argv[0].decode("ascii", errors="replace").upper()
+                    if cmd == "PING":
+                        conn.sendall(b"+PONG\r\n")
+                    elif cmd == "REPLCONF":
+                        conn.sendall(b"+OK\r\n")
+                    elif cmd == "PSYNC_AA":
+                        if idx == 1:
+                            conn.sendall(f"{hdr}\r\n${len(rdb_bytes)}\r\n".encode("ascii") + rdb_bytes)
+                            return
+                        elif b"?" in argv:
+                            conn.sendall(f"{hdr}\r\n${len(rdb_bytes)}\r\n".encode("ascii") + rdb_bytes)
+                            return
+                        else:
+                            conn.sendall(b"-AAFENCED FULLSYNC_AA required\r\n")
+                            return
+                    else:
+                        conn.sendall(b"+OK\r\n")
+
+            with (
+                WirePeerServer(rejoin_handler) as wp,
+                ValkeyNode(
+                    deployment_id=2,
+                    shard_uuid=u2,
+                    extra_args=[
+                        "--aa-fenced-rejoin-policy", "destructive",
+                        "--aa-fenced-rejoin-dump-path", str(dump_path),
+                    ],
+                ) as n2,
+            ):
+                with n2.client() as c2:
+                    c2.cmd("SET", "local:quarantined", "keep_in_dump")
+                    assert c2.cmd("AA", "PEER", "ADD", "127.0.0.1", wp.port, u1) == "OK"
+                    wait_until(
+                        lambda: dump_path.exists() and dump_path.stat().st_size > 0,
+                        timeout=6.0,
+                        desc="pre-wipe quarantine dump created",
+                    )
+                res = subprocess.run(
+                    [str(VALKEY_CHECK_RDB), str(dump_path)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                assert res.returncode == 0, f"quarantine dump failed check-rdb: {res.stdout} {res.stderr}"
+                q_dir = Path(td) / "verify_q"
+                q_dir.mkdir()
+                (q_dir / "dump.rdb").write_bytes(dump_path.read_bytes())
+                with ValkeyNode(data_dir=q_dir, aa_enabled=False) as q_node:
+                    with q_node.client() as cq:
+                        assert cq.cmd_str("GET", "local:quarantined") == "keep_in_dump"
+
+    # Part C: unwritable quarantine dump path fails closed without wiping local data.
+    with tempfile.TemporaryDirectory(prefix="valkey_aa_case_") as td:
+        bad_dump = Path(td) / "nonexistent_dir" / "quarantine.rdb"
+        with ValkeyNode(deployment_id=1) as n1:
+            u1 = n1.fetch_shard_id()
+            u2 = make_test_uuid(2)
+            with ValkeyNode(deployment_id=1, shard_uuid=u1) as n_empty:
+                hdr_empty, rdb_empty = fetch_fullsync_rdb(n_empty, u2, 2, peer_replid="c" * 40, peer_epoch=0)
+            with n1.client() as c1:
+                c1.cmd("SET", "src:k", "from_src")
+            hdr_c, rdb_c = fetch_fullsync_rdb(n1, u2, 2, peer_replid="c" * 40, peer_epoch=0)
+
+            def rejoin_handler_c(conn, idx: int) -> None:
+                buf = bytearray()
+                while True:
+                    argv = read_resp_command_from_sock(conn, buf)
+                    cmd = argv[0].decode("ascii", errors="replace").upper()
+                    if cmd == "PING":
+                        conn.sendall(b"+PONG\r\n")
+                    elif cmd == "REPLCONF":
+                        conn.sendall(b"+OK\r\n")
+                    elif cmd == "PSYNC_AA":
+                        if idx == 1:
+                            conn.sendall(f"{hdr_empty}\r\n${len(rdb_empty)}\r\n".encode("ascii") + rdb_empty)
+                        elif b"?" in argv:
+                            conn.sendall(f"{hdr_c}\r\n${len(rdb_c)}\r\n".encode("ascii") + rdb_c)
+                        else:
+                            conn.sendall(b"-AAFENCED FULLSYNC_AA required\r\n")
+                        return
+                    else:
+                        conn.sendall(b"+OK\r\n")
+
+            with (
+                WirePeerServer(rejoin_handler_c) as wp,
+                ValkeyNode(
+                    deployment_id=2,
+                    shard_uuid=u2,
+                    extra_args=[
+                        "--aa-fenced-rejoin-policy", "destructive",
+                        "--aa-fenced-rejoin-dump-path", str(bad_dump),
+                    ],
+                ) as n2,
+            ):
+                with n2.client() as c2:
+                    c2.cmd("SET", "local:keep", "must_survive")
+                    assert c2.cmd("AA", "PEER", "ADD", "127.0.0.1", wp.port, u1) == "OK"
+                    wait_until(
+                        lambda: any("rejoin-dump-failed" in s for s in c2.cmd_str("AA", "PEER", "LIST")),
+                        timeout=6.0,
+                        desc="unwritable quarantine dump reported rejoin-dump-failed",
+                    )
+                    assert c2.cmd_str("GET", "local:keep") == "must_survive"
+                    assert c2.cmd("GET", "src:k") is None
+
+def test_vector_gc_3deployment_anti_resurrection() -> None:
+    """A/B advance while C lags on shard A -> tombstone NOT purged -> delayed write cannot resurrect."""
+    with ValkeyNode(
+        deployment_id=1,
+        extra_args=["--aa-peer-eject-timeout-ms", "600000", "--aa-max-tombstone-bytes", "0"],
+    ) as n1:
+        u1 = n1.fetch_shard_id()
+        u2 = make_test_uuid(2)
+        u3 = make_test_uuid(3)
+        pb, _ = open_authenticated_aa_peer(n1, u2, peer_deployment_id=2)
+        pc, _ = open_authenticated_aa_peer(n1, u3, peer_deployment_id=3)
+        try:
+            with n1.client() as c1:
+                assert c1.cmd("SET", "gc3:k", "live_v1") == "OK"
+                assert c1.cmd("DEL", "gc3:k") == 1
+                meta_s = c1.cmd_str("AA", "META", "gc3:k")
+                assert meta_s.startswith("tombstone "), f"expected tombstone, got {meta_s!r}"
+                t_hlc = int(meta_s.split("hlc=", 1)[1].split(" ", 1)[0])
+                lag_hlc = max(1, t_hlc - 100000)
+                adv_hlc = t_hlc + 100000
+
+                r1_gc = c1.aa_info()["aa_origin_replid"]
+                r2_gc = "2" * AA_REPLID_SIZE
+                r3_gc = "3" * AA_REPLID_SIZE
+                pb_v = ",".join([
+                    fmt_ack_v2_entry(u1, 0, r1_gc, 10, adv_hlc),
+                    fmt_ack_v2_entry(u2, 0, r2_gc, 0, adv_hlc),
+                    fmt_ack_v2_entry(u3, 0, r3_gc, 0, adv_hlc),
+                ])
+                pc_v_lag = ",".join([
+                    fmt_ack_v2_entry(u1, 0, r1_gc, 0, lag_hlc),
+                    fmt_ack_v2_entry(u2, 0, r2_gc, 0, adv_hlc),
+                    fmt_ack_v2_entry(u3, 0, r3_gc, 0, adv_hlc),
+                ])
+                pb.send_raw(encode_aa_ack_v2(u2, adv_hlc, pb_v, r2_gc, 0))
+                pc.send_raw(encode_aa_ack_v2(u3, adv_hlc, pc_v_lag, r3_gc, 0))
+                time.sleep(0.5)
+                info = c1.aa_info()
+                osh = dict(item.split("=", 1) for item in info.get("origin_stable_horizon", "").split(",") if "=" in item)
+                assert int(osh.get(u1, "0")) <= lag_hlc, f"shard 1 horizon jumped past lagging peer C: {info}"
+                assert int(info["tombstone_count"]) >= 1, "tombstone prematurely purged while C lagged on shard 1"
+                assert c1.cmd_str("AA", "META", "gc3:k").startswith("tombstone ")
+
+                # Delayed lower-HLC write from C (region 3) must NOT resurrect gc3:k.
+                late_hdr = pack_aaframe_hdr_v4(
+                    AA_OP_LWW_BLIND,
+                    deployment_id=3,
+                    dbid=0,
+                    flags=0,
+                    hlc=t_hlc - 1000,
+                    shard_id=u3,
+                    origin_replid="3" * AA_REPLID_SIZE,
+                    origin_offset=1,
+                )
+                assert c1.cmd("AAFRAME", late_hdr, "SET", "gc3:k", "zombie_resurrect") == "OK"
+                assert c1.cmd("GET", "gc3:k") is None, "lagging peer write resurrected tombstoned key"
+
+                pc.send_raw(encode_aa_ack_v2(u3, adv_hlc, pb_v, r3_gc, 0))
+                wait_until(
+                    lambda: int(c1.aa_info()["tombstone_count"]) == 0,
+                    timeout=5.0,
+                    desc="vector GC purged tombstone once all peers advanced past t_hlc",
+                )
+        finally:
+            pb.close()
+            pc.close()
+
+def test_vector_gc_split_socket_anti_resurrection() -> None:
+    """Delayed Socket 2 write cannot resurrect tombstone even after Socket 1 acks T+100000."""
+    with ValkeyNode(
+        deployment_id=1,
+        extra_args=["--aa-peer-eject-timeout-ms", "600000", "--aa-max-tombstone-bytes", "0"],
+    ) as node_a, ValkeyNode(
+        deployment_id=2,
+        extra_args=["--aa-peer-eject-timeout-ms", "600000", "--aa-max-tombstone-bytes", "0"],
+    ) as node_b:
+        hold_b_to_a = threading.Event()
+        release_b_to_a = threading.Event()
+        held_chunks: list[bytes] = []
+        held_lock = threading.Lock()
+        stop_proxy = threading.Event()
+        proxy_port = alloc_free_port()
+
+        listen_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listen_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listen_sock.bind(("127.0.0.1", proxy_port))
+        listen_sock.listen(4)
+        listen_sock.settimeout(0.2)
+
+        def forward_a_to_b(src: socket.socket, dst: socket.socket) -> None:
+            try:
+                while not stop_proxy.is_set():
+                    try:
+                        data = src.recv(4096)
+                    except socket.timeout:
+                        continue
+                    if not data:
+                        break
+                    dst.sendall(data)
+            except OSError:
+                pass
+
+        def forward_b_to_a(src: socket.socket, dst: socket.socket) -> None:
+            try:
+                while not stop_proxy.is_set():
+                    try:
+                        data = src.recv(4096)
+                    except socket.timeout:
+                        if not (hold_b_to_a.is_set() and not release_b_to_a.is_set()):
+                            with held_lock:
+                                if held_chunks:
+                                    for ch in held_chunks:
+                                        dst.sendall(ch)
+                                    held_chunks.clear()
+                        continue
+                    if not data:
+                        break
+                    if hold_b_to_a.is_set() and not release_b_to_a.is_set():
+                        with held_lock:
+                            held_chunks.append(data)
+                        continue
+                    with held_lock:
+                        if held_chunks:
+                            for ch in held_chunks:
+                                dst.sendall(ch)
+                            held_chunks.clear()
+                    dst.sendall(data)
+            except OSError:
+                pass
+
+        def accept_proxy() -> None:
+            while not stop_proxy.is_set():
+                try:
+                    c_sock, _ = listen_sock.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                try:
+                    u_sock = socket.create_connection(("127.0.0.1", node_b.port), timeout=5.0)
+                except OSError:
+                    c_sock.close()
+                    continue
+                c_sock.settimeout(0.1)
+                u_sock.settimeout(0.1)
+                threading.Thread(target=forward_a_to_b, args=(c_sock, u_sock), daemon=True).start()
+                threading.Thread(target=forward_b_to_a, args=(u_sock, c_sock), daemon=True).start()
+
+        proxy_t = threading.Thread(target=accept_proxy, daemon=True)
+        proxy_t.start()
+        sock1: RespClient | None = None
+        try:
+            u_a = node_a.fetch_shard_id()
+            u_b = node_b.fetch_shard_id()
+            with node_a.client() as ca, node_b.client() as cb:
+                assert ca.cmd("AA", "PEER", "ADD", "127.0.0.1", proxy_port, u_b) == "OK"
+                wait_until(
+                    lambda: any("state=9 " in s for s in ca.cmd_str("AA", "PEER", "LIST")),
+                    timeout=6.0,
+                    desc="Socket 2 (A pulling B through proxy) ONLINE",
+                )
+                b_info = cb.aa_info()
+                b_replid = b_info["aa_origin_replid"]
+                b_epoch = int(b_info["aa_failover_epoch"])
+                sock1, _ = open_authenticated_aa_peer(node_a, u_b, peer_deployment_id=2, replid=b_replid, epoch=b_epoch)
+
+                hold_b_to_a.set()
+                time.sleep(0.05)
+                assert cb.cmd("SET", "sk", "old") == "OK"
+                b_vr2 = parse_v_repl2(cb.aa_info().get("v_repl2", ""))
+                off_b = b_vr2[u_b][3] if u_b in b_vr2 else 0
+                assert off_b > 0, f"expected B self offset > 0, got {b_vr2!r}"
+                time.sleep(0.01)
+                assert ca.cmd("SET", "sk", "v1") == "OK"
+                assert ca.cmd("DEL", "sk") == 1
+                meta_a = ca.cmd_str("AA", "META", "sk")
+                assert meta_a.startswith("tombstone "), f"expected tombstone on A, got {meta_a!r}"
+                t_hlc = int(meta_a.split("hlc=", 1)[1].split(" ", 1)[0])
+                a_info_s = ca.aa_info()
+                a_replid_s = a_info_s["aa_origin_replid"]
+                a_epoch_s = int(a_info_s["aa_failover_epoch"])
+                a_vr2 = parse_v_repl2(a_info_s.get("v_repl2", ""))
+                off_a = a_vr2[u_a][3] if u_a in a_vr2 else 0
+
+                adv_hlc = t_hlc + 100000
+                sk_v = ",".join([
+                    fmt_ack_v2_entry(u_a, a_epoch_s, a_replid_s, off_a, adv_hlc),
+                    fmt_ack_v2_entry(u_b, b_epoch, b_replid, off_b, adv_hlc),
+                ])
+                sock1.send_raw(encode_aa_ack_v2(u_b, adv_hlc, sk_v, b_replid, b_epoch))
+                time.sleep(0.4)
+                info_held = ca.aa_info()
+                osh = dict(item.split("=", 1) for item in info_held.get("origin_stable_horizon", "").split(",") if "=" in item)
+                assert u_b in osh and int(osh[u_b]) < t_hlc, (
+                    f"stream {u_b} horizon missing or advanced while Socket 2 held (off_b={off_b}): {info_held}"
+                )
+                assert int(info_held["tombstone_count"]) >= 1, "tombstone purged while Socket 2 held"
+                assert ca.cmd_str("AA", "META", "sk").startswith("tombstone ")
+
+                release_b_to_a.set()
+
+                def a_received_off_b() -> bool:
+                    vr = parse_v_repl2(ca.aa_info().get("v_repl2", ""))
+                    return u_b in vr and vr[u_b][3] >= off_b
+
+                wait_until(a_received_off_b, timeout=6.0, desc=f"A received B offset >= {off_b}")
+                assert ca.cmd("GET", "sk") is None, "delayed Socket 2 write resurrected tombstoned key sk!"
+                wait_until(
+                    lambda: int(ca.aa_info()["tombstone_count"]) == 0,
+                    timeout=5.0,
+                    desc="tombstone purged once Socket 2 delivered off_b",
+                )
+        finally:
+            release_b_to_a.set()
+            stop_proxy.set()
+            if sock1 is not None:
+                sock1.close()
+            try:
+                listen_sock.close()
+            except OSError:
+                pass
+            proxy_t.join(timeout=2.0)
+
+def test_vector_gc_3node_idle_origin_liveness() -> None:
+    """3 live ValkeyNodes with shard 3 completely idle still echo <u3>=0@hlc and purge tombstones."""
+    with (
+        ValkeyNode(deployment_id=1, extra_args=["--aa-peer-eject-timeout-ms", "600000", "--aa-max-tombstone-bytes", "0"]) as n1,
+        ValkeyNode(deployment_id=2, extra_args=["--aa-peer-eject-timeout-ms", "600000", "--aa-max-tombstone-bytes", "0"]) as n2,
+        ValkeyNode(deployment_id=3, extra_args=["--aa-peer-eject-timeout-ms", "600000", "--aa-max-tombstone-bytes", "0"]) as n3,
+    ):
+        uuids = connect_mesh([n1, n2, n3])
+        u3 = uuids[n3]
+        with n1.client() as c1, n3.client() as c3:
+            assert c1.cmd("SET", "idle:k", "v1") == "OK"
+            assert c1.cmd("DEL", "idle:k") == 1
+            assert int(c1.aa_info()["tombstone_count"]) >= 1
+            c3_vr2 = parse_v_repl2(c3.aa_info().get("v_repl2", ""))
+            if u3 in c3_vr2:
+                assert c3_vr2[u3][3] == 0, f"expected idle shard 3 offset 0, got {c3_vr2!r}"
+
+            def horizons_ready() -> bool:
+                info = c1.aa_info()
+                osh = dict(item.split("=", 1) for item in info.get("origin_stable_horizon", "").split(",") if "=" in item)
+                return (
+                    int(info.get("stable_horizon_hlc", "0")) > 0
+                    and int(osh.get(u3, "0")) > 0
+                    and int(info.get("tombstone_count", "1")) == 0
+                )
+
+            wait_until(
+                horizons_ready,
+                timeout=8.0,
+                desc="3-node idle-origin GC liveness (B echoed 3=0@hlc, stable_horizon_hlc > 0, tombstones drained)",
+            )
+
+def test_cross_deployment_duplicate_shard_id_no_zombie_fence() -> None:
+    """All cross-region duplicate shard_id surfaces reject with DUPLICATE_SHARD_ID and never zombie-fence."""
+    with ValkeyNode(deployment_id=1, cluster_enabled=True, extra_args=["--aa-fenced-rejoin-policy", "destructive"]) as n1:
+        with n1.client() as c1:
+            c1.cmd("CLUSTER", "ADDSLOTSRANGE", "0", "16383")
+            wait_cluster_ok(c1)
+            sid1 = c1.aa_info()["aa_shard_id"]
+            rid1 = c1.aa_info()["aa_origin_replid"]
+            assert c1.cmd("SET", make_key_for_slot("dup", 1), "survive") == "OK"
+
+            # 1) REPLCONF both option orders + existing peer region mismatch.
+            for args in (
+                ("REPLCONF", "aa-proto", "4", "aa-peer", sid1, "region-id", "2"),
+                ("REPLCONF", "aa-proto", "4", "region-id", "2", "aa-peer", sid1),
+            ):
+                with n1.client() as cp:
+                    expect_resp_error(lambda a=args: cp.cmd(*a), "DUPLICATE_SHARD_ID", f"REPLCONF {args}")
+            assert c1.aa_info()["aa_zombie_write_fenced"] == "0"
+
+            # 2) Registered peer sid_p in region 2 presenting region 3 rejected at REPLCONF before PSYNC_AA/FULLSYNC_AA.
+            sid_p = make_test_cluster_shard_id(22)
+            p2, _ = open_authenticated_aa_peer(n1, sid_p, peer_deployment_id=2)
+            p2.close()
+            with n1.client() as cp:
+                expect_resp_error(
+                    lambda: cp.cmd("REPLCONF", "aa-proto", "4", "aa-peer", sid_p, "region-id", "3"),
+                    "DUPLICATE_SHARD_ID",
+                    "existing peer region mismatch REPLCONF",
+                )
+
+            # 4) Raw AAFRAME v4 carrying self sid1 with deployment_id=2 and epoch 99 closes link without fencing.
+            dup_hdr = pack_aaframe_hdr_v4(
+                AA_OP_LWW_BLIND, deployment_id=2, dbid=0, flags=0,
+                hlc=hlc_pack(int(time.time() * 1000) + 10, 1),
+                shard_id=sid1, failover_epoch=99, origin_offset=1, origin_replid=rid1,
+            )
+            with n1.client() as cf:
+                cf.send_raw(encode_resp("AAFRAME", dup_hdr, "SET", make_key_for_slot("dup", 2), "bad"))
+                try:
+                    cf.read_reply()
+                    raise AssertionError("Expected link close on cross-deployment duplicate AAFRAME")
+                except (ConnectionError, OSError):
+                    pass
+            assert c1.cmd("GET", make_key_for_slot("dup", 2)) is None
+            assert c1.aa_info()["aa_zombie_write_fenced"] == "0"
+
+            # 5) rdbPeekPreambleAA() destructive FULLSYNC_AA preamble with same sid1, deployment=2, epoch=99.
+            before_dup = int(c1.aa_info()["aa_duplicate_shard_id_total"])
+            _hdr, real_rdb = fetch_fullsync_rdb(n1, make_test_cluster_shard_id(33), 33)
+            bad_pre_rdb = patch_rdb_236_v3(real_rdb, src_deployment_id=2, src_shard_id=sid1, failover_epoch=99)
+            peer_wire_id = make_test_cluster_shard_id(44)
+            bad_hdr = f"+FULLRESYNC_AA {peer_wire_id} {'4' * 40} 99 0 SYNC 1 {peer_wire_id}:{'4' * 40}:99:0\r\n${len(bad_pre_rdb)}\r\n"
+
+            def serve_bad(conn, _idx: int, hdr_s: str = bad_hdr, payload: bytes = bad_pre_rdb) -> None:
+                buf = bytearray()
+                while True:
+                    argv = read_resp_command_from_sock(conn, buf)
+                    cmd = argv[0].decode("ascii", errors="replace").upper()
+                    if cmd == "PING":
+                        conn.sendall(b"+PONG\r\n")
+                    elif cmd == "REPLCONF":
+                        conn.sendall(b"+OK\r\n")
+                    elif cmd == "PSYNC_AA":
+                        conn.sendall(hdr_s.encode("ascii") + payload)
+                        return
+                    else:
+                        conn.sendall(b"+OK\r\n")
+
+            with WirePeerServer(serve_bad) as wp:
+                assert c1.cmd("AA", "PEER", "ADD", "127.0.0.1", wp.port, peer_wire_id) == "OK"
+                wait_until(
+                    lambda: int(c1.aa_info()["aa_duplicate_shard_id_total"]) > before_dup,
+                    timeout=6.0,
+                    desc="preamble DUPLICATE_SHARD_ID detected",
+                )
+                assert c1.cmd("AA", "PEER", "DEL", "127.0.0.1", wp.port) == "OK"
+            assert c1.cmd_str("GET", make_key_for_slot("dup", 1)) == "survive"
+            assert c1.aa_info()["aa_zombie_write_fenced"] == "0"
+
+            # 6) RDB 236 is_merge peers[] and vrepls[] carrying self sid1 with deployment=2.
+            for label, kwargs in (
+                ("peers[]", {"extra_peers": [pack_rdb_peer_v3(sid1, 2)]}),
+                ("vrepls[]", {"extra_vrepls": [pack_rdb_vrepl_v3(sid1, 2, rid1, 99, 10, 10)]}),
+            ):
+                b_dup = int(c1.aa_info()["aa_duplicate_shard_id_total"])
+                src_id = make_test_cluster_shard_id(55 if label == "peers[]" else 56)
+                m_rdb = patch_rdb_236_v3(real_rdb, src_deployment_id=5, src_shard_id=src_id, **kwargs)
+                m_hdr = f"+FULLRESYNC_AA {src_id} {'5' * 40} 0 0 SYNC 1 {src_id}:{'5' * 40}:0:0\r\n${len(m_rdb)}\r\n"
+                with WirePeerServer(lambda conn, _i, h=m_hdr, r=m_rdb: serve_bad(conn, _i, h, r)) as wp:
+                    assert c1.cmd("AA", "PEER", "ADD", "127.0.0.1", wp.port, src_id) == "OK"
+                    wait_until(
+                        lambda bd=b_dup: int(c1.aa_info()["aa_duplicate_shard_id_total"]) > bd,
+                        timeout=6.0,
+                        desc=f"is_merge {label} DUPLICATE_SHARD_ID detected",
+                    )
+                    assert c1.cmd("AA", "PEER", "DEL", "127.0.0.1", wp.port) == "OK"
+                assert c1.aa_info()["aa_zombie_write_fenced"] == "0"
+                assert c1.cmd("SET", make_key_for_slot("dup", 3), "still_ok") == "OK"
+
+            # 7) RDB 236 header src_shard_id colliding with already-known peer sid_p (region 2) at region 3
+            #    must be rejected in rdbPeekPreambleAA() before destructive emptyData().
+            b_dup_hdr = int(c1.aa_info()["aa_duplicate_shard_id_total"])
+            hdr_kp_rdb = patch_rdb_236_v3(real_rdb, src_deployment_id=3, src_shard_id=sid_p, failover_epoch=99)
+            hdr_kp_wire = f"+FULLRESYNC_AA {sid_p} {'2' * 40} 99 0 SYNC 1 {sid_p}:{'2' * 40}:99:0\r\n${len(hdr_kp_rdb)}\r\n"
+            with WirePeerServer(lambda conn, _i, h=hdr_kp_wire, r=hdr_kp_rdb: serve_bad(conn, _i, h, r)) as wp:
+                assert c1.cmd("AA", "PEER", "ADD", "127.0.0.1", wp.port, sid_p) == "OK"
+                wait_until(
+                    lambda bd=b_dup_hdr: int(c1.aa_info()["aa_duplicate_shard_id_total"]) > bd,
+                    timeout=6.0,
+                    desc="RDB 236 header src_shard_id known-peer cross-deployment DUPLICATE_SHARD_ID rejected",
+                )
+                assert c1.cmd("AA", "PEER", "DEL", "127.0.0.1", wp.port) == "OK"
+            assert c1.cmd_str("GET", make_key_for_slot("dup", 1)) == "survive"
+            assert c1.aa_info()["aa_zombie_write_fenced"] == "0"
+
+
 TESTS: List[Tuple[str, Callable[[], None]]] = [
     ("mesh-hop-v1", test_mesh_v2_hop_overflow_and_v1_gate),
     ("force-fullsync", test_persisted_force_fullsync_across_restart),
     ("fence-reject", test_fenced_primary_rejects_writes_scripts_and_exec),
+    ("tombstone-gc", test_paced_emergency_tombstone_gc),
+    ("rejoin-quorum", test_rejoin_quarantine_dump_and_self_fence_quorum_loss),
     ("hlc-borrow-dedup", test_hlc_borrow_exhaustion_and_dedup_key),
     ("hlc-skew", test_skew_rejection_emits_aa_skew_and_preserves_cursor),
     ("durable-hold", test_durable_hold_bounds_and_fsync_progress),
@@ -2047,6 +2691,9 @@ TESTS: List[Tuple[str, Callable[[], None]]] = [
     ("aof-preamble", test_aof_preamble_enforcement_and_bgrewrite_tombstones),
     ("aof-crc-rdb-chk", test_corrupt_aof_hdr_crc_and_valkey_check_rdb_235_236),
     ("fullsync-fault-recovery", test_fullsync_fault_recovery_and_cleanup),
+    ("vector-gc-3deployment", test_vector_gc_3deployment_anti_resurrection),
+    ("vector-gc-split-socket", test_vector_gc_split_socket_anti_resurrection),
+    ("vector-gc-idle-origin-3node", test_vector_gc_3node_idle_origin_liveness),
     ("aof-always-sigkill", test_aof_fsync_always_sigkill_recovery),
     ("rdb81-default-off", test_rdb_version_81_default_off_parity),
     ("vanilla-ha-rdb81", test_vanilla_ha_replica_gets_rdb81_and_capa_aa_gets_rdb82),
@@ -2058,6 +2705,7 @@ TESTS: List[Tuple[str, Callable[[], None]]] = [
     ("inline-ttl-del-convergence", test_inline_ttl_del_convergence),
     ("cme-native-shard-id-epoch", test_cme_native_shard_id_and_epoch_reuse),
     ("cme-failover-force-takeover", test_cme_failover_force_and_takeover_epoch_history),
+    ("cross-deployment-dup-shard-id", test_cross_deployment_duplicate_shard_id_no_zombie_fence),
     ("non-empty-boot-mismatch", test_non_empty_boot_mismatch_deployment_shard_id_and_epoch_mode),
 ]
 
