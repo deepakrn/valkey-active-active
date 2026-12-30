@@ -61,6 +61,28 @@ def resp_cmd(sock, *args):
         data = f.read(n)
         f.read(2)
         return ("$", data)
+    if prefix == b"*":
+        count = int(body)
+        if count < 0:
+            return ("*", None)
+        items = []
+        for _ in range(count):
+            hdr = f.readline()
+            hp, hb = hdr[:1], hdr[1:].rstrip(b"\r\n")
+            if hp == b"$":
+                n = int(hb)
+                if n < 0:
+                    items.append(None)
+                else:
+                    items.append(f.read(n))
+                    f.read(2)
+            elif hp in (b"+", b"-"):
+                items.append(hb.decode())
+            elif hp == b":":
+                items.append(int(hb))
+            else:
+                raise RuntimeError(f"Unexpected array element RESP: {hdr!r}")
+        return ("*", items)
     raise RuntimeError(f"Unexpected RESP: {line!r}")
 
 
@@ -197,13 +219,15 @@ def main():
                 "RESTORE", "rdst", "0", dump, "REPLACE", "ABSTTL",
             ) == ("+", "OK")
             assert resp_cmd(s, "GET", "rdst") == ("$", b"hello-restore")
-            # Excessive skew rejected silently without applying.
-            assert resp_cmd(
+            # Excessive skew emits REPLCONF aa-skew and closes without applying.
+            t, vals = resp_cmd(
                 s, "AAFRAME",
                 pack_hdr_v4(AA_OP_LWW_BLIND, 2, 0, 0, pack_hlc(now_ms + 600000)),
                 "SET", "skewk", "bad",
-            ) == ("+", "OK")
-            assert resp_cmd(s, "GET", "skewk") == ("$", None)
+            )
+            assert t == "*" and vals and len(vals) == 4 and vals[0] == b"REPLCONF" and vals[1] == b"aa-skew", (t, vals)
+            with socket.create_connection(s.getpeername(), timeout=2.0) as s2:
+                assert resp_cmd(s2, "GET", "skewk") == ("$", None)
             print("  PASS aaframe_v4_lww_and_anti_resurrection")
 
         with_server(

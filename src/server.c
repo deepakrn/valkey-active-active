@@ -4546,6 +4546,19 @@ void call(client *c, int flags) {
                 propagate_flags = PROPAGATE_NONE;
             } else {
                 aaAfterCommandCall(c, dirty, propagate_flags);
+                if (!c->flag.icr_peer && !c->flag.primary && !c->slot_migration_job &&
+                    c->id != CLIENT_ID_AOF &&
+                    c->cmd->proc != aaframeCommand && c->cmd->proc != psyncAACommand &&
+                    c->cmd->proc != fullsyncAACommand && c->cmd->proc != aaCommand &&
+                    c->cmd->proc != clusterCommand &&
+                    c->cmd->proc != publishCommand && c->cmd->proc != spublishCommand &&
+                    c->cmd->proc != replconfCommand && c->cmd->proc != syncCommand &&
+                    c->cmd->proc != replicaofCommand &&
+                    (aa_act == AA_GATE_ALLOW_LWW || aa_act == AA_GATE_DELEGATE_CRDT ||
+                     aa_act == AA_GATE_ALLOW_OPTIN_LWW)) {
+                    /* AA emits canonical AAFRAME to AOF and replicas; clear raw AOF/REPL propagation. */
+                    propagate_flags &= ~(PROPAGATE_AOF | PROPAGATE_REPL);
+                }
             }
         }
 
@@ -5255,9 +5268,13 @@ int processCommand(client *c) {
         c->cmd->rejected_calls++;
         return C_OK;
     }
+    /* Enforce durable outbound hold cap and HLC borrow budget atomically at EXEC / write entry.
+     * Exempt replication/control commands (AAFRAME uses hlcReceive, not hlcTickLocal). */
     if (server.aa_enabled && !c->flag.icr_peer && !c->flag.primary && !c->slot_migration_job &&
-        c->id != CLIENT_ID_AOF && c->cmd->proc != aaframeCommand && c->cmd->proc != psyncAACommand && c->cmd->proc != fullsyncAACommand &&
-        c->cmd->proc != aaCommand && c->cmd->proc != replconfCommand &&
+        c->id != CLIENT_ID_AOF &&
+        c->cmd->proc != aaframeCommand && c->cmd->proc != psyncAACommand &&
+        c->cmd->proc != fullsyncAACommand && c->cmd->proc != aaCommand &&
+        c->cmd->proc != replconfCommand &&
         (is_exec || is_write_command)) {
         if (server.aa_max_outbound_hold_bytes > 0 &&
             (server.aa_sim_fsync_hold || (server.aof_state != AOF_OFF && server.aof_fsync == AOF_FSYNC_ALWAYS))) {
@@ -5475,14 +5492,12 @@ int processCommand(client *c) {
             rejectCommandFormat(c, 1, "-ERR AA AOF durable hold cap exceeded");
             return C_OK;
         }
-    }
-    if (server.aa_enabled && !c->flag.icr_peer && !c->flag.primary && !c->slot_migration_job &&
-        c->id != CLIENT_ID_AOF && c->cmd->proc != aaframeCommand &&
-        (is_exec || is_write_command) && !aaCanReserveCommandHlc(c, is_exec)) {
-        server.aa_clock.borrow_stalls_total++;
-        if (is_exec) discardTransaction(c);
-        rejectCommandFormat(c, 1, "-TRYAGAIN HLC borrow budget exhausted");
-        return C_OK;
+        if ((!c->flag.multi || is_exec) && !aaCanReserveCommandHlc(c, is_exec)) {
+            server.aa_clock.borrow_stalls_total++;
+            if (is_exec) discardTransaction(c);
+            rejectCommandFormat(c, 1, "-TRYAGAIN HLC borrow budget exhausted");
+            return C_OK;
+        }
     }
 
     /* Exec the command */
@@ -7488,6 +7503,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                             "aa_peer_tls_failures_total:%llu\r\n"
                             "aa_backlog_oversize_reset_total:%llu\r\n"
                             "aa_router_reroutes_total:%llu\r\n"
+                            "aa_dedup_evictions_total:%llu\r\n"
                             "aa_backlog_budget_exhausted_total:%llu\r\n"
                             "aa_hold_cap_reject_total:%llu\r\n"
                             "aa_hold_cap_overshoot_total:%llu\r\n"
@@ -7496,6 +7512,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                             "aa_fullsync_backlog_evicted_total:%llu\r\n"
                             "aa_known_peers_cap_reject_total:%llu\r\n"
                             "aa_acked_origins_cap_reject_total:%llu\r\n"
+                            "aa_dropped_bad_dbid_total:%llu\r\n"
                             "aa_partial_mset_del_stall_total:%llu\r\n"
                             "aa_tls_cert_expiry_seconds:%lld\r\n"
                             "type_clash_total:%llu\r\n"
@@ -7533,6 +7550,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                             (unsigned long long)server.aa_peer_tls_failures_total,
                             (unsigned long long)server.aa_backlog_oversize_reset_total,
                             (unsigned long long)server.aa_router_reroutes_total,
+                            (unsigned long long)server.aa_dedup_evictions_total,
                             (unsigned long long)server.aa_backlog_budget_exhausted_total,
                             (unsigned long long)server.aa_hold_cap_reject_total,
                             (unsigned long long)server.aa_hold_cap_overshoot_total,
@@ -7541,6 +7559,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                             (unsigned long long)server.aa_fullsync_backlog_evicted_total,
                             (unsigned long long)server.aa_known_peers_cap_reject_total,
                             (unsigned long long)server.aa_acked_origins_cap_reject_total,
+                            (unsigned long long)server.aa_dropped_bad_dbid_total,
                             (unsigned long long)server.aa_partial_mset_del_stall_total,
                             aaGetTlsCertExpirySeconds(),
                             (unsigned long long)server.aa_type_clash_total,
