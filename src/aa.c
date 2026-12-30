@@ -382,6 +382,7 @@ int aaOnClusterReset(int hard) {
     server.aa_failover_former_primary[0] = '\0';
     server.aa_topology_fenced = 0;
     aa_peer_force_fullsync_dirty = 0;
+    server.aa_fwd_local_overflow = 0;
     aaRdbDiscardPendingPostSyncPromote();
     if (server.aa_post_sync_promote) {
         listEmpty(server.aa_post_sync_promote);
@@ -620,6 +621,7 @@ void aaInitServer(void) {
     server.aa_aof_batch_seq_next = 0;
     server.aa_aof_batch_seq_committed = 0;
     server.aa_aof_lineage_dirty = 0;
+    server.aa_fwd_local_overflow = 0;
     server.aa_post_sync_aof_rewrite_pending = 0;
     server.aa_rewrite_promote_ready = 0;
     server.aa_post_sync_merge_gen = 0;
@@ -822,6 +824,7 @@ void aaFreeServerState(void) {
         listRelease(server.aa_rewrite_promote_snap);
         server.aa_rewrite_promote_snap = NULL;
     }
+    server.aa_fwd_local_overflow = 0;
     server.aa_post_sync_aof_rewrite_pending = 0;
     server.aa_rewrite_promote_ready = 0;
     server.aa_post_sync_merge_gen = 0;
@@ -2050,6 +2053,8 @@ void aaFreeKnownPeer(aaKnownPeer *p) {
     if (!p) return;
     sdsfree(p->last_error);
     if (p->acked_origins) zfree(p->acked_origins);
+    if (p->fwd_acks) hashtableRelease(p->fwd_acks);
+    if (p->obs_deps) hashtableRelease(p->obs_deps);
     zfree(p);
 }
 
@@ -5498,6 +5503,1410 @@ void aaConnectPeerLink(aaPeerLink *link) {
         aaPeerLinkResetConn(link);
     }
 }
+
+static const aaPeerOriginAck *aaPeerLookupOriginAckEntry(const aaKnownPeer *p, const aaShardId *shard_uuid) {
+    if (!p || !p->acked_origins || !shard_uuid || !aaShardIdIsValid(shard_uuid)) return NULL;
+    for (size_t i = 0; i < p->acked_origin_count; i++) {
+        if (aaShardIdEq(&p->acked_origins[i].shard_id, shard_uuid)) {
+            return &p->acked_origins[i];
+        }
+    }
+    return NULL;
+}
+
+static uint64_t aaFwdPairHash(const void *key) {
+    const aaFwdPairKey *k = key;
+    uint64_t h1 = aaShardIdHash64(&k->observer_id);
+    uint64_t h2 = aaShardIdHash64(&k->origin_id);
+    return h1 ^ (h2 * 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2));
+}
+
+static int aaFwdPairCompare(const void *k1, const void *k2) {
+    const aaFwdPairKey *a = k1;
+    const aaFwdPairKey *b = k2;
+    return (aaShardIdEq(&a->observer_id, &b->observer_id) &&
+            aaShardIdEq(&a->origin_id, &b->origin_id)) ? 1 : 0;
+}
+
+static hashtableType aaFwdPairHashType = {
+    .entryGetKey = NULL,
+    .hashFunction = aaFwdPairHash,
+    .keyCompare = aaFwdPairCompare,
+    .entryDestructor = zfree,
+};
+
+static uint64_t aaObsDepHash(const void *key) {
+    return aaShardIdHash64((const aaShardId *)key);
+}
+
+static int aaObsDepCompare(const void *k1, const void *k2) {
+    return aaShardIdEq((const aaShardId *)k1, (const aaShardId *)k2) ? 1 : 0;
+}
+
+static hashtableType aaObsDepHashType = {
+    .entryGetKey = NULL,
+    .hashFunction = aaObsDepHash,
+    .keyCompare = aaObsDepCompare,
+    .entryDestructor = zfree,
+};
+
+typedef struct aaMergedFwdEntry {
+    aaFwdPairKey key;
+    uint64_t epoch;
+    uint64_t replid_tag;
+    uint64_t acked_offset;
+    uint64_t acked_hlc;
+    uint8_t hops;
+    uint8_t conflict;
+    aaShardId via_peer; /* kind == AA_SHARD_ID_KIND_NONE when >=2 distinct direct peers report it */
+} aaMergedFwdEntry;
+
+typedef struct aaMergedObsDep {
+    aaShardId observer_id;
+    uint16_t deployment_id; /* 0 = conflicting cross-sender disagreement (fail-closed) */
+    aaShardId via_peer;
+} aaMergedObsDep;
+
+static int aaPeerIsActive(const aaKnownPeer *p) {
+    return (p && p->active_in_quorum && !p->reintegration_fenced && !p->retired &&
+            !aaShardIdEq(&p->shard_id, &server.aa_shard_id));
+}
+
+static void aaBuildMergedAckState(hashtable **out_fwd,
+                                  hashtable **out_deps,
+                                  int *out_local_overflow,
+                                  const aaShardId *filter_origin,
+                                  int include_direct_as_fwd,
+                                  int include_placeholders);
+
+static const aaPeerOriginAck *aaLookupAuthoritativeSelfAck(const aaShardId *origin_id,
+                                                           const hashtable *merged_fwd,
+                                                           aaPeerOriginAck *tmp_out);
+
+static int aaHasValidShortFwdPath(const aaKnownPeer *skip_p, const aaFwdPairKey *key) {
+    if (!key || !server.aa_known_peers) return 0;
+    listIter qi;
+    listNode *qln;
+    listRewind(server.aa_known_peers, &qi);
+    while ((qln = listNext(&qi)) != NULL) {
+        aaKnownPeer *q = qln->value;
+        if (q == skip_p || !aaPeerIsActive(q) || !q->fwd_acks) continue;
+        void *qe = NULL;
+        if (hashtableFind(q->fwd_acks, key, &qe)) {
+            const aaPeerFwdAck *qf = qe;
+            if ((unsigned)qf->hops + 1U <= AA_MAX_ACK_HOPS) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static int aaHasLiveLocalHopOverflow(void) {
+    if (!server.aa_known_peers) return 0;
+    listIter li;
+    listNode *ln;
+    listRewind(server.aa_known_peers, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        aaKnownPeer *p = ln->value;
+        if (!aaPeerIsActive(p) || !p->fwd_acks) continue;
+        hashtableIterator fit;
+        hashtableInitIterator(&fit, p->fwd_acks, 0);
+        void *fe;
+        while (hashtableNext(&fit, &fe)) {
+            const aaPeerFwdAck *f = fe;
+            if (aaShardIdEq(&f->key.observer_id, &server.aa_shard_id)) continue;
+            aaKnownPeer *op = aaFindKnownPeer(&f->key.observer_id);
+            if (aaPeerIsActive(op) && op->has_direct_ack) continue;
+            if (op && (op->reintegration_fenced || op->retired)) continue;
+            if ((unsigned)f->hops + 1U > AA_MAX_ACK_HOPS) {
+                if (aaHasValidShortFwdPath(p, &f->key)) continue;
+                hashtableCleanupIterator(&fit);
+                return 1;
+            }
+        }
+        hashtableCleanupIterator(&fit);
+    }
+    return 0;
+}
+
+int aaEvaluateLocalAckOverflow(void) {
+    hashtable *fwd = NULL;
+    hashtable *deps = NULL;
+    int local_ov = 0;
+    aaBuildMergedAckState(&fwd, &deps, &local_ov, NULL, 1, 1);
+    if (fwd) hashtableRelease(fwd);
+    if (deps) hashtableRelease(deps);
+    return local_ov;
+}
+
+static int aaHasActiveForeignFwdOverflow(void) {
+    if (aaHasLiveLocalHopOverflow()) return 1;
+    if (!server.aa_known_peers) return 0;
+    listIter li;
+    listNode *ln;
+    size_t active_peers = 0;
+    size_t total_fwd = 0;
+    size_t total_deps = 0;
+    listRewind(server.aa_known_peers, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        aaKnownPeer *p = ln->value;
+        if (!aaPeerIsActive(p)) continue;
+        active_peers++;
+        if (p->fwd_acks) total_fwd += hashtableSize(p->fwd_acks);
+        if (p->obs_deps) total_deps += hashtableSize(p->obs_deps);
+        if (p->fwd_overflow && !aaShardIdEq(&p->fwd_overflow_src, &server.aa_shard_id)) {
+            return 1;
+        }
+    }
+    if (active_peers >= 64 || total_fwd > AA_MAX_ACK_FWD_EMIT ||
+        total_deps > AA_MAX_ACK_OBS_DEPS_EMIT) {
+        return aaEvaluateLocalAckOverflow();
+    }
+    return 0;
+}
+
+static void aaMergeFwdCandidate(hashtable *merged_fwd,
+                                const aaFwdPairKey *key,
+                                uint64_t epoch,
+                                uint64_t replid_tag,
+                                uint64_t acked_offset,
+                                uint64_t acked_hlc,
+                                uint8_t hops,
+                                uint8_t conflict,
+                                const aaShardId *via_sender) {
+    void *found = NULL;
+    if (!hashtableFind(merged_fwd, key, &found)) {
+        aaMergedFwdEntry *m = zcalloc(sizeof(*m));
+        m->key = *key;
+        m->epoch = epoch;
+        m->replid_tag = replid_tag;
+        m->acked_offset = acked_offset;
+        m->acked_hlc = conflict ? 0 : acked_hlc;
+        m->hops = hops;
+        m->conflict = conflict;
+        if (via_sender) m->via_peer = *via_sender;
+        bool added = hashtableAdd(merged_fwd, m);
+        serverAssert(added);
+        return;
+    }
+    aaMergedFwdEntry *cur = found;
+    if (via_sender && cur->via_peer.kind != AA_SHARD_ID_KIND_NONE &&
+        !aaShardIdEq(&cur->via_peer, via_sender)) {
+        memset(&cur->via_peer, 0, sizeof(cur->via_peer));
+    }
+    if (epoch < cur->epoch) return;
+    if (epoch > cur->epoch) {
+        cur->epoch = epoch;
+        cur->replid_tag = replid_tag;
+        cur->acked_offset = acked_offset;
+        cur->acked_hlc = conflict ? 0 : acked_hlc;
+        cur->hops = hops;
+        cur->conflict = conflict;
+        return;
+    }
+    /* Equal epoch. */
+    if (cur->replid_tag == 0 && replid_tag != 0 && !cur->conflict) {
+        cur->replid_tag = replid_tag;
+        cur->acked_offset = acked_offset;
+        cur->acked_hlc = conflict ? 0 : acked_hlc;
+        cur->hops = hops;
+        cur->conflict = conflict;
+        return;
+    }
+    if (replid_tag == 0 && cur->replid_tag != 0) {
+        if (conflict) {
+            cur->conflict = 1;
+            cur->acked_hlc = 0;
+        }
+        return;
+    }
+    if (cur->replid_tag != 0 && replid_tag != 0 && cur->replid_tag != replid_tag) {
+        cur->conflict = 1;
+        cur->acked_hlc = 0;
+        if (hops < cur->hops) cur->hops = hops;
+        return;
+    }
+    /* Equal (epoch, replid_tag): preserve conflict regardless of offset. */
+    if (cur->conflict || conflict) {
+        cur->conflict = 1;
+        cur->acked_hlc = 0;
+        if (hops < cur->hops) cur->hops = hops;
+        return;
+    }
+    if (acked_offset > cur->acked_offset) {
+        cur->acked_offset = acked_offset;
+        cur->acked_hlc = acked_hlc;
+        cur->hops = hops;
+    } else if (acked_offset == cur->acked_offset) {
+        if (acked_hlc > cur->acked_hlc) {
+            cur->acked_hlc = acked_hlc;
+            cur->hops = hops;
+        } else if (acked_hlc == cur->acked_hlc && hops < cur->hops) {
+            cur->hops = hops;
+        }
+    }
+}
+
+static void aaMergeObsDep(hashtable *merged_deps,
+                          const aaShardId *obs_id,
+                          uint16_t deployment_id,
+                          const aaShardId *via_sender) {
+    static mstime_t last_dep_conflict_warn = 0;
+    void *found = NULL;
+    if (!hashtableFind(merged_deps, obs_id, &found)) {
+        aaMergedObsDep *m = zcalloc(sizeof(*m));
+        m->observer_id = *obs_id;
+        m->deployment_id = deployment_id;
+        if (via_sender) m->via_peer = *via_sender;
+        bool added = hashtableAdd(merged_deps, m);
+        serverAssert(added);
+        return;
+    }
+    aaMergedObsDep *cur = found;
+    if (via_sender && cur->via_peer.kind != AA_SHARD_ID_KIND_NONE &&
+        !aaShardIdEq(&cur->via_peer, via_sender)) {
+        memset(&cur->via_peer, 0, sizeof(cur->via_peer));
+    }
+    if (deployment_id == 0 || (cur->deployment_id != 0 && cur->deployment_id != deployment_id)) {
+        if (cur->deployment_id != 0) {
+            mstime_t now = mstime();
+            if (now - last_dep_conflict_warn >= 5000) {
+                last_dep_conflict_warn = now;
+                char os[AA_SHARD_ID_STR_MAX + 1];
+                aaShardIdToStr(obs_id, os);
+                serverLog(LL_WARNING,
+                          "AA: Conflicting obs-deps deployment_id for observer=%s (%u vs %u); failing closed",
+                          os, (unsigned)cur->deployment_id, (unsigned)deployment_id);
+            }
+        }
+        cur->deployment_id = 0;
+    }
+}
+
+static void aaBuildMergedAckState(hashtable **out_fwd,
+                                  hashtable **out_deps,
+                                  int *out_local_overflow,
+                                  const aaShardId *filter_origin,
+                                  int include_direct_as_fwd,
+                                  int include_placeholders) {
+    static mstime_t last_hop_overflow_warn = 0;
+    hashtable *merged_fwd = out_fwd ? hashtableCreate(&aaFwdPairHashType) : NULL;
+    hashtable *merged_deps = out_deps ? hashtableCreate(&aaObsDepHashType) : NULL;
+    int local_ov = 0;
+
+    if (server.aa_known_peers) {
+        listIter li;
+        listNode *ln;
+        listRewind(server.aa_known_peers, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            aaKnownPeer *p = ln->value;
+            if (!aaPeerIsActive(p)) continue;
+            if (merged_deps && p->deployment_id > 0) {
+                aaMergeObsDep(merged_deps, &p->shard_id, p->deployment_id, &p->shard_id);
+            }
+            if (merged_fwd && include_direct_as_fwd) {
+                for (size_t i = 0; i < p->acked_origin_count; i++) {
+                    const aaPeerOriginAck *e = &p->acked_origins[i];
+                    if (filter_origin && !aaShardIdEq(&e->shard_id, filter_origin)) continue;
+                    if (e->replid_tag == 0 && e->acked_offset > 0) continue;
+                    aaFwdPairKey key = {.observer_id = p->shard_id, .origin_id = e->shard_id};
+                    aaMergeFwdCandidate(merged_fwd, &key, e->epoch, e->replid_tag,
+                                        e->acked_offset, e->conflict ? 0 : e->acked_hlc,
+                                        1, e->conflict, &p->shard_id);
+                }
+            }
+            if (merged_fwd && p->fwd_acks) {
+                hashtableIterator fit;
+                hashtableInitIterator(&fit, p->fwd_acks, 0);
+                void *fe;
+                while (hashtableNext(&fit, &fe)) {
+                    const aaPeerFwdAck *f = fe;
+                    if (aaShardIdEq(&f->key.observer_id, &server.aa_shard_id)) continue;
+                    aaKnownPeer *op = aaFindKnownPeer(&f->key.observer_id);
+                    if (aaPeerIsActive(op) && op->has_direct_ack) continue;
+                    if (op && (op->reintegration_fenced || op->retired)) continue;
+                    if ((unsigned)f->hops + 1U > AA_MAX_ACK_HOPS) {
+                        if (aaHasValidShortFwdPath(p, &f->key)) continue;
+                        local_ov = 1;
+                        mstime_t now = mstime();
+                        if (now - last_hop_overflow_warn >= 5000) {
+                            last_hop_overflow_warn = now;
+                            char os[AA_SHARD_ID_STR_MAX + 1];
+                            aaShardIdToStr(&f->key.observer_id, os);
+                            serverLog(LL_WARNING,
+                                      "AA: Transitive aa-ack hop cap (%u) exceeded for observer=%s; failing closed",
+                                      (unsigned)AA_MAX_ACK_HOPS, os);
+                        }
+                        continue;
+                    }
+                    if (filter_origin && !aaShardIdEq(&f->key.origin_id, filter_origin)) continue;
+                    aaMergeFwdCandidate(merged_fwd, &f->key, f->epoch, f->replid_tag,
+                                        f->acked_offset, f->conflict ? 0 : f->acked_hlc,
+                                        (uint8_t)(f->hops + 1U), f->conflict, &p->shard_id);
+                }
+                hashtableCleanupIterator(&fit);
+            }
+            if (merged_deps && p->obs_deps) {
+                hashtableIterator dit;
+                hashtableInitIterator(&dit, p->obs_deps, 0);
+                void *de;
+                while (hashtableNext(&dit, &de)) {
+                    const aaPeerObsDep *d = de;
+                    if (aaShardIdEq(&d->observer_id, &server.aa_shard_id)) continue;
+                    aaKnownPeer *op = aaFindKnownPeer(&d->observer_id);
+                    if (op && (op->reintegration_fenced || op->retired)) continue;
+                    aaMergeObsDep(merged_deps, &d->observer_id, d->deployment_id, &p->shard_id);
+                }
+                hashtableCleanupIterator(&dit);
+            }
+        }
+    }
+
+    if (merged_fwd && include_placeholders && server.aa_known_peers) {
+        typedef struct aaAoEntry {
+            aaShardId id;
+            uint64_t epoch;
+            uint64_t tag;
+        } aaAoEntry;
+        aaAoEntry stack_ao[65];
+        aaAoEntry *ao = stack_ao;
+        size_t ao_cnt = 0, ao_cap = 65;
+        if (aaShardIdIsValid(&server.aa_shard_id)) {
+            ao[ao_cnt].id = server.aa_shard_id;
+            ao[ao_cnt].epoch = aaCurrentEpoch();
+            ao[ao_cnt].tag = aaReplidTag64(server.replid);
+            ao_cnt++;
+        }
+        if (server.aa_v_repl) {
+            listIter vli;
+            listNode *vln;
+            listRewind(server.aa_v_repl, &vli);
+            while ((vln = listNext(&vli)) != NULL) {
+                aaOriginOffset *v = vln->value;
+                if (!aaShardIdIsValid(&v->shard_id) || aaShardIdEq(&v->shard_id, &server.aa_shard_id)) continue;
+                aaKnownPeer *okp = aaFindKnownPeer(&v->shard_id);
+                if (okp && (okp->reintegration_fenced || okp->retired)) continue;
+                if (ao_cnt >= ao_cap) {
+                    size_t ncap = ao_cap * 2;
+                    aaAoEntry *nao = zmalloc(ncap * sizeof(*nao));
+                    memcpy(nao, ao, ao_cnt * sizeof(*nao));
+                    if (ao != stack_ao) zfree(ao);
+                    ao = nao;
+                    ao_cap = ncap;
+                }
+                ao[ao_cnt].id = v->shard_id;
+                ao[ao_cnt].epoch = v->epoch;
+                ao[ao_cnt].tag = aaReplidTag64(v->origin_replid);
+                ao_cnt++;
+            }
+        }
+
+        listIter li;
+        listNode *ln;
+        listRewind(server.aa_known_peers, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            aaKnownPeer *p = ln->value;
+            if (!aaPeerIsActive(p)) continue;
+            for (size_t oi = 0; oi < ao_cnt; oi++) {
+                if (aaShardIdEq(&p->shard_id, &ao[oi].id)) continue;
+                if (aaPeerLookupOriginAckEntry(p, &ao[oi].id) != NULL) continue;
+                aaFwdPairKey key = {.observer_id = p->shard_id, .origin_id = ao[oi].id};
+                if (!p->has_direct_ack) {
+                    void *existing = NULL;
+                    if (hashtableFind(merged_fwd, &key, &existing)) continue;
+                } else if (ao[oi].tag != 0) {
+                    /* Skip 0@0 placeholder when origin is known idle at offset 0. */
+                    aaOriginOffset *ov = aaShardIdEq(&ao[oi].id, &server.aa_shard_id)
+                                             ? aaFindVRepl(&server.aa_shard_id)
+                                             : aaFindVRepl(&ao[oi].id);
+                    if (!ov || (ov->offset == 0 && ov->durable_offset == 0)) {
+                        aaKnownPeer *okp = aaFindKnownPeer(&ao[oi].id);
+                        const aaPeerOriginAck *sa = NULL;
+                        aaFwdPairKey sk = {.observer_id = ao[oi].id, .origin_id = ao[oi].id};
+                        void *sf = NULL;
+                        if (aaPeerIsActive(okp) && okp->has_direct_ack) {
+                            sa = aaPeerLookupOriginAckEntry(okp, &ao[oi].id);
+                        }
+                        if (sa && !sa->conflict && sa->acked_offset == 0 && sa->acked_hlc > 0 &&
+                            sa->epoch == ao[oi].epoch && sa->replid_tag == ao[oi].tag) {
+                            continue;
+                        }
+                        if (!sa && hashtableFind(merged_fwd, &sk, &sf)) {
+                            const aaMergedFwdEntry *sm = sf;
+                            if (!sm->conflict && sm->acked_offset == 0 && sm->acked_hlc > 0 &&
+                                sm->epoch == ao[oi].epoch && sm->replid_tag == ao[oi].tag) {
+                                continue;
+                            }
+                        }
+                    }
+                }
+                aaMergeFwdCandidate(merged_fwd, &key, ao[oi].epoch, ao[oi].tag,
+                                    0, 0, 1, 0, &p->shard_id);
+            }
+        }
+        if (ao != stack_ao) zfree(ao);
+    }
+
+    if (out_local_overflow) {
+        if ((merged_fwd && hashtableSize(merged_fwd) > AA_MAX_ACK_FWD_EMIT) ||
+            (merged_deps && hashtableSize(merged_deps) > AA_MAX_ACK_OBS_DEPS_EMIT)) {
+            local_ov = 1;
+        }
+        *out_local_overflow = local_ov;
+    }
+    if (out_fwd) *out_fwd = merged_fwd;
+    else if (merged_fwd) hashtableRelease(merged_fwd);
+    if (out_deps) *out_deps = merged_deps;
+    else if (merged_deps) hashtableRelease(merged_deps);
+}
+
+static int aaParseV2OriginEntry(const char *s, size_t len, aaPeerOriginAck *out) {
+    const char *c1 = memchr(s, ':', len);
+    if (!c1 || c1 == s) return C_ERR;
+    aaShardId sid;
+    if (aaShardIdFromStr(s, (size_t)(c1 - s), &sid) != C_OK || !aaShardIdIsValid(&sid)) return C_ERR;
+
+    const char *rest1 = c1 + 1;
+    size_t rlen1 = len - (size_t)(rest1 - s);
+    const char *c2 = memchr(rest1, ':', rlen1);
+    if (!c2 || c2 == rest1) return C_ERR;
+    uint64_t ep = 0;
+    if (!aaParseStrictU64NoLeadZero(rest1, (size_t)(c2 - rest1), &ep)) return C_ERR;
+
+    const char *rest2 = c2 + 1;
+    size_t rlen2 = len - (size_t)(rest2 - s);
+    const char *eq = memchr(rest2, '=', rlen2);
+    if (!eq || eq == rest2) return C_ERR;
+    uint64_t tag = 0;
+    if (!aaParseLowerHexU64Fixed16(rest2, (size_t)(eq - rest2), &tag)) return C_ERR;
+
+    const char *rest3 = eq + 1;
+    size_t rlen3 = len - (size_t)(rest3 - s);
+    const char *at = memchr(rest3, '@', rlen3);
+    if (!at || at == rest3) return C_ERR;
+    uint64_t off = 0, hlc = 0;
+    if (!aaParseStrictU64NoLeadZero(rest3, (size_t)(at - rest3), &off) ||
+        !aaParseStrictU64NoLeadZero(at + 1, len - (size_t)((at + 1) - s), &hlc)) {
+        return C_ERR;
+    }
+    if (tag == 0 && off != 0) return C_ERR;
+
+    memset(out, 0, sizeof(*out));
+    out->shard_id = sid;
+    out->epoch = ep;
+    out->replid_tag = tag;
+    out->acked_offset = off;
+    out->acked_hlc = hlc;
+    return C_OK;
+}
+
+static int aaParsePeerAckFwd(const char *fwd_str,
+                             const aaShardId *direct_sender,
+                             hashtable **out_fwd,
+                             int *out_is_overflow,
+                             aaShardId *out_ov_src,
+                             uint8_t *out_ov_hops) {
+    *out_fwd = NULL;
+    *out_is_overflow = 0;
+    memset(out_ov_src, 0, sizeof(*out_ov_src));
+    *out_ov_hops = 0;
+    if (!fwd_str) return C_OK;
+    if (fwd_str[0] == '\0') return C_ERR;
+    if (!strcmp(fwd_str, "none")) return C_OK;
+    if (!strcmp(fwd_str, "overflow")) {
+        if (!direct_sender || !aaShardIdIsValid(direct_sender)) return C_ERR;
+        *out_is_overflow = 1;
+        *out_ov_src = *direct_sender;
+        *out_ov_hops = 1;
+        return C_OK;
+    }
+    if (!strncmp(fwd_str, "overflow:", 9)) {
+        const char *spec = fwd_str + 9;
+        size_t slen = strlen(spec);
+        const char *bar = memchr(spec, '|', slen);
+        if (!bar || bar == spec) return C_ERR;
+        aaShardId src_sid;
+        if (aaShardIdFromStr(spec, (size_t)(bar - spec), &src_sid) != C_OK || !aaShardIdIsValid(&src_sid)) {
+            return C_ERR;
+        }
+        uint64_t hops = 0;
+        if (!aaParseStrictU64NoLeadZero(bar + 1, slen - (size_t)((bar + 1) - spec), &hops) ||
+            hops < 1 || hops > AA_MAX_ACK_HOPS) {
+            return C_ERR;
+        }
+        *out_is_overflow = 1;
+        *out_ov_src = src_sid;
+        *out_ov_hops = (uint8_t)hops;
+        return C_OK;
+    }
+
+    size_t len = strlen(fwd_str);
+    size_t pos = 0, count = 0;
+    hashtable *parsed = hashtableCreate(&aaFwdPairHashType);
+    int ok = 1;
+    while (pos < len) {
+        size_t start = pos;
+        while (pos < len && fwd_str[pos] != ',') pos++;
+        size_t tok_len = pos - start;
+        if (tok_len == 0 || count >= AA_MAX_RDB_VECTOR_ENTRIES) { ok = 0; break; }
+
+        const char *tok = fwd_str + start;
+        const char *bar1 = memchr(tok, '|', tok_len);
+        if (!bar1 || bar1 == tok) { ok = 0; break; }
+        aaShardId obs_id;
+        if (aaShardIdFromStr(tok, (size_t)(bar1 - tok), &obs_id) != C_OK || !aaShardIdIsValid(&obs_id)) {
+            ok = 0;
+            break;
+        }
+        const char *rest1 = bar1 + 1;
+        size_t rlen1 = tok_len - (size_t)(rest1 - tok);
+        const char *bar2 = memchr(rest1, '|', rlen1);
+        if (!bar2 || bar2 == rest1) { ok = 0; break; }
+        aaPeerOriginAck orig;
+        if (aaParseV2OriginEntry(rest1, (size_t)(bar2 - rest1), &orig) != C_OK) {
+            ok = 0;
+            break;
+        }
+        const char *hops_s = bar2 + 1;
+        size_t hops_len = tok_len - (size_t)(hops_s - tok);
+        uint64_t hops = 0;
+        if (!aaParseStrictU64NoLeadZero(hops_s, hops_len, &hops) || hops < 1 || hops > AA_MAX_ACK_HOPS) {
+            ok = 0;
+            break;
+        }
+        aaFwdPairKey probe = {.observer_id = obs_id, .origin_id = orig.shard_id};
+        void *existing = NULL;
+        if (hashtableFind(parsed, &probe, &existing)) {
+            ok = 0;
+            break;
+        }
+        aaPeerFwdAck *rec = zcalloc(sizeof(*rec));
+        rec->key = probe;
+        rec->epoch = orig.epoch;
+        rec->replid_tag = orig.replid_tag;
+        rec->acked_offset = orig.acked_offset;
+        rec->acked_hlc = orig.acked_hlc;
+        rec->hops = (uint8_t)hops;
+        rec->conflict = 0;
+        bool added = hashtableAdd(parsed, rec);
+        serverAssert(added);
+        count++;
+
+        if (pos < len) {
+            pos++;
+            if (pos == len) { ok = 0; break; }
+        }
+    }
+    if (!ok) {
+        hashtableRelease(parsed);
+        return C_ERR;
+    }
+    /* Ignore obs == self or obs == direct_sender strictly after full syntax check. */
+    hashtableIterator it;
+    hashtableInitIterator(&it, parsed, HASHTABLE_ITER_SAFE);
+    void *entry;
+    while (hashtableNext(&it, &entry)) {
+        aaPeerFwdAck *rec = entry;
+        if (aaShardIdEq(&rec->key.observer_id, &server.aa_shard_id) ||
+            (direct_sender && aaShardIdEq(&rec->key.observer_id, direct_sender))) {
+            hashtableDelete(parsed, rec);
+        }
+    }
+    hashtableCleanupIterator(&it);
+    if (hashtableSize(parsed) == 0) {
+        hashtableRelease(parsed);
+        parsed = NULL;
+    }
+    *out_fwd = parsed;
+    return C_OK;
+}
+
+static int aaParsePeerAckObsDeps(const char *obs_deps_str,
+                                 const aaShardId *direct_sender,
+                                 hashtable **out_deps) {
+    *out_deps = NULL;
+    if (!obs_deps_str) return C_OK;
+    if (obs_deps_str[0] == '\0') return C_ERR;
+    if (!strcmp(obs_deps_str, "none")) return C_OK;
+
+    size_t len = strlen(obs_deps_str);
+    size_t pos = 0, count = 0;
+    hashtable *parsed = hashtableCreate(&aaObsDepHashType);
+    int ok = 1;
+    while (pos < len) {
+        size_t start = pos;
+        while (pos < len && obs_deps_str[pos] != ',') pos++;
+        size_t tok_len = pos - start;
+        if (tok_len == 0 || count >= AA_MAX_RDB_VECTOR_ENTRIES) { ok = 0; break; }
+
+        const char *tok = obs_deps_str + start;
+        const char *eq = memchr(tok, '=', tok_len);
+        if (!eq || eq == tok) { ok = 0; break; }
+        aaShardId obs_id;
+        if (aaShardIdFromStr(tok, (size_t)(eq - tok), &obs_id) != C_OK || !aaShardIdIsValid(&obs_id)) {
+            ok = 0;
+            break;
+        }
+        uint64_t dep = 0;
+        if (!aaParseStrictU64NoLeadZero(eq + 1, tok_len - (size_t)((eq + 1) - tok), &dep) ||
+            dep < 1 || dep > 65534) {
+            ok = 0;
+            break;
+        }
+        void *existing = NULL;
+        if (hashtableFind(parsed, &obs_id, &existing)) {
+            ok = 0;
+            break;
+        }
+        aaPeerObsDep *rec = zcalloc(sizeof(*rec));
+        rec->observer_id = obs_id;
+        rec->deployment_id = (uint16_t)dep;
+        bool added = hashtableAdd(parsed, rec);
+        serverAssert(added);
+        count++;
+
+        if (pos < len) {
+            pos++;
+            if (pos == len) { ok = 0; break; }
+        }
+    }
+    if (!ok) {
+        hashtableRelease(parsed);
+        return C_ERR;
+    }
+    hashtableIterator it;
+    hashtableInitIterator(&it, parsed, HASHTABLE_ITER_SAFE);
+    void *entry;
+    while (hashtableNext(&it, &entry)) {
+        aaPeerObsDep *rec = entry;
+        if (aaShardIdEq(&rec->observer_id, &server.aa_shard_id) ||
+            (direct_sender && aaShardIdEq(&rec->observer_id, direct_sender))) {
+            hashtableDelete(parsed, rec);
+        }
+    }
+    hashtableCleanupIterator(&it);
+    if (hashtableSize(parsed) == 0) {
+        hashtableRelease(parsed);
+        parsed = NULL;
+    }
+    *out_deps = parsed;
+    return C_OK;
+}
+
+static int aaPeerUpdateOriginAck(aaKnownPeer *p,
+                                 const aaPeerOriginAck *in,
+                                 int is_self_origin,
+                                 int is_new_lineage,
+                                 uint64_t ack_epoch,
+                                 uint64_t ack_tag,
+                                 uint32_t ack_ver) {
+    if (!p || !in || !aaShardIdIsValid(&in->shard_id)) return 0;
+    aaPeerOriginAck eff = *in;
+    eff.conflict = 0;
+    if (ack_ver < AA_ACK_VER_V2) {
+        if (is_self_origin && ack_tag != 0) {
+            eff.epoch = ack_epoch;
+            eff.replid_tag = ack_tag;
+        } else {
+            eff.epoch = 0;
+            eff.replid_tag = 0;
+            eff.acked_hlc = 0;
+        }
+    }
+
+    aaOriginOffset *known_v = aaFindVRepl(&eff.shard_id);
+    int known_origin = (aaFindOriginBacklog(&eff.shard_id) != NULL ||
+                        (known_v && (known_v->offset > 0 || known_v->last_contig_hlc > 0)));
+    aaPeerOriginAck *cur = NULL;
+    for (size_t i = 0; i < p->acked_origin_count; i++) {
+        if (aaShardIdEq(&p->acked_origins[i].shard_id, &eff.shard_id)) {
+            cur = &p->acked_origins[i];
+            break;
+        }
+    }
+    if (!cur) {
+        if (p->acked_origin_count >= p->acked_origin_cap) {
+            size_t ncap = p->acked_origin_cap ? p->acked_origin_cap * 2 : 8;
+            p->acked_origins = zrealloc(p->acked_origins, ncap * sizeof(aaPeerOriginAck));
+            p->acked_origin_cap = ncap;
+        }
+        cur = &p->acked_origins[p->acked_origin_count++];
+        *cur = eff;
+        /* New unknown UUIDs or 0@0 placeholders must not spoof progress. */
+        return (known_origin &&
+                (eff.acked_offset > 0 || eff.acked_hlc > 0)) ? 1 : 0;
+    }
+
+    if (eff.deployment_id > 0 && cur->deployment_id == 0) cur->deployment_id = eff.deployment_id;
+
+    if (is_self_origin) {
+        if (eff.epoch < cur->epoch || eff.epoch < p->last_ack_epoch) return 0;
+        if (eff.epoch > cur->epoch ||
+            (is_new_lineage && eff.epoch == ack_epoch && eff.replid_tag == ack_tag) ||
+            (cur->replid_tag == 0 && eff.replid_tag != 0)) {
+            int progressed = known_origin &&
+                             (eff.acked_offset > 0 || eff.acked_hlc > 0) &&
+                             (eff.epoch > cur->epoch || (cur->replid_tag == 0 && eff.replid_tag != 0));
+            cur->epoch = eff.epoch;
+            cur->replid_tag = eff.replid_tag;
+            cur->acked_offset = eff.acked_offset;
+            cur->acked_hlc = eff.acked_hlc;
+            cur->conflict = 0;
+            return progressed ? 1 : 0;
+        }
+        if (eff.replid_tag == cur->replid_tag) {
+            if (eff.acked_offset > cur->acked_offset) {
+                cur->acked_offset = eff.acked_offset;
+                cur->acked_hlc = eff.acked_hlc;
+                return known_origin ? 1 : 0;
+            } else if (eff.acked_offset == cur->acked_offset && eff.acked_hlc > cur->acked_hlc) {
+                cur->acked_hlc = eff.acked_hlc;
+                return known_origin ? 1 : 0;
+            }
+        }
+        return 0;
+    }
+
+    /* Non-self relayed origin (Class R) rules 1..7. */
+    if (eff.epoch < cur->epoch) return 0;
+    if (eff.epoch > cur->epoch) {
+        cur->epoch = eff.epoch;
+        cur->replid_tag = eff.replid_tag;
+        cur->acked_offset = eff.acked_offset;
+        cur->acked_hlc = eff.acked_hlc;
+        cur->conflict = 0;
+        return (known_origin && (eff.acked_offset > 0 || eff.acked_hlc > 0)) ? 1 : 0;
+    }
+    if (cur->conflict) return 0;
+    if (cur->replid_tag == 0 && eff.replid_tag != 0) {
+        cur->epoch = eff.epoch;
+        cur->replid_tag = eff.replid_tag;
+        cur->acked_offset = eff.acked_offset;
+        cur->acked_hlc = eff.acked_hlc;
+        cur->conflict = 0;
+        return (known_origin && (eff.acked_offset > 0 || eff.acked_hlc > 0)) ? 1 : 0;
+    }
+    if (eff.replid_tag == 0 && cur->replid_tag != 0) return 0;
+    if (eff.replid_tag != cur->replid_tag) {
+        cur->conflict = 1;
+        cur->acked_hlc = 0;
+        return 0;
+    }
+    if (eff.acked_offset < cur->acked_offset) return 0;
+    if (eff.acked_offset > cur->acked_offset) {
+        cur->acked_offset = eff.acked_offset;
+        cur->acked_hlc = eff.acked_hlc;
+        return known_origin ? 1 : 0;
+    } else if (eff.acked_hlc > cur->acked_hlc) {
+        cur->acked_hlc = eff.acked_hlc;
+        return known_origin ? 1 : 0;
+    }
+    return 0;
+}
+
+static void aaClearPeerNonSelfAckedOrigins(aaKnownPeer *p) {
+    if (!p || !p->acked_origins) return;
+    size_t write_idx = 0;
+    for (size_t i = 0; i < p->acked_origin_count; i++) {
+        if (aaShardIdEq(&p->acked_origins[i].shard_id, &p->shard_id)) {
+            if (write_idx != i) p->acked_origins[write_idx] = p->acked_origins[i];
+            write_idx++;
+        }
+    }
+    p->acked_origin_count = write_idx;
+}
+
+static int aaParsePeerAckVRepl(const char *v_repl_str,
+                               uint32_t ack_ver,
+                               aaPeerOriginAck *stack_ents,
+                               size_t stack_cap,
+                               aaPeerOriginAck **out_ents,
+                               size_t *out_cnt) {
+    *out_ents = stack_ents;
+    *out_cnt = 0;
+    if (!v_repl_str || v_repl_str[0] == '\0' || !strcmp(v_repl_str, "none")) {
+        return C_OK;
+    }
+    size_t len = strlen(v_repl_str);
+    size_t cap = stack_cap;
+    aaPeerOriginAck *ents = stack_ents;
+    size_t parsed = 0;
+    size_t pos = 0;
+    int ok = 1;
+    while (pos < len) {
+        size_t start = pos;
+        while (pos < len && v_repl_str[pos] != ',') pos++;
+        size_t tok_len = pos - start;
+        if (tok_len == 0 || parsed >= AA_MAX_RDB_VECTOR_ENTRIES) { ok = 0; break; }
+        if (parsed >= cap) {
+            size_t ncap = cap * 2;
+            aaPeerOriginAck *nents = zmalloc(ncap * sizeof(aaPeerOriginAck));
+            memcpy(nents, ents, parsed * sizeof(aaPeerOriginAck));
+            if (ents != stack_ents) zfree(ents);
+            ents = nents;
+            cap = ncap;
+        }
+        const char *tok = v_repl_str + start;
+        if (ack_ver >= AA_ACK_VER_V2) {
+            if (aaParseV2OriginEntry(tok, tok_len, &ents[parsed]) != C_OK) { ok = 0; break; }
+        } else {
+            const char *eq = memchr(tok, '=', tok_len);
+            if (!eq || eq == tok) { ok = 0; break; }
+            aaShardId suuid;
+            if (aaShardIdFromStr(tok, (size_t)(eq - tok), &suuid) != C_OK) { ok = 0; break; }
+            const char *rest = eq + 1;
+            size_t rlen = tok_len - (size_t)(rest - tok);
+            const char *at = memchr(rest, '@', rlen);
+            uint64_t off = 0, hlc = 0;
+            if (at) {
+                if (!aaParseStrictU64NoLeadZero(rest, (size_t)(at - rest), &off) ||
+                    !aaParseStrictU64NoLeadZero(at + 1, tok_len - (size_t)((at + 1) - tok), &hlc)) {
+                    ok = 0;
+                    break;
+                }
+            } else {
+                if (!aaParseStrictU64NoLeadZero(rest, rlen, &off)) { ok = 0; break; }
+                hlc = 0;
+            }
+            memset(&ents[parsed], 0, sizeof(ents[parsed]));
+            ents[parsed].shard_id = suuid;
+            ents[parsed].acked_offset = off;
+            ents[parsed].acked_hlc = hlc;
+        }
+        parsed++;
+        if (pos < len) {
+            pos++;
+            if (pos == len) { ok = 0; break; }
+        }
+    }
+    if (!ok) {
+        if (ents != stack_ents) zfree(ents);
+        *out_ents = NULL;
+        *out_cnt = 0;
+        return C_ERR;
+    }
+    *out_ents = ents;
+    *out_cnt = parsed;
+    return C_OK;
+}
+
+uint64_t aaComputeOriginStableHorizon(const aaShardId *shard_uuid) {
+    /* Include self aa_v_repl[shard_uuid] and verify offset and lineage completeness
+     * across both direct active peers and transitive fwd observers so split-socket
+     * races, equal-epoch forks, or overflow states fail closed. */
+    if (!server.aa_known_peers || !shard_uuid || !aaShardIdIsValid(shard_uuid)) return 0;
+    if (aaHasActiveForeignFwdOverflow()) return 0;
+    int is_self = aaShardIdEq(shard_uuid, &server.aa_shard_id);
+    int fsync_gated = aaIsFsyncGated();
+    aaOriginOffset *local_v = aaFindVRepl(shard_uuid);
+    uint64_t local_off = local_v ? (fsync_gated ? local_v->durable_offset : local_v->offset) : 0;
+    uint64_t local_contig_hlc = local_v ? (fsync_gated ? local_v->last_contig_durable_hlc : local_v->last_contig_hlc) : 0;
+    uint64_t self_safe_hlc = 0;
+    uint64_t self_tag = 0, self_epoch = 0;
+    if (is_self) {
+        self_tag = aaReplidTag64(server.replid);
+        self_epoch = aaCurrentEpoch();
+        if (fsync_gated &&
+            ((server.aa_outbound_hold_list && listLength(server.aa_outbound_hold_list) > 0) ||
+             (local_v && local_v->durable_offset < local_v->offset))) {
+            self_safe_hlc = local_v ? local_v->last_contig_durable_hlc : 0;
+        } else {
+            self_safe_hlc = server.aa_clock.last_hlc;
+        }
+        if (self_safe_hlc == 0 || self_tag == 0) return 0;
+    }
+
+    hashtable *merged_fwd = NULL;
+    hashtable *merged_self = NULL;
+    int local_ov = 0;
+    aaBuildMergedAckState(&merged_fwd, NULL, &local_ov, shard_uuid, 0, 0);
+    if (local_ov) {
+        if (merged_fwd) hashtableRelease(merged_fwd);
+        return 0;
+    }
+    int idle_zero_origin = (!is_self &&
+                            (local_v == NULL ||
+                             (local_v->offset == 0 && local_v->durable_offset == 0 &&
+                              local_v->epoch == 0 && aaReplidTag64(local_v->origin_replid) == 0)));
+    uint64_t idle_self_hlc = 0;
+    if (!is_self && local_v != NULL && local_v->offset == 0 && local_v->durable_offset == 0 &&
+        aaReplidTag64(local_v->origin_replid) != 0) {
+        aaBuildMergedAckState(&merged_self, NULL, &local_ov, shard_uuid, 1, 0);
+        if (!local_ov) {
+            aaPeerOriginAck stmp;
+            const aaPeerOriginAck *sa = aaLookupAuthoritativeSelfAck(shard_uuid, merged_self, &stmp);
+            if (sa && !sa->conflict && sa->acked_offset == 0 && sa->acked_hlc > 0 &&
+                sa->epoch == local_v->epoch &&
+                sa->replid_tag == aaReplidTag64(local_v->origin_replid)) {
+                idle_self_hlc = sa->acked_hlc;
+            }
+        }
+    }
+    if (local_ov) {
+        if (merged_self) hashtableRelease(merged_self);
+        if (merged_fwd) hashtableRelease(merged_fwd);
+        return 0;
+    }
+    hashtable *obs_set = hashtableCreate(&aaObsDepHashType);
+    listIter li;
+    listNode *ln;
+    listRewind(server.aa_known_peers, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        aaKnownPeer *p = ln->value;
+        if (!aaPeerIsActive(p)) continue;
+        void *existing = NULL;
+        if (!hashtableFind(obs_set, &p->shard_id, &existing)) {
+            aaPeerObsDep *o = zcalloc(sizeof(*o));
+            o->observer_id = p->shard_id;
+            bool added = hashtableAdd(obs_set, o);
+            serverAssert(added);
+        }
+    }
+    if (merged_fwd) {
+        hashtableIterator fit;
+        hashtableInitIterator(&fit, merged_fwd, 0);
+        void *fe;
+        while (hashtableNext(&fit, &fe)) {
+            const aaMergedFwdEntry *m = fe;
+            if (aaShardIdEq(&m->key.observer_id, &server.aa_shard_id)) continue;
+            aaKnownPeer *okp = aaFindKnownPeer(&m->key.observer_id);
+            if (okp && (okp->reintegration_fenced || okp->retired)) continue;
+            void *existing = NULL;
+            if (!hashtableFind(obs_set, &m->key.observer_id, &existing)) {
+                aaPeerObsDep *o = zcalloc(sizeof(*o));
+                o->observer_id = m->key.observer_id;
+                bool added = hashtableAdd(obs_set, o);
+                serverAssert(added);
+            }
+        }
+        hashtableCleanupIterator(&fit);
+    }
+
+    long long tau_eject = 0;
+    mstime_t now = mstime();
+    uint64_t min_hlc = UINT64_MAX;
+    int active_cnt = 0;
+    hashtableIterator oit;
+    hashtableInitIterator(&oit, obs_set, 0);
+    void *oe;
+    while (hashtableNext(&oit, &oe)) {
+        const aaPeerObsDep *obs = oe;
+        active_cnt++;
+        aaKnownPeer *p = aaFindKnownPeer(&obs->observer_id);
+        aaPeerOriginAck fwd_tmp;
+        const aaPeerOriginAck *ack_p = NULL;
+        uint64_t peer_safe = 0;
+        int obs_fresh_direct = (aaPeerIsActive(p) && p->has_direct_ack &&
+                                (tau_eject <= 0 || (now - p->last_ack_mstime) <= tau_eject));
+        if (obs_fresh_direct) {
+            ack_p = aaPeerLookupOriginAckEntry(p, shard_uuid);
+        } else if (merged_fwd) {
+            aaFwdPairKey probe = {.observer_id = obs->observer_id, .origin_id = *shard_uuid};
+            void *found = NULL;
+            if (hashtableFind(merged_fwd, &probe, &found)) {
+                const aaMergedFwdEntry *m = found;
+                memset(&fwd_tmp, 0, sizeof(fwd_tmp));
+                fwd_tmp.shard_id = *shard_uuid;
+                fwd_tmp.epoch = m->epoch;
+                fwd_tmp.replid_tag = m->replid_tag;
+                fwd_tmp.acked_offset = m->acked_offset;
+                fwd_tmp.acked_hlc = m->acked_hlc;
+                fwd_tmp.conflict = m->conflict;
+                ack_p = &fwd_tmp;
+            }
+        }
+        if (!ack_p && idle_self_hlc > 0 && obs_fresh_direct) {
+            peer_safe = idle_self_hlc;
+            if (peer_safe < min_hlc) min_hlc = peer_safe;
+            continue;
+        }
+        if (!ack_p || ack_p->conflict || ack_p->acked_hlc == 0) {
+            min_hlc = 0;
+            break;
+        }
+        if (is_self) {
+            if (ack_p->epoch != self_epoch || ack_p->replid_tag != self_tag) {
+                min_hlc = 0;
+                break;
+            }
+            if (ack_p->acked_offset > local_off) {
+                min_hlc = 0;
+                break;
+            }
+            peer_safe = (ack_p->acked_hlc < self_safe_hlc) ? ack_p->acked_hlc : self_safe_hlc;
+        } else if (idle_zero_origin) {
+            if (ack_p->acked_offset != 0) {
+                min_hlc = 0;
+                break;
+            }
+            aaKnownPeer *kp = aaFindKnownPeer(shard_uuid);
+            if (kp && kp->last_ack_replid[0] != '\0' && !aaIsAllZeroHex40(kp->last_ack_replid)) {
+                if (ack_p->epoch != kp->last_ack_epoch ||
+                    ack_p->replid_tag != aaReplidTag64(kp->last_ack_replid)) {
+                    min_hlc = 0;
+                    break;
+                }
+            }
+            peer_safe = ack_p->acked_hlc;
+        } else {
+            uint64_t ltag = aaReplidTag64(local_v->origin_replid);
+            if (ltag == 0 || ack_p->epoch != local_v->epoch || ack_p->replid_tag != ltag) {
+                min_hlc = 0;
+                break;
+            }
+            if (local_off >= ack_p->acked_offset) {
+                peer_safe = ack_p->acked_hlc;
+            } else {
+                peer_safe = local_contig_hlc;
+            }
+        }
+        if (peer_safe == 0) {
+            min_hlc = 0;
+            break;
+        }
+        if (peer_safe < min_hlc) min_hlc = peer_safe;
+    }
+    hashtableCleanupIterator(&oit);
+    hashtableRelease(obs_set);
+    if (merged_self) hashtableRelease(merged_self);
+    if (merged_fwd) hashtableRelease(merged_fwd);
+    if (active_cnt == 0 || min_hlc == UINT64_MAX) return 0;
+    return min_hlc;
+}
+
+uint64_t aaComputeDeploymentStableHorizon(uint16_t deployment_id) {
+    if (deployment_id == 0 || !server.aa_known_peers) return 0;
+    uint64_t min_hlc = UINT64_MAX;
+    int found = 0;
+    if (deployment_id == (uint16_t)server.aa_deployment_id && aaShardIdIsValid(&server.aa_shard_id)) {
+        uint64_t oh = aaComputeOriginStableHorizon(&server.aa_shard_id);
+        if (oh == 0) return 0;
+        min_hlc = oh;
+        found = 1;
+    }
+    listIter li;
+    listNode *ln;
+    listRewind(server.aa_known_peers, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        aaKnownPeer *p = ln->value;
+        if (!p->active_in_quorum || p->reintegration_fenced || p->retired) continue;
+        if (p->deployment_id != deployment_id) continue;
+        uint64_t oh = aaComputeOriginStableHorizon(&p->shard_id);
+        if (oh == 0) return 0;
+        if (oh < min_hlc) min_hlc = oh;
+        found = 1;
+    }
+    if (server.aa_v_repl) {
+        listRewind(server.aa_v_repl, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            aaOriginOffset *v = ln->value;
+            if (v->deployment_id != deployment_id || aaShardIdEq(&v->shard_id, &server.aa_shard_id)) continue;
+            aaKnownPeer *kp = aaFindKnownPeer(&v->shard_id);
+            if (kp && (!kp->active_in_quorum || kp->reintegration_fenced || kp->retired)) continue;
+            uint64_t oh = aaComputeOriginStableHorizon(&v->shard_id);
+            if (oh == 0) return 0;
+            if (oh < min_hlc) min_hlc = oh;
+            found = 1;
+        }
+    }
+    return (found && min_hlc != UINT64_MAX) ? min_hlc : 0;
+}
+
+uint64_t aaComputeGlobalCausalFloor(void) {
+    if (!server.aa_known_peers || listLength(server.aa_known_peers) == 0) return 0;
+    uint64_t floor_hlc = aaComputeOriginStableHorizon(&server.aa_shard_id);
+    if (floor_hlc == 0) return 0;
+
+    listIter li;
+    listNode *ln;
+    listRewind(server.aa_known_peers, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        aaKnownPeer *p = ln->value;
+        if (!p->active_in_quorum || p->reintegration_fenced || p->retired) continue;
+        uint64_t oh = aaComputeOriginStableHorizon(&p->shard_id);
+        if (oh == 0) return 0;
+        if (oh < floor_hlc) floor_hlc = oh;
+    }
+    if (server.aa_v_repl) {
+        listRewind(server.aa_v_repl, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            aaOriginOffset *v = ln->value;
+            if (!aaShardIdIsValid(&v->shard_id) || aaShardIdEq(&v->shard_id, &server.aa_shard_id)) continue;
+            aaKnownPeer *kp = aaFindKnownPeer(&v->shard_id);
+            if (kp && (!kp->active_in_quorum || kp->reintegration_fenced || kp->retired)) continue;
+            uint64_t oh = aaComputeOriginStableHorizon(&v->shard_id);
+            if (oh == 0) return 0;
+            if (oh < floor_hlc) floor_hlc = oh;
+        }
+    }
+    return floor_hlc;
+}
+
+uint64_t aaComputeStableHorizon(void) {
+    return aaComputeGlobalCausalFloor();
+}
+
+static int aaPeerIsCaughtUpForProgress(const aaKnownPeer *p, int fsync_gated) {
+    if (!p || !server.aa_v_repl) return 0;
+    listIter li;
+    listNode *ln;
+    listRewind(server.aa_v_repl, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        const aaOriginOffset *lv = ln->value;
+        if (!aaShardIdIsValid(&lv->shard_id) || aaIsShardIdRetired(&lv->shard_id)) continue;
+        uint64_t req_off = fsync_gated ? lv->durable_offset : lv->offset;
+        uint64_t req_hlc = fsync_gated ? lv->last_contig_durable_hlc : lv->last_contig_hlc;
+        if (req_off == 0 && req_hlc == 0) continue;
+        const aaPeerOriginAck *ack = aaPeerLookupOriginAckEntry(p, &lv->shard_id);
+        if (!ack || ack->conflict) return 0;
+        uint64_t ltag = aaReplidTag64(lv->origin_replid);
+        if (ltag != 0 && (ack->epoch != lv->epoch || ack->replid_tag != ltag)) return 0;
+        if (ack->acked_offset < req_off || (ack->acked_offset == req_off && ack->acked_hlc < req_hlc)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int aaFwdIsCaughtUpForProgress(const hashtable *fwd_acks, const aaShardId *obs_id, int fsync_gated) {
+    if (!fwd_acks || !obs_id || !aaShardIdIsValid(obs_id) || !server.aa_v_repl) return 0;
+    listIter li;
+    listNode *ln;
+    listRewind(server.aa_v_repl, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        const aaOriginOffset *lv = ln->value;
+        if (!aaShardIdIsValid(&lv->shard_id) || aaIsShardIdRetired(&lv->shard_id)) continue;
+        uint64_t req_off = fsync_gated ? lv->durable_offset : lv->offset;
+        uint64_t req_hlc = fsync_gated ? lv->last_contig_durable_hlc : lv->last_contig_hlc;
+        if (req_off == 0 && req_hlc == 0) continue;
+        aaFwdPairKey probe = {.observer_id = *obs_id, .origin_id = lv->shard_id};
+        void *found = NULL;
+        if (!hashtableFind((hashtable *)fwd_acks, &probe, &found)) return 0;
+        const aaPeerFwdAck *f = found;
+        if (f->conflict) return 0;
+        uint64_t ltag = aaReplidTag64(lv->origin_replid);
+        if (ltag != 0 && (f->epoch != lv->epoch || f->replid_tag != ltag)) return 0;
+        if (f->acked_offset < req_off || (f->acked_offset == req_off && f->acked_hlc < req_hlc)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+void aaRecordPeerAck(const aaShardId *shard_id,
+                     uint16_t deployment_id,
+                     uint64_t acked_hlc,
+                     const char *v_repl_str,
+                     const char *replid,
+                     uint64_t epoch,
+                     uint64_t sync_gen,
+                     uint32_t ack_ver,
+                     const char *fwd_str,
+                     const char *obs_deps_str) {
+    if (!shard_id || !aaShardIdIsValid(shard_id)) return;
+    if (aaShardIdEq(shard_id, &server.aa_shard_id)) {
+        serverLog(LL_WARNING, "AA: Ignoring aa-ack carrying self shard_id");
+        return;
+    }
+    /* Never resurrect a GC'd retired shard_uuid as active_in_quorum=1 via delayed aa-ack. */
+    aaKnownPeer *p = aaFindKnownPeer(shard_id);
+    if (!p || p->retired) return;
+    if (deployment_id > 0 && p->deployment_id != 0 && p->deployment_id != deployment_id) {
+        serverLog(LL_WARNING, "AA: Ignoring aa-ack with mismatched deployment_id=%u (expected %u)",
+                  deployment_id, p->deployment_id);
+        return;
+    }
+    if (deployment_id > 0 && p->deployment_id == 0) p->deployment_id = deployment_id;
+    int has_valid_replid = (replid && aaIsHex40(replid, strlen(replid)));
+    uint64_t ack_tag = has_valid_replid ? aaReplidTag64(replid) : 0;
+    int is_new_lineage = (epoch > p->last_ack_epoch) ||
+                         (epoch == p->last_ack_epoch && has_valid_replid &&
+                          p->last_ack_replid[0] != '\0' &&
+                          !aaIsAllZeroHex40(p->last_ack_replid) &&
+                          strcmp(replid, p->last_ack_replid) != 0);
+
+    aaPeerOriginAck stack_ents[32];
+    aaPeerOriginAck *ents = stack_ents;
+    size_t ent_cnt = 0;
+    if (v_repl_str && v_repl_str[0] != '\0') {
+        if (aaParsePeerAckVRepl(v_repl_str, ack_ver, stack_ents, 32, &ents, &ent_cnt) != C_OK) {
+            char us[AA_SHARD_ID_STR_MAX + 1];
+            aaShardIdToStr(shard_id, us);
+            serverLog(LL_WARNING, "AA: Malformed v_repl_fsync in aa-ack from stream=%s; ignoring ack", us);
+            return;
+        }
+    }
+    hashtable *parsed_fwd = NULL;
+    hashtable *parsed_deps = NULL;
+    int fwd_is_overflow = 0;
+    aaShardId fwd_ov_src = {0};
+    uint8_t fwd_ov_hops = 0;
+    if (fwd_str != NULL) {
+        if (ack_ver != AA_ACK_VER_V2 ||
+            aaParsePeerAckFwd(fwd_str, shard_id, &parsed_fwd,
+                              &fwd_is_overflow, &fwd_ov_src, &fwd_ov_hops) != C_OK) {
+            char us[AA_SHARD_ID_STR_MAX + 1];
+            aaShardIdToStr(shard_id, us);
+            serverLog(LL_WARNING, "AA: Malformed fwd section in aa-ack from stream=%s; ignoring ack", us);
+            if (ents && ents != stack_ents) zfree(ents);
+            return;
+        }
+    }
+    if (obs_deps_str != NULL) {
+        if (ack_ver != AA_ACK_VER_V2 ||
+            aaParsePeerAckObsDeps(obs_deps_str, shard_id, &parsed_deps) != C_OK) {
+            char us[AA_SHARD_ID_STR_MAX + 1];
+            aaShardIdToStr(shard_id, us);
+            serverLog(LL_WARNING, "AA: Malformed obs-deps section in aa-ack from stream=%s; ignoring ack", us);
+            if (parsed_fwd) hashtableRelease(parsed_fwd);
+            if (ents && ents != stack_ents) zfree(ents);
+            return;
+        }
+    }
+
+    int will_unfence = (p->reintegration_fenced && p->pending_sync_gen != 0 && sync_gen == p->pending_sync_gen);
+    if (will_unfence) {
+        int prev_ff = p->force_fullsync_persisted;
+        uint64_t prev_sg = p->sync_gen;
+        uint64_t prev_psg = p->pending_sync_gen;
+        p->reintegration_fenced = 0;
+        p->sync_gen = sync_gen;
+        p->pending_sync_gen = 0;
+        p->force_fullsync_persisted = 0;
+        p->active_in_quorum = 1;
+        if (aaLineageConfSaveAtomic() != C_OK) {
+            p->reintegration_fenced = 1;
+            p->sync_gen = prev_sg;
+            p->pending_sync_gen = prev_psg;
+            p->force_fullsync_persisted = prev_ff;
+            p->active_in_quorum = 0;
+            char us[AA_SHARD_ID_STR_MAX + 1];
+            aaShardIdToStr(&p->shard_id, us);
+            serverLog(LL_WARNING, "AA: Failed to persist unfence for stream=%s; keeping fenced", us);
+            if (parsed_fwd) hashtableRelease(parsed_fwd);
+            if (parsed_deps) hashtableRelease(parsed_deps);
+            if (ents && ents != stack_ents) zfree(ents);
+            return;
+        }
+        /* Clear stale non-self acks (and any conflict flags/fwd maps) strictly after
+         * unfence persistence succeeds, then apply the triggering ack entries. */
+        aaClearPeerNonSelfAckedOrigins(p);
+        if (p->fwd_acks) { hashtableRelease(p->fwd_acks); p->fwd_acks = NULL; }
+        if (p->obs_deps) { hashtableRelease(p->obs_deps); p->obs_deps = NULL; }
+        p->fwd_overflow = 0;
+        p->fwd_overflow_hops = 0;
+        memset(&p->fwd_overflow_src, 0, sizeof(p->fwd_overflow_src));
+        p->last_progress_mstime = mstime();
+        char us[AA_SHARD_ID_STR_MAX + 1];
+        aaShardIdToStr(&p->shard_id, us);
+        serverLog(LL_NOTICE, "AA: Unfenced peer stream=%s after matching sync-gen=%llu",
+                  us, (unsigned long long)sync_gen);
+    }
+
+    int direct_progress = 0;
+    for (size_t i = 0; i < ent_cnt; i++) {
+        if (aaPeerUpdateOriginAck(p, &ents[i], aaShardIdEq(&ents[i].shard_id, &p->shard_id),
+                                  is_new_lineage, epoch, ack_tag, ack_ver)) {
+            direct_progress = 1;
+        }
+    }
+    if (ents && ents != stack_ents) zfree(ents);
+
+    /* Retain old_fwd across snapshot-replace to detect strict forward progress on fwd-only peers. */
+    hashtable *old_fwd = p->fwd_acks;
+    p->fwd_acks = NULL;
+    if (p->obs_deps) { hashtableRelease(p->obs_deps); p->obs_deps = NULL; }
+    if (fwd_is_overflow && !aaShardIdEq(&fwd_ov_src, &server.aa_shard_id)) {
+        p->fwd_overflow = 1;
+        p->fwd_overflow_src = fwd_ov_src;
+        p->fwd_overflow_hops = fwd_ov_hops;
+        if (parsed_fwd) hashtableRelease(parsed_fwd);
+        if (parsed_deps) hashtableRelease(parsed_deps);
+    } else {
+        p->fwd_overflow = 0;
+        p->fwd_overflow_hops = 0;
+        memset(&p->fwd_overflow_src, 0, sizeof(p->fwd_overflow_src));
+        p->fwd_acks = parsed_fwd;
+        p->obs_deps = parsed_deps;
+    }
+
+    mstime_t now = mstime();
+    int fsync_gated = aaIsFsyncGated();
+    if (p->fwd_acks) {
+        hashtableIterator fit;
+        hashtableInitIterator(&fit, p->fwd_acks, 0);
+        void *fe;
+        while (hashtableNext(&fit, &fe)) {
+            const aaPeerFwdAck *f = fe;
+            aaKnownPeer *op = aaFindKnownPeer(&f->key.observer_id);
+            if (op && !op->retired) {
+                if (now > op->last_fwd_mstime) op->last_fwd_mstime = now;
+                int fwd_prog = 0;
+                aaOriginOffset *fwd_v = aaFindVRepl(&f->key.origin_id);
+                if (old_fwd && !f->conflict && (f->acked_offset > 0 || f->acked_hlc > 0) &&
+                    (aaFindOriginBacklog(&f->key.origin_id) != NULL ||
+                     (fwd_v && (fwd_v->offset > 0 || fwd_v->last_contig_hlc > 0)))) {
+                    void *old_entry = NULL;
+                    if (hashtableFind(old_fwd, &f->key, &old_entry)) {
+                        const aaPeerFwdAck *old_m = old_entry;
+                        if (!old_m->conflict &&
+                            (f->epoch > old_m->epoch ||
+                             (f->epoch == old_m->epoch && old_m->replid_tag == 0 && f->replid_tag != 0) ||
+                             (f->epoch == old_m->epoch && f->replid_tag == old_m->replid_tag &&
+                              (f->acked_offset > old_m->acked_offset ||
+                               (f->acked_offset == old_m->acked_offset && f->acked_hlc > old_m->acked_hlc))))) {
+                            fwd_prog = 1;
+                        }
+                    }
+                }
+                if (fwd_prog || aaFwdIsCaughtUpForProgress(p->fwd_acks, &op->shard_id, fsync_gated)) {
+                    if (now > op->last_progress_mstime) op->last_progress_mstime = now;
+                }
+            }
+        }
+        hashtableCleanupIterator(&fit);
+    }
+    if (old_fwd) hashtableRelease(old_fwd);
+
+    p->has_direct_ack = 1;
+    if (acked_hlc > p->last_acked_hlc) p->last_acked_hlc = acked_hlc;
+    if (has_valid_replid && epoch >= p->last_ack_epoch) aaCopyReplid(p->last_ack_replid, replid);
+    if (epoch > p->last_ack_epoch) p->last_ack_epoch = epoch;
+    p->last_ack_mstime = now;
+    if (direct_progress || aaPeerIsCaughtUpForProgress(p, fsync_gated)) {
+        p->last_progress_mstime = now;
+    }
+    if (!p->reintegration_fenced && !p->retired) {
+        p->active_in_quorum = 1;
+    }
+}
+
+static const aaPeerOriginAck *aaLookupAuthoritativeSelfAck(const aaShardId *origin_id,
+                                                           const hashtable *merged_fwd,
+                                                           aaPeerOriginAck *tmp_out) {
+    aaKnownPeer *kp = aaFindKnownPeer(origin_id);
+    if (aaPeerIsActive(kp) && kp->has_direct_ack) {
+        return aaPeerLookupOriginAckEntry(kp, origin_id);
+    }
+    if (merged_fwd && !aaHasActiveForeignFwdOverflow()) {
+        aaFwdPairKey probe = {.observer_id = *origin_id, .origin_id = *origin_id};
+        void *found = NULL;
+        if (hashtableFind((hashtable *)merged_fwd, &probe, &found)) {
+            const aaMergedFwdEntry *m = found;
+            memset(tmp_out, 0, sizeof(*tmp_out));
+            tmp_out->shard_id = *origin_id;
+            tmp_out->epoch = m->epoch;
+            tmp_out->replid_tag = m->replid_tag;
+            tmp_out->acked_offset = m->acked_offset;
+            tmp_out->acked_hlc = m->acked_hlc;
+            tmp_out->conflict = m->conflict;
+            return tmp_out;
+        }
+    }
+    return NULL;
+}
+
 
 void aaCron(void) {
     if (!server.aa_enabled) return;
