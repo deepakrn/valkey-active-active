@@ -2749,6 +2749,8 @@ struct valkeyServer {
     uint64_t aa_tls_reloads_total;
     uint64_t aa_spoofed_admin_aaframe_total;
     uint64_t aa_unexpected_evict_blocked_total;
+    uint64_t aa_oom_backpressure_events_total;
+    uint32_t aa_pull_pause_reasons;
     uint64_t aa_lww_remote_won_total;
     uint64_t aa_lww_remote_lost_total;
     uint64_t aa_type_clash_total;
@@ -2761,6 +2763,7 @@ struct valkeyServer {
     uint64_t aa_partial_mset_del_stall_total;
     _Atomic size_t aa_tombstone_mem;
     _Atomic size_t aa_ttl_meta_mem;
+    size_t aa_dedup_mem;
     unsigned long long aa_ttl_inline_value_bytes;
     unsigned long long aa_origin_backlog_size;
     unsigned long long aa_max_total_backlog_bytes;
@@ -2770,6 +2773,17 @@ struct valkeyServer {
     unsigned long long aa_max_fullsync_rdb_bytes;
     long long aa_fullsync_load_budget_us;
     int aa_fullsync_load_max_keys;
+    long long aa_peer_eject_timeout_ms;
+    long long aa_eject_cooldown_ms;
+    long long aa_emergency_eject_min_silence_ms;
+    int aa_self_fence_on_quorum_loss;
+    int aa_self_fenced_quorum_loss;
+    long long aa_quorum_loss_since_mstime;
+    long long aa_quorum_heal_since_mstime;
+    int aa_restore_rotate_lineage;
+    int aa_restore_awaiting_hlc_sync;
+    int aa_gc_drain_in_progress;
+    long long aa_last_eject_mstime;
     int aa_fenced_rejoin_policy;
     char *aa_fenced_rejoin_dump_path;
     struct aaIncrRdbLoadState *aa_incr_load;

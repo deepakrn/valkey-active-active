@@ -12,6 +12,40 @@
 #define AA_PEER_MAX_CTRL_LINE_LEN (64U * 1024U)
 #define AA_PEER_MAX_VECTOR_LINE_LEN (1024U * 1024U)
 
+static void aaDedupAccountAdd(size_t bytes) {
+    server.aa_dedup_mem = (bytes > SIZE_MAX - server.aa_dedup_mem)
+                              ? SIZE_MAX
+                              : (server.aa_dedup_mem + bytes);
+}
+
+static void aaDedupAccountSub(size_t bytes) {
+    server.aa_dedup_mem = (server.aa_dedup_mem >= bytes)
+                              ? (server.aa_dedup_mem - bytes)
+                              : 0;
+}
+
+static void aaDedupFreeArrays(aaOriginOffset *v) {
+    if (!v) return;
+    if (v->seen_entries) {
+        aaDedupAccountSub(zmalloc_size(v->seen_entries));
+        zfree(v->seen_entries);
+        v->seen_entries = NULL;
+    }
+    if (v->seen_idx) {
+        aaDedupAccountSub(zmalloc_size(v->seen_idx));
+        zfree(v->seen_idx);
+        v->seen_idx = NULL;
+    }
+}
+
+void aaSdsFreeSecure(sds s) {
+    if (!s) return;
+    volatile unsigned char *p = (volatile unsigned char *)s;
+    size_t len = sdslen(s);
+    for (size_t i = 0; i < len; i++) p[i] = 0;
+    sdsfree(s);
+}
+
 static int aa_takeover_pending = 0;
 static uint64_t aa_takeover_prev_epoch = 0;
 static int aa_reset_in_progress = 0;
@@ -207,10 +241,14 @@ uint64_t aaCurrentEpoch(void) {
     return server.cluster_enabled ? clusterGetMyShardEpoch() : server.aa_failover_epoch;
 }
 
-int aaIsNodeFenced(void) {
+int aaIsHardFenced(void) {
     return server.aa_zombie_write_fenced ||
            server.aa_zombie_fenced ||
            server.aa_debug_sim_fenced;
+}
+
+int aaIsNodeFenced(void) {
+    return aaIsHardFenced() || server.aa_self_fenced_quorum_loss;
 }
 
 int aaIsTopologyFenced(void) {
@@ -331,8 +369,7 @@ int aaOnClusterReset(int hard) {
             listNode *ln = listFirst(server.aa_v_repl);
             aaOriginOffset *v = ln->value;
             if (v) {
-                zfree(v->seen_entries);
-                zfree(v->seen_idx);
+                aaDedupFreeArrays(v);
                 zfree(v);
             }
             listDelNode(server.aa_v_repl, ln);
@@ -522,6 +559,17 @@ static aaTtlMeta *aaAllocTtlMeta(const char *key, size_t key_len, uint64_t ttl_h
     return m;
 }
 
+void aaGetKvstoreOverheadBytes(size_t *out_tombstone_kv, size_t *out_ttl_meta_kv) {
+    size_t tomb_kv = 0, ttl_kv = 0;
+    serverDb *db;
+    forEachCreatedDb(db) {
+        if (db->tombstones) tomb_kv += kvstoreMemUsage(db->tombstones);
+        if (db->ttl_meta) ttl_kv += kvstoreMemUsage(db->ttl_meta);
+    }
+    if (out_tombstone_kv) *out_tombstone_kv = tomb_kv;
+    if (out_ttl_meta_kv) *out_ttl_meta_kv = ttl_kv;
+}
+
 static int aaKeyIndex(const char *key, size_t key_len) {
     return server.cluster_enabled ? (int)keyHashSlot((char *)key, (int)key_len) : 0;
 }
@@ -596,10 +644,6 @@ static void aaClearSupersededExpiryOnCrdtReset(serverDb *db,
 
 
 void aaInitServer(void) {
-    server.aa_tls_reloads_total = 0;
-    server.aa_spoofed_admin_aaframe_total = 0;
-    server.aa_unexpected_evict_blocked_total = 0;
-    atomic_store_explicit(&server.aa_ttl_meta_mem, 0, memory_order_relaxed);
     hlcInit(&server.aa_clock, mstime());
     if (server.aa_proto_version == 0) server.aa_proto_version = AA_FRAME_HDR_VERSION_V4;
     if (server.aa_origin_backlog_size == 0) server.aa_origin_backlog_size = AA_ORIGIN_BACKLOG_SIZE_DEFAULT;
@@ -648,6 +692,12 @@ void aaInitServer(void) {
     server.aa_rewrite_promote_snap = NULL;
     if (server.aa_max_concurrent_fullsyncs <= 0) server.aa_max_concurrent_fullsyncs = AA_MAX_CONCURRENT_FULLSYNCS_DEFAULT;
     if (server.aa_max_fullsync_rdb_bytes == 0) server.aa_max_fullsync_rdb_bytes = AA_MAX_FULLSYNC_RDB_BYTES_DEFAULT;
+    server.aa_self_fenced_quorum_loss = 0;
+    server.aa_quorum_loss_since_mstime = 0;
+    server.aa_quorum_heal_since_mstime = 0;
+    server.aa_restore_awaiting_hlc_sync = 0;
+    server.aa_gc_drain_in_progress = 0;
+    server.aa_last_eject_mstime = 0;
     server.aa_active_fullsyncs = 0;
     server.aa_fullsync_last_cow_size = 0;
     server.aa_fullsync_current_cow_peak = 0;
@@ -684,10 +734,17 @@ void aaInitServer(void) {
     server.aa_fork_detected_total = 0;
     server.aa_peer_auth_failures_total = 0;
     server.aa_peer_tls_failures_total = 0;
+    server.aa_tls_reloads_total = 0;
+    server.aa_spoofed_admin_aaframe_total = 0;
+    server.aa_unexpected_evict_blocked_total = 0;
+    server.aa_oom_backpressure_events_total = 0;
+    server.aa_pull_pause_reasons = 0;
     server.aa_lww_remote_won_total = 0;
     server.aa_lww_remote_lost_total = 0;
     server.aa_type_clash_total = 0;
     atomic_store_explicit(&server.aa_tombstone_mem, 0, memory_order_relaxed);
+    atomic_store_explicit(&server.aa_ttl_meta_mem, 0, memory_order_relaxed);
+    server.aa_dedup_mem = 0;
     if (server.aa_enabled) {
         /* Slot 0 MUST register before Slot 1 (BgIteration) so aaKeyMeta stays at offset 0. */
         objectRegisterMetadataSlot(AA_META_SLOT_KEY, sizeof(aaKeyMeta));
@@ -696,11 +753,6 @@ void aaInitServer(void) {
 
 void aaCheckPreClusterStartupConfig(void) {
     if (!server.aa_enabled) return;
-    if (server.maxmemory_policy != MAXMEMORY_NO_EVICTION) {
-        serverLog(LL_WARNING,
-                  "AA: Active-Active requires maxmemory-policy noeviction; aborting");
-        exit(1);
-    }
     if (server.aa_deployment_id_conflict) {
         serverLog(LL_WARNING, "AA: Conflicting aa-deployment-id values; aborting");
         exit(1);
@@ -736,12 +788,44 @@ void aaCheckPreClusterStartupConfig(void) {
 void aaCheckStartupConfig(void) {
     if (!server.aa_enabled) return;
     aaCheckPreClusterStartupConfig();
-    if (!server.cluster_enabled && !aaShardIdIsValid(&server.aa_shard_id) &&
-        server.aa_shard_uuid_cfg && server.aa_shard_uuid_cfg[0] != '\0') {
-        aaShardId cfg_id;
-        if (aaShardIdFromStr(server.aa_shard_uuid_cfg, strlen(server.aa_shard_uuid_cfg), &cfg_id) == C_OK) {
-            server.aa_shard_id = cfg_id;
+    if (server.maxmemory_policy != MAXMEMORY_NO_EVICTION) {
+        serverLog(LL_WARNING,
+                  "AA: Active-Active requires maxmemory-policy noeviction; aborting");
+        exit(1);
+    }
+    if (server.maxmemory > 0) {
+        const clientBufferLimitsConfig *aa_lim = &server.client_obuf_limits[CLIENT_OBUF_AA_PEER];
+        if (aa_lim->hard_limit_bytes == 0 || aa_lim->hard_limit_bytes >= server.maxmemory) {
+            serverLog(LL_WARNING,
+                      "AA: aa-peer client-output-buffer-limit hard limit (%llu) is unlimited or >= maxmemory (%llu); slow peers may trigger OOM on local writes",
+                      aa_lim->hard_limit_bytes, server.maxmemory);
         }
+        if (server.aa_max_outbound_hold_bytes == 0 || server.aa_max_outbound_hold_bytes >= server.maxmemory) {
+            serverLog(LL_WARNING,
+                      "AA: aa-max-outbound-hold-bytes (%llu) is unlimited or >= maxmemory (%llu); held batches count against maxmemory",
+                      server.aa_max_outbound_hold_bytes, server.maxmemory);
+        }
+        if (server.aa_max_total_backlog_bytes >= server.maxmemory) {
+            serverLog(LL_WARNING,
+                      "AA: aa-max-total-backlog-bytes (%llu) >= maxmemory (%llu); backlog memory counts against maxmemory",
+                      server.aa_max_total_backlog_bytes, server.maxmemory);
+        }
+    }
+    if (server.aof_enabled && !server.aof_use_rdb_preamble) {
+        serverLog(LL_WARNING, "AA: Active-Active with AOF requires aof-use-rdb-preamble yes; aborting");
+        exit(1);
+    }
+    if (server.aa_self_fence_on_quorum_loss) {
+        serverLog(LL_NOTICE, "AA: aa-self-fence-on-quorum-loss is enabled");
+    }
+    if (server.aa_lww_fallback_on_collections) {
+        serverLog(LL_WARNING, "AA: aa-lww-fallback-on-collections is enabled; collection writes may lose concurrent updates");
+    }
+    if (server.aa_unsafe_nx_predicates) {
+        serverLog(LL_WARNING, "AA: aa-unsafe-nx-predicates is enabled; conditional writes are not convergent across deployments");
+    }
+    if (server.forkless_infrastructure_enabled) {
+        serverLog(LL_NOTICE, "AA: forkless infrastructure is enabled; BGSAVE and FULLSYNC_AA use COW fork() for consistent snapshots of tombstones and ttl_meta");
     }
     aaSeedClusterPeersConfig();
 }
@@ -861,8 +945,7 @@ void aaFreeServerState(void) {
             listNode *ln = listFirst(server.aa_v_repl);
             aaOriginOffset *v = ln->value;
             if (v) {
-                zfree(v->seen_entries);
-                zfree(v->seen_idx);
+                aaDedupFreeArrays(v);
                 zfree(v);
             }
             listDelNode(server.aa_v_repl, ln);
@@ -1490,13 +1573,14 @@ int aaIsFencedCommandBlocked(client *c) {
 
 void aaCheckFencedClients(void) {
     if (!server.aa_enabled || !aaIsNodeFenced()) return;
+    int hard = aaIsHardFenced();
     listIter li;
     listNode *ln;
     listRewind(server.clients, &li);
     while ((ln = listNext(&li)) != NULL) {
         client *c = listNodeValue(ln);
         if (c->flag.close_asap || c->flag.close_after_reply) continue;
-        if (c->flag.icr_peer || c->slot_migration_job != NULL) {
+        if (c->slot_migration_job != NULL || (hard && c->flag.icr_peer)) {
             server.aa_fenced_drops_total++;
             freeClientAsync(c);
         }
@@ -1505,10 +1589,17 @@ void aaCheckFencedClients(void) {
         listRewind(server.aa_peer_links, &li);
         while ((ln = listNext(&li)) != NULL) {
             aaPeerLink *link = ln->value;
-            if (link->icr_client && !link->icr_client->flag.close_asap &&
-                !link->icr_client->flag.close_after_reply) {
+            if (hard) {
+                if (link->icr_client && !link->icr_client->flag.close_asap &&
+                    !link->icr_client->flag.close_after_reply) {
+                    server.aa_fenced_drops_total++;
+                    freeClientAsync(link->icr_client);
+                }
+            } else if (link->state == AA_PEER_STATE_ONLINE) {
+                /* Reset ONLINE pull link so it re-dials cleanly into WAIT_PROBE
+                 * without leaving a paused data socket stuck. */
                 server.aa_fenced_drops_total++;
-                freeClientAsync(link->icr_client);
+                aaPeerLinkResetConn(link);
             }
         }
     }
@@ -3243,23 +3334,6 @@ int aaIsInboundTlsAllowed(client *c) {
     return 0;
 }
 
-void aaSdsFreeSecure(sds s) {
-    if (!s) return;
-    volatile unsigned char *p = (volatile unsigned char *)s;
-    size_t len = sdslen(s);
-    for (size_t i = 0; i < len; i++) p[i] = 0;
-    sdsfree(s);
-}
-
-int aaIsAuthorizedAaFrameClient(client *c) {
-    if (!c) return 0;
-    if (c->id == CLIENT_ID_AOF) return 1;
-    if (c->slot_migration_job != NULL) return isImportSlotMigrationJob(c->slot_migration_job) ? 1 : 0;
-    if (c->flag.primary) return 1;
-    if (c->flag.icr_peer && !c->flag.aa_outbound_peer && c->aa != NULL && c->aa->peer_link != NULL) return 1;
-    return 0;
-}
-
 int aaCheckInboundPeerPrincipal(client *c, const char *cmdname) {
     if (!aaIsInboundTlsAllowed(c)) {
         addReplyErrorFormat(c, "TLS required for Active-Active %s", cmdname ? cmdname : "peer commands");
@@ -3286,12 +3360,22 @@ int aaCheckInboundPeerPrincipal(client *c, const char *cmdname) {
     return C_OK;
 }
 
+int aaIsAuthorizedAaFrameClient(client *c) {
+    if (!c) return 0;
+    if (c->id == CLIENT_ID_AOF) return 1;
+    if (c->slot_migration_job != NULL) return isImportSlotMigrationJob(c->slot_migration_job) ? 1 : 0;
+    if (c->flag.primary) return 1;
+    if (c->flag.icr_peer && !c->flag.aa_outbound_peer && c->aa != NULL && c->aa->peer_link != NULL) return 1;
+    return 0;
+}
+
 int aaIsAllowedOutboundPeerCommand(client *c) {
     if (!c || !c->cmd) return 0;
     if (c->cmd->proc == pingCommand || c->cmd->proc == quitCommand) return 1;
     if (c->cmd->proc == replconfCommand && c->argc >= 2) {
         const char *sub = objectGetVal(c->argv[1]);
-        if (!strcasecmp(sub, "aa-ack") || !strcasecmp(sub, "aa-skew") || !strcasecmp(sub, "aa-moved")) {
+        if (!strcasecmp(sub, "aa-ack") || !strcasecmp(sub, "aa-skew") ||
+            !strcasecmp(sub, "aa-moved") || !strcasecmp(sub, "aa-probe")) {
             return 1;
         }
     }
@@ -3632,7 +3716,12 @@ void aaRefreshPeerLinkFilterSlots(aaPeerLink *link) {
 }
 
 static long long aaAckIntervalMs(void) {
-    return 1000;
+    long long ack_interval = 1000;
+    if (server.aa_peer_eject_timeout_ms > 0 && server.aa_peer_eject_timeout_ms / 3 < ack_interval) {
+        ack_interval = server.aa_peer_eject_timeout_ms / 3;
+        if (ack_interval < 100) ack_interval = 100;
+    }
+    return ack_interval;
 }
 
 const char *aaPeerAckHealthState(const aaPeerLink *link, const aaKnownPeer *kp, mstime_t now) {
@@ -3760,6 +3849,8 @@ void aaPeerLinkResetConn(aaPeerLink *link) {
     link->negotiated_caps = 0;
     link->has_caps_negotiated = 0;
     link->ack_missing_warned = 0;
+    link->probe_inflight = 0;
+    link->last_probe_sent = 0;
     link->rdb_expected = -1;
     link->rdb_read = 0;
     if (link->rdb_fd != -1) {
@@ -4674,8 +4765,7 @@ void aaDropStreamState(const aaShardId *shard_uuid) {
         while ((ln = listNext(&li)) != NULL) {
             aaOriginOffset *v = ln->value;
             if (aaShardIdEq(&v->shard_id, shard_uuid)) {
-                zfree(v->seen_entries);
-                zfree(v->seen_idx);
+                aaDedupFreeArrays(v);
                 zfree(v);
                 listDelNode(server.aa_v_repl, ln);
             }
@@ -4867,10 +4957,7 @@ static void aaDedupEvictOldest(aaOriginOffset *v) {
 static void aaDedupResize(aaOriginOffset *v, size_t new_cap) {
     if (!v) return;
     if (new_cap == 0) {
-        zfree(v->seen_entries);
-        zfree(v->seen_idx);
-        v->seen_entries = NULL;
-        v->seen_idx = NULL;
+        aaDedupFreeArrays(v);
         v->seen_cap = 0;
         v->seen_idx_cap = 0;
         v->seen_head = 0;
@@ -4898,8 +4985,9 @@ static void aaDedupResize(aaOriginOffset *v, size_t new_cap) {
             nentries[i] = v->seen_entries[old_pos];
         }
     }
-    zfree(v->seen_entries);
-    zfree(v->seen_idx);
+    aaDedupFreeArrays(v);
+    aaDedupAccountAdd(zmalloc_size(nentries));
+    aaDedupAccountAdd(zmalloc_size(nidx));
     v->seen_entries = nentries;
     v->seen_idx = nidx;
     v->seen_cap = new_cap;
@@ -5897,8 +5985,14 @@ static void aaFeedLocalHaReplicasFrame(uint16_t dbid,
 
 static void aaPeerOnlineReadHandler(connection *conn);
 
-static void aaPauseInboundPullClients(int pause) {
+void aaSetPullPauseReason(uint32_t mask, int on) {
+    if (on) {
+        server.aa_pull_pause_reasons |= mask;
+    } else {
+        server.aa_pull_pause_reasons &= ~mask;
+    }
     if (!server.aa_peer_links) return;
+    int pause = (server.aa_pull_pause_reasons != 0);
     listIter li;
     listNode *ln;
     listRewind(server.aa_peer_links, &li);
@@ -5908,10 +6002,19 @@ static void aaPauseInboundPullClients(int pause) {
         if (link->state != AA_PEER_STATE_ONLINE || !link->icr_client || !link->icr_client->conn) continue;
         if (pause) {
             connSetReadHandler(link->icr_client->conn, NULL);
-        } else {
+        } else if (!link->icr_client->flag.close_asap && !link->icr_client->flag.close_after_reply) {
             connSetReadHandler(link->icr_client->conn, aaPeerOnlineReadHandler);
         }
     }
+}
+
+int aaShouldResumeOomPause(void) {
+    if (server.maxmemory == 0) return 1;
+    size_t mem_used = zmalloc_used_memory();
+    size_t not_counted = freeMemoryGetNotCountedMemory();
+    mem_used = (mem_used > not_counted) ? (mem_used - not_counted) : 0;
+    size_t resume_limit = server.maxmemory - (server.maxmemory / 20);
+    return mem_used < resume_limit;
 }
 
 size_t aaEstimateCommandHoldBytes(struct serverCommand *cmd,
@@ -5961,7 +6064,7 @@ static void aaSendFrameToOutboundPeersSetEx(const char *frame,
              * pre-mutation estimate): never drop the already-applied frame, pause
              * inbound pulls with backoff, and record the overshoot explicitly. */
             server.aa_hold_cap_overshoot_total++;
-            aaPauseInboundPullClients(1);
+            aaSetPullPauseReason(AA_PULL_PAUSE_HOLD_CAP, 1);
             if (server.current_client && server.current_client->flag.icr_peer) {
                 if (server.current_client->aa && server.current_client->aa->peer_link) {
                     aaPeerLink *pl = server.current_client->aa->peer_link;
@@ -6001,7 +6104,7 @@ static void aaSendFrameToOutboundPeersSetEx(const char *frame,
                                             : (server.aa_outbound_hold_bytes + hold_add);
         if (server.aa_max_outbound_hold_bytes > 0 &&
             server.aa_outbound_hold_bytes >= server.aa_max_outbound_hold_bytes) {
-            aaPauseInboundPullClients(1);
+            aaSetPullPauseReason(AA_PULL_PAUSE_HOLD_CAP, 1);
         }
         return;
     }
@@ -6304,7 +6407,7 @@ void aaOnDurableCommit(uint64_t committed_seq, int partial_err) {
 
     if (server.aa_max_outbound_hold_bytes == 0 ||
         server.aa_outbound_hold_bytes <= server.aa_max_outbound_hold_bytes / 2) {
-        aaPauseInboundPullClients(0);
+        aaSetPullPauseReason(AA_PULL_PAUSE_HOLD_CAP, 0);
     }
 }
 
@@ -6542,6 +6645,83 @@ void aaPeerTriggerOverflowCapBackoff(aaPeerLink *link, const char *detail) {
     aaPeerLinkResetConn(link);
 }
 
+/* Read one RESP bulk string slice at *pp without mutating buf. */
+static int aaPeekNextBulk(const char **pp, const char *end, const char **out_data, size_t *out_len) {
+    const char *p = *pp;
+    if (p >= end || *p != '$') return 0;
+    p++;
+    const char *nl = memchr(p, '\n', (size_t)(end - p));
+    if (!nl || nl == p || *(nl - 1) != '\r') return 0;
+    uint64_t blen = 0;
+    if (aaParseU64(p, (size_t)((nl - 1) - p), &blen) != C_OK) return 0;
+    p = nl + 1;
+    if (blen > (uint64_t)(end - p) || (size_t)(end - p) - (size_t)blen < 2) return 0;
+    *out_data = p;
+    *out_len = (size_t)blen;
+    *pp = p + blen + 2;
+    return 1;
+}
+
+/* Return 1 if a complete multibulk frame is exempt from AA_PULL_PAUSE_OOM deferral
+ * (control frames, malformed frames, DB_EPOCH/RETIRE/LINEAGE, or TOMBSTONE for a live key). */
+static int aaPeekFrameIsOomExempt(const char *buf, size_t flen, uint8_t *out_op) {
+    if (out_op) *out_op = 0;
+    if (!buf || flen == 0 || buf[0] != '*') return 1;
+    const char *p = buf + 1;
+    const char *end = buf + flen;
+    const char *nl = memchr(p, '\n', (size_t)(end - p));
+    if (!nl || nl == p || *(nl - 1) != '\r') return 1;
+    uint64_t argc = 0;
+    if (aaParseU64(p, (size_t)((nl - 1) - p), &argc) != C_OK || argc < 3) return 1;
+    p = nl + 1;
+    const char *cmd = NULL, *hdr_raw = NULL;
+    size_t cmd_len = 0, hdr_len = 0;
+    if (!aaPeekNextBulk(&p, end, &cmd, &cmd_len)) return 1;
+    if (cmd_len != 7 || strncasecmp(cmd, "AAFRAME", 7) != 0) return 1;
+    if (!aaPeekNextBulk(&p, end, &hdr_raw, &hdr_len) || hdr_len != sizeof(aaFrameHdrV4)) return 1;
+    aaFrameHdrV4 hdr;
+    aaDecodeFrameHdrV4((const uint8_t *)hdr_raw, &hdr);
+    if (hdr.ver != AA_FRAME_HDR_VERSION_V4) return 1;
+    if (out_op) *out_op = hdr.op_type;
+    if (hdr.op_type == AA_OP_MULTI) return 0;
+    if (hdr.op_type == AA_OP_DB_EPOCH ||
+        hdr.op_type == AA_OP_ORIGIN_LINEAGE) {
+        return 1;
+    }
+    if (hdr.op_type == AA_OP_TOMBSTONE) {
+        uint64_t idx = 2;
+        const char *skip = NULL;
+        size_t skip_len = 0;
+        if (hdr.flags & AA_FLAG_HAS_PREV_HLC) {
+            if (idx >= argc || !aaPeekNextBulk(&p, end, &skip, &skip_len)) return 1;
+            idx++;
+        }
+        if (hdr.flags & AA_FLAG_HAS_VAL_HLC) {
+            if (idx >= argc || !aaPeekNextBulk(&p, end, &skip, &skip_len)) return 1;
+            idx++;
+        }
+        if (hdr.flags & AA_FLAG_HAS_DEPLOYMENT_OVERFLOW) {
+            if (idx >= argc || !aaPeekNextBulk(&p, end, &skip, &skip_len)) return 1;
+            idx++;
+        }
+        if (idx + 2 <= argc) {
+            const char *sub_cmd = NULL, *key_ptr = NULL;
+            size_t sub_len = 0, key_len = 0;
+            if (aaPeekNextBulk(&p, end, &sub_cmd, &sub_len) &&
+                aaPeekNextBulk(&p, end, &key_ptr, &key_len) &&
+                hdr.dbid < server.dbnum && server.db[hdr.dbid]) {
+                char stack_buf[128];
+                sds heap_key = NULL;
+                sds ksds = aaTempSds(key_ptr, key_len, stack_buf, sizeof(stack_buf), &heap_key);
+                int exists = (dbFind(server.db[hdr.dbid], ksds) != NULL);
+                if (heap_key) sdsfree(heap_key);
+                if (exists) return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 /* Intercept raw -AAOVERFLOW_CAP error lines at command boundaries on online and
  * post-header peer links before forwarding complete frames to processInputBuffer(). */
 int aaPeerDrainOnlineRecvBuf(aaPeerLink *link) {
@@ -6589,6 +6769,24 @@ int aaPeerDrainOnlineRecvBuf(aaPeerLink *link) {
             ssize_t flen = aaRespNextMultibulkLen(p, avail);
             if (flen == 0) return C_OK;
             if (flen > 0) {
+                uint8_t peek_op = 0;
+                if (server.maxmemory > 0 &&
+                    !aaPeekFrameIsOomExempt(p, (size_t)flen, &peek_op) &&
+                    getMaxmemoryState(NULL, NULL, NULL, NULL) == C_ERR) {
+                    if (!(server.aa_pull_pause_reasons & AA_PULL_PAUSE_OOM)) {
+                        server.aa_oom_backpressure_events_total++;
+                    }
+                    aaSetPullPauseReason(AA_PULL_PAUSE_OOM, 1);
+                    static mstime_t last_oom_warn_ms = 0;
+                    mstime_t now = mstime();
+                    if (now - last_oom_warn_ms >= 5000) {
+                        last_oom_warn_ms = now;
+                        serverLog(LL_WARNING,
+                                  "AA: Pausing inbound pull link %s:%d due to maxmemory (AA_PULL_PAUSE_OOM, op=%u, FIFO head-of-line deferral active)",
+                                  link->host, link->port, (unsigned)peek_op);
+                    }
+                    return C_OK;
+                }
                 if (icr_c->querybuf == NULL) icr_c->querybuf = sdsempty();
                 icr_c->querybuf = sdscatlen(icr_c->querybuf, p, (size_t)flen);
                 sdsrange(link->recv_buf, (size_t)flen, -1);
@@ -6640,6 +6838,7 @@ static void aaPeerOnlineReadHandler(connection *conn) {
         link->recv_buf = sdscatlen(link->recv_buf, buf, (size_t)nread);
         link->bytes_recv_total += (uint64_t)nread;
         if (aaPeerDrainOnlineRecvBuf(link) != C_OK) return;
+        if (server.aa_pull_pause_reasons != 0) break;
         if (!link->icr_client || link->icr_client != icr_c || link->state != AA_PEER_STATE_ONLINE) return;
         if (icr_c->flag.close_asap || icr_c->flag.close_after_reply) return;
         if ((size_t)nread < sizeof(buf)) break;
@@ -6662,12 +6861,17 @@ static void aaPromoteLinkToOnline(aaPeerLink *link) {
     link->state = AA_PEER_STATE_ONLINE;
     link->last_online_mstime = mstime();
     link->ack_missing_warned = 0;
-    connSetReadHandler(conn, aaPeerOnlineReadHandler);
-
-    if (link->recv_buf && sdslen(link->recv_buf) > 0) {
-        if (aaPeerDrainOnlineRecvBuf(link) != C_OK) return;
-        if (!link->icr_client || link->icr_client != icr_c || link->state != AA_PEER_STATE_ONLINE) return;
-        if (icr_c->flag.close_asap || icr_c->flag.close_after_reply) return;
+    if (server.aa_pull_pause_reasons == 0) {
+        connSetReadHandler(conn, aaPeerOnlineReadHandler);
+        if (link->recv_buf && sdslen(link->recv_buf) > 0) {
+            if (aaPeerDrainOnlineRecvBuf(link) != C_OK) return;
+            if (!link->icr_client || link->icr_client != icr_c || link->state != AA_PEER_STATE_ONLINE) return;
+            if (icr_c->flag.close_asap || icr_c->flag.close_after_reply) return;
+        }
+    } else {
+        /* createClient() installed readQueryFromClient(); disarm so paused links
+         * never bypass aaPeerOnlineReadHandler(), OOM/hold-cap pause, or -AAOVERFLOW_CAP. */
+        connSetReadHandler(conn, NULL);
     }
     link->last_online_mstime = mstime();
     aaSetLinkError(link, aaFindKnownPeerForLink(link), NULL);
@@ -6715,6 +6919,175 @@ static int aaPeerQueueWrite(aaPeerLink *link, connection *conn, const char *buf,
     }
     aaPeerFlushWriteHandler(conn);
     return (link->conn != NULL) ? C_OK : C_ERR;
+}
+
+static int aaSendPeerProbe(aaPeerLink *link, connection *conn) {
+    char u_str[AA_SHARD_ID_STR_MAX + 1], reg_str[32];
+    aaShardIdToStr(&server.aa_shard_id, u_str);
+    int u_len = (int)strlen(u_str);
+    int reg_len = snprintf(reg_str, sizeof(reg_str), "%d", server.aa_deployment_id);
+    sds req = sdscatprintf(sdsempty(),
+                           "*4\r\n$8\r\nREPLCONF\r\n$8\r\naa-probe\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n",
+                           u_len, u_str, reg_len, reg_str);
+    link->state = AA_PEER_STATE_WAIT_PROBE;
+    link->probe_inflight = 1;
+    link->last_probe_sent = mstime();
+    link->last_connect_try = link->last_probe_sent;
+    int rc = aaPeerQueueWrite(link, conn, req, sdslen(req));
+    sdsfree(req);
+    return rc;
+}
+
+static int aaSendPeerPsyncOrFullsync(aaPeerLink *link, connection *conn) {
+    aaKnownPeer *hs_kp = aaFindKnownPeerForLink(link);
+    aaOriginOffset *pv = (link->has_peer_uuid && aaShardIdIsValid(&link->peer_shard_id))
+                             ? aaFindVRepl(&link->peer_shard_id)
+                             : NULL;
+    int can_resume_fresh = (link->has_peer_uuid && aaShardIdIsValid(&link->peer_shard_id) &&
+                            (!hs_kp || (!hs_kp->reintegration_fenced && !hs_kp->force_fullsync_persisted)) &&
+                            pv && pv->offset > 0 &&
+                            aaIsHex40(pv->origin_replid, AA_REPLID_SIZE) &&
+                            !aaIsAllZeroHex40(pv->origin_replid));
+    int try_psync = (!link->force_fullsync &&
+                     (link->has_synced_once || (!link->has_filter_slots && can_resume_fresh)));
+    char u_str[AA_SHARD_ID_STR_MAX + 1], e_str[32], r_str[AA_REPLID_SIZE + 1];
+    aaShardIdToStr(&server.aa_shard_id, u_str);
+    int e_len = snprintf(e_str, sizeof(e_str), "%llu", (unsigned long long)aaCurrentEpoch());
+    aaCopyReplid(r_str, server.replid);
+    sds req;
+    if (!try_psync) {
+        if (link->has_filter_slots) {
+            sds rle = aaSlotBitmapEncodeRle(link->filter_slots);
+            req = sdscatprintf(sdsempty(),
+                               "*6\r\n$11\r\nFULLSYNC_AA\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n$5\r\nSLOTS\r\n$%zu\r\n%s\r\n",
+                               (int)strlen(u_str), u_str, AA_REPLID_SIZE, r_str, e_len, e_str, sdslen(rle), rle);
+            sdsfree(rle);
+        } else {
+            req = sdscatprintf(sdsempty(),
+                               "*5\r\n$8\r\nPSYNC_AA\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n$1\r\n?\r\n",
+                               (int)strlen(u_str), u_str, AA_REPLID_SIZE, r_str, e_len, e_str);
+        }
+    } else {
+        sds body = sdsempty();
+        size_t cnt = 0;
+        if (server.aa_v_repl) {
+            listIter li;
+            listNode *ln;
+            listRewind(server.aa_v_repl, &li);
+            while ((ln = listNext(&li)) != NULL) {
+                aaOriginOffset *v = ln->value;
+                if (v->offset == 0 &&
+                    (v->origin_replid[0] == '\0' || aaIsAllZeroHex40(v->origin_replid))) {
+                    continue;
+                }
+                char vu[AA_SHARD_ID_STR_MAX + 1];
+                char vr[AA_REPLID_SIZE + 1];
+                aaShardIdToStr(&v->shard_id, vu);
+                aaCopyReplid(vr, v->origin_replid);
+                char pair[192];
+                int plen = snprintf(pair, sizeof(pair), "%s:%s:%llu:%llu",
+                                    vu, vr, (unsigned long long)v->epoch,
+                                    (unsigned long long)v->offset);
+                body = sdscatprintf(body, "$%d\r\n%s\r\n", plen, pair);
+                cnt++;
+            }
+        }
+        if (cnt == 0) {
+            sdsfree(body);
+            req = sdscatprintf(sdsempty(),
+                               "*5\r\n$8\r\nPSYNC_AA\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n$1\r\n?\r\n",
+                               (int)strlen(u_str), u_str, AA_REPLID_SIZE, r_str, e_len, e_str);
+        } else {
+            char c_str[32];
+            int c_len = snprintf(c_str, sizeof(c_str), "%zu", cnt);
+            req = sdscatprintf(sdsempty(),
+                               "*%zu\r\n$8\r\nPSYNC_AA\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n",
+                               5 + cnt, (int)strlen(u_str), u_str, AA_REPLID_SIZE, r_str, e_len, e_str, c_len, c_str);
+            req = sdscatlen(req, body, sdslen(body));
+            sdsfree(body);
+        }
+    }
+    link->state = AA_PEER_STATE_WAIT_PSYNC;
+    int rc = aaPeerQueueWrite(link, conn, req, sdslen(req));
+    sdsfree(req);
+    return rc;
+}
+
+static int aaParseStrictProbeU64(const char *s, size_t len, uint64_t *out) {
+    if (!s || len == 0 || !out) return 0;
+    uint64_t val = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (s[i] < '0' || s[i] > '9') return 0;
+        uint64_t d = (uint64_t)(s[i] - '0');
+        if (val > (UINT64_MAX - d) / 10) return 0;
+        val = val * 10 + d;
+    }
+    *out = val;
+    return 1;
+}
+
+void aaMaybeClearRestoreAwaitingHlcSync(void) {
+    if (!server.aa_restore_awaiting_hlc_sync) return;
+    static mstime_t last_warn_ms = 0;
+    size_t total_links = 0;
+    size_t pending_links = 0;
+    if (server.aa_peer_links) {
+        listIter li;
+        listNode *ln;
+        listRewind(server.aa_peer_links, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            aaPeerLink *link = ln->value;
+            if (link->retired) continue;
+            total_links++;
+            /* Hold the restore write gate until any pending force_fullsync also finishes so
+             * destructive FULLSYNC_AA (emptyData) cannot wipe writes accepted after aa-probe. */
+            if (!link->has_hlc_probed || link->force_fullsync) pending_links++;
+        }
+    }
+    size_t total_kp = 0;
+    if (server.aa_known_peers) {
+        listIter li;
+        listNode *ln;
+        listRewind(server.aa_known_peers, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            aaKnownPeer *kp = ln->value;
+            if (!kp->retired) total_kp++;
+        }
+    }
+    if (total_links > 0) {
+        if (pending_links == 0) {
+            server.aa_restore_awaiting_hlc_sync = 0;
+            serverLog(LL_NOTICE, "AA: Cleared restore write gate after initial HLC sync from all non-retired peer links");
+        }
+        return;
+    }
+    if (total_kp == 0) {
+        server.aa_restore_awaiting_hlc_sync = 0;
+        serverLog(LL_NOTICE, "AA: Cleared restore write gate (no non-retired peers remain)");
+        return;
+    }
+    mstime_t now = mstime();
+    if (now - last_warn_ms >= 5000) {
+        last_warn_ms = now;
+        sds blockers = sdsempty();
+        int first = 1;
+        listIter li;
+        listNode *ln;
+        listRewind(server.aa_known_peers, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            aaKnownPeer *kp = ln->value;
+            if (kp->retired) continue;
+            char us[AA_SHARD_ID_STR_MAX + 1];
+            aaShardIdToStr(&kp->shard_id, us);
+            blockers = sdscatprintf(blockers, "%s%s", first ? "" : ",", us);
+            first = 0;
+        }
+        serverLog(LL_WARNING,
+                  "AA: Restore write gate still held with zero aa_peer_links; blocking non-retired peers=[%s]. "
+                  "Run AA PEER ADD, AA STREAM RETIRE, or AA RESET-LINEAGE FORCE.",
+                  blockers);
+        sdsfree(blockers);
+    }
 }
 
 static int aaSendPeerCaps(aaPeerLink *link, connection *conn) {
@@ -7127,6 +7500,7 @@ static long long aaIncrRdbLoadTimerProc(aeEventLoop *el, long long id, void *cli
                 return AE_NOMORE;
             }
             link->has_synced_once = 1;
+            link->has_hlc_probed = 1;
             link->force_fullsync = 0;
             link->apply_fail_backoff_ms = 0;
             link->consecutive_apply_fails = 0;
@@ -7148,6 +7522,7 @@ static long long aaIncrRdbLoadTimerProc(aeEventLoop *el, long long id, void *cli
                 /* While kp->reintegration_fenced is set, keep force_fullsync_persisted until matching sync-gen ack. */
                 kp->last_ack_mstime = mstime();
             }
+            aaMaybeClearRestoreAwaitingHlcSync();
             aaPromoteLinkToOnline(link);
             aaStartNextWaitingLoader();
             return AE_NOMORE;
@@ -7257,7 +7632,7 @@ static void aaPeerSyncHandler(connection *conn) {
         return;
     }
 
-    if (aaIsNodeFenced()) {
+    if (aaIsHardFenced()) {
         server.aa_fenced_drops_total++;
         aaPeerLinkResetConn(link);
         return;
@@ -7612,85 +7987,135 @@ static void aaPeerSyncHandler(connection *conn) {
                 aaPeerLinkResetConn(link);
                 return;
             }
-            if (!caps_ok) {
-                sdsfree(line);
-                return;
-            }
-            aaKnownPeer *hs_kp = aaFindKnownPeerForLink(link);
-            aaOriginOffset *pv = (link->has_peer_uuid && aaShardIdIsValid(&link->peer_shard_id))
-                                     ? aaFindVRepl(&link->peer_shard_id)
-                                     : NULL;
-            int can_resume_fresh = (link->has_peer_uuid && aaShardIdIsValid(&link->peer_shard_id) &&
-                                    (!hs_kp || (!hs_kp->reintegration_fenced && !hs_kp->force_fullsync_persisted)) &&
-                                    pv && pv->offset > 0 &&
-                                    aaIsHex40(pv->origin_replid, AA_REPLID_SIZE) &&
-                                    !aaIsAllZeroHex40(pv->origin_replid));
-            int try_psync = (!link->force_fullsync &&
-                             (link->has_synced_once || (!link->has_filter_slots && can_resume_fresh)));
-            char u_str[AA_SHARD_ID_STR_MAX + 1], e_str[32], r_str[AA_REPLID_SIZE + 1];
-            aaShardIdToStr(&server.aa_shard_id, u_str);
-            int e_len = snprintf(e_str, sizeof(e_str), "%llu", (unsigned long long)aaCurrentEpoch());
-            aaCopyReplid(r_str, server.replid);
-            sds req;
-            if (!try_psync) {
-                if (link->has_filter_slots) {
-                    sds rle = aaSlotBitmapEncodeRle(link->filter_slots);
-                    req = sdscatprintf(sdsempty(),
-                                       "*6\r\n$11\r\nFULLSYNC_AA\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n$5\r\nSLOTS\r\n$%zu\r\n%s\r\n",
-                                       (int)strlen(u_str), u_str, AA_REPLID_SIZE, r_str, e_len, e_str, sdslen(rle), rle);
-                    sdsfree(rle);
-                } else {
-                    req = sdscatprintf(sdsempty(),
-                                       "*5\r\n$8\r\nPSYNC_AA\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n$1\r\n?\r\n",
-                                       (int)strlen(u_str), u_str, AA_REPLID_SIZE, r_str, e_len, e_str);
-                }
-            } else {
-                sds body = sdsempty();
-                size_t cnt = 0;
-                if (server.aa_v_repl) {
-                    listIter li;
-                    listNode *ln;
-                    listRewind(server.aa_v_repl, &li);
-                    while ((ln = listNext(&li)) != NULL) {
-                        aaOriginOffset *v = ln->value;
-                        if (v->offset == 0 &&
-                            (v->origin_replid[0] == '\0' || aaIsAllZeroHex40(v->origin_replid))) {
-                            continue;
-                        }
-                        char vu[AA_SHARD_ID_STR_MAX + 1];
-                        char vr[AA_REPLID_SIZE + 1];
-                        aaShardIdToStr(&v->shard_id, vu);
-                        aaCopyReplid(vr, v->origin_replid);
-                        char pair[192];
-                        int plen = snprintf(pair, sizeof(pair), "%s:%s:%llu:%llu",
-                                            vu, vr, (unsigned long long)v->epoch,
-                                            (unsigned long long)v->offset);
-                        body = sdscatprintf(body, "$%d\r\n%s\r\n", plen, pair);
-                        cnt++;
+            if (caps_ok) {
+                if ((server.aa_self_fenced_quorum_loss && !aaIsHardFenced()) ||
+                    (server.aa_restore_awaiting_hlc_sync && !link->has_hlc_probed)) {
+                    if (aaSendPeerProbe(link, conn) != C_OK) {
+                        sdsfree(line);
+                        return;
                     }
-                }
-                if (cnt == 0) {
-                    sdsfree(body);
-                    req = sdscatprintf(sdsempty(),
-                                       "*5\r\n$8\r\nPSYNC_AA\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n$1\r\n?\r\n",
-                                       (int)strlen(u_str), u_str, AA_REPLID_SIZE, r_str, e_len, e_str);
-                } else {
-                    char c_str[32];
-                    int c_len = snprintf(c_str, sizeof(c_str), "%zu", cnt);
-                    req = sdscatprintf(sdsempty(),
-                                       "*%zu\r\n$8\r\nPSYNC_AA\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n",
-                                       5 + cnt, (int)strlen(u_str), u_str, AA_REPLID_SIZE, r_str, e_len, e_str, c_len, c_str);
-                    req = sdscatlen(req, body, sdslen(body));
-                    sdsfree(body);
+                } else if (aaSendPeerPsyncOrFullsync(link, conn) != C_OK) {
+                    sdsfree(line);
+                    return;
                 }
             }
-            link->state = AA_PEER_STATE_WAIT_PSYNC;
-            if (aaPeerQueueWrite(link, conn, req, sdslen(req)) != C_OK) {
-                sdsfree(req);
+        } else if (link->state == AA_PEER_STATE_WAIT_PROBE) {
+            if (!strncmp(line, "-AARETIRED", 10)) {
+                link->retired = 1;
+                link->next_connect_mstime = 0;
+                aaSetLinkError(link, aaFindKnownPeerForLink(link), "stream-retired");
+                serverLog(LL_WARNING, "AA: Peer %s:%d reported stream retired on probe; stopping reconnects",
+                          link->host, link->port);
                 sdsfree(line);
+                aaPeerLinkResetConn(link);
                 return;
             }
-            sdsfree(req);
+            if (!strncmp(line, "-DUPLICATE_SHARD_ID", 19)) {
+                server.aa_duplicate_shard_id_total++;
+                long long bo = aaNextJitteredBackoff(&link->auth_backoff_ms);
+                link->next_connect_mstime = mstime() + bo;
+                aaSetLinkError(link, aaFindKnownPeerForLink(link), "duplicate-shard-id");
+                serverLog(LL_WARNING, "AA: Peer %s:%d rejected aa-probe: %s", link->host, link->port, line);
+                sdsfree(line);
+                aaPeerLinkResetConn(link);
+                return;
+            }
+            if (strncmp(line, "+OK ", 4) != 0) {
+                long long bo = aaNextJitteredBackoff(&link->auth_backoff_ms);
+                link->next_connect_mstime = mstime() + bo;
+                aaSetLinkError(link, aaFindKnownPeerForLink(link), line);
+                sdsfree(line);
+                aaPeerLinkResetConn(link);
+                return;
+            }
+            const char *p1 = line + 4;
+            const char *sp1 = strchr(p1, ' ');
+            const char *sp2 = sp1 ? strchr(sp1 + 1, ' ') : NULL;
+            const char *sp3 = sp2 ? strchr(sp2 + 1, ' ') : NULL;
+            const char *sp4 = sp3 ? strchr(sp3 + 1, ' ') : NULL;
+            aaShardId puuid;
+            uint64_t pdep = 0, pepoch = 0, phlc = 0;
+            if (!sp1 || !sp2 || !sp3 || sp4 ||
+                aaShardIdFromStr(p1, (size_t)(sp1 - p1), &puuid) != C_OK ||
+                !aaShardIdIsValid(&puuid) ||
+                aaShardIdEq(&puuid, &server.aa_shard_id) ||
+                !aaParseStrictProbeU64(sp1 + 1, (size_t)(sp2 - (sp1 + 1)), &pdep) ||
+                pdep < 1 || pdep > 65534 ||
+                !aaParseStrictProbeU64(sp2 + 1, (size_t)(sp3 - (sp2 + 1)), &pepoch) ||
+                !aaParseStrictProbeU64(sp3 + 1, strlen(sp3 + 1), &phlc)) {
+                long long bo = aaNextJitteredBackoff(&link->auth_backoff_ms);
+                link->next_connect_mstime = mstime() + bo;
+                aaSetLinkError(link, aaFindKnownPeerForLink(link), "invalid-probe-reply");
+                sdsfree(line);
+                aaPeerLinkResetConn(link);
+                return;
+            }
+            if ((link->has_peer_uuid && !aaShardIdEq(&link->peer_shard_id, &puuid)) ||
+                (link->peer_deployment_id != 0 && link->peer_deployment_id != (uint16_t)pdep)) {
+                long long bo = aaNextJitteredBackoff(&link->auth_backoff_ms);
+                link->next_connect_mstime = mstime() + bo;
+                aaSetLinkError(link, aaFindKnownPeerForLink(link), "probe-identity-mismatch");
+                sdsfree(line);
+                aaPeerLinkResetConn(link);
+                return;
+            }
+            aaKnownPeer *existing_kp = aaFindKnownPeer(&puuid);
+            if ((existing_kp && existing_kp->retired) || aaIsShardIdRetired(&puuid)) {
+                link->retired = 1;
+                link->next_connect_mstime = 0;
+                aaSetLinkError(link, existing_kp, "stream-retired");
+                serverLog(LL_WARNING, "AA: Peer %s:%d reported retired shard_id on aa-probe; stopping reconnects",
+                          link->host, link->port);
+                sdsfree(line);
+                aaPeerLinkResetConn(link);
+                return;
+            }
+            if (existing_kp && existing_kp->deployment_id != 0 && existing_kp->deployment_id != (uint16_t)pdep) {
+                server.aa_duplicate_shard_id_total++;
+                long long bo = aaNextJitteredBackoff(&link->auth_backoff_ms);
+                link->next_connect_mstime = mstime() + bo;
+                aaSetLinkError(link, existing_kp, "duplicate-shard-id");
+                serverLog(LL_WARNING, "AA: Rejecting aa-probe from %s:%d due to cross-deployment duplicate shard_id",
+                          link->host, link->port);
+                sdsfree(line);
+                aaPeerLinkResetConn(link);
+                return;
+            }
+            mstime_t now = mstime();
+            if (hlcReceive(&server.aa_clock, phlc, now, server.aa_max_clock_skew_ms, NULL) != C_OK) {
+                static mstime_t last_probe_skew_warn = 0;
+                if (now - last_probe_skew_warn >= 5000) {
+                    last_probe_skew_warn = now;
+                    serverLog(LL_WARNING,
+                              "AA: Rejected aa-probe HLC=%llu from %s:%d (exceeds aa-max-clock-skew-ms=%lld)",
+                              (unsigned long long)phlc, link->host, link->port,
+                              (long long)server.aa_max_clock_skew_ms);
+                }
+                long long bo = aaNextJitteredBackoff(&link->skew_backoff_ms);
+                link->next_connect_mstime = now + bo;
+                aaSetLinkError(link, aaFindKnownPeerForLink(link), "probe-clock-skew");
+                sdsfree(line);
+                aaPeerLinkResetConn(link);
+                return;
+            }
+            link->peer_shard_id = puuid;
+            link->has_peer_uuid = 1;
+            link->peer_deployment_id = (uint16_t)pdep;
+            aaKnownPeer *kp = aaGetOrCreateKnownPeerEx(&link->peer_shard_id, link->peer_deployment_id, 0, AA_KP_CAP_HARD);
+            if (kp && !kp->retired && kp->deployment_id == (uint16_t)pdep) {
+                kp->last_quorum_probe_mstime = now;
+            }
+            link->has_hlc_probed = 1;
+            link->probe_inflight = 0;
+            link->last_probe_recv = now;
+            link->last_connect_try = now;
+            aaMaybeClearRestoreAwaitingHlcSync();
+            if (!(server.aa_self_fenced_quorum_loss && !aaIsHardFenced())) {
+                if (aaSendPeerPsyncOrFullsync(link, conn) != C_OK) {
+                    sdsfree(line);
+                    return;
+                }
+            }
         } else if (link->state == AA_PEER_STATE_WAIT_PSYNC) {
             if (!strncmp(line, "-DUPLICATE_SHARD_ID", 19)) {
                 server.aa_duplicate_shard_id_total++;
@@ -7848,7 +8273,7 @@ static void aaPeerSyncHandler(connection *conn) {
 void aaConnectPeerLink(aaPeerLink *link) {
     /* Refuse outbound peer dials while not primary so an HA standby never
      * advertises a throwaway pre-FULLRESYNC shard_id. */
-    if (!link || link->state != AA_PEER_STATE_NONE || aaIsNodeFenced() || !iAmPrimary() || link->retired) return;
+    if (!link || link->state != AA_PEER_STATE_NONE || aaIsHardFenced() || !iAmPrimary() || link->retired) return;
     if (!server.tls_replication && !server.aa_allow_insecure_plaintext) {
         server.aa_peer_tls_failures_total++;
         long long bo = aaNextJitteredBackoff(&link->auth_backoff_ms);
@@ -7969,6 +8394,11 @@ typedef struct aaMergedObsDep {
 static int aaPeerIsActive(const aaKnownPeer *p) {
     return (p && p->active_in_quorum && !p->reintegration_fenced && !p->retired &&
             !aaShardIdEq(&p->shard_id, &server.aa_shard_id));
+}
+
+static long long aaPeerEffLastSeen(const aaKnownPeer *p) {
+    if (!p) return 0;
+    return (p->last_fwd_mstime > p->last_ack_mstime) ? p->last_fwd_mstime : p->last_ack_mstime;
 }
 
 static void aaBuildMergedAckState(hashtable **out_fwd,
@@ -8919,7 +9349,7 @@ uint64_t aaComputeOriginStableHorizon(const aaShardId *shard_uuid) {
         hashtableCleanupIterator(&fit);
     }
 
-    long long tau_eject = 0;
+    long long tau_eject = server.aa_peer_eject_timeout_ms;
     mstime_t now = mstime();
     uint64_t min_hlc = UINT64_MAX;
     int active_cnt = 0;
@@ -9546,9 +9976,13 @@ static sds aaFormatObsDepsForRecipient(const hashtable *merged_deps, const aaSha
 }
 
 static void aaSendPeriodicAcks(void) {
-    if (!server.aa_enabled || aaIsNodeFenced() || !server.aa_peer_links) return;
+    if (!server.aa_enabled || aaIsHardFenced() || !server.aa_peer_links) return;
     mstime_t now = mstime();
     long long ack_interval = 1000;
+    if (server.aa_peer_eject_timeout_ms > 0 && server.aa_peer_eject_timeout_ms / 3 < ack_interval) {
+        ack_interval = server.aa_peer_eject_timeout_ms / 3;
+        if (ack_interval < 100) ack_interval = 100;
+    }
     hashtable *merged_fwd = NULL;
     hashtable *merged_deps = NULL;
     int built = 0;
@@ -9659,6 +10093,522 @@ static void aaSendPeriodicAcks(void) {
     if (merged_deps) hashtableRelease(merged_deps);
 }
 
+static void aaCheckSelfFenceQuorumLoss(mstime_t now) {
+    long long silence_thresh = (server.aa_peer_eject_timeout_ms > 0)
+                                   ? (server.aa_peer_eject_timeout_ms / 2)
+                                   : 0;
+    if (!server.aa_self_fence_on_quorum_loss || !server.aa_known_peers || silence_thresh <= 0) {
+        server.aa_quorum_loss_since_mstime = 0;
+        server.aa_quorum_heal_since_mstime = 0;
+        if (server.aa_self_fenced_quorum_loss) {
+            server.aa_self_fenced_quorum_loss = 0;
+            aaSetPullPauseReason(AA_PULL_PAUSE_FENCED, 0);
+        }
+        return;
+    }
+    int total = 1; /* include self */
+    int reachable = 1;
+    listIter li;
+    listNode *ln;
+    listRewind(server.aa_known_peers, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        aaKnownPeer *p = ln->value;
+        /* Exclude retired and never-connected peers from quorum total while keeping
+         * reintegration_fenced peers inside total (fail-closed). */
+        if (p->retired || (!p->active_in_quorum && !p->reintegration_fenced)) continue;
+        total++;
+        long long last_seen = p->last_quorum_probe_mstime;
+        if (!p->reintegration_fenced) {
+            long long eff = aaPeerEffLastSeen(p);
+            if (eff > last_seen) last_seen = eff;
+        } else if (p->last_direct_ack_recv_mstime > last_seen) {
+            last_seen = p->last_direct_ack_recv_mstime;
+        }
+        if (last_seen > 0 && (now - last_seen) <= silence_thresh) {
+            reachable++;
+        }
+    }
+    if (total <= 1 || reachable * 2 > total) {
+        server.aa_quorum_loss_since_mstime = 0;
+        if (server.aa_self_fenced_quorum_loss) {
+            if (server.aa_quorum_heal_since_mstime == 0) {
+                server.aa_quorum_heal_since_mstime = now;
+            } else if ((now - server.aa_quorum_heal_since_mstime) >= AA_QUORUM_HEAL_STABLE_MS) {
+                server.aa_self_fenced_quorum_loss = 0;
+                server.aa_quorum_heal_since_mstime = 0;
+                aaSetPullPauseReason(AA_PULL_PAUSE_FENCED, 0);
+                serverLog(LL_NOTICE, "AA: Cleared quorum-loss self-fence after %d ms stable majority (reachable=%d/%d)",
+                          AA_QUORUM_HEAL_STABLE_MS, reachable, total);
+            }
+        } else {
+            server.aa_quorum_heal_since_mstime = 0;
+        }
+        return;
+    }
+    server.aa_quorum_heal_since_mstime = 0;
+    if (server.aa_quorum_loss_since_mstime == 0) {
+        server.aa_quorum_loss_since_mstime = now;
+    } else if ((now - server.aa_quorum_loss_since_mstime) > silence_thresh) {
+        if (!server.aa_self_fenced_quorum_loss) {
+            server.aa_self_fenced_quorum_loss = 1;
+            aaSetPullPauseReason(AA_PULL_PAUSE_FENCED, 1);
+            serverLog(LL_WARNING, "AA: Self-fenced due to quorum loss (reachable=%d/%d)", reachable, total);
+        }
+    }
+}
+
+typedef struct aaDepBytesItem {
+    uint16_t dep;
+    uint64_t bytes;
+} aaDepBytesItem;
+
+static int aaDepBytesItemCmp(const void *a, const void *b) {
+    const aaDepBytesItem *x = a;
+    const aaDepBytesItem *y = b;
+    if (x->bytes != y->bytes) return (x->bytes > y->bytes) ? -1 : 1;
+    return (x->dep < y->dep) ? -1 : (x->dep > y->dep ? 1 : 0);
+}
+
+static uint64_t aaEmergencyPeerSafeForOrigin(const aaKnownPeer *p,
+                                             const aaShardId *origin_id,
+                                             int fsync_gated,
+                                             hashtable *merged_fwd,
+                                             long long tau_eject,
+                                             mstime_t now) {
+    int is_self = aaShardIdEq(origin_id, &server.aa_shard_id);
+    aaOriginOffset *local_v = aaFindVRepl(origin_id);
+    uint64_t local_off = local_v ? (fsync_gated ? local_v->durable_offset : local_v->offset) : 0;
+    int idle_zero_origin = (!is_self &&
+                            (local_v == NULL ||
+                             (local_v->offset == 0 && local_v->durable_offset == 0 &&
+                              local_v->epoch == 0 && aaReplidTag64(local_v->origin_replid) == 0)));
+    aaPeerOriginAck fwd_tmp;
+    const aaPeerOriginAck *ack_p = NULL;
+    int obs_fresh_direct = (p->has_direct_ack &&
+                            (tau_eject <= 0 || (now - p->last_ack_mstime) <= tau_eject));
+    if (obs_fresh_direct) {
+        ack_p = aaPeerLookupOriginAckEntry(p, origin_id);
+    } else if (merged_fwd) {
+        aaFwdPairKey probe = {.observer_id = p->shard_id, .origin_id = *origin_id};
+        void *found = NULL;
+        if (hashtableFind(merged_fwd, &probe, &found)) {
+            const aaMergedFwdEntry *m = found;
+            memset(&fwd_tmp, 0, sizeof(fwd_tmp));
+            fwd_tmp.shard_id = *origin_id;
+            fwd_tmp.epoch = m->epoch;
+            fwd_tmp.replid_tag = m->replid_tag;
+            fwd_tmp.acked_offset = m->acked_offset;
+            fwd_tmp.acked_hlc = m->acked_hlc;
+            fwd_tmp.conflict = m->conflict;
+            ack_p = &fwd_tmp;
+        }
+    }
+    if (!ack_p || ack_p->conflict || ack_p->acked_hlc == 0) return 0;
+    if (is_self) {
+        uint64_t self_tag = aaReplidTag64(server.replid);
+        uint64_t self_epoch = aaCurrentEpoch();
+        if (self_tag == 0 || ack_p->epoch != self_epoch || ack_p->replid_tag != self_tag) return 0;
+        if (ack_p->acked_offset > local_off) return 0;
+        return ack_p->acked_hlc;
+    }
+    if (idle_zero_origin) {
+        if (ack_p->acked_offset != 0) return 0;
+        aaKnownPeer *okp = aaFindKnownPeer(origin_id);
+        if (okp && okp->last_ack_replid[0] != '\0' && !aaIsAllZeroHex40(okp->last_ack_replid)) {
+            if (ack_p->epoch != okp->last_ack_epoch ||
+                ack_p->replid_tag != aaReplidTag64(okp->last_ack_replid)) {
+                return 0;
+            }
+        }
+        return ack_p->acked_hlc;
+    }
+    uint64_t ltag = aaReplidTag64(local_v->origin_replid);
+    if (ltag == 0 || ack_p->epoch != local_v->epoch || ack_p->replid_tag != ltag) return 0;
+    return ack_p->acked_hlc;
+}
+
+static void aaAppendUniqueShardId(aaShardId **arr, size_t *cnt, size_t *cap, const aaShardId *id) {
+    if (!id || !aaShardIdIsValid(id)) return;
+    for (size_t i = 0; i < *cnt; i++) {
+        if (aaShardIdEq(&(*arr)[i], id)) return;
+    }
+    if (*cnt >= *cap) {
+        size_t ncap = (*cap == 0) ? 16 : (*cap * 2);
+        *arr = zrealloc(*arr, ncap * sizeof(aaShardId));
+        *cap = ncap;
+    }
+    (*arr)[(*cnt)++] = *id;
+}
+
+static void aaCollectOriginsForDep(uint16_t target_dep, int all_zero_horizon_only, aaShardId **out_arr, size_t *out_cnt) {
+    aaShardId *arr = NULL;
+    size_t cnt = 0, cap = 0;
+    if (all_zero_horizon_only || (uint16_t)server.aa_deployment_id == target_dep) {
+        if (!all_zero_horizon_only || aaComputeOriginStableHorizon(&server.aa_shard_id) == 0) {
+            aaAppendUniqueShardId(&arr, &cnt, &cap, &server.aa_shard_id);
+        }
+    }
+    if (server.aa_v_repl) {
+        listIter li;
+        listNode *ln;
+        listRewind(server.aa_v_repl, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            aaOriginOffset *v = ln->value;
+            if (!all_zero_horizon_only && v->deployment_id != target_dep) continue;
+            if (all_zero_horizon_only && aaComputeOriginStableHorizon(&v->shard_id) != 0) continue;
+            aaAppendUniqueShardId(&arr, &cnt, &cap, &v->shard_id);
+        }
+    }
+    if (server.aa_origin_backlogs) {
+        listIter li;
+        listNode *ln;
+        listRewind(server.aa_origin_backlogs, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            aaOriginBacklog *b = ln->value;
+            if (!all_zero_horizon_only && b->deployment_id != target_dep) continue;
+            if (all_zero_horizon_only && aaComputeOriginStableHorizon(&b->shard_id) != 0) continue;
+            aaAppendUniqueShardId(&arr, &cnt, &cap, &b->shard_id);
+        }
+    }
+    if (server.aa_known_peers) {
+        listIter li;
+        listNode *ln;
+        listRewind(server.aa_known_peers, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            aaKnownPeer *kp = ln->value;
+            if (kp->retired) continue;
+            if (!all_zero_horizon_only && kp->deployment_id != target_dep) continue;
+            if (all_zero_horizon_only && aaComputeOriginStableHorizon(&kp->shard_id) != 0) continue;
+            aaAppendUniqueShardId(&arr, &cnt, &cap, &kp->shard_id);
+        }
+    }
+    *out_arr = arr;
+    *out_cnt = cnt;
+}
+
+static aaKnownPeer *aaSelectEmergencyEjectVictim(mstime_t now, int has_foreign_fwd_ov) {
+    if (!server.aa_known_peers) return NULL;
+    aaKnownPeer **elig = NULL;
+    size_t elig_cnt = 0, elig_cap = 0;
+    listIter li;
+    listNode *ln;
+    listRewind(server.aa_known_peers, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        aaKnownPeer *p = ln->value;
+        if (!p->active_in_quorum || p->reintegration_fenced || p->retired) continue;
+        if (!p->has_direct_ack && has_foreign_fwd_ov) continue;
+        if ((now - p->last_progress_mstime) < server.aa_emergency_eject_min_silence_ms) continue;
+        if (elig_cnt >= elig_cap) {
+            size_t ncap = elig_cap ? elig_cap * 2 : 8;
+            elig = zrealloc(elig, ncap * sizeof(*elig));
+            elig_cap = ncap;
+        }
+        elig[elig_cnt++] = p;
+    }
+    if (elig_cnt == 0) {
+        zfree(elig);
+        return NULL;
+    }
+    if (elig_cnt == 1) {
+        aaKnownPeer *only = elig[0];
+        zfree(elig);
+        return only;
+    }
+
+    uint64_t *dep_bytes = zcalloc(65535 * sizeof(uint64_t));
+    serverDb *db;
+    forEachCreatedDb(db) {
+        if (!db->tombstones || kvstoreSize(db->tombstones) == 0) continue;
+        kvstoreIterator *it = kvstoreIteratorInit(db->tombstones, HASHTABLE_ITER_SAFE);
+        void *entry;
+        while (kvstoreIteratorNext(it, &entry)) {
+            aaTombstone *t = entry;
+            if (t->deployment_id == 0 || t->deployment_id > 65534) continue;
+            dep_bytes[t->deployment_id] += (uint64_t)zmalloc_size(t);
+        }
+        kvstoreIteratorRelease(it);
+    }
+
+    aaDepBytesItem *deps = NULL;
+    size_t dep_cnt = 0, dep_cap = 0;
+    for (uint32_t d = 1; d <= 65534; d++) {
+        if (dep_bytes[d] == 0) continue;
+        if (dep_cnt >= dep_cap) {
+            size_t ncap = dep_cap ? dep_cap * 2 : 16;
+            deps = zrealloc(deps, ncap * sizeof(*deps));
+            dep_cap = ncap;
+        }
+        deps[dep_cnt].dep = (uint16_t)d;
+        deps[dep_cnt].bytes = dep_bytes[d];
+        dep_cnt++;
+    }
+    zfree(dep_bytes);
+    if (dep_cnt > 1) qsort(deps, dep_cnt, sizeof(*deps), aaDepBytesItemCmp);
+
+    hashtable *merged_fwd = NULL;
+    int local_ov = 0;
+    aaBuildMergedAckState(&merged_fwd, NULL, &local_ov, NULL, 0, 0);
+    if (local_ov && merged_fwd) {
+        hashtableRelease(merged_fwd);
+        merged_fwd = NULL;
+    }
+
+    int fsync_gated = aaIsFsyncGated();
+    long long tau_eject = server.aa_peer_eject_timeout_ms;
+    uint64_t global_floor = aaComputeGlobalCausalFloor();
+
+    aaShardId *chosen_origins = NULL;
+    size_t chosen_origin_cnt = 0;
+    aaShardId *fallback_origins = NULL;
+    size_t fallback_origin_cnt = 0;
+
+    for (size_t di = 0; di < dep_cnt; di++) {
+        uint16_t d = deps[di].dep;
+        uint64_t dep_h = aaComputeDeploymentStableHorizon(d);
+        int use_global_zero = (global_floor == 0 && dep_h > 0);
+        aaShardId *origins = NULL;
+        size_t ocnt = 0;
+        aaCollectOriginsForDep(d, use_global_zero, &origins, &ocnt);
+        if (ocnt == 0) {
+            zfree(origins);
+            continue;
+        }
+        int has_disc = 0;
+        for (size_t oi = 0; oi < ocnt; oi++) {
+            uint64_t min_s = UINT64_MAX, max_s = 0;
+            for (size_t pi = 0; pi < elig_cnt; pi++) {
+                uint64_t ps = aaEmergencyPeerSafeForOrigin(elig[pi], &origins[oi], fsync_gated,
+                                                           merged_fwd, tau_eject, now);
+                if (ps < min_s) min_s = ps;
+                if (ps > max_s) max_s = ps;
+            }
+            if (min_s < max_s) {
+                has_disc = 1;
+                break;
+            }
+        }
+        if (has_disc) {
+            chosen_origins = origins;
+            chosen_origin_cnt = ocnt;
+            break;
+        }
+        if (!fallback_origins) {
+            fallback_origins = origins;
+            fallback_origin_cnt = ocnt;
+        } else {
+            zfree(origins);
+        }
+    }
+    if (!chosen_origins && fallback_origins) {
+        chosen_origins = fallback_origins;
+        chosen_origin_cnt = fallback_origin_cnt;
+        fallback_origins = NULL;
+        fallback_origin_cnt = 0;
+    }
+    zfree(fallback_origins);
+    zfree(deps);
+
+    aaKnownPeer *victim = NULL;
+    if (chosen_origins && chosen_origin_cnt > 0) {
+        uint64_t *max_safe_o = zcalloc(chosen_origin_cnt * sizeof(uint64_t));
+        uint8_t *active_o = zcalloc(chosen_origin_cnt * sizeof(uint8_t));
+        for (size_t oi = 0; oi < chosen_origin_cnt; oi++) {
+            aaOriginOffset *lv = aaFindVRepl(&chosen_origins[oi]);
+            active_o[oi] = (aaShardIdEq(&chosen_origins[oi], &server.aa_shard_id) ||
+                            (lv != NULL && lv->offset > 0)) ? 1 : 0;
+            uint64_t mx = 0;
+            for (size_t pi = 0; pi < elig_cnt; pi++) {
+                uint64_t ps = aaEmergencyPeerSafeForOrigin(elig[pi], &chosen_origins[oi], fsync_gated,
+                                                           merged_fwd, tau_eject, now);
+                if (ps > mx) mx = ps;
+            }
+            max_safe_o[oi] = mx;
+        }
+        int best_blocks_active = -1;
+        uint64_t best_min_active_safe = UINT64_MAX;
+        int best_blocks_tomb = -1;
+        uint64_t best_min_safe = UINT64_MAX;
+        for (size_t pi = 0; pi < elig_cnt; pi++) {
+            aaKnownPeer *p = elig[pi];
+            int blocks_active = 0, blocks_tomb = 0;
+            uint64_t min_active_safe = UINT64_MAX;
+            uint64_t min_safe = UINT64_MAX;
+            for (size_t oi = 0; oi < chosen_origin_cnt; oi++) {
+                uint64_t ps = aaEmergencyPeerSafeForOrigin(p, &chosen_origins[oi], fsync_gated,
+                                                           merged_fwd, tau_eject, now);
+                if (ps < min_safe) min_safe = ps;
+                if (ps == 0 || ps < max_safe_o[oi]) blocks_tomb = 1;
+                if (active_o[oi]) {
+                    if (ps < min_active_safe) min_active_safe = ps;
+                    if (ps == 0 || ps < max_safe_o[oi]) blocks_active = 1;
+                }
+            }
+            int better = 0;
+            if (!victim) {
+                better = 1;
+            } else if (blocks_active != best_blocks_active) {
+                better = (blocks_active > best_blocks_active);
+            } else if (min_active_safe != best_min_active_safe) {
+                better = (min_active_safe < best_min_active_safe);
+            } else if (blocks_tomb != best_blocks_tomb) {
+                better = (blocks_tomb > best_blocks_tomb);
+            } else if (min_safe != best_min_safe) {
+                better = (min_safe < best_min_safe);
+            } else if (p->last_acked_hlc < victim->last_acked_hlc) {
+                better = 1;
+            }
+            if (better) {
+                victim = p;
+                best_blocks_active = blocks_active;
+                best_min_active_safe = min_active_safe;
+                best_blocks_tomb = blocks_tomb;
+                best_min_safe = min_safe;
+            }
+        }
+        zfree(max_safe_o);
+        zfree(active_o);
+    } else {
+        for (size_t pi = 0; pi < elig_cnt; pi++) {
+            aaKnownPeer *p = elig[pi];
+            if (!victim || p->last_acked_hlc < victim->last_acked_hlc) victim = p;
+        }
+    }
+
+    zfree(chosen_origins);
+    if (merged_fwd) hashtableRelease(merged_fwd);
+    zfree(elig);
+    return victim;
+}
+
+static void aaTombstoneGcCycleInner(void);
+
+static void aaTombstoneGcCycle(void) {
+    if (!server.aa_enabled || server.aa_incr_load != NULL) return;
+    long long gc_start_us = ustime();
+    aaTombstoneGcCycleInner();
+    latencyAddSampleIfNeeded("aa_crdt_gc_sweep", ustime() - gc_start_us);
+}
+
+static void aaTombstoneGcCycleInner(void) {
+    mstime_t now = mstime();
+    aaCheckSelfFenceQuorumLoss(now);
+
+    /* 1. Lease ejection on unreachable peers past tau_eject. */
+    typedef struct aaSavedPeerEject {
+        aaKnownPeer *p;
+        int prev_active;
+        int prev_fenced;
+    } aaSavedPeerEject;
+    long long prev_last_eject = server.aa_last_eject_mstime;
+    aaSavedPeerEject stack_saved[64];
+    aaSavedPeerEject *saved = stack_saved;
+    size_t saved_count = 0, saved_cap = 64;
+    listIter li;
+    listNode *ln;
+    int ejected_any = 0;
+    listRewind(server.aa_known_peers, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        aaKnownPeer *p = ln->value;
+        if (p->retired) continue;
+        if (p->active_in_quorum && !p->reintegration_fenced && server.aa_peer_eject_timeout_ms > 0 &&
+            (now - aaPeerEffLastSeen(p)) > server.aa_peer_eject_timeout_ms) {
+            if (saved_count >= saved_cap) {
+                size_t ncap = saved_cap * 2;
+                aaSavedPeerEject *nsaved = zmalloc(ncap * sizeof(*nsaved));
+                memcpy(nsaved, saved, saved_count * sizeof(*nsaved));
+                if (saved != stack_saved) zfree(saved);
+                saved = nsaved;
+                saved_cap = ncap;
+            }
+            saved[saved_count].p = p;
+            saved[saved_count].prev_active = p->active_in_quorum;
+            saved[saved_count].prev_fenced = p->reintegration_fenced;
+            saved_count++;
+            p->active_in_quorum = 0;
+            p->reintegration_fenced = 1;
+            server.aa_last_eject_mstime = now;
+            ejected_any = 1;
+            char us[AA_SHARD_ID_STR_MAX + 1];
+            aaShardIdToStr(&p->shard_id, us);
+            serverLog(LL_WARNING, "AA: Ejected peer stream=%s after tau_eject=%lld ms (REINTEGRATION_FENCED)",
+                      us, server.aa_peer_eject_timeout_ms);
+        }
+    }
+
+    /* 2. Paced emergency watermark: at most ONE peer per GC epoch with cooldown + min silence. */
+    if (server.aa_max_tombstone_bytes > 0 &&
+        atomic_load_explicit(&server.aa_tombstone_mem, memory_order_relaxed) >= server.aa_max_tombstone_bytes &&
+        !server.aa_gc_drain_in_progress &&
+        (server.aa_last_eject_mstime == 0 || (now - server.aa_last_eject_mstime) >= server.aa_eject_cooldown_ms)) {
+        int has_foreign_fwd_ov = aaHasActiveForeignFwdOverflow();
+        aaKnownPeer *oldest = aaSelectEmergencyEjectVictim(now, has_foreign_fwd_ov);
+        if (oldest) {
+            if (saved_count >= saved_cap) {
+                size_t ncap = saved_cap * 2;
+                aaSavedPeerEject *nsaved = zmalloc(ncap * sizeof(*nsaved));
+                memcpy(nsaved, saved, saved_count * sizeof(*nsaved));
+                if (saved != stack_saved) zfree(saved);
+                saved = nsaved;
+                saved_cap = ncap;
+            }
+            saved[saved_count].p = oldest;
+            saved[saved_count].prev_active = oldest->active_in_quorum;
+            saved[saved_count].prev_fenced = oldest->reintegration_fenced;
+            saved_count++;
+            oldest->active_in_quorum = 0;
+            oldest->reintegration_fenced = 1;
+            server.aa_last_eject_mstime = now;
+            ejected_any = 1;
+            char us[AA_SHARD_ID_STR_MAX + 1];
+            aaShardIdToStr(&oldest->shard_id, us);
+            serverLog(LL_WARNING, "AA: Emergency tombstone cap hit; fenced lagging peer stream=%s", us);
+        }
+    }
+    if (ejected_any && aaLineageConfSaveAtomic() != C_OK) {
+        for (size_t i = 0; i < saved_count; i++) {
+            saved[i].p->active_in_quorum = saved[i].prev_active;
+            saved[i].p->reintegration_fenced = saved[i].prev_fenced;
+        }
+        server.aa_last_eject_mstime = prev_last_eject;
+        if (saved != stack_saved) zfree(saved);
+        serverLog(LL_WARNING, "AA: Failed to persist peer ejection to aa-lineage.conf; aborting GC purge");
+        return;
+    }
+    if (saved != stack_saved) zfree(saved);
+
+    /* 3. Purge tombstones < min(deployment_horizon, global_causal_floor) across DBs (bounded per tick). */
+    uint64_t global_floor = aaComputeGlobalCausalFloor();
+    if (global_floor == 0) {
+        server.aa_gc_drain_in_progress = 0;
+        return;
+    }
+
+    int hit_batch_cap = 0;
+    serverDb *db;
+    forEachCreatedDb(db) {
+        if (!db->tombstones || kvstoreSize(db->tombstones) == 0) continue;
+        int purged = 0;
+        int max_purge = 1024;
+        kvstoreIterator *it = kvstoreIteratorInit(db->tombstones, HASHTABLE_ITER_SAFE);
+        void *entry;
+        while (purged < max_purge && kvstoreIteratorNext(it, &entry)) {
+            aaTombstone *t = entry;
+            uint64_t reg_h = aaComputeDeploymentStableHorizon(t->deployment_id);
+            uint64_t safe_h = (reg_h > 0 && reg_h < global_floor) ? reg_h : global_floor;
+            if (safe_h > 0 && t->delete_hlc < safe_h) {
+                sds key = t->key_data + t->key_hdr_size;
+                int didx = aaKeyIndex(key, sdslen(key));
+                kvstoreHashtableDelete(db->tombstones, didx, key);
+                purged++;
+            }
+        }
+        if (purged >= max_purge) hit_batch_cap = 1;
+        kvstoreIteratorRelease(it);
+    }
+    server.aa_gc_drain_in_progress = hit_batch_cap;
+    if (global_floor > server.aa_gc_floor_hlc) server.aa_gc_floor_hlc = global_floor;
+}
+
 void aaCron(void) {
     if (!server.aa_enabled) return;
     mstime_t now = mstime();
@@ -9671,9 +10621,56 @@ void aaCron(void) {
             serverLog(LL_WARNING, "AA: Failed flushing pending aa-lineage.conf flags in aaCron");
         }
     }
+    aaCheckSelfFenceQuorumLoss(now);
     aaCheckFencedClients();
-    if (aaIsNodeFenced()) return;
+    if (aaIsHardFenced()) return;
     aaReapOrphanFullSyncPids();
+    if (server.aa_self_fenced_quorum_loss) {
+        long long probe_interval = 500;
+        if (server.aa_peer_eject_timeout_ms > 0 && server.aa_peer_eject_timeout_ms / 4 < probe_interval) {
+            probe_interval = server.aa_peer_eject_timeout_ms / 4;
+            if (probe_interval < 100) probe_interval = 100;
+        }
+        if (server.aa_peer_links) {
+            listIter qli;
+            listNode *qln;
+            listRewind(server.aa_peer_links, &qli);
+            while ((qln = listNext(&qli)) != NULL) {
+                aaPeerLink *link = qln->value;
+                if (link->retired) continue;
+                if (link->state == AA_PEER_STATE_NONE) {
+                    long long ready_at = (link->next_connect_mstime > 0)
+                                             ? link->next_connect_mstime
+                                             : (link->last_connect_try + 500);
+                    if (now >= ready_at) aaConnectPeerLink(link);
+                } else if (link->state == AA_PEER_STATE_WAIT_PROBE) {
+                    if (link->probe_inflight) {
+                        if (link->last_probe_sent > 0 &&
+                            (now - link->last_probe_sent) > AA_PEER_HANDSHAKE_TIMEOUT_MS) {
+                            long long bo = aaNextJitteredBackoff(&link->auth_backoff_ms);
+                            link->next_connect_mstime = now + bo;
+                            aaSetLinkError(link, aaFindKnownPeerForLink(link), "probe-timeout");
+                            aaPeerLinkResetConn(link);
+                        }
+                    } else if (link->conn && (now - link->last_probe_sent) >= probe_interval) {
+                        (void)aaSendPeerProbe(link, link->conn);
+                    }
+                } else if ((link->state >= AA_PEER_STATE_CONNECTING &&
+                            link->state <= AA_PEER_STATE_WAIT_PSYNC) ||
+                           link->state == AA_PEER_STATE_WAIT_CAPS) {
+                    if (link->last_connect_try > 0 &&
+                        (now - link->last_connect_try) > AA_PEER_HANDSHAKE_TIMEOUT_MS) {
+                        long long bo = aaNextJitteredBackoff(&link->auth_backoff_ms);
+                        link->next_connect_mstime = now + bo;
+                        aaSetLinkError(link, aaFindKnownPeerForLink(link), "handshake-timeout");
+                        aaPeerLinkResetConn(link);
+                    }
+                }
+            }
+        }
+        aaSendPeriodicAcks();
+        return;
+    }
     if (server.aa_fullsync_senders && server.aa_fullsync_stall_timeout_ms > 0) {
         listIter fs_li;
         listNode *fs_ln;
@@ -9695,6 +10692,23 @@ void aaCron(void) {
         }
     }
     if (!server.aa_incr_load) aaStartNextWaitingLoader();
+    if ((server.aa_pull_pause_reasons & AA_PULL_PAUSE_OOM) && aaShouldResumeOomPause()) {
+        aaSetPullPauseReason(AA_PULL_PAUSE_OOM, 0);
+    }
+    if (server.aa_pull_pause_reasons == 0 && server.aa_peer_links) {
+        listIter dli;
+        listNode *dln;
+        listRewind(server.aa_peer_links, &dli);
+        while ((dln = listNext(&dli)) != NULL) {
+            aaPeerLink *plink = dln->value;
+            if (plink->retired || plink->state != AA_PEER_STATE_ONLINE ||
+                !plink->icr_client || !plink->recv_buf || sdslen(plink->recv_buf) == 0) {
+                continue;
+            }
+            (void)aaPeerDrainOnlineRecvBuf(plink);
+            if (server.aa_pull_pause_reasons != 0) break;
+        }
+    }
     if (server.aa_peer_links) {
         listIter li;
         listNode *ln;
@@ -9706,6 +10720,21 @@ void aaCron(void) {
                                          ? link->next_connect_mstime
                                          : (link->last_connect_try + 500);
                 if (now >= ready_at) aaConnectPeerLink(link);
+            } else if (!link->retired && link->state == AA_PEER_STATE_WAIT_PROBE) {
+                if (link->probe_inflight) {
+                    if (link->last_probe_sent > 0 &&
+                        (now - link->last_probe_sent) > AA_PEER_HANDSHAKE_TIMEOUT_MS) {
+                        long long bo = aaNextJitteredBackoff(&link->auth_backoff_ms);
+                        link->next_connect_mstime = now + bo;
+                        aaSetLinkError(link, aaFindKnownPeerForLink(link), "probe-timeout");
+                        serverLog(LL_WARNING,
+                                  "AA: Peer %s:%d aa-probe timed out after %lld ms",
+                                  link->host, link->port, (long long)(now - link->last_probe_sent));
+                        aaPeerLinkResetConn(link);
+                    }
+                } else if (link->conn) {
+                    (void)aaSendPeerPsyncOrFullsync(link, link->conn);
+                }
             } else if (!link->retired &&
                        ((link->state >= AA_PEER_STATE_CONNECTING &&
                          link->state <= AA_PEER_STATE_WAIT_PSYNC) ||
@@ -9752,6 +10781,7 @@ void aaCron(void) {
         }
     }
     aaSendPeriodicAcks();
+    aaMaybeClearRestoreAwaitingHlcSync();
     if (server.aa_rewrite_promote_ready && !server.aa_sim_fsync_hold) {
         aaDrainRewritePromoteSnap();
     }
@@ -9773,6 +10803,7 @@ void aaCron(void) {
         post_sync_rw_backoff_ms = 100;
         next_post_sync_rw_retry_ms = 0;
     }
+    aaTombstoneGcCycle();
 }
 
 sds aaFormatVReplString(int durable_only) {
@@ -9844,6 +10875,48 @@ long long aaGetTlsCertExpirySeconds(void) {
     return (rem < 0) ? 0 : rem;
 }
 
+size_t aaComputeMetadataMemTotalBytes(void) {
+    size_t tomb_kv_bytes = 0, ttl_kv_bytes = 0;
+    aaGetKvstoreOverheadBytes(&tomb_kv_bytes, &ttl_kv_bytes);
+    size_t tomb_mem = atomic_load_explicit(&server.aa_tombstone_mem, memory_order_relaxed);
+    size_t ttl_mem = atomic_load_explicit(&server.aa_ttl_meta_mem, memory_order_relaxed);
+    size_t aa_obuf_mem = server.stat_clients_type_memory[CLIENT_TYPE_AA_PEER];
+    return tomb_mem + tomb_kv_bytes + ttl_mem + ttl_kv_bytes +
+           server.aa_dedup_mem + server.aa_backlog_total_bytes +
+           server.aa_outbound_hold_bytes + aa_obuf_mem;
+}
+
+size_t aaGetPausedIcrPeerCount(void) {
+    size_t cnt = 0;
+    if (server.aa_peer_links) {
+        listIter li;
+        listNode *ln;
+        listRewind(server.aa_peer_links, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            aaPeerLink *link = ln->value;
+            if (!link || link->retired) continue;
+            if (link->state == AA_PEER_STATE_ONLINE && server.aa_pull_pause_reasons != 0) {
+                cnt++;
+            }
+        }
+    }
+    if (server.clients) {
+        listIter cli;
+        listNode *cln;
+        listRewind(server.clients, &cli);
+        while ((cln = listNext(&cli)) != NULL) {
+            client *cl = cln->value;
+            if (!cl || !cl->flag.icr_peer || !cl->flag.blocked || !cl->bstate || cl->bstate->btype != BLOCKED_POSTPONE) continue;
+            if (server.aa_pull_pause_reasons != 0 && cl->aa && cl->aa->peer_link &&
+                !cl->aa->peer_link->retired && cl->aa->peer_link->state == AA_PEER_STATE_ONLINE) {
+                continue; /* Already counted above. */
+            }
+            cnt++;
+        }
+    }
+    return cnt;
+}
+
 static void aaComputePeerLagFields(const aaPeerLink *link,
                                    const aaKnownPeer *kp,
                                    mstime_t now,
@@ -9905,17 +10978,115 @@ void aaCommand(client *c) {
             }
         }
     }
+    if (c->argc >= 2 && aaStrEq(c->argv[1], "status")) {
+        if (c->argc != 2) {
+            addReplyErrorObject(c, shared.syntaxerr);
+            return;
+        }
+        mstime_t now = mstime();
+        size_t peers_total = 0, peers_online = 0, peers_retired = 0, peers_missing_ack = 0;
+        long long max_bytes_behind = -1, max_hlc_lag_ms = -1, max_last_ack_age_ms = -1;
+        if (server.aa_peer_links) {
+            listIter li;
+            listNode *ln;
+            listRewind(server.aa_peer_links, &li);
+            while ((ln = listNext(&li)) != NULL) {
+                aaPeerLink *link = ln->value;
+                aaKnownPeer *kp = aaFindKnownPeerForLink(link);
+                if (link->retired) {
+                    peers_retired++;
+                    continue;
+                }
+                peers_total++;
+                if (link->state == AA_PEER_STATE_ONLINE) peers_online++;
+                const char *as = aaPeerAckHealthState(link, kp, now);
+                if (!strcmp(as, "missing")) peers_missing_ack++;
+                long long bb = -1, hl = -1, aa_age = -1;
+                aaComputePeerLagFields(link, kp, now, &bb, &hl, &aa_age, NULL, NULL);
+                if (bb > max_bytes_behind) max_bytes_behind = bb;
+                if (hl > max_hlc_lag_ms) max_hlc_lag_ms = hl;
+                if (aa_age > max_last_ack_age_ms) max_last_ack_age_ms = aa_age;
+            }
+        }
+        int fenced = aaIsNodeFenced();
+        const char *st = "ok";
+        if (fenced) st = "fenced";
+        else if (server.aa_pull_pause_reasons != 0) st = "paused";
+        else if (peers_online < peers_total || server.aa_restore_awaiting_hlc_sync) st = "degraded";
+
+        char self_id[AA_SHARD_ID_STR_MAX + 1];
+        aaShardIdToStr(&server.aa_shard_id, self_id);
+        sds out = sdscatprintf(sdsempty(),
+                               "status:%s\r\n"
+                               "aa_enabled:%d\r\n"
+                               "aa_deployment_id:%d\r\n"
+                               "aa_shard_id:%s\r\n"
+                               "role:%s\r\n"
+                               "aa_fenced:%d\r\n"
+                               "aa_hard_fenced:%d\r\n"
+                               "aa_self_fenced_quorum_loss:%d\r\n"
+                               "aa_restore_awaiting_hlc_sync:%d\r\n"
+                               "aa_pull_pause_reasons:%u\r\n"
+                               "peers_total:%zu\r\n"
+                               "peers_online:%zu\r\n"
+                               "peers_retired:%zu\r\n"
+                               "peers_missing_ack:%zu\r\n"
+                               "aa_active_fullsyncs:%d\r\n"
+                               "max_bytes_behind:%lld\r\n"
+                               "max_hlc_lag_ms:%lld\r\n"
+                               "max_last_ack_age_ms:%lld\r\n"
+                               "outbound_hold_bytes:%zu\r\n"
+                               "aa_metadata_mem_total_bytes:%zu\r\n"
+                               "aa_partial_mset_del_stall_total:%llu\r\n"
+                               "aa_paused_icr_peer_count:%zu\r\n"
+                               "aa_spoofed_admin_aaframe_total:%llu\r\n"
+                               "aa_dropped_bad_dbid_total:%llu\r\n"
+                               "aa_tls_cert_expiry_seconds:%lld\r\n",
+                               st,
+                               server.aa_enabled,
+                               server.aa_deployment_id,
+                               self_id,
+                               iAmPrimary() ? "primary" : "replica",
+                               fenced,
+                               aaIsHardFenced(),
+                               server.aa_self_fenced_quorum_loss,
+                               server.aa_restore_awaiting_hlc_sync,
+                               server.aa_pull_pause_reasons,
+                               peers_total,
+                               peers_online,
+                               peers_retired,
+                               peers_missing_ack,
+                               server.aa_active_fullsyncs,
+                               max_bytes_behind,
+                               max_hlc_lag_ms,
+                               max_last_ack_age_ms,
+                               server.aa_outbound_hold_bytes,
+                               aaComputeMetadataMemTotalBytes(),
+                               (unsigned long long)server.aa_partial_mset_del_stall_total,
+                               aaGetPausedIcrPeerCount(),
+                               (unsigned long long)server.aa_spoofed_admin_aaframe_total,
+                               (unsigned long long)server.aa_dropped_bad_dbid_total,
+                               aaGetTlsCertExpirySeconds());
+        addReplyBulkSds(c, out);
+        return;
+    }
     if (c->argc >= 2 && aaStrEq(c->argv[1], "info")) {
         if (c->argc != 2) {
             addReplyErrorObject(c, shared.syntaxerr);
             return;
         }
         size_t tombs = 0, ttl_metas = 0;
+        size_t tomb_kv_bytes = 0, ttl_kv_bytes = 0;
         serverDb *db;
         forEachCreatedDb(db) {
             if (db->tombstones) tombs += kvstoreSize(db->tombstones);
             if (db->ttl_meta) ttl_metas += kvstoreSize(db->ttl_meta);
         }
+        aaGetKvstoreOverheadBytes(&tomb_kv_bytes, &ttl_kv_bytes);
+        size_t tomb_mem = atomic_load_explicit(&server.aa_tombstone_mem, memory_order_relaxed);
+        size_t ttl_mem = atomic_load_explicit(&server.aa_ttl_meta_mem, memory_order_relaxed);
+        size_t aa_obuf_mem = server.stat_clients_type_memory[CLIENT_TYPE_AA_PEER];
+        size_t aa_meta_total = aaComputeMetadataMemTotalBytes();
         size_t retired_cnt = 0;
         if (server.aa_known_peers) {
             listIter rli;
@@ -9952,13 +11123,27 @@ void aaCommand(client *c) {
                                 "aa_duplicate_shard_id_total:%llu\r\n"
                                 "aa_overflow_drop_total:%llu\r\n"
                                 "aa_zombie_write_fenced:%d\r\n"
+                                "aa_self_fenced_quorum_loss:%d\r\n"
+                                "aa_quorum_heal_since_mstime:%lld\r\n"
+                                "aa_restore_awaiting_hlc_sync:%d\r\n"
                                 "last_hlc:%llu\r\n"
                                 "local_borrowed_ms:%lld\r\n"
                                 "borrow_stalls_total:%llu\r\n"
                                 "skew_rejections_total:%llu\r\n"
                                 "tombstone_count:%zu\r\n"
                                 "tombstone_mem_bytes:%zu\r\n"
+                                "tombstone_kvstore_bytes:%zu\r\n"
                                 "ttl_meta_count:%zu\r\n"
+                                "ttl_meta_mem_bytes:%zu\r\n"
+                                "ttl_meta_kvstore_bytes:%zu\r\n"
+                                "aa_dedup_mem_bytes:%zu\r\n"
+                                "aa_clients_obuf_bytes:%zu\r\n"
+                                "aa_metadata_mem_total_bytes:%zu\r\n"
+                                "aa_pull_pause_reasons:%u\r\n"
+                                "aa_oom_backpressure_events_total:%llu\r\n"
+                                "aa_spoofed_admin_aaframe_total:%llu\r\n"
+                                "aa_unexpected_evict_blocked_total:%llu\r\n"
+                                "aa_tls_reloads_total:%llu\r\n"
                                 "stable_horizon_hlc:%llu\r\n"
                                 "applied_hlc_watermark:%llu\r\n"
                                 "durable_hlc_watermark:%llu\r\n"
@@ -9999,6 +11184,7 @@ void aaCommand(client *c) {
                                 "aa_acked_origins_cap_reject_total:%llu\r\n"
                                 "aa_dropped_bad_dbid_total:%llu\r\n"
                                 "aa_partial_mset_del_stall_total:%llu\r\n"
+                                "aa_paused_icr_peer_count:%zu\r\n"
                                 "aa_tls_cert_expiry_seconds:%lld\r\n"
                                 "v_repl:%s\r\n"
                                 "v_repl_fsync:%s\r\n"
@@ -10019,13 +11205,27 @@ void aaCommand(client *c) {
                                 (unsigned long long)server.aa_duplicate_shard_id_total,
                                 (unsigned long long)server.aa_overflow_drop_total,
                                 server.aa_zombie_write_fenced,
+                                server.aa_self_fenced_quorum_loss,
+                                server.aa_quorum_heal_since_mstime,
+                                server.aa_restore_awaiting_hlc_sync,
                                 (unsigned long long)server.aa_clock.last_hlc,
                                 (long long)server.aa_clock.local_borrowed_ms,
                                 (unsigned long long)server.aa_clock.borrow_stalls_total,
                                 (unsigned long long)server.aa_clock.skew_rejections_total,
                                 tombs,
-                                atomic_load_explicit(&server.aa_tombstone_mem, memory_order_relaxed),
+                                tomb_mem,
+                                tomb_kv_bytes,
                                 ttl_metas,
+                                ttl_mem,
+                                ttl_kv_bytes,
+                                server.aa_dedup_mem,
+                                aa_obuf_mem,
+                                aa_meta_total,
+                                server.aa_pull_pause_reasons,
+                                (unsigned long long)server.aa_oom_backpressure_events_total,
+                                (unsigned long long)server.aa_spoofed_admin_aaframe_total,
+                                (unsigned long long)server.aa_unexpected_evict_blocked_total,
+                                (unsigned long long)server.aa_tls_reloads_total,
                                 (unsigned long long)aaComputeStableHorizon(),
                                 (unsigned long long)server.aa_applied_hlc_watermark,
                                 (unsigned long long)server.aa_durable_hlc_watermark,
@@ -10066,6 +11266,7 @@ void aaCommand(client *c) {
                                 (unsigned long long)server.aa_acked_origins_cap_reject_total,
                                 (unsigned long long)server.aa_dropped_bad_dbid_total,
                                 (unsigned long long)server.aa_partial_mset_del_stall_total,
+                                aaGetPausedIcrPeerCount(),
                                 aaGetTlsCertExpirySeconds(),
                                 vr,
                                 vrd,
@@ -10349,19 +11550,148 @@ void aaCommand(client *c) {
             long port = 0;
             if (getRangeLongFromObjectOrReply(c, c->argv[4], 1, 65535, &port, NULL) != C_OK) return;
             const char *host = objectGetVal(c->argv[3]);
-            int deleted = 0;
-            listIter li;
-            listNode *ln;
-            listRewind(server.aa_peer_links, &li);
-            while ((ln = listNext(&li)) != NULL) {
-                aaPeerLink *link = ln->value;
-                if (aaHostEq(link->host, host) && link->port == (int)port) {
-                    aaFreePeerLink(link);
-                    listDelNode(server.aa_peer_links, ln);
-                    deleted++;
+            typedef struct aaDelKpSnap {
+                aaKnownPeer *kp;
+                int prev_active;
+                int prev_fenced;
+            } aaDelKpSnap;
+            size_t link_cnt = server.aa_peer_links ? listLength(server.aa_peer_links) : 0;
+            listNode **matched_nodes = link_cnt ? zcalloc(link_cnt * sizeof(*matched_nodes)) : NULL;
+            aaDelKpSnap *snaps = link_cnt ? zcalloc(link_cnt * sizeof(*snaps)) : NULL;
+            aaKnownPeer **unconn_kps = link_cnt ? zcalloc(link_cnt * sizeof(*unconn_kps)) : NULL;
+            size_t matched_cnt = 0, snap_cnt = 0, unconn_cnt = 0;
+            long long prev_eject = server.aa_last_eject_mstime;
+
+            /* Pass 1: collect matched links and stage save-first fences on synced peers. */
+            if (server.aa_peer_links) {
+                listIter li;
+                listNode *ln;
+                listRewind(server.aa_peer_links, &li);
+                while ((ln = listNext(&li)) != NULL) {
+                    aaPeerLink *link = ln->value;
+                    if (!aaHostEq(link->host, host) || link->port != (int)port) continue;
+                    matched_nodes[matched_cnt++] = ln;
+                    aaKnownPeer *kp = aaFindKnownPeerForLink(link);
+                    if (!kp || kp->retired) continue;
+                    int is_synced = (kp->deployment_id != 0 || kp->has_direct_ack ||
+                                     kp->reintegration_fenced || kp->force_fullsync_persisted ||
+                                     aaFindVRepl(&kp->shard_id) != NULL);
+                    if (is_synced) {
+                        int seen = 0;
+                        for (size_t i = 0; i < snap_cnt; i++) {
+                            if (snaps[i].kp == kp) { seen = 1; break; }
+                        }
+                        if (!seen) {
+                            snaps[snap_cnt].kp = kp;
+                            snaps[snap_cnt].prev_active = kp->active_in_quorum;
+                            snaps[snap_cnt].prev_fenced = kp->reintegration_fenced;
+                            snap_cnt++;
+                            kp->active_in_quorum = 0;
+                            kp->reintegration_fenced = 1;
+                            server.aa_last_eject_mstime = mstime();
+                        }
+                    } else {
+                        int seen = 0;
+                        for (size_t i = 0; i < unconn_cnt; i++) {
+                            if (unconn_kps[i] == kp) { seen = 1; break; }
+                        }
+                        if (!seen) unconn_kps[unconn_cnt++] = kp;
+                    }
                 }
             }
-            addReply(c, deleted > 0 ? shared.ok : shared.czero);
+
+            /* Pass 2: persist fences atomically before deleting any link; rollback all on failure. */
+            if (snap_cnt > 0 && aaLineageConfSaveAtomic() != C_OK) {
+                for (size_t i = 0; i < snap_cnt; i++) {
+                    snaps[i].kp->active_in_quorum = snaps[i].prev_active;
+                    snaps[i].kp->reintegration_fenced = snaps[i].prev_fenced;
+                }
+                server.aa_last_eject_mstime = prev_eject;
+                zfree(matched_nodes);
+                zfree(snaps);
+                zfree(unconn_kps);
+                addReplyError(c, "failed to persist peer fence to aa-lineage.conf");
+                return;
+            }
+
+            /* Pass 3: free matched links and unreferenced never-connected known peers. */
+            for (size_t i = 0; i < matched_cnt; i++) {
+                aaPeerLink *link = matched_nodes[i]->value;
+                aaFreePeerLink(link);
+                listDelNode(server.aa_peer_links, matched_nodes[i]);
+            }
+            for (size_t i = 0; i < unconn_cnt; i++) {
+                aaKnownPeer *kp = unconn_kps[i];
+                int still_linked = 0;
+                if (server.aa_peer_links) {
+                    listIter li;
+                    listNode *ln;
+                    listRewind(server.aa_peer_links, &li);
+                    while ((ln = listNext(&li)) != NULL) {
+                        if (aaFindKnownPeerForLink(ln->value) == kp) {
+                            still_linked = 1;
+                            break;
+                        }
+                    }
+                }
+                if (!still_linked && server.aa_known_peers) {
+                    listNode *kln = listSearchKey(server.aa_known_peers, kp);
+                    if (kln) {
+                        listDelNode(server.aa_known_peers, kln);
+                        aaFreeKnownPeer(kp);
+                    }
+                }
+            }
+            if (snap_cnt > 0) {
+                for (size_t i = 0; i < snap_cnt; i++) {
+                    snaps[i].kp->pending_sync_gen = 0;
+                }
+                /* Abort in-flight FULLSYNC_AA senders for newly fenced peers so they
+                 * cannot finish streaming and enter aa_outbound_peers post-fence. */
+                if (server.aa_fullsync_senders) {
+                    listIter fsli;
+                    listNode *fsln;
+                    listRewind(server.aa_fullsync_senders, &fsli);
+                    while ((fsln = listNext(&fsli)) != NULL) {
+                        aaFullSyncSender *s = fsln->value;
+                        if (!s || s->aborted) continue;
+                        for (size_t i = 0; i < snap_cnt; i++) {
+                            if (aaShardIdEq(&s->peer_shard_id, &snaps[i].kp->shard_id)) {
+                                client *peer = s->peer;
+                                aaFullSyncSenderDestroy(s, AA_FS_KILL_ASYNC);
+                                if (peer && !peer->flag.close_asap) freeClientAsync(peer);
+                                break;
+                            }
+                        }
+                    }
+                }
+                /* Disconnect stale pre-fence outbound push streams for newly fenced peers
+                 * so they reconnect and complete FULLSYNC_AA + matching sync-gen ack. */
+                if (server.aa_outbound_peers) {
+                    listIter oli;
+                    listNode *oln;
+                    listRewind(server.aa_outbound_peers, &oli);
+                    while ((oln = listNext(&oli)) != NULL) {
+                        client *op = oln->value;
+                        if (!op || op->flag.close_asap || !op->aa || !op->aa->has_peer_uuid) continue;
+                        for (size_t i = 0; i < snap_cnt; i++) {
+                            if (aaShardIdEq(&op->aa->peer_shard_id, &snaps[i].kp->shard_id)) {
+                                freeClientAsync(op);
+                                break;
+                            }
+                        }
+                    }
+                }
+                serverLog(LL_NOTICE,
+                          "AA: Fenced %zu synced peer(s) during AA PEER DEL %s:%ld; "
+                          "run AA STREAM RETIRE <shard_uuid> for permanent decommission",
+                          snap_cnt, host, port);
+            }
+            zfree(matched_nodes);
+            zfree(snaps);
+            zfree(unconn_kps);
+            aaMaybeClearRestoreAwaitingHlcSync();
+            addReply(c, matched_cnt > 0 ? shared.ok : shared.czero);
             return;
         }
         if (aaStrEq(c->argv[2], "set") && c->argc >= 5) {
@@ -10481,11 +11811,14 @@ void aaCommand(client *c) {
         if (kp) {
             int prev_active = kp->active_in_quorum;
             int prev_fenced = kp->reintegration_fenced;
+            long long prev_eject = server.aa_last_eject_mstime;
             kp->active_in_quorum = 0;
             kp->reintegration_fenced = 1;
+            server.aa_last_eject_mstime = mstime();
             if (aaLineageConfSaveAtomic() != C_OK) {
                 kp->active_in_quorum = prev_active;
                 kp->reintegration_fenced = prev_fenced;
+                server.aa_last_eject_mstime = prev_eject;
                 addReplyError(c, "failed to persist peer ejection to aa-lineage.conf");
                 return;
             }
@@ -10502,16 +11835,29 @@ void aaCommand(client *c) {
         int prev_zwf = server.aa_zombie_write_fenced;
         int prev_dsf = server.aa_debug_sim_fenced;
         int prev_zf = server.aa_zombie_fenced;
+        int prev_sfq = server.aa_self_fenced_quorum_loss;
+        long long prev_qls = server.aa_quorum_loss_since_mstime;
+        long long prev_qhs = server.aa_quorum_heal_since_mstime;
+        int prev_rahs = server.aa_restore_awaiting_hlc_sync;
         server.aa_zombie_write_fenced = 0;
         server.aa_debug_sim_fenced = 0;
         server.aa_zombie_fenced = 0;
+        server.aa_self_fenced_quorum_loss = 0;
+        server.aa_quorum_loss_since_mstime = 0;
+        server.aa_quorum_heal_since_mstime = 0;
+        server.aa_restore_awaiting_hlc_sync = 0;
         if (aaLineageConfSaveAtomic() != C_OK) {
             server.aa_zombie_write_fenced = prev_zwf;
             server.aa_debug_sim_fenced = prev_dsf;
             server.aa_zombie_fenced = prev_zf;
+            server.aa_self_fenced_quorum_loss = prev_sfq;
+            server.aa_quorum_loss_since_mstime = prev_qls;
+            server.aa_quorum_heal_since_mstime = prev_qhs;
+            server.aa_restore_awaiting_hlc_sync = prev_rahs;
             addReplyError(c, "failed to persist aa-lineage.conf");
             return;
         }
+        aaSetPullPauseReason(AA_PULL_PAUSE_FENCED, 0);
         addReply(c, shared.ok);
         return;
     }
@@ -10568,7 +11914,13 @@ void psyncAACommand(client *c) {
         return;
     }
     if (aaIsNodeFenced()) {
-        freeClientAsync(c);
+        if (aaIsHardFenced()) {
+            freeClientAsync(c);
+        } else {
+            static const char qsf_msg[] = "-TRYAGAIN quorum self-fenced\r\n";
+            aaWritePeerProto(c, qsf_msg, sizeof(qsf_msg) - 1);
+            c->flag.close_after_reply = 1;
+        }
         return;
     }
     aaCheckClusterTopology();
@@ -10652,8 +12004,7 @@ void psyncAACommand(client *c) {
         addReplyErrorObject(c, shared.syntaxerr);
         return;
     }
-
-    aaKnownPeer *kp = aaGetOrCreateKnownPeerEx(&peer_uuid, aas->peer_deployment_id, 1, AA_KP_CAP_SOFT);
+    aaKnownPeer *kp = aaGetOrCreateKnownPeerEx(&peer_uuid, aas->peer_deployment_id, 0, AA_KP_CAP_SOFT);
     if (!kp) {
         static const char cap_msg[] = "-ERR max known peers cap reached\r\n";
         aaWritePeerProto(c, cap_msg, sizeof(cap_msg) - 1);
@@ -11442,7 +12793,7 @@ void aaframeCommand(client *c) {
             server.aa_hold_cap_reject_total++;
             if (c->flag.icr_peer) {
                 if (server.aa_outbound_hold_bytes >= server.aa_max_outbound_hold_bytes) {
-                    aaPauseInboundPullClients(1);
+                    aaSetPullPauseReason(AA_PULL_PAUSE_HOLD_CAP, 1);
                 }
                 if (c->aa && c->aa->peer_link) {
                     aaPeerLink *pl = c->aa->peer_link;
@@ -13799,7 +15150,13 @@ void fullsyncAACommand(client *c) {
         return;
     }
     if (aaIsNodeFenced()) {
-        freeClientAsync(c);
+        if (aaIsHardFenced()) {
+            freeClientAsync(c);
+        } else {
+            static const char qsf_msg[] = "-TRYAGAIN quorum self-fenced\r\n";
+            aaWritePeerProto(c, qsf_msg, sizeof(qsf_msg) - 1);
+            c->flag.close_after_reply = 1;
+        }
         return;
     }
     aaCheckClusterTopology();

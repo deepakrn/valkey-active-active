@@ -4958,9 +4958,15 @@ int processCommand(client *c) {
     const int obey_client = mustObeyClient(c);
 
     /* Fenced primary disconnects/pauses ICR_PEER and ASM import links via freeClientAsync
-     * (never emits -ERR onto c->flag.reply_off streams). */
+     * (never emits -ERR onto c->flag.reply_off streams). During recoverable quorum
+     * self-fence, keep icr_peer control commands (REPLCONF/PING/QUIT) alive so probes heal. */
     if (server.aa_enabled && aaIsNodeFenced() &&
-        (c->flag.icr_peer || c->slot_migration_job != NULL)) {
+        (c->slot_migration_job != NULL ||
+         (c->flag.icr_peer &&
+          (aaIsHardFenced() ||
+           (c->cmd->proc != replconfCommand &&
+            c->cmd->proc != pingCommand &&
+            c->cmd->proc != quitCommand))))) {
         server.aa_fenced_drops_total++;
         freeClientAsync(c);
         return C_ERR;
@@ -5302,6 +5308,23 @@ int processCommand(client *c) {
             static const char dup_err[] = "-DUPLICATE_SHARD_ID intra-deployment multi-primary\r\n";
             addReplyProto(c, dup_err, sizeof(dup_err) - 1);
         }
+        c->cmd->rejected_calls++;
+        c->duration = 0;
+        return C_OK;
+    }
+
+    if (server.aa_enabled && server.aa_restore_awaiting_hlc_sync &&
+        !c->flag.icr_peer && !c->flag.primary && !c->slot_migration_job &&
+        c->id != CLIENT_ID_AOF &&
+        c->cmd->proc != aaCommand && c->cmd->proc != clusterCommand &&
+        c->cmd->proc != configSetCommand && c->cmd->proc != configRewriteCommand &&
+        c->cmd->proc != replconfCommand &&
+        (is_exec || is_write_command || is_may_replicate_command ||
+         c->cmd->proc == evalCommand || c->cmd->proc == evalShaCommand ||
+         c->cmd->proc == fcallCommand)) {
+        if (is_exec) discardTransaction(c);
+        static const char hlc_err[] = "-TRYAGAIN AA restore awaiting initial peer HLC sync\r\n";
+        addReplyProto(c, hlc_err, sizeof(hlc_err) - 1);
         c->cmd->rejected_calls++;
         c->duration = 0;
         return C_OK;
@@ -7488,11 +7511,19 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
     if (all_sections || (dictFind(section_dict, "replication_aa") != NULL)) {
         if (sections++) info = sdscat(info, "\r\n");
         size_t tombs = 0, ttl_metas = 0, retired_streams = 0;
+        size_t tomb_kv_bytes = 0, ttl_kv_bytes = 0;
         serverDb *db;
         forEachCreatedDb(db) {
             if (db->tombstones) tombs += kvstoreSize(db->tombstones);
             if (db->ttl_meta) ttl_metas += kvstoreSize(db->ttl_meta);
         }
+        aaGetKvstoreOverheadBytes(&tomb_kv_bytes, &ttl_kv_bytes);
+        size_t tomb_mem = atomic_load_explicit(&server.aa_tombstone_mem, memory_order_relaxed);
+        size_t ttl_mem = atomic_load_explicit(&server.aa_ttl_meta_mem, memory_order_relaxed);
+        size_t aa_obuf_mem = server.stat_clients_type_memory[CLIENT_TYPE_AA_PEER];
+        size_t aa_meta_total = tomb_mem + tomb_kv_bytes + ttl_mem + ttl_kv_bytes +
+                               server.aa_dedup_mem + server.aa_backlog_total_bytes +
+                               server.aa_outbound_hold_bytes + aa_obuf_mem;
         if (server.aa_known_peers) {
             listIter rli;
             listNode *rln;
@@ -7523,6 +7554,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                             "aa_prev_failover_epoch:%llu\r\n"
                             "aa_zombie_write_fenced:%d\r\n"
                             "aa_topology_fenced:%d\r\n"
+                            "aa_self_fenced_quorum_loss:%d\r\n"
                             "aa_duplicate_shard_id_total:%llu\r\n"
                             "aa_overflow_drop_total:%llu\r\n"
                             "last_hlc:%llu\r\n"
@@ -7531,7 +7563,18 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                             "skew_rejections_total:%llu\r\n"
                             "tombstone_count:%zu\r\n"
                             "tombstone_mem_bytes:%zu\r\n"
+                            "tombstone_kvstore_bytes:%zu\r\n"
                             "ttl_meta_count:%zu\r\n"
+                            "ttl_meta_mem_bytes:%zu\r\n"
+                            "ttl_meta_kvstore_bytes:%zu\r\n"
+                            "aa_dedup_mem_bytes:%zu\r\n"
+                            "aa_clients_obuf_bytes:%zu\r\n"
+                            "aa_metadata_mem_total_bytes:%zu\r\n"
+                            "aa_pull_pause_reasons:%u\r\n"
+                            "aa_oom_backpressure_events_total:%llu\r\n"
+                            "aa_spoofed_admin_aaframe_total:%llu\r\n"
+                            "aa_unexpected_evict_blocked_total:%llu\r\n"
+                            "aa_tls_reloads_total:%llu\r\n"
                             "stable_horizon_hlc:%llu\r\n"
                             "applied_hlc_watermark:%llu\r\n"
                             "durable_hlc_watermark:%llu\r\n"
@@ -7561,6 +7604,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                             "aa_acked_origins_cap_reject_total:%llu\r\n"
                             "aa_dropped_bad_dbid_total:%llu\r\n"
                             "aa_partial_mset_del_stall_total:%llu\r\n"
+                            "aa_paused_icr_peer_count:%zu\r\n"
                             "aa_tls_cert_expiry_seconds:%lld\r\n"
                             "type_clash_total:%llu\r\n"
                             "same_deployment_tie_total:%llu\r\n"
@@ -7580,6 +7624,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                             (unsigned long long)server.aa_prev_failover_epoch,
                             server.aa_zombie_write_fenced,
                             server.aa_topology_fenced,
+                            server.aa_self_fenced_quorum_loss,
                             (unsigned long long)server.aa_duplicate_shard_id_total,
                             (unsigned long long)server.aa_overflow_drop_total,
                             (unsigned long long)server.aa_clock.last_hlc,
@@ -7587,8 +7632,19 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                             (unsigned long long)server.aa_clock.borrow_stalls_total,
                             (unsigned long long)server.aa_clock.skew_rejections_total,
                             tombs,
-                            atomic_load_explicit(&server.aa_tombstone_mem, memory_order_relaxed),
+                            tomb_mem,
+                            tomb_kv_bytes,
                             ttl_metas,
+                            ttl_mem,
+                            ttl_kv_bytes,
+                            server.aa_dedup_mem,
+                            aa_obuf_mem,
+                            aa_meta_total,
+                            server.aa_pull_pause_reasons,
+                            (unsigned long long)server.aa_oom_backpressure_events_total,
+                            (unsigned long long)server.aa_spoofed_admin_aaframe_total,
+                            (unsigned long long)server.aa_unexpected_evict_blocked_total,
+                            (unsigned long long)server.aa_tls_reloads_total,
                             (unsigned long long)aaComputeStableHorizon(),
                             (unsigned long long)server.aa_applied_hlc_watermark,
                             (unsigned long long)server.aa_durable_hlc_watermark,
@@ -7618,6 +7674,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                             (unsigned long long)server.aa_acked_origins_cap_reject_total,
                             (unsigned long long)server.aa_dropped_bad_dbid_total,
                             (unsigned long long)server.aa_partial_mset_del_stall_total,
+                            aaGetPausedIcrPeerCount(),
                             aaGetTlsCertExpirySeconds(),
                             (unsigned long long)server.aa_type_clash_total,
                             (unsigned long long)server.aa_same_deployment_tie_total,
@@ -9051,6 +9108,60 @@ __attribute__((weak)) int main(int argc, char **argv) {
         if (server.aa_enabled && aaLineageConfLoadAndReconcile(aa_data_nonempty) != C_OK) {
             serverLog(LL_WARNING, "AA: Failed to load or reconcile aa-lineage.conf on startup; aborting");
             exit(1);
+        }
+        if (server.aa_enabled && server.aa_restore_rotate_lineage) {
+            serverLog(LL_WARNING,
+                      "AA: aa-restore-rotate-lineage is enabled; rotating local lineage for PITR restore. "
+                      "Remove aa-restore-rotate-lineage after boot completes.");
+            if (server.aa_known_peers) {
+                listIter kpi;
+                listNode *kln;
+                listRewind(server.aa_known_peers, &kpi);
+                while ((kln = listNext(&kpi)) != NULL) {
+                    aaKnownPeer *kp = kln->value;
+                    if (!kp->retired) kp->force_fullsync_persisted = 1;
+                }
+            }
+            if (aaOnNonSyncReloadLineageRotate("pitr-restore") != C_OK) {
+                serverLog(LL_WARNING, "AA: Failed to persist PITR restore lineage rotation; aborting");
+                exit(1);
+            }
+            int has_non_retired_peer = 0;
+            if (server.aa_peer_links) {
+                listIter pli;
+                listNode *pln;
+                listRewind(server.aa_peer_links, &pli);
+                while ((pln = listNext(&pli)) != NULL) {
+                    aaPeerLink *link = pln->value;
+                    if (!link->retired) {
+                        link->force_fullsync = 1;
+                        link->has_hlc_probed = 0;
+                        has_non_retired_peer = 1;
+                    }
+                }
+            }
+            if (server.aa_known_peers) {
+                listIter kpi;
+                listNode *kln;
+                listRewind(server.aa_known_peers, &kpi);
+                while ((kln = listNext(&kpi)) != NULL) {
+                    aaKnownPeer *kp = kln->value;
+                    if (!kp->retired) {
+                        has_non_retired_peer = 1;
+                        break;
+                    }
+                }
+            }
+            int64_t now_ms = mstime();
+            uint64_t floor_hlc = (now_ms > 0) ? ((uint64_t)now_ms << 16) : 0;
+            if (floor_hlc > server.aa_clock.last_hlc) {
+                server.aa_clock.last_hlc = floor_hlc;
+            }
+            if (has_non_retired_peer) {
+                server.aa_restore_awaiting_hlc_sync = 1;
+                serverLog(LL_WARNING,
+                          "AA: Holding local writes (-TRYAGAIN) until non-retired peers complete initial HLC sync");
+            }
         }
         if (server.aa_enabled) aaCleanupTempFiles();
         aofOpenIfNeededOnServerStart();

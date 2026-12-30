@@ -102,6 +102,7 @@ void aaResetDbState(struct serverDb *db, int clear_kvstores, int async);
 void aaCheckPreClusterStartupConfig(void);
 void aaCheckStartupConfig(void);
 uint64_t aaCurrentEpoch(void);
+int aaIsHardFenced(void);
 int aaIsNodeFenced(void);
 void aaMarkPeerForceFullsyncDirty(void);
 int aaIsTopologyFenced(void);
@@ -123,11 +124,18 @@ aaCmdGateAction aaCommandGate(struct client *c, bool is_multi_queue, uint8_t *ou
 void aaBeforeCommandCall(struct client *c);
 void aaAfterCommandCall(struct client *c, long long dirty_delta, int propagate_flags);
 void aaPropagateLocalOnly(struct serverDb *db, robj **argv, int argc);
+#define AA_PULL_PAUSE_HOLD_CAP (1U << 0)
+#define AA_PULL_PAUSE_OOM (1U << 1)
+#define AA_PULL_PAUSE_FENCED (1U << 2)
+#define AA_QUORUM_HEAL_STABLE_MS 2000
 #define AA_TAIL_SPOOL_FLUSH_THRESHOLD 65536U
 #define AA_TAIL_SPOOL_BUF_MAX 4194304U
 #define AA_PEER_HANDSHAKE_TIMEOUT_MS 10000
 
 void aaSdsFreeSecure(sds s);
+void aaGetKvstoreOverheadBytes(size_t *out_tombstone_kv, size_t *out_ttl_meta_kv);
+void aaSetPullPauseReason(uint32_t mask, int on);
+int aaShouldResumeOomPause(void);
 void aaOnTlsContextReload(void);
 void aaOnPeerAuthConfigChanged(int sans_changed);
 int aaValidateAllowedSansConfig(const char *allowed_csv, const char **err);
@@ -158,6 +166,8 @@ int aaMultiEncode(const aaMultiSubOp *ops, size_t count, sds *out_payload);
 int aaMultiDecodeAndValidate(const char *data, size_t len, aaMultiSubOp **out_ops, size_t *out_count);
 void aaMultiFreeSubOps(aaMultiSubOp *ops, size_t count);
 long long aaGetTlsCertExpirySeconds(void);
+size_t aaGetPausedIcrPeerCount(void);
+size_t aaComputeMetadataMemTotalBytes(void);
 int aaGetSlotFlushMeta(struct serverDb *db, int slot, aaSlotFlushMeta *out);
 int aaSetSlotFlushMeta(struct serverDb *db, int slot, uint64_t hlc, uint16_t deployment_id, uint64_t epoch);
 void aaPurgeSupersededInSlots(struct serverDb *db, const uint8_t *slot_bmp, uint64_t flush_hlc, uint16_t flush_reg, int notify);
@@ -483,6 +493,7 @@ typedef struct aaKnownPeer {
     uint64_t last_acked_hlc;
     long long last_ack_mstime;
     long long last_direct_ack_recv_mstime; /* Updated strictly in aaRecordPeerAck(), never handshake */
+    long long last_quorum_probe_mstime;    /* Updated strictly on verified REPLCONF aa-probe */
     int active_in_quorum;
     int reintegration_fenced;
     int retired;
@@ -521,8 +532,9 @@ typedef enum aaPeerConnState {
     AA_PEER_STATE_WAIT_LOAD_SLOT,
     AA_PEER_STATE_LOADING_RDB,
     AA_PEER_STATE_ONLINE,
-    /* Append new state at end so AA_PEER_STATE_ONLINE stays 9 and WAIT_PROBE stays 10. */
-    AA_PEER_STATE_WAIT_CAPS = 11
+    /* Append new state at end so AA_PEER_STATE_ONLINE stays 9 across CLI/tests. */
+    AA_PEER_STATE_WAIT_PROBE,
+    AA_PEER_STATE_WAIT_CAPS
 } aaPeerConnState;
 
 typedef struct aaPeerLink {
@@ -542,6 +554,10 @@ typedef struct aaPeerLink {
     sds rdb_tmpfile;
     int force_fullsync;
     int has_synced_once;
+    int has_hlc_probed;
+    int probe_inflight;
+    long long last_probe_sent;
+    long long last_probe_recv;
     long long last_connect_try;
     long long next_connect_mstime;
     long long auth_backoff_ms;
@@ -706,6 +722,8 @@ int aaHasActiveFullSyncChild(void);
 int aaFlushFullSyncTailSpool(aaFullSyncSender *s);
 void aaFlushAllFullSyncTailSpools(void);
 void aaCleanupTempFiles(void);
+void aaMaybeClearRestoreAwaitingHlcSync(void);
+int aaOnNonSyncReloadLineageRotate(const char *reason);
 void aaAbortActiveFullSyncSenders(void);
 int aaTryReapFullSyncChild(pid_t pid, int exitcode, int bysignal);
 void fullsyncAACommand(struct client *c);
