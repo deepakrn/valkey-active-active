@@ -4956,6 +4956,7 @@ rdbIncrLoadState *rdbInitIncrLoadAA(int fd,
                       (unsigned long long)cur_ep);
             server.aa_zombie_fenced = 1;
             server.aa_zombie_write_fenced = 1;
+            aaCheckFencedClients();
             if (aaLineageConfSaveAtomic() == C_ERR) {
                 serverLog(LL_WARNING, "AA: Failed persisting zombie fence state from FULLSYNC_AA preamble.");
             }
