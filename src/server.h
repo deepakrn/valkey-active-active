@@ -2748,6 +2748,12 @@ struct valkeyServer {
     list *aa_outbound_peers;
     uint64_t aa_applied_hlc_watermark;
     uint64_t aa_durable_hlc_watermark;
+    int aa_post_sync_aof_rewrite_pending;
+    int aa_rewrite_promote_ready;
+    uint64_t aa_post_sync_merge_gen;
+    uint64_t aa_rewrite_promote_gen;
+    list *aa_post_sync_promote;
+    list *aa_rewrite_promote_snap;
     uint64_t aa_backlog_oversize_reset_total;
     uint64_t aa_router_reroutes_total;
     long long aa_expire_grace_ms;
