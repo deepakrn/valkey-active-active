@@ -136,15 +136,20 @@ def main():
             t, msg = cmd(s, "PSYNC_AA", "33333333-3333-4333-8333-333333333333", "0")
             assert t == "-" and "mismatch" in msg, (t, msg)
 
-            # '?' and non-zero unknown self offset fail closed with -AAFULLSYNC_REQUIRED.
-            t, msg = cmd(s, "PSYNC_AA", PEER_UUID, "?")
-            assert t == "-" and "AAFULLSYNC_REQUIRED" in msg, (t, msg)
-            t, msg = cmd(s, "PSYNC_AA", PEER_UUID, "1", f"{SELF_UUID}:{REPLID}:0:99")
-            assert t == "-" and "AAFULLSYNC_REQUIRED" in msg, (t, msg)
-
-            # Malformed triple fails closed with -AAFULLSYNC_REQUIRED.
-            t, msg = cmd(s, "PSYNC_AA", PEER_UUID, "1", "bad-triple")
-            assert t == "-" and "AAFULLSYNC_REQUIRED" in msg, (t, msg)
+            # '?' , unknown self offset, and malformed triple now trigger +FULLRESYNC_AA.
+            for fs_args in (
+                ("PSYNC_AA", PEER_UUID, "?"),
+                ("PSYNC_AA", PEER_UUID, "1", f"{SELF_UUID}:{REPLID}:0:99"),
+                ("PSYNC_AA", PEER_UUID, "1", "bad-triple"),
+            ):
+                s_fs = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+                try:
+                    assert cmd(s_fs, "REPLCONF", "aa-proto", "4", "aa-peer", PEER_UUID,
+                               "region-id", "2", "replid", REPLID, "epoch", "1") == ("+", "OK")
+                    t, msg = cmd(s_fs, *fs_args)
+                    assert t == "+" and msg.startswith(f"FULLRESYNC_AA {SELF_UUID} ") and "SYNCGEN 0" in msg, (fs_args, t, msg)
+                finally:
+                    s_fs.close()
 
             # Valid partial sync returns +CONTINUE_AA with self stream tuple.
             t, msg = cmd(s, "PSYNC_AA", PEER_UUID, REPLID, "1", "0")
