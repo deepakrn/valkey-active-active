@@ -38,6 +38,8 @@ static size_t orphan_fullsync_cap = 0;
 static uint64_t aa_fullsync_load_slices = 0;
 static uint64_t aa_fullsync_load_keys = 0;
 static uint64_t aa_fullsync_load_max_slice_us = 0;
+static int aa_crdt_sweep_fold_incomplete = 0;
+static uint64_t aa_crdt_sweep_incomplete_keys_accum = 0;
 
 static void aaTrackOrphanFullSyncPid(pid_t pid) {
     if (pid <= 0) return;
@@ -424,6 +426,9 @@ int aaOnClusterReset(int hard) {
     }
     server.aa_global_hlc_flush = 0;
     server.aa_global_flush_deployment = 0;
+    server.aa_crdt_fold_incomplete_keys = 0;
+    aa_crdt_sweep_fold_incomplete = 0;
+    aa_crdt_sweep_incomplete_keys_accum = 0;
     server.aa_origin_replid2[0] = '\0';
     server.aa_second_replid_offset = 0;
     memset(server.aa_lineage_history, 0, sizeof(server.aa_lineage_history));
@@ -603,6 +608,10 @@ static hashtableType aaRetiredWriterHashType = {
     .entryDestructor = aaRetiredWriterDestructor,
 };
 
+void aaGcNoteFoldIncompleteKey(void) {
+    aa_crdt_sweep_incomplete_keys_accum++;
+}
+
 static void aaClearSupersededExpiryOnCrdtReset(serverDb *db,
                                                 sds ksds,
                                                 size_t klen,
@@ -690,6 +699,8 @@ void aaInitServer(void) {
     server.aa_zombie_write_fenced = 0;
     server.aa_duplicate_shard_id_total = 0;
     server.aa_crdt_gc_sweep_gen = 0;
+    server.aa_crdt_fold_incomplete_keys = 0;
+    aa_crdt_sweep_incomplete_keys_accum = 0;
     server.aa_streams_retired_gc_total = 0;
     server.aa_crdt_archived_slots_total = 0;
     server.aa_same_deployment_tie_total = 0;
@@ -751,6 +762,12 @@ void aaCheckStartupConfig(void) {
     aaCheckPreClusterStartupConfig();
     if (server.aof_enabled && !server.aof_use_rdb_preamble) {
         serverLog(LL_WARNING, "AA: Active-Active with AOF requires aof-use-rdb-preamble yes; aborting");
+        exit(1);
+    }
+    if (server.aa_fenced_rejoin_policy == AA_REJOIN_MERGE_POST_GC &&
+        aa_hooks.has_capability &&
+        aa_hooks.has_capability(VALKEYMODULE_AACRDT_CAP_REQUIRES_DESTRUCTIVE_REJOIN)) {
+        serverLog(LL_WARNING, "AA: merge-post-gc rejoin policy is unsupported with loaded CRDT capabilities; aborting");
         exit(1);
     }
     if (server.aa_self_fence_on_quorum_loss) {
@@ -4058,7 +4075,11 @@ void aaParseStreamStartHeader(aaPeerLink *link, const char *line_after_uuid, int
 static int aaCanPerformDestructiveRejoin(aaPeerLink *link) {
     aaKnownPeer *kp = aaFindKnownPeerForLink(link);
     if (!link->force_fullsync && (!kp || (!kp->reintegration_fenced && !kp->force_fullsync_persisted))) return 1;
-    if (server.aa_fenced_rejoin_policy != AA_REJOIN_DESTRUCTIVE) return 1;
+    if (server.aa_fenced_rejoin_policy != AA_REJOIN_DESTRUCTIVE &&
+        !(aa_hooks.has_capability &&
+          aa_hooks.has_capability(VALKEYMODULE_AACRDT_CAP_REQUIRES_DESTRUCTIVE_REJOIN))) {
+        return 1;
+    }
 
     int total = 0, active = 0;
     listIter li;
@@ -4300,12 +4321,13 @@ static int aaStartIncrRdbLoad(aaPeerLink *link) {
     aaKnownPeer *kp = aaFindKnownPeerForLink(link);
     char peer_uuid_str[AA_SHARD_ID_STR_MAX + 1];
     aaShardIdToStr(&link->peer_shard_id, peer_uuid_str);
-    int has_pn = 0;
+    int needs_destructive = (aa_hooks.has_capability &&
+                             aa_hooks.has_capability(VALKEYMODULE_AACRDT_CAP_REQUIRES_DESTRUCTIVE_REJOIN));
     if ((link->force_fullsync || (kp && (kp->reintegration_fenced || kp->force_fullsync_persisted))) &&
-        (server.aa_fenced_rejoin_policy == AA_REJOIN_DESTRUCTIVE || has_pn)) {
-        if (server.aa_fenced_rejoin_policy != AA_REJOIN_DESTRUCTIVE && has_pn) {
+        (server.aa_fenced_rejoin_policy == AA_REJOIN_DESTRUCTIVE || needs_destructive)) {
+        if (server.aa_fenced_rejoin_policy != AA_REJOIN_DESTRUCTIVE && needs_destructive) {
             serverLog(LL_WARNING,
-                      "AA: Overriding merge-post-gc to destructive rejoin for peer uuid=%s (PN-Counter registered)",
+                      "AA: Overriding merge-post-gc to destructive rejoin for peer uuid=%s (loaded CRDT requires destructive rejoin)",
                       peer_uuid_str);
         }
         if (!aaCanPerformDestructiveRejoin(link)) {
@@ -5625,6 +5647,222 @@ static void aaCheckSelfFenceQuorumLoss(mstime_t now) {
     }
 }
 
+typedef struct aaDeploymentFloorEntry {
+    uint16_t deployment_id;
+    uint64_t floor_hlc;
+} aaDeploymentFloorEntry;
+
+typedef struct aaGcHorizonCache {
+    uint64_t global_floor_hlc;
+    int is_canonical;
+    aaDeploymentFloorEntry *deployments;
+    size_t deployment_count;
+} aaGcHorizonCache;
+
+static int aaComputeIsCanonicalFolder(void) {
+    uint16_t best_reg = (uint16_t)server.aa_deployment_id;
+    const aaShardId *best_uuid = &server.aa_shard_id;
+    if (!server.aa_known_peers) return 1;
+    listIter li;
+    listNode *ln;
+    listRewind(server.aa_known_peers, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        aaKnownPeer *kp = ln->value;
+        if (!kp->active_in_quorum || kp->reintegration_fenced || kp->retired) continue;
+        if (kp->deployment_id == 0) continue;
+        if (kp->deployment_id < best_reg ||
+            (kp->deployment_id == best_reg && aaShardIdCmp(&kp->shard_id, best_uuid) < 0)) {
+            best_reg = kp->deployment_id;
+            best_uuid = &kp->shard_id;
+        }
+    }
+    return aaShardIdEq(best_uuid, &server.aa_shard_id);
+}
+
+static uint64_t aaGcHorizonQueryGlobalFloor(const void *ctx) {
+    if (!ctx) return 0;
+    const aaGcHorizonCache *cache = ctx;
+    return cache->global_floor_hlc;
+}
+
+static uint64_t aaGcHorizonQueryDeployment(const void *ctx, uint16_t deployment_id) {
+    if (!ctx || deployment_id == 0) return 0;
+    const aaGcHorizonCache *cache = ctx;
+    if (cache->global_floor_hlc == 0) return 0;
+    for (size_t i = 0; i < cache->deployment_count; i++) {
+        if (cache->deployments[i].deployment_id == deployment_id) {
+            uint64_t oh = cache->deployments[i].floor_hlc;
+            if (oh == 0) return 0;
+            return (oh < cache->global_floor_hlc) ? oh : cache->global_floor_hlc;
+        }
+    }
+    /* Deployment not represented by any active local/known stream: fall back to global floor. */
+    return cache->global_floor_hlc;
+}
+
+static uint64_t aaGcHorizonQueryWriterRetired(const void *ctx,
+                                              uint16_t deployment_id,
+                                              uint64_t writer_epoch,
+                                              uint64_t replid_tag) {
+    if (!ctx || deployment_id == 0 || replid_tag == 0) return 0;
+    const aaGcHorizonCache *cache = ctx;
+    if (cache->global_floor_hlc == 0) return 0;
+    aaRetiredWriter *rw = aaFindRetiredWriter(deployment_id, writer_epoch, replid_tag);
+    if (!rw || rw->retired_hlc == 0) return 0;
+    return (cache->global_floor_hlc > rw->retired_hlc) ? rw->retired_hlc : 0;
+}
+
+static int aaGcHorizonAllocFoldHlc(const void *ctx, uint64_t *out_fold_hlc) {
+    UNUSED(ctx);
+    if (!out_fold_hlc || aaHlcBorrowExhausted()) return C_ERR;
+    int stalled = 0;
+    uint64_t hlc = aaNextLocalHlc(&stalled);
+    if (stalled || hlc == 0) return C_ERR;
+    *out_fold_hlc = hlc;
+    return C_OK;
+}
+
+static int aaGcHorizonEmitArchiveDelta(const void *ctx,
+                                       int dbid,
+                                       const char *key,
+                                       size_t key_len,
+                                       uint8_t crdt_type_id,
+                                       const char *delta,
+                                       size_t delta_len,
+                                       uint64_t fold_hlc) {
+    UNUSED(ctx);
+    if (!key || !delta || delta_len == 0 || fold_hlc == 0 || dbid < 0 || dbid >= server.dbnum) {
+        return C_ERR;
+    }
+    robj *key_obj = createStringObject(key, key_len);
+    robj *delta_obj = createStringObject(delta, delta_len);
+    robj *sub[2] = {key_obj, delta_obj};
+    uint16_t flags = AA_FRAME_SET_CRDT_TYPE(0, crdt_type_id);
+    int rc = aaEmitFrame(AA_OP_CRDT_DELTA, (uint16_t)dbid, flags, fold_hlc,
+                         (uint16_t)server.aa_deployment_id, &server.aa_shard_id,
+                         0, 0, 0, sub, 2);
+    decrRefCount(key_obj);
+    decrRefCount(delta_obj);
+    if (rc == C_OK) server.aa_crdt_archived_slots_total++;
+    return rc;
+}
+
+static void aaGcHorizonMarkFoldIncomplete(void) {
+    /* Legacy server-wide incomplete latch for v1 modules or HLC borrow exhaustion. */
+    aa_crdt_sweep_fold_incomplete = 1;
+}
+
+static void aaGcHorizonMarkWriterFoldIncomplete(const void *ctx,
+                                                uint16_t deployment_id,
+                                                uint64_t writer_epoch,
+                                                uint64_t replid_tag) {
+    UNUSED(ctx);
+    aaRetiredWriter *rw = aaFindRetiredWriter(deployment_id, writer_epoch, replid_tag);
+    if (!rw) return;
+    rw->fold_incomplete_gen = server.aa_crdt_gc_sweep_gen + 1;
+    rw->sweep_gen = 0;
+}
+
+static int aaGcHorizonIsCanonicalFolder(const void *ctx) {
+    if (!ctx) return 0;
+    const aaGcHorizonCache *cache = ctx;
+    return cache->is_canonical;
+}
+
+static int aaGcHorizonIsCanonicalForWriter(const void *ctx,
+                                           uint16_t deployment_id,
+                                           uint64_t writer_epoch,
+                                           uint64_t replid_tag) {
+    const aaGcHorizonCache *cache = ctx;
+    if (cache && cache->is_canonical) return 1;
+    aaRetiredWriter *rw = aaFindRetiredWriter(deployment_id, writer_epoch, replid_tag);
+    return (rw && rw->self_owned) ? 1 : 0;
+}
+
+static void aaAddDeploymentToCache(aaGcHorizonCache *cache, size_t *cap, uint16_t deployment_id) {
+    if (deployment_id == 0) return;
+    for (size_t i = 0; i < cache->deployment_count; i++) {
+        if (cache->deployments[i].deployment_id == deployment_id) return;
+    }
+    if (cache->deployment_count >= *cap) {
+        size_t ncap = (*cap == 0) ? 16 : (*cap * 2);
+        cache->deployments = zrealloc(cache->deployments, ncap * sizeof(*cache->deployments));
+        *cap = ncap;
+    }
+    cache->deployments[cache->deployment_count].deployment_id = deployment_id;
+    cache->deployments[cache->deployment_count].floor_hlc = aaComputeDeploymentStableHorizon(deployment_id);
+    cache->deployment_count++;
+}
+
+static void aaInitGcHorizonCache(aaGcHorizon *out, aaGcHorizonCache *cache) {
+    memset(cache, 0, sizeof(*cache));
+    cache->global_floor_hlc = aaComputeGlobalCausalFloor();
+    cache->is_canonical = aaComputeIsCanonicalFolder();
+    size_t cap = 0;
+    if (cache->global_floor_hlc > 0) {
+        aaAddDeploymentToCache(cache, &cap, (uint16_t)server.aa_deployment_id);
+        if (server.aa_known_peers) {
+            listIter li;
+            listNode *ln;
+            listRewind(server.aa_known_peers, &li);
+            while ((ln = listNext(&li)) != NULL) {
+                aaKnownPeer *kp = ln->value;
+                if (!kp->active_in_quorum || kp->reintegration_fenced || kp->retired) continue;
+                aaAddDeploymentToCache(cache, &cap, kp->deployment_id);
+            }
+        }
+        if (server.aa_v_repl) {
+            listIter li;
+            listNode *ln;
+            listRewind(server.aa_v_repl, &li);
+            while ((ln = listNext(&li)) != NULL) {
+                aaOriginOffset *v = ln->value;
+                aaKnownPeer *kp = aaFindKnownPeer(&v->shard_id);
+                if (kp && (!kp->active_in_quorum || kp->reintegration_fenced || kp->retired)) continue;
+                aaAddDeploymentToCache(cache, &cap, v->deployment_id);
+            }
+        }
+    }
+    out->version = 2;
+    out->global_floor_hlc = cache->global_floor_hlc;
+    out->query_deployment = aaGcHorizonQueryDeployment;
+    out->query_global_floor = aaGcHorizonQueryGlobalFloor;
+    out->query_writer_retired = aaGcHorizonQueryWriterRetired;
+    out->alloc_fold_hlc = aaGcHorizonAllocFoldHlc;
+    out->emit_archive_delta = aaGcHorizonEmitArchiveDelta;
+    out->is_canonical_folder = aaGcHorizonIsCanonicalFolder;
+    out->is_canonical_for_writer = aaGcHorizonIsCanonicalForWriter;
+    out->is_canonical = cache->is_canonical;
+    out->mark_fold_incomplete = aaGcHorizonMarkFoldIncomplete;
+    out->ctx = cache;
+    out->mark_writer_fold_incomplete = aaGcHorizonMarkWriterFoldIncomplete;
+}
+
+static void aaFreeGcHorizonCache(aaGcHorizonCache *cache) {
+    if (cache && cache->deployments) {
+        zfree(cache->deployments);
+        cache->deployments = NULL;
+    }
+}
+
+void aaBuildGcHorizon(aaGcHorizon *out) {
+    if (!out) return;
+    /* Lightweight non-cached fallback (standalone callers must not retain ctx). */
+    memset(out, 0, sizeof(*out));
+    out->version = 2;
+    out->global_floor_hlc = aaComputeGlobalCausalFloor();
+    out->query_deployment = NULL;
+    out->query_global_floor = NULL;
+    out->query_writer_retired = NULL;
+    out->alloc_fold_hlc = aaGcHorizonAllocFoldHlc;
+    out->emit_archive_delta = aaGcHorizonEmitArchiveDelta;
+    out->is_canonical_folder = NULL;
+    out->is_canonical = aaComputeIsCanonicalFolder();
+    out->mark_fold_incomplete = aaGcHorizonMarkFoldIncomplete;
+    out->ctx = NULL;
+    out->mark_writer_fold_incomplete = aaGcHorizonMarkWriterFoldIncomplete;
+}
+
 static void aaTombstoneGcCycle(void) {
     if (!server.aa_enabled || server.aa_incr_load != NULL) return;
     mstime_t now = mstime();
@@ -5720,9 +5958,12 @@ static void aaTombstoneGcCycle(void) {
     if (saved != stack_saved) zfree(saved);
 
     /* 3. Purge tombstones < min(deployment_horizon, global_causal_floor) across DBs (bounded per tick). */
-    uint64_t global_floor = aaComputeGlobalCausalFloor();
-    if (global_floor == 0) {
+    aaGcHorizon hz;
+    aaGcHorizonCache hz_cache;
+    aaInitGcHorizonCache(&hz, &hz_cache);
+    if (hz.global_floor_hlc == 0) {
         server.aa_gc_drain_in_progress = 0;
+        aaFreeGcHorizonCache(&hz_cache);
         return;
     }
 
@@ -5736,8 +5977,7 @@ static void aaTombstoneGcCycle(void) {
         void *entry;
         while (purged < max_purge && kvstoreIteratorNext(it, &entry)) {
             aaTombstone *t = entry;
-            uint64_t reg_h = aaComputeDeploymentStableHorizon(t->deployment_id);
-            uint64_t safe_h = (reg_h > 0 && reg_h < global_floor) ? reg_h : global_floor;
+            uint64_t safe_h = hz.query_deployment(&hz_cache, t->deployment_id);
             if (safe_h > 0 && t->delete_hlc < safe_h) {
                 sds key = t->key_data + t->key_hdr_size;
                 int didx = aaKeyIndex(key, sdslen(key));
@@ -5749,7 +5989,10 @@ static void aaTombstoneGcCycle(void) {
         kvstoreIteratorRelease(it);
     }
     server.aa_gc_drain_in_progress = hit_batch_cap;
-    if (global_floor > server.aa_gc_floor_hlc) server.aa_gc_floor_hlc = global_floor;
+    if (hz.global_floor_hlc > server.aa_gc_floor_hlc) server.aa_gc_floor_hlc = hz.global_floor_hlc;
+
+    /* 4. Run CRDT GC & maintenance compaction before retiring empty stream descriptors. */
+    int crdt_completed_full_sweep = aaCrdtCronGc(&hz);
 
     /* 5. Drain retired shard streams once global_floor_hlc strictly passes retired_hlc. */
     int retired_gc_any = 0;
@@ -5758,7 +6001,7 @@ static void aaTombstoneGcCycle(void) {
         while ((ln = listNext(&li)) != NULL) {
             aaKnownPeer *kp = ln->value;
             if (!kp->retired || kp->retired_hlc == 0) continue;
-            if (global_floor <= kp->retired_hlc) continue;
+            if (hz.global_floor_hlc <= kp->retired_hlc) continue;
             aaShardId ruuid = kp->shard_id;
             listDelNode(server.aa_known_peers, ln);
             aaFreeKnownPeer(kp);
@@ -5771,6 +6014,46 @@ static void aaTombstoneGcCycle(void) {
         serverLog(LL_WARNING, "AA: Failed to persist retired-stream GC removal to aa-lineage.conf");
     }
 
+    /* 6. Advance sweep generation for retired CRDT writers on the canonical folder
+     * (or owner for self_owned entries) after a full kvstoreScan wrap. Fenced peers
+     * do not block pruning because rejoin requires destructive FULLSYNC_AA. */
+    if (crdt_completed_full_sweep) {
+        server.aa_crdt_fold_incomplete_keys = aa_crdt_sweep_incomplete_keys_accum;
+        aa_crdt_sweep_incomplete_keys_accum = 0;
+    }
+    if (!aa_crdt_sweep_fold_incomplete &&
+        crdt_completed_full_sweep &&
+        server.aa_retired_writers && hashtableSize(server.aa_retired_writers) > 0) {
+        server.aa_crdt_gc_sweep_gen++;
+        int pruned = 0;
+        hashtableIterator rwit;
+        hashtableInitIterator(&rwit, server.aa_retired_writers, HASHTABLE_ITER_SAFE);
+        void *rw_entry;
+        while (hashtableNext(&rwit, &rw_entry)) {
+            aaRetiredWriter *rw = rw_entry;
+            if (!hz_cache.is_canonical && !rw->self_owned) continue;
+            if (rw->retired_hlc == 0 || hz.global_floor_hlc <= rw->retired_hlc) continue;
+            if (rw->fold_incomplete_gen == server.aa_crdt_gc_sweep_gen) {
+                rw->sweep_gen = 0;
+                continue;
+            }
+            if (rw->sweep_gen == 0) {
+                rw->sweep_gen = server.aa_crdt_gc_sweep_gen;
+            } else if (rw->sweep_gen < server.aa_crdt_gc_sweep_gen) {
+                hashtableDelete(server.aa_retired_writers, rw);
+                pruned = 1;
+            }
+        }
+        hashtableCleanupIterator(&rwit);
+        if (pruned && aaLineageConfSaveAtomic() != C_OK) {
+            serverLog(LL_WARNING, "AA: Failed to persist retired-writer prune to aa-lineage.conf");
+        }
+    }
+    if (crdt_completed_full_sweep) {
+        /* Reset unconditionally so a prior incomplete sweep cannot stay latched. */
+        aa_crdt_sweep_fold_incomplete = 0;
+    }
+    aaFreeGcHorizonCache(&hz_cache);
 }
 
 void aaCron(void) {
@@ -5918,6 +6201,21 @@ void aaCommand(client *c) {
         size_t rw_cap = aaGetRetiredWriterSoftCap();
         size_t rw_hard = AA_MAX_RETIRED_WRITERS_HARD;
         unsigned long long rw_util_pct = rw_cap ? (unsigned long long)((rw_count * 100ULL) / rw_cap) : 0ULL;
+        size_t incomplete_writers = 0;
+        if (server.aa_retired_writers) {
+            hashtableIterator rwit;
+            hashtableInitIterator(&rwit, server.aa_retired_writers, 0);
+            void *rw_entry;
+            while (hashtableNext(&rwit, &rw_entry)) {
+                aaRetiredWriter *rw = rw_entry;
+                if (rw->fold_incomplete_gen != 0 &&
+                    ((server.aa_crdt_gc_sweep_gen > 0 && rw->fold_incomplete_gen == server.aa_crdt_gc_sweep_gen) ||
+                     rw->fold_incomplete_gen == server.aa_crdt_gc_sweep_gen + 1)) {
+                    incomplete_writers++;
+                }
+            }
+            hashtableCleanupIterator(&rwit);
+        }
         char self_uuid_str[AA_SHARD_ID_STR_MAX + 1];
         aaShardIdToStr(&server.aa_shard_id, self_uuid_str);
         sds vr = aaFormatVReplString(0);
@@ -5965,6 +6263,8 @@ void aaCommand(client *c) {
                                 "retired_writers_cap:%zu\r\n"
                                 "retired_writers_hard_cap:%zu\r\n"
                                 "retired_writers_utilization_pct:%llu\r\n"
+                                "crdt_fold_incomplete_writers:%zu\r\n"
+                                "crdt_fold_incomplete_keys:%llu\r\n"
                                 "crdt_archived_slots_total:%llu\r\n"
                                 "frames_sent_total:%llu\r\n"
                                 "frames_recv_total:%llu\r\n"
@@ -6028,6 +6328,8 @@ void aaCommand(client *c) {
                                 rw_cap,
                                 rw_hard,
                                 rw_util_pct,
+                                incomplete_writers,
+                                (unsigned long long)server.aa_crdt_fold_incomplete_keys,
                                 (unsigned long long)server.aa_crdt_archived_slots_total,
                                 (unsigned long long)server.aa_frames_sent_total,
                                 (unsigned long long)server.aa_frames_recv_total,
