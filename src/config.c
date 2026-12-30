@@ -3639,6 +3639,7 @@ standardConfig static_configs[] = {
     createStringConfig("locale-collate", NULL, MODIFIABLE_CONFIG, ALLOW_EMPTY_STRING, server.locale_collate, "", NULL, updateLocaleCollate),
     createStringConfig("debug-context", NULL, MODIFIABLE_CONFIG | DEBUG_CONFIG | HIDDEN_CONFIG, ALLOW_EMPTY_STRING, server.debug_context, "", NULL, NULL),
     createStringConfig("aa-shard-uuid", NULL, IMMUTABLE_CONFIG, ALLOW_EMPTY_STRING, server.aa_shard_uuid_cfg, "", NULL, NULL),
+    createStringConfig("aa-cluster-peers", NULL, IMMUTABLE_CONFIG, ALLOW_EMPTY_STRING, server.aa_cluster_peers, "", NULL, NULL),
 
     /* SDS Configs */
     createSDSConfig("primaryauth", "masterauth", MODIFIABLE_CONFIG | SENSITIVE_CONFIG, EMPTY_STRING_IS_NULL, server.primary_auth, NULL, NULL, NULL),
@@ -3775,6 +3776,7 @@ standardConfig static_configs[] = {
     createULongLongConfig("aa-origin-backlog-size", NULL, MODIFIABLE_CONFIG, 1024, ULLONG_MAX, server.aa_origin_backlog_size, AA_ORIGIN_BACKLOG_SIZE_DEFAULT, MEMORY_CONFIG, NULL, NULL),
     createULongLongConfig("aa-max-total-backlog-bytes", NULL, MODIFIABLE_CONFIG, 1024, ULLONG_MAX, server.aa_max_total_backlog_bytes, AA_MAX_TOTAL_BACKLOG_BYTES_DEFAULT, MEMORY_CONFIG, NULL, NULL),
     createULongLongConfig("aa-dedup-max-entries", NULL, MODIFIABLE_CONFIG, 1024, AA_DEDUP_MAX_ENTRIES_LIMIT, server.aa_dedup_max_entries, AA_DEDUP_MAX_ENTRIES_DEFAULT, INTEGER_CONFIG, NULL, updateAaDedupMaxEntries),
+    createULongLongConfig("aa-max-retired-writers", NULL, MODIFIABLE_CONFIG, 0, AA_MAX_RETIRED_WRITERS_HARD, server.aa_max_retired_writers, AA_MAX_RETIRED_WRITERS_DEFAULT, INTEGER_CONFIG, NULL, NULL),
     createULongLongConfig("aa-ttl-inline-value-bytes", NULL, MODIFIABLE_CONFIG, 0, ULLONG_MAX, server.aa_ttl_inline_value_bytes, AA_TTL_INLINE_VALUE_BYTES_DEFAULT, MEMORY_CONFIG, NULL, NULL),
 
     /* Size_t configs */
