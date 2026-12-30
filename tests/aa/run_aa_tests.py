@@ -68,7 +68,9 @@ from aa_testlib import (  # noqa: E402
     crc16_slot,
     crc64_valkey,
     defunct_child_pids,
+    encode_aa_ack_v2,
     encode_resp,
+    fmt_ack_v2_entry,
     find_rdb_opcode_236_skip_len_offset,
     generate_test_tls_certs,
     hlc_pack,
@@ -1655,7 +1657,7 @@ def patch_rdb_236_v3(
         struct.pack_into("<Q", body, start + 25, failover_epoch)
     if extra_vrepls:
         v_off = int(meta["vrepl_cnt_off"])
-        v_end = int(meta["vrepls_off"]) + int(meta["vrepl_cnt"]) * AA_LINEAGE_RDB_VREPL_BYTES
+        v_end = int(meta["vrepls_off"]) + int(meta["vrepl_cnt"]) * int(meta["vrepl_bytes"])
         struct.pack_into("<I", body, v_off, int(meta["vrepl_cnt"]) + len(extra_vrepls))
         body[v_end:v_end] = b"".join(extra_vrepls)
     if extra_peers:
@@ -2095,9 +2097,29 @@ def pack_rdb_peer_v3(shard_id: str, deployment_id: int, acked_hlc: int = 0) -> b
     assert len(out) == AA_LINEAGE_RDB_PEER_BYTES
     return out
 
-def pack_rdb_vrepl_v3(shard_id: str, deployment_id: int, replid: str, epoch: int = 0, offset: int = 0, dur: int = 0) -> bytes:
+def pack_rdb_vrepl_v3(
+    shard_id: str,
+    deployment_id: int,
+    replid: str,
+    epoch: int = 0,
+    offset: int = 0,
+    dur: int = 0,
+    last_contig_hlc: int = 0,
+    last_contig_durable_hlc: int = 0,
+) -> bytes:
     kind, raw = shard_id_to_kind_raw(shard_id)
-    out = struct.pack("<B20sH40sQQQ", kind, raw, deployment_id, replid.encode("ascii"), epoch, offset, dur)
+    out = struct.pack(
+        "<B20sH40sQQQQQ",
+        kind,
+        raw,
+        deployment_id,
+        replid.encode("ascii"),
+        epoch,
+        offset,
+        dur,
+        last_contig_hlc,
+        last_contig_durable_hlc,
+    )
     assert len(out) == AA_LINEAGE_RDB_VREPL_BYTES
     return out
 
@@ -2117,13 +2139,27 @@ def test_paced_emergency_tombstone_gc() -> None:
         u1 = n1.fetch_shard_id()
         u2 = make_test_uuid(2)
         u3 = make_test_uuid(3)
+        with n1.client() as _ic:
+            r1 = _ic.aa_info()["aa_origin_replid"]
+        r2 = f"{2:040x}"
+        r3 = f"{3:040x}"
         now_hlc = hlc_pack(int(time.time() * 1000), 1)
         p2, _ = open_authenticated_aa_peer(n1, u2, peer_deployment_id=2)
         p3, _ = open_authenticated_aa_peer(n1, u3, peer_deployment_id=3)
         try:
             with n1.client() as c1:
-                p2.send_raw(encode_resp("REPLCONF", "aa-ack", u2, str(now_hlc), f"{u1}=0@{now_hlc},{u2}=0@{now_hlc},{u3}=0@{now_hlc}"))
-                p3.send_raw(encode_resp("REPLCONF", "aa-ack", u3, str(now_hlc + 1), f"{u1}=0@{now_hlc + 1},{u2}=0@{now_hlc + 1},{u3}=0@{now_hlc + 1}"))
+                v2_str = ",".join([
+                    fmt_ack_v2_entry(u1, 0, r1, 0, now_hlc),
+                    fmt_ack_v2_entry(u2, 0, r2, 0, now_hlc),
+                    fmt_ack_v2_entry(u3, 0, r3, 0, now_hlc),
+                ])
+                v3_str = ",".join([
+                    fmt_ack_v2_entry(u1, 0, r1, 0, now_hlc + 1),
+                    fmt_ack_v2_entry(u2, 0, r2, 0, now_hlc + 1),
+                    fmt_ack_v2_entry(u3, 0, r3, 0, now_hlc + 1),
+                ])
+                p2.send_raw(encode_aa_ack_v2(u2, now_hlc, v2_str, r2, 0))
+                p3.send_raw(encode_aa_ack_v2(u3, now_hlc + 1, v3_str, r3, 0))
                 wait_until(
                     lambda: f"{u1}=" in c1.aa_info().get("origin_stable_horizon", "")
                     and int(c1.aa_info()["stable_horizon_hlc"]) > 0,
@@ -2180,8 +2216,10 @@ def test_rejoin_quarantine_dump_and_self_fence_quorum_loss() -> None:
         p2, _ = open_authenticated_aa_peer(n1, u2, peer_deployment_id=2)
         try:
             with n1.client() as c1:
+                r1_q = c1.aa_info()["aa_origin_replid"]
+                r2_q = f"{2:040x}"
                 now_hlc = hlc_pack(int(time.time() * 1000), 1)
-                p2.send_raw(encode_resp("REPLCONF", "aa-ack", u2, str(now_hlc), f"{u1}=0@{now_hlc}"))
+                p2.send_raw(encode_aa_ack_v2(u2, now_hlc, fmt_ack_v2_entry(u1, 0, r1_q, 0, now_hlc), r2_q, 0))
                 wait_until(
                     lambda: f"{u1}=" in c1.aa_info().get("origin_stable_horizon", ""),
                     timeout=3.0,
@@ -2341,12 +2379,21 @@ def test_vector_gc_3deployment_anti_resurrection() -> None:
                 lag_hlc = max(1, t_hlc - 100000)
                 adv_hlc = t_hlc + 100000
 
-                pb.send_raw(
-                    encode_resp("REPLCONF", "aa-ack", u2, str(adv_hlc), f"{u1}=10@{adv_hlc},{u2}=0@{adv_hlc},{u3}=0@{adv_hlc}")
-                )
-                pc.send_raw(
-                    encode_resp("REPLCONF", "aa-ack", u3, str(adv_hlc), f"{u1}=0@{lag_hlc},{u2}=0@{adv_hlc},{u3}=0@{adv_hlc}")
-                )
+                r1_gc = c1.aa_info()["aa_origin_replid"]
+                r2_gc = "2" * AA_REPLID_SIZE
+                r3_gc = "3" * AA_REPLID_SIZE
+                pb_v = ",".join([
+                    fmt_ack_v2_entry(u1, 0, r1_gc, 10, adv_hlc),
+                    fmt_ack_v2_entry(u2, 0, r2_gc, 0, adv_hlc),
+                    fmt_ack_v2_entry(u3, 0, r3_gc, 0, adv_hlc),
+                ])
+                pc_v_lag = ",".join([
+                    fmt_ack_v2_entry(u1, 0, r1_gc, 0, lag_hlc),
+                    fmt_ack_v2_entry(u2, 0, r2_gc, 0, adv_hlc),
+                    fmt_ack_v2_entry(u3, 0, r3_gc, 0, adv_hlc),
+                ])
+                pb.send_raw(encode_aa_ack_v2(u2, adv_hlc, pb_v, r2_gc, 0))
+                pc.send_raw(encode_aa_ack_v2(u3, adv_hlc, pc_v_lag, r3_gc, 0))
                 time.sleep(0.5)
                 info = c1.aa_info()
                 osh = dict(item.split("=", 1) for item in info.get("origin_stable_horizon", "").split(",") if "=" in item)
@@ -2368,9 +2415,7 @@ def test_vector_gc_3deployment_anti_resurrection() -> None:
                 assert c1.cmd("AAFRAME", late_hdr, "SET", "gc3:k", "zombie_resurrect") == "OK"
                 assert c1.cmd("GET", "gc3:k") is None, "lagging peer write resurrected tombstoned key"
 
-                pc.send_raw(
-                    encode_resp("REPLCONF", "aa-ack", u3, str(adv_hlc), f"{u1}=10@{adv_hlc},{u2}=0@{adv_hlc},{u3}=0@{adv_hlc}")
-                )
+                pc.send_raw(encode_aa_ack_v2(u3, adv_hlc, pb_v, r3_gc, 0))
                 wait_until(
                     lambda: int(c1.aa_info()["tombstone_count"]) == 0,
                     timeout=5.0,
@@ -2491,16 +2536,18 @@ def test_vector_gc_split_socket_anti_resurrection() -> None:
                 meta_a = ca.cmd_str("AA", "META", "sk")
                 assert meta_a.startswith("tombstone "), f"expected tombstone on A, got {meta_a!r}"
                 t_hlc = int(meta_a.split("hlc=", 1)[1].split(" ", 1)[0])
-                a_vr2 = parse_v_repl2(ca.aa_info().get("v_repl2", ""))
+                a_info_s = ca.aa_info()
+                a_replid_s = a_info_s["aa_origin_replid"]
+                a_epoch_s = int(a_info_s["aa_failover_epoch"])
+                a_vr2 = parse_v_repl2(a_info_s.get("v_repl2", ""))
                 off_a = a_vr2[u_a][3] if u_a in a_vr2 else 0
 
                 adv_hlc = t_hlc + 100000
-                sock1.send_raw(
-                    encode_resp(
-                        "REPLCONF", "aa-ack", u_b, str(adv_hlc),
-                        f"{u_a}={off_a}@{adv_hlc},{u_b}={off_b}@{adv_hlc}",
-                    )
-                )
+                sk_v = ",".join([
+                    fmt_ack_v2_entry(u_a, a_epoch_s, a_replid_s, off_a, adv_hlc),
+                    fmt_ack_v2_entry(u_b, b_epoch, b_replid, off_b, adv_hlc),
+                ])
+                sock1.send_raw(encode_aa_ack_v2(u_b, adv_hlc, sk_v, b_replid, b_epoch))
                 time.sleep(0.4)
                 info_held = ca.aa_info()
                 osh = dict(item.split("=", 1) for item in info_held.get("origin_stable_horizon", "").split(",") if "=" in item)
@@ -2768,11 +2815,16 @@ def test_stream_retire_and_gc_no_resurrection() -> None:
             )
             # Post-GC stale REPLCONF aa-ack from authenticated peer u1a referencing u1b must NOT resurrect u1b.
             spoof_hlc = hlc_pack(int(time.time() * 1000) + 1000, 1)
+            s2_info_r = c2.aa_info()
+            s2_replid_r = s2_info_r["aa_origin_replid"]
+            s2_epoch_r = int(s2_info_r["aa_failover_epoch"])
             p_1a, _ = open_authenticated_aa_peer(s2, u1a, peer_deployment_id=1)
             try:
-                p_1a.send_raw(
-                    encode_resp("REPLCONF", "aa-ack", u1a, str(spoof_hlc), f"{u2}=0@{spoof_hlc},{u1b}=1@{spoof_hlc}")
-                )
+                spoof_v = ",".join([
+                    fmt_ack_v2_entry(u2, s2_epoch_r, s2_replid_r, 0, spoof_hlc),
+                    fmt_ack_v2_entry(u1b, 0, "b" * AA_REPLID_SIZE, 1, spoof_hlc),
+                ])
+                p_1a.send_raw(encode_aa_ack_v2(u1a, spoof_hlc, spoof_v, f"{1:040x}", 0))
                 time.sleep(0.2)
             finally:
                 p_1a.close()
@@ -2952,10 +3004,19 @@ def test_slot_filtered_fullsync_preserves_known_peers() -> None:
                 )
 
             # Seed peer 99 in n2's known_peers (fenced) before importing slot-filtered RDB.
+            n2_info_99 = c2.aa_info()
             now_hlc = hlc_pack(int(time.time() * 1000), 1)
             p99, _ = open_authenticated_aa_peer(n2, u99, peer_deployment_id=99)
             try:
-                p99.send_raw(encode_resp("REPLCONF", "aa-ack", u99, str(now_hlc), f"{u2}=0@{now_hlc}"))
+                p99.send_raw(
+                    encode_aa_ack_v2(
+                        u99,
+                        now_hlc,
+                        fmt_ack_v2_entry(u2, int(n2_info_99["aa_failover_epoch"]), n2_info_99["aa_origin_replid"], 0, now_hlc),
+                        f"{99:040x}",
+                        0,
+                    )
+                )
                 wait_until(
                     lambda: c2.cmd("AA", "EJECT", u99) == "OK",
                     timeout=3.0,
@@ -4918,8 +4979,18 @@ def test_retired_writer_maintenance_vs_stale_and_bad_e2e() -> None:
             assert c1.cmd("HSET", "lp", "f", "v") == 1
 
             p4_sock, _ = open_authenticated_aa_peer(n1, p4_sid, peer_deployment_id=4, replid=p4_replid)
-            self_sid = c1.aa_info()["aa_shard_id"]
-            p4_sock.send_raw(encode_resp("REPLCONF", "aa-ack", p4_sid, str(hlc_pack(now_ms, 1)), f"{self_sid}=0@{hlc_pack(now_ms, 1)}"))
+            n1_info_p4 = c1.aa_info()
+            self_sid = n1_info_p4["aa_shard_id"]
+            p4_hlc = hlc_pack(now_ms, 1)
+            p4_sock.send_raw(
+                encode_aa_ack_v2(
+                    p4_sid,
+                    p4_hlc,
+                    fmt_ack_v2_entry(self_sid, int(n1_info_p4["aa_failover_epoch"]), n1_info_p4["aa_origin_replid"], 0, p4_hlc),
+                    p4_replid,
+                    0,
+                )
+            )
             wait_until(lambda: f"{self_sid}=" in c1.aa_info().get("origin_stable_horizon", ""), timeout=3.0, desc="p4 registered")
             p4_sock.close()
 
@@ -5075,8 +5146,11 @@ def test_premature_unfence_blocked_and_merge_post_gc_rejected() -> None:
                     "merge-post-gc runtime reject",
                 )
                 r2 = "b" * AA_REPLID_SIZE
+                n1_info_sg = c1.aa_info()
+                r1_sg = n1_info_sg["aa_origin_replid"]
+                e1_sg = int(n1_info_sg["aa_failover_epoch"])
                 now_hlc = hlc_pack(int(time.time() * 1000), 1)
-                p2.send_raw(encode_resp("REPLCONF", "aa-ack", u2, str(now_hlc), f"{u1}=0@{now_hlc}"))
+                p2.send_raw(encode_aa_ack_v2(u2, now_hlc, fmt_ack_v2_entry(u1, e1_sg, r1_sg, 0, now_hlc), r2, 0))
                 wait_until(
                     lambda: f"{u1}=" in c1.aa_info().get("origin_stable_horizon", ""),
                     timeout=3.0,
@@ -5110,7 +5184,7 @@ def test_premature_unfence_blocked_and_merge_post_gc_rejected() -> None:
                     assert "SYNCGEN 2" in hdr, f"expected SYNCGEN 2 in header, got {hdr!r}"
                     # Wrong sync-gen (1 instead of 2) must keep peer fenced.
                     cp.send_raw(
-                        encode_resp("REPLCONF", "aa-ack", u2, str(now_hlc + 1), f"{u1}=0@{now_hlc + 1}", "sync-gen", "1")
+                        encode_aa_ack_v2(u2, now_hlc + 1, fmt_ack_v2_entry(u1, e1_sg, r1_sg, 0, now_hlc + 1), r2, 0, sync_gen=1)
                     )
                     time.sleep(0.1)
                     with n1.client() as cp_chk:
@@ -5120,7 +5194,7 @@ def test_premature_unfence_blocked_and_merge_post_gc_rejected() -> None:
 
                     # 4) Matching sync-gen (2) unfences peer 2 cleanly.
                     cp.send_raw(
-                        encode_resp("REPLCONF", "aa-ack", u2, str(now_hlc + 2), f"{u1}=0@{now_hlc + 2}", "sync-gen", "2")
+                        encode_aa_ack_v2(u2, now_hlc + 2, fmt_ack_v2_entry(u1, e1_sg, r1_sg, 0, now_hlc + 2), r2, 0, sync_gen=2)
                     )
                     wait_until(
                         lambda: u2 not in parse_lineage_conf(n1.lineage_path()).get("fenced_peers", "").split(","),

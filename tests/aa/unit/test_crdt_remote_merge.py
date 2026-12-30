@@ -22,7 +22,9 @@ from aa_testlib import (  # noqa: E402
     RespError,
     ValkeyNode,
     deployment_mask_bit,
+    encode_aa_ack_v2,
     encode_resp,
+    fmt_ack_v2_entry,
     hlc_pack,
     make_test_uuid,
     open_authenticated_aa_peer,
@@ -204,10 +206,14 @@ def main() -> int:
 
                 # Register and retire p3 via authenticated peer + disconnect + AA STREAM RETIRE.
                 p3, _ = open_authenticated_aa_peer(node_ag, p3_sid, peer_deployment_id=3, replid=p3_replid)
-                self_sid = c.aa_info()["aa_shard_id"]
+                self_info = c.aa_info()
+                self_sid = self_info["aa_shard_id"]
+                self_replid = self_info["aa_origin_replid"]
+                self_epoch = int(self_info["aa_failover_epoch"])
                 assert send_frame(AA_OP_CRDT_DELTA, 201, "pk", "pv1", hlc_pack(now_ms, 10), 3, p3_sid, p3_replid, 1) == "OK"
                 # Send an ack from p3 so p3 is registered in aa_known_peers, then close it before retiring.
-                p3.send_raw(encode_resp("REPLCONF", "aa-ack", p3_sid, str(hlc_pack(now_ms, 10)), f"{self_sid}=0@{hlc_pack(now_ms, 10)}"))
+                ack_hlc = hlc_pack(now_ms, 10)
+                p3.send_raw(encode_aa_ack_v2(p3_sid, ack_hlc, fmt_ack_v2_entry(self_sid, self_epoch, self_replid, 0, ack_hlc), p3_replid, 0))
                 wait_until(lambda: f"{self_sid}=" in c.aa_info().get("origin_stable_horizon", ""), timeout=3.0, desc="p3 ack registered")
                 p3.close()
                 def try_retire():

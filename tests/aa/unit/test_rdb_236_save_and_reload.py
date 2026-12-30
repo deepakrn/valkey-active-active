@@ -44,11 +44,13 @@ def main() -> int:
                 assert rdb_bytes[:9] == b"VALKEY082"
                 assert rdb_preamble_has_opcode(rdb_bytes, RDB_OPCODE_AA_ORIGIN_LINEAGE)
                 parsed = parse_rdb_opcode_236_v3(rdb_bytes)
-                assert parsed["ver"] == 3
+                assert parsed["ver"] == 4
                 assert parsed["src_deployment_id"] == 2
                 assert parsed["src_shard_id"] == sid
                 assert parsed["epoch_mode"] == 1  # standalone
                 assert parsed["failover_epoch"] == 0
+                assert parsed["global_hlc_flush"] == 0
+                assert parsed["global_flush_deployment"] == 0
                 assert parsed["has_slot_filter"] == 0
 
             lin = parse_lineage_conf_v3(n.lineage_path())

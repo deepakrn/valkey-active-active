@@ -9585,6 +9585,7 @@ int clusterCommandSpecial(client *c) {
                 forklessSaveCancel();
             }
             delKeysInSlot((unsigned int)flush_slot, lazy, false, true);
+            aaClearSlotTtlMeta(flush_slot);
             addReply(c, shared.ok);
             if (fhlc > 0) {
                 serverDb *db;

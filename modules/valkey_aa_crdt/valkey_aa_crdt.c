@@ -693,6 +693,21 @@ static void vmAdaptMarkFoldIncomplete(const void *ctx) {
         ac->horizon->mark_fold_incomplete();
     }
 }
+static void vmAdaptMarkWriterFoldIncomplete(const void *ctx,
+                                            uint16_t deployment_id,
+                                            uint64_t writer_epoch,
+                                            uint64_t replid_tag) {
+    const vmGcAdaptCtx *ac = (const vmGcAdaptCtx *)ctx;
+    if (!ac || !ac->horizon) return;
+    if (ac->horizon->version >= 2 && ac->horizon->mark_writer_fold_incomplete) {
+        ac->horizon->mark_writer_fold_incomplete(ac->horizon->ctx,
+                                                 deployment_id,
+                                                 writer_epoch,
+                                                 replid_tag);
+    } else if (ac->horizon->mark_fold_incomplete) {
+        ac->horizon->mark_fold_incomplete();
+    }
+}
 static int vmAdaptAllocFoldHlc(const void *ctx, uint64_t *out_fold_hlc) {
     const vmGcAdaptCtx *ac = (const vmGcAdaptCtx *)ctx;
     return (ac && ac->horizon && ac->horizon->alloc_fold_hlc)
@@ -721,6 +736,9 @@ static size_t pnGcCB(void *val, const ValkeyModuleAAGcHorizon *horizon) {
         .alloc_fold_hlc = horizon->alloc_fold_hlc ? vmAdaptAllocFoldHlc : NULL,
         .emit_archive_delta = horizon->emit_archive_delta ? vmAdaptEmitArchiveDelta : NULL,
         .mark_fold_incomplete = horizon->mark_fold_incomplete ? vmAdaptMarkFoldIncomplete : NULL,
+        .mark_writer_fold_incomplete = (horizon->version >= 2 && horizon->mark_writer_fold_incomplete)
+                                           ? vmAdaptMarkWriterFoldIncomplete
+                                           : NULL,
         .ctx = &ac,
     };
     return pnCounterGcArchive((aaPNCounter *)val, &ops);
@@ -1514,6 +1532,9 @@ static size_t hashGcCB(void *val, const ValkeyModuleAAGcHorizon *horizon) {
         .alloc_fold_hlc = horizon->alloc_fold_hlc ? vmAdaptAllocFoldHlc : NULL,
         .emit_archive_delta = horizon->emit_archive_delta ? vmAdaptEmitArchiveDelta : NULL,
         .mark_fold_incomplete = horizon->mark_fold_incomplete ? vmAdaptMarkFoldIncomplete : NULL,
+        .mark_writer_fold_incomplete = (horizon->version >= 2 && horizon->mark_writer_fold_incomplete)
+                                           ? vmAdaptMarkWriterFoldIncomplete
+                                           : NULL,
         .ctx = &ac,
     };
     return aaHashGcWithArchive((aaHash *)val, horizon->query_deployment ? vmAdaptQueryDeployment : NULL, &ops);

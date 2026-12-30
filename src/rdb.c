@@ -3712,6 +3712,7 @@ int rdbLoadRioWithLoadingCtx(rio *rdb,
         !(server.rdb_checksum || (rdb->flags & RIO_FLAG_AOF_INTEGRITY)) ||
         server.skip_checksum_validation;
     aaRdbDiscardPendingStandbyAdopt();
+    aaRdbDiscardPendingGlobalFlush();
     rdbStreamReaderInitResult init_rc =
         rdbInitStreamReader(rdb, &stream_reader, skip_codec_checksum_validation, &compression_algo);
     if (init_rc == RDB_STREAM_READER_INIT_INCOMPATIBLE) {
@@ -3772,6 +3773,13 @@ int rdbLoadRioWithLoadingCtx(rio *rdb,
         }
     } else if (retval != RDB_OK) {
         aaRdbDiscardPendingStandbyAdopt();
+    }
+    if (retval == RDB_OK) {
+        /* Standalone global_hlc_flush commits after EOF/CRC64 on all load modes
+         * (restart, primary, AOF preamble, and replication). */
+        aaRdbCommitPendingGlobalFlush();
+    } else {
+        aaRdbDiscardPendingGlobalFlush();
     }
     return retval;
 }
@@ -4698,9 +4706,14 @@ int rdbPeekPreambleAA(rio *rdb,
             continue;
         }
         if (type == RDB_OPCODE_AA_ORIGIN_LINEAGE) {
-            unsigned char hdr[AA_LINEAGE_RDB_HDR_BYTES];
-            if (rioRead(rdb, hdr, sizeof(hdr)) == 0) return C_ERR;
-            if (hdr[0] != AA_LINEAGE_RDB_VER) return C_ERR;
+            unsigned char hdr[AA_LINEAGE_RDB_V4_HDR_BYTES];
+            if (rioRead(rdb, &hdr[0], 1) == 0) return C_ERR;
+            uint8_t ver = hdr[0];
+            if (ver != AA_LINEAGE_RDB_VER_V3 && ver != AA_LINEAGE_RDB_VER) return C_ERR;
+            size_t hdr_len = (ver == AA_LINEAGE_RDB_VER_V3)
+                                 ? AA_LINEAGE_RDB_V3_HDR_BYTES
+                                 : AA_LINEAGE_RDB_V4_HDR_BYTES;
+            if (rioRead(rdb, hdr + 1, hdr_len - 1) == 0) return C_ERR;
             uint16_t src_deployment = rdbAaGetLE16(hdr + 1);
             aaShardId src_id;
             rdbAaGetShardId(hdr + 3, &src_id);
@@ -4714,6 +4727,11 @@ int rdbPeekPreambleAA(rio *rdb,
             if (!rdbAaIsLowerHex40(hdr + r1_off) ||
                 !rdbAaIsLowerHex40(hdr + r1_off + AA_REPLID_SIZE)) {
                 return C_ERR;
+            }
+            if (ver == AA_LINEAGE_RDB_VER) {
+                uint64_t ghlc = rdbAaGetLE64(hdr + 137);
+                uint16_t gdep = rdbAaGetLE16(hdr + 145);
+                if (!aaValidateLineageRdbGlobalFlush(epoch_mode, ghlc, gdep)) return C_ERR;
             }
             if (server.aa_enabled) {
                 aaKnownPeer *src_kp = aaFindKnownPeer(&src_id);
@@ -4729,7 +4747,7 @@ int rdbPeekPreambleAA(rio *rdb,
             *out_src_deployment = src_deployment;
             *out_src_id = src_id;
             *out_failover_epoch = rdbAaGetLE64(hdr + 3 + AA_SHARD_ID_WIRE_BYTES + 1);
-            uint8_t hist_cnt = hdr[sizeof(hdr) - 1];
+            uint8_t hist_cnt = hdr[hdr_len - 1];
             if (hist_cnt > AA_LINEAGE_HISTORY_CAP) return C_ERR;
             for (uint8_t i = 0; i < hist_cnt; i++) {
                 unsigned char hb[AA_LINEAGE_RDB_HIST_BYTES];
@@ -4767,9 +4785,12 @@ int rdbPeekPreambleAA(rio *rdb,
             if (rioRead(rdb, cnt_buf, sizeof(cnt_buf)) == 0) return C_ERR;
             uint32_t vrepl_cnt = rdbAaGetLE32(cnt_buf);
             if (vrepl_cnt > AA_MAX_RDB_VECTOR_ENTRIES) return C_ERR;
+            size_t vrepl_len = (ver == AA_LINEAGE_RDB_VER_V3)
+                                   ? AA_LINEAGE_RDB_V3_VREPL_BYTES
+                                   : AA_LINEAGE_RDB_V4_VREPL_BYTES;
             for (uint32_t i = 0; i < vrepl_cnt; i++) {
-                unsigned char vb[AA_LINEAGE_RDB_VREPL_BYTES];
-                if (rioRead(rdb, vb, sizeof(vb)) == 0) return C_ERR;
+                unsigned char vb[AA_LINEAGE_RDB_V4_VREPL_BYTES];
+                if (rioRead(rdb, vb, vrepl_len) == 0) return C_ERR;
                 aaShardId vid;
                 rdbAaGetShardId(vb, &vid);
                 if (!aaShardIdIsValid(&vid)) return C_ERR;
@@ -4790,7 +4811,10 @@ int rdbPeekPreambleAA(rio *rdb,
             }
             if (rioRead(rdb, cnt_buf, sizeof(cnt_buf)) == 0) return C_ERR;
             uint32_t rw_cnt = rdbAaGetLE32(cnt_buf);
-            if (rw_cnt > AA_MAX_RETIRED_WRITERS) return C_ERR;
+            uint32_t rw_cap = (ver == AA_LINEAGE_RDB_VER_V3)
+                                  ? AA_MAX_RETIRED_WRITERS_V3
+                                  : AA_MAX_RETIRED_WRITERS_HARD;
+            if (rw_cnt > rw_cap) return C_ERR;
             for (uint32_t i = 0; i < rw_cnt; i++) {
                 unsigned char rb[AA_LINEAGE_RDB_RETIRED_WRITER_BYTES];
                 if (rioRead(rdb, rb, sizeof(rb)) == 0) return C_ERR;
@@ -4825,6 +4849,7 @@ rdbIncrLoadState *rdbInitIncrLoadAA(int fd,
                                     const uint8_t *filter_slots_bmp,
                                     char *errbuf,
                                     size_t errbuf_len) {
+    aaRdbDiscardPendingGlobalFlush();
     if (fd < 0) {
         rdbSetErrBuf(errbuf, errbuf_len, "invalid RDB temp fd");
         return NULL;
@@ -4983,6 +5008,7 @@ int rdbLoadSingleEntryAA(rdbIncrLoadState *s, int *out_was_key) {
 
 int rdbFinishIncrLoadAA(rdbIncrLoadState *s, char *errbuf, size_t errbuf_len) {
     if (!s || !s->eof_reached) {
+        aaRdbDiscardPendingGlobalFlush();
         rdbSetErrBuf(errbuf, errbuf_len, "incremental RDB load not at EOF");
         return C_ERR;
     }
@@ -4993,6 +5019,7 @@ int rdbFinishIncrLoadAA(rdbIncrLoadState *s, char *errbuf, size_t errbuf_len) {
         s->rdb.update_cksum = NULL;
 
         if (rioRead(&s->rdb, &cksum, 8) == 0) {
+            aaRdbDiscardPendingGlobalFlush();
             rdbSetErrBuf(errbuf, errbuf_len, "truncated RDB checksum trailer");
             return C_ERR;
         }
@@ -5001,6 +5028,7 @@ int rdbFinishIncrLoadAA(rdbIncrLoadState *s, char *errbuf, size_t errbuf_len) {
             memrev64ifbe(&cksum);
             if (!(s->rdb.flags & RIO_FLAG_SKIP_RDB_CHECKSUM)) {
                 if (cksum == 0) {
+                    aaRdbDiscardPendingGlobalFlush();
                     rdbSetErrBuf(errbuf, errbuf_len, "zero RDB checksum disallowed for FULLSYNC_AA");
                     return C_ERR;
                 }
@@ -5008,16 +5036,19 @@ int rdbFinishIncrLoadAA(rdbIncrLoadState *s, char *errbuf, size_t errbuf_len) {
                     serverLog(LL_WARNING,
                               "AA: Wrong incremental RDB checksum expected=(%llx) got=(%llx)",
                               (unsigned long long)expected, (unsigned long long)cksum);
+                    aaRdbDiscardPendingGlobalFlush();
                     rdbSetErrBuf(errbuf, errbuf_len, "RDB CRC64 mismatch");
                     return C_ERR;
                 }
             }
         }
     }
+    aaRdbCommitPendingGlobalFlush();
     return C_OK;
 }
 
 void rdbFreeIncrLoadAA(rdbIncrLoadState *s) {
+    aaRdbDiscardPendingGlobalFlush();
     if (!s) return;
     if (s->loading_ctx.update_client) {
         freeClient(s->loading_ctx.update_client);
@@ -5177,6 +5208,7 @@ cleanup:
      * error, free the inline-command fake client (if created), and return ret. */
     if (ret != RDB_OK) {
         aaRdbDiscardPendingStandbyAdopt();
+        aaRdbDiscardPendingGlobalFlush();
     }
     if (rdb_loading_ctx->update_client) {
         freeClient(rdb_loading_ctx->update_client);
@@ -5213,7 +5245,10 @@ int rdbLoad(char *filename, rdbSaveInfo *rsi, int rdbflags) {
     rioInitWithFile(&rdb, fp);
 
     retval = rdbLoadRio(&rdb, rdbflags, rsi, filename);
-    if (retval != RDB_OK) aaRdbDiscardPendingStandbyAdopt();
+    if (retval != RDB_OK) {
+        aaRdbDiscardPendingStandbyAdopt();
+        aaRdbDiscardPendingGlobalFlush();
+    }
 
     fclose(fp);
     stopLoading(retval == RDB_OK);

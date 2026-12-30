@@ -53,6 +53,9 @@ int aaRdbLoadOriginLineage(rio *rdb, int rdbflags);
 int aaRdbHasPendingStandbyAdopt(void);
 int aaRdbCommitPendingStandbyAdopt(void);
 void aaRdbDiscardPendingStandbyAdopt(void);
+/* Deferred standalone global_hlc_flush commit (strictly after RDB EOF/CRC). */
+void aaRdbCommitPendingGlobalFlush(void);
+void aaRdbDiscardPendingGlobalFlush(void);
 
 /* RLE slot bitmap helpers (16384 slots; canonical grammar). */
 sds aaSlotBitmapEncodeRle(const uint8_t bmp[AA_SLOT_BITMAP_BYTES]);

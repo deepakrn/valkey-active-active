@@ -74,6 +74,7 @@ void aaCheckPreClusterStartupConfig(void);
 void aaCheckStartupConfig(void);
 uint64_t aaCurrentEpoch(void);
 typedef struct aaGcHorizon {
+    uint64_t version; /* 2 */
     uint64_t global_floor_hlc;
     uint64_t (*query_deployment)(const void *ctx, uint16_t deployment_id);
     uint64_t (*query_global_floor)(const void *ctx);
@@ -98,7 +99,12 @@ typedef struct aaGcHorizon {
     int is_canonical;
     void (*mark_fold_incomplete)(void);
     const void *ctx;
+    void (*mark_writer_fold_incomplete)(const void *ctx,
+                                        uint16_t deployment_id,
+                                        uint64_t writer_epoch,
+                                        uint64_t replid_tag);
 } aaGcHorizon;
+void aaGcNoteFoldIncompleteKey(void);
 
 int aaIsNodeFenced(void);
 void aaMarkPeerForceFullsyncDirty(void);
@@ -132,7 +138,9 @@ uint64_t aaNextLocalHlc(int *out_stalled);
 int aaAdvanceLocalHlcPast(uint64_t max_hlc);
 int aaHlcBorrowExhausted(void);
 int aaGetSlotFlushMeta(struct serverDb *db, int slot, aaSlotFlushMeta *out);
-void aaSetSlotFlushMeta(struct serverDb *db, int slot, uint64_t hlc, uint16_t deployment_id, uint64_t epoch);
+int aaSetSlotFlushMeta(struct serverDb *db, int slot, uint64_t hlc, uint16_t deployment_id, uint64_t epoch);
+void aaClearSlotTtlMeta(int slot);
+void aaPurgeSupersededInSlots(struct serverDb *db, const uint8_t *slot_bmp, uint64_t flush_hlc, uint16_t flush_reg);
 void aaMaxFlushMetaForKey(struct serverDb *db, sds key, uint64_t *out_hlc, uint16_t *out_deployment);
 
 /* Tombstone & TTL-meta APIs */
@@ -298,7 +306,9 @@ void aaRecordPeerAck(const aaShardId *shard_id,
                      const char *v_repl_str,
                      const char *ack_replid,
                      uint64_t ack_epoch,
-                     uint64_t sync_gen);
+                     uint64_t sync_gen,
+                     uint32_t ack_ver,
+                     const char *fwd_str);
 void aaWritePeerProto(client *c, const char *buf, size_t len);
 void aaPeerOnDisconnect(client *c);
 
@@ -342,16 +352,20 @@ typedef struct aaRetiredWriter {
     uint64_t writer_epoch;
     uint64_t replid_tag;
     uint64_t retired_hlc;
-    uint64_t sweep_gen; /* 0 while awaiting a full CRDT GC sweep generation */
-    uint8_t self_owned; /* 1 when locally retired; owning primary may fold without global canonicality */
+    uint64_t sweep_gen;           /* 0 while awaiting a full CRDT GC sweep generation */
+    uint64_t fold_incomplete_gen; /* == next_sweep_gen while this writer failed to fold */
+    uint8_t self_owned;           /* 1 when locally retired; owning primary may fold without global canonicality */
 } aaRetiredWriter;
 
 /* Per-stream acknowledged watermark received from a specific peer */
 typedef struct aaPeerOriginAck {
     aaShardId shard_id;
     uint16_t deployment_id;
+    uint64_t epoch;
+    uint64_t replid_tag; /* 0 only when acked_offset == 0 */
     uint64_t acked_offset;
     uint64_t acked_hlc;
+    uint8_t conflict;    /* 1 on equal-epoch distinct non-zero tag (non-self) */
 } aaPeerOriginAck;
 
 /* Known active/fenced/retired peer shard state for stable-horizon GC and ejection */
@@ -437,13 +451,21 @@ typedef struct aaPeerLink {
 } aaPeerLink;
 
 /* Retired writer registry */
+typedef enum aaRwCapMode {
+    AA_RW_CAP_SOFT = 0,       /* server.aa_max_retired_writers (0 = HARD) */
+    AA_RW_CAP_PROMOTION = 1,  /* soft + AA_RETIRED_WRITERS_PROMO_HEADROOM, capped at HARD */
+    AA_RW_CAP_HARD = 2        /* AA_MAX_RETIRED_WRITERS_HARD (load/restore) */
+} aaRwCapMode;
+
+size_t aaGetRetiredWriterSoftCap(void);
 aaRetiredWriter *aaFindRetiredWriter(uint16_t deployment_id, uint64_t writer_epoch, uint64_t replid_tag);
 int aaRegisterRetiredWriter(uint16_t deployment_id,
                             uint64_t writer_epoch,
                             uint64_t replid_tag,
                             uint64_t retired_hlc,
-                            int check_cap,
+                            aaRwCapMode cap_mode,
                             uint8_t self_owned);
+int aaDeleteRetiredWriter(uint16_t deployment_id, uint64_t writer_epoch, uint64_t replid_tag);
 int aaIsShardIdRetired(const aaShardId *shard_id);
 
 /* Known peer & outbound peer-link lifecycle */

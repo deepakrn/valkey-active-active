@@ -14,7 +14,9 @@ if str(TESTS_AA) not in sys.path:
 from aa_testlib import (  # noqa: E402
     RespError,
     ValkeyNode,
+    encode_aa_ack_v2,
     encode_resp,
+    fmt_ack_v2_entry,
     hlc_pack,
     make_test_uuid,
     open_authenticated_aa_peer,
@@ -50,6 +52,8 @@ def main() -> int:
             c.cmd("SET", "k:ack", "v1")
             info = c.aa_info()
             self_sid = info["aa_shard_id"]
+            self_replid = info["aa_origin_replid"]
+            self_epoch = int(info["aa_failover_epoch"])
             self_hlc = int(info["last_hlc"])
             vr2 = parse_v_repl2(info.get("v_repl2", ""))
             self_off = vr2[self_sid][3]
@@ -57,19 +61,25 @@ def main() -> int:
 
         uuid_b = make_test_uuid(2)
         uuid_c = make_test_uuid(3)
-        peer_b_sock, _ = open_authenticated_aa_peer(node, uuid_b, peer_deployment_id=2)
-        peer_c_sock, _ = open_authenticated_aa_peer(node, uuid_c, peer_deployment_id=3)
+        replid_b = "b" * 40
+        replid_c = "c" * 40
+        peer_b_sock, _ = open_authenticated_aa_peer(node, uuid_b, peer_deployment_id=2, replid=replid_b)
+        peer_c_sock, _ = open_authenticated_aa_peer(node, uuid_c, peer_deployment_id=3, replid=replid_c)
 
         low_hlc = max(1, self_hlc - 10000)
         mid_hlc = self_hlc - 2000
         high_hlc = self_hlc
 
-        def send_ack(sock, peer_id: str, hlc: int) -> None:
-            v_repl = f"{self_sid}={self_off}@{hlc},{uuid_b}=0@{hlc},{uuid_c}=0@{hlc}"
-            sock.send_raw(encode_resp("REPLCONF", "aa-ack", peer_id, str(hlc), v_repl))
+        def send_ack(sock, peer_id: str, peer_replid: str, hlc: int) -> None:
+            v_repl = ",".join([
+                fmt_ack_v2_entry(self_sid, self_epoch, self_replid, self_off, hlc),
+                fmt_ack_v2_entry(uuid_b, 0, replid_b, 0, hlc),
+                fmt_ack_v2_entry(uuid_c, 0, replid_c, 0, hlc),
+            ])
+            sock.send_raw(encode_aa_ack_v2(peer_id, hlc, v_repl, peer_replid, 0))
 
-        send_ack(peer_b_sock, uuid_b, high_hlc)
-        send_ack(peer_c_sock, uuid_c, low_hlc)
+        send_ack(peer_b_sock, uuid_b, replid_b, high_hlc)
+        send_ack(peer_c_sock, uuid_c, replid_c, low_hlc)
 
         def check_pinned() -> bool:
             with node.client() as c:
@@ -85,7 +95,7 @@ def main() -> int:
         wait_until(check_pinned, timeout=3.0, desc="lagging peer C pins origin/region/global horizon")
 
         # Advance lagging peer C to mid_hlc; floor advances strictly to mid_hlc.
-        send_ack(peer_c_sock, uuid_c, mid_hlc)
+        send_ack(peer_c_sock, uuid_c, replid_c, mid_hlc)
 
         def check_advanced() -> bool:
             with node.client() as c:
@@ -101,7 +111,7 @@ def main() -> int:
         wait_until(check_advanced, timeout=3.0, desc="horizon advances only when lagging peer C advances")
 
         # Mismatched shard_id on peer C's link must not advance the floor.
-        send_ack(peer_c_sock, uuid_b, high_hlc + 999999)
+        send_ack(peer_c_sock, uuid_b, replid_b, high_hlc + 999999)
         time.sleep(0.15)
         with node.client() as c:
             info = c.aa_info()

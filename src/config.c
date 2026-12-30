@@ -3845,6 +3845,7 @@ standardConfig static_configs[] = {
     createULongLongConfig("aa-max-fullsync-rdb-bytes", NULL, MODIFIABLE_CONFIG, 1, ULLONG_MAX, server.aa_max_fullsync_rdb_bytes, AA_MAX_FULLSYNC_RDB_BYTES_DEFAULT, MEMORY_CONFIG, NULL, NULL),
     createULongLongConfig("aa-max-outbound-hold-bytes", NULL, MODIFIABLE_CONFIG, 0, ULLONG_MAX, server.aa_max_outbound_hold_bytes, AA_MAX_OUTBOUND_HOLD_BYTES_DEFAULT, MEMORY_CONFIG, NULL, NULL),
     createULongLongConfig("aa-dedup-max-entries", NULL, MODIFIABLE_CONFIG, 1024, AA_DEDUP_MAX_ENTRIES_LIMIT, server.aa_dedup_max_entries, AA_DEDUP_MAX_ENTRIES_DEFAULT, INTEGER_CONFIG, NULL, updateAaDedupMaxEntries),
+    createULongLongConfig("aa-max-retired-writers", NULL, MODIFIABLE_CONFIG, 0, AA_MAX_RETIRED_WRITERS_HARD, server.aa_max_retired_writers, AA_MAX_RETIRED_WRITERS_DEFAULT, INTEGER_CONFIG, NULL, NULL),
     createULongLongConfig("aa-ttl-inline-value-bytes", NULL, MODIFIABLE_CONFIG, 0, ULLONG_MAX, server.aa_ttl_inline_value_bytes, AA_TTL_INLINE_VALUE_BYTES_DEFAULT, MEMORY_CONFIG, NULL, NULL),
 
     /* Size_t configs */

@@ -100,10 +100,10 @@ static void test_tombstone_and_ttlmeta_crud(void) {
     /* Slot flush metadata + max flush precedence. */
     aaSlotFlushMeta fm = {0};
     assert(aaGetSlotFlushMeta(&db, 42, &fm) == 0);
-    aaSetSlotFlushMeta(&db, 42, 800, 2, 11);
+    assert(aaSetSlotFlushMeta(&db, 42, 800, 2, 11) == 1);
     assert(aaGetSlotFlushMeta(&db, 42, &fm) == 1);
     assert(fm.flush_hlc == 800 && fm.flush_deployment == 2 && fm.flush_epoch == 11);
-    aaSetSlotFlushMeta(&db, 42, 700, 9, 12); /* older HLC ignored */
+    assert(aaSetSlotFlushMeta(&db, 42, 700, 9, 12) == 0); /* older HLC ignored */
     assert(aaGetSlotFlushMeta(&db, 42, &fm) == 1 && fm.flush_hlc == 800);
 
     db.aa_hlc_flush = 600;

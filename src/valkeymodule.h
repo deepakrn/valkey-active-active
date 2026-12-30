@@ -1469,7 +1469,7 @@ typedef struct ValkeyModuleReplyHandlersV1 {
 #define VALKEYMODULE_AACRDT_DELTA_MAINTENANCE 1
 
 typedef struct ValkeyModuleAAGcHorizon {
-    uint64_t version; /* 1 */
+    uint64_t version; /* 2 */
     /* C source-API member renamed from query_region; binary ABI layout/offset/signature unchanged. */
     uint64_t (*query_deployment)(const void *ctx, uint16_t deployment_id); /* returns 0 if unsafe to GC */
     uint64_t (*query_global_floor)(const void *ctx);              /* returns 0 if unsafe */
@@ -1502,6 +1502,12 @@ typedef struct ValkeyModuleAAGcHorizon {
     /* Marks the current full CRDT GC sweep incomplete if a retired slot failed to fold. */
     void (*mark_fold_incomplete)(void);
     const void *ctx;
+    /* v2 append-only field (read only when version >= 2): marks one retired writer
+     * tuple incomplete for the current full CRDT GC sweep without blocking others. */
+    void (*mark_writer_fold_incomplete)(const void *ctx,
+                                        uint16_t deployment_id,
+                                        uint64_t writer_epoch,
+                                        uint64_t replid_tag);
 } ValkeyModuleAAGcHorizon;
 
 typedef struct ValkeyModuleAACRDTMethodsV3 {

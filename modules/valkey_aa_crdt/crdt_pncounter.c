@@ -1048,6 +1048,39 @@ int pnCounterIsEmptyAfterReset(const aaPNCounter *c) {
     return 1;
 }
 
+static void pnMarkSlotIncomplete(const aaPNCounterGcOps *ops, const aaPNSlot *s) {
+    if (ops->mark_writer_fold_incomplete) {
+        ops->mark_writer_fold_incomplete(ops->ctx, s->deployment_id, s->writer_epoch, s->replid_tag);
+    } else if (ops->mark_fold_incomplete) {
+        ops->mark_fold_incomplete(ops->ctx);
+    }
+}
+
+static int pnMarkRemainingRetiredIncomplete(const aaPNCounter *c,
+                                            const aaPNCounterGcOps *ops,
+                                            uint16_t start_idx,
+                                            int has_global_canonical) {
+    int legacy_called = 0;
+    for (uint16_t j = start_idx; j < c->num_slots; j++) {
+        const aaPNSlot *rs = &c->slots[j];
+        int rcan = ops->is_canonical_for_writer
+                       ? ops->is_canonical_for_writer(ops->ctx, rs->deployment_id,
+                                                      rs->writer_epoch, rs->replid_tag)
+                       : has_global_canonical;
+        if (!rcan) continue;
+        if (ops->query_writer_retired(ops->ctx, rs->deployment_id, rs->writer_epoch, rs->replid_tag) == 0) {
+            continue;
+        }
+        if (ops->mark_writer_fold_incomplete) {
+            ops->mark_writer_fold_incomplete(ops->ctx, rs->deployment_id, rs->writer_epoch, rs->replid_tag);
+        } else if (ops->mark_fold_incomplete && !legacy_called) {
+            ops->mark_fold_incomplete(ops->ctx);
+            legacy_called = 1;
+        }
+    }
+    return legacy_called;
+}
+
 size_t pnCounterGcArchive(aaPNCounter *c, const aaPNCounterGcOps *ops) {
     if (!c || !ops) return 0;
     size_t actions = 0;
@@ -1082,11 +1115,10 @@ size_t pnCounterGcArchive(aaPNCounter *c, const aaPNCounterGcOps *ops) {
                 /* A backward clock step before retirement (e.g. mid-bump crash
                  * recovery using boot wall time) can leave retired_hlc below
                  * max_w_hlc. Wait until global_floor strictly passes max_w_hlc
-                 * and latch mark_fold_incomplete so the core does not prune the
-                 * retired_writers entry and strand this slot permanently. */
+                 * and mark this writer incomplete so the core does not prune it. */
                 uint64_t gfloor = ops->query_global_floor ? ops->query_global_floor(ops->ctx) : 0;
                 if (gfloor <= max_w_hlc) {
-                    if (ops->mark_fold_incomplete) ops->mark_fold_incomplete(ops->ctx);
+                    pnMarkSlotIncomplete(ops, s);
                     i++;
                     continue;
                 }
@@ -1100,30 +1132,33 @@ size_t pnCounterGcArchive(aaPNCounter *c, const aaPNCounterGcOps *ops) {
             crdt_i128 next_archived = 0;
             if (!pnAddArchivedDeltaChecked(c->is_float, c->has_archived, c->archived_base,
                                            s->p_val, s->n_val, &next_archived)) {
-                /* Signal incomplete fold so retired-writer lineage metadata is not pruned prematurely. */
-                if (ops->mark_fold_incomplete) ops->mark_fold_incomplete(ops->ctx);
+                /* Signal incomplete fold for this writer so unrelated writers can still prune. */
+                pnMarkSlotIncomplete(ops, s);
                 i++; /* Fail-closed: leave slot untouched on overflow. */
                 continue;
             }
             if (!pnReserveFolded(c, 1)) {
-                if (ops->mark_fold_incomplete) ops->mark_fold_incomplete(ops->ctx);
+                pnMarkRemainingRetiredIncomplete(c, ops, i, has_global_canonical);
                 break; /* Fail-closed: folded[] cap or OOM. */
             }
             uint64_t fold_hlc = 0;
             if (ops->alloc_fold_hlc(ops->ctx, &fold_hlc) != 0 || fold_hlc == 0) {
-                if (ops->mark_fold_incomplete) ops->mark_fold_incomplete(ops->ctx);
-                break; /* Fail-closed: HLC borrow exhausted. */
+                if (!pnMarkRemainingRetiredIncomplete(c, ops, i, has_global_canonical) &&
+                    ops->mark_fold_incomplete) {
+                    ops->mark_fold_incomplete(ops->ctx);
+                }
+                break; /* Fail-closed: HLC borrow exhausted (server-wide). */
             }
             crdtBuf abuf;
             if (!pnCounterEncodeArchiveDelta(c->reset_hlc, c->reset_deployment,
                                              s->deployment_id, s->writer_epoch, s->replid_tag,
                                              s->p_val, s->n_val, max_w_hlc, fold_hlc,
                                              c->is_float, &abuf)) {
-                if (ops->mark_fold_incomplete) ops->mark_fold_incomplete(ops->ctx);
+                pnMarkRemainingRetiredIncomplete(c, ops, i, has_global_canonical);
                 break;
             }
             if (ops->emit_archive_delta(ops->ctx, (const char *)abuf.data, abuf.len, fold_hlc) != 0) {
-                if (ops->mark_fold_incomplete) ops->mark_fold_incomplete(ops->ctx);
+                pnMarkRemainingRetiredIncomplete(c, ops, i, has_global_canonical);
                 crdtBufFree(&abuf);
                 break; /* Fail-closed: leave slot untouched if emit failed. */
             }

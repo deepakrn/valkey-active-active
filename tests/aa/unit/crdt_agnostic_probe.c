@@ -223,7 +223,7 @@ static int maint_reset(ValkeyModuleCtx *ctx, ValkeyModuleKey *key,
 
 static size_t maint_gc(void *v, const ValkeyModuleAAGcHorizon *hz) {
     (void)v;
-    if (hz && hz->version == 1 && hz->query_global_floor) {
+    if (hz && hz->version >= 1 && hz->query_global_floor) {
         (void)hz->query_global_floor(hz->ctx);
     }
     g_gc_calls++;

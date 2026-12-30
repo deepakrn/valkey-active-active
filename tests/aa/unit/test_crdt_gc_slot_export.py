@@ -16,7 +16,9 @@ if str(TESTS_AA) not in sys.path:
 from aa_testlib import (  # noqa: E402
     RespError,
     ValkeyNode,
+    encode_aa_ack_v2,
     encode_resp,
+    fmt_ack_v2_entry,
     make_test_uuid,
     open_authenticated_aa_peer,
     parse_v_repl2,
@@ -89,13 +91,19 @@ def main() -> int:
                 assert c.cmd_str("gcprobe.set", "wk") == "OK"
                 info = c.aa_info()
                 self_sid = info["aa_shard_id"]
+                self_replid = info["aa_origin_replid"]
+                self_epoch = int(info["aa_failover_epoch"])
                 self_hlc = int(info["last_hlc"])
                 vr2 = parse_v_repl2(info.get("v_repl2", ""))
                 self_off = vr2[self_sid][3]
             peer_id = make_test_uuid(2)
-            peer_sock, _ = open_authenticated_aa_peer(node, peer_id, peer_deployment_id=2)
-            v_repl = f"{self_sid}={self_off}@{self_hlc},{peer_id}=0@{self_hlc}"
-            peer_sock.send_raw(encode_resp("REPLCONF", "aa-ack", peer_id, str(self_hlc), v_repl))
+            peer_replid = "2" * 40
+            peer_sock, _ = open_authenticated_aa_peer(node, peer_id, peer_deployment_id=2, replid=peer_replid)
+            v_repl = ",".join([
+                fmt_ack_v2_entry(self_sid, self_epoch, self_replid, self_off, self_hlc),
+                fmt_ack_v2_entry(peer_id, 0, peer_replid, 0, self_hlc),
+            ])
+            peer_sock.send_raw(encode_aa_ack_v2(peer_id, self_hlc, v_repl, peer_replid, 0))
             with node.client() as c:
                 wait_until(
                     lambda: c.cmd("gcprobe.stats")[0] >= 1,

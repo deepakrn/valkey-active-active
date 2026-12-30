@@ -47,21 +47,21 @@ static void reset_server(void) {
 
 static void case_retired_writer_and_known_peers(void) {
     reset_server();
-    assert(aaRegisterRetiredWriter(2, 1, 0xabcULL, 100, 1, 0) == C_OK);
+    assert(aaRegisterRetiredWriter(2, 1, 0xabcULL, 100, AA_RW_CAP_SOFT, 0) == C_OK);
     aaRetiredWriter *rw = aaFindRetiredWriter(2, 1, 0xabcULL);
     assert(rw != NULL && rw->retired_hlc == 100 && rw->self_owned == 0);
     rw->sweep_gen = 5;
 
     /* Promote self_owned 0 -> 1 resets sweep_gen; never downgrades 1 -> 0. */
-    assert(aaRegisterRetiredWriter(2, 1, 0xabcULL, 100, 1, 1) == C_OK);
+    assert(aaRegisterRetiredWriter(2, 1, 0xabcULL, 100, AA_RW_CAP_SOFT, 1) == C_OK);
     assert(rw->self_owned == 1 && rw->sweep_gen == 0);
     rw->sweep_gen = 7;
-    assert(aaRegisterRetiredWriter(2, 1, 0xabcULL, 50, 1, 0) == C_OK);
+    assert(aaRegisterRetiredWriter(2, 1, 0xabcULL, 50, AA_RW_CAP_SOFT, 0) == C_OK);
     assert(rw->self_owned == 1 && rw->retired_hlc == 100 && rw->sweep_gen == 7);
 
     /* Reject invalid region/tag. */
-    assert(aaRegisterRetiredWriter(0, 1, 0x1ULL, 10, 1, 0) == C_ERR);
-    assert(aaRegisterRetiredWriter(2, 1, 0, 10, 1, 0) == C_ERR);
+    assert(aaRegisterRetiredWriter(0, 1, 0x1ULL, 10, AA_RW_CAP_SOFT, 0) == C_ERR);
+    assert(aaRegisterRetiredWriter(2, 1, 0, 10, AA_RW_CAP_SOFT, 0) == C_ERR);
 
     /* Known peer CRUD + self skip + retired lookup. */
     aaRegisterPeerMeta(&server.aa_shard_id, 1);

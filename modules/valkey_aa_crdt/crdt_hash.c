@@ -1243,6 +1243,18 @@ static void hashWrapMarkFoldIncomplete(const void *ctx) {
     if (wc->outer->mark_fold_incomplete) wc->outer->mark_fold_incomplete(wc->outer->ctx);
 }
 
+static void hashWrapMarkWriterFoldIncomplete(const void *ctx,
+                                             uint16_t deployment_id,
+                                             uint64_t writer_epoch,
+                                             uint64_t replid_tag) {
+    const hashPnArchiveWrapCtx *wc = (const hashPnArchiveWrapCtx *)ctx;
+    if (wc->outer->mark_writer_fold_incomplete) {
+        wc->outer->mark_writer_fold_incomplete(wc->outer->ctx, deployment_id, writer_epoch, replid_tag);
+    } else if (wc->outer->mark_fold_incomplete) {
+        wc->outer->mark_fold_incomplete(wc->outer->ctx);
+    }
+}
+
 static int hashWrapEmitArchiveDelta(const void *ctx,
                                     const char *delta,
                                     size_t delta_len,
@@ -1289,6 +1301,7 @@ size_t aaHashGcWithArchive(aaHash *h,
                     .alloc_fold_hlc = pn_ops->alloc_fold_hlc ? hashWrapAllocFoldHlc : NULL,
                     .emit_archive_delta = pn_ops->emit_archive_delta ? hashWrapEmitArchiveDelta : NULL,
                     .mark_fold_incomplete = pn_ops->mark_fold_incomplete ? hashWrapMarkFoldIncomplete : NULL,
+                    .mark_writer_fold_incomplete = pn_ops->mark_writer_fold_incomplete ? hashWrapMarkWriterFoldIncomplete : NULL,
                     .ctx = &wctx,
                 };
                 purged += pnCounterGcArchive(f->pn, &wops);

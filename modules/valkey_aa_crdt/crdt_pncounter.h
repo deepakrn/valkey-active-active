@@ -91,6 +91,10 @@ typedef struct aaPNCounterGcOps {
                               size_t delta_len,
                               uint64_t fold_hlc);
     void (*mark_fold_incomplete)(const void *ctx);
+    void (*mark_writer_fold_incomplete)(const void *ctx,
+                                        uint16_t deployment_id,
+                                        uint64_t writer_epoch,
+                                        uint64_t replid_tag);
     const void *ctx;
 } aaPNCounterGcOps;
 

@@ -84,12 +84,14 @@ def make_rdb(body: bytes, version: int = RDB_VERSION_AA) -> bytes:
 
 def make_lineage_236(
     *,
-    ver: int = 3,
+    ver: int = 4,
     src_deployment: int = 1,
     src_id: bytes | None = None,
     epoch_mode: int = AA_EPOCH_MODE_STANDALONE,
     replid: bytes = b"a" * 40,
     replid2: bytes = b"0" * 40,
+    global_hlc_flush: int = 0,
+    global_flush_deployment: int = 0,
     hist: list[bytes] | None = None,
     hist_cnt_override: int | None = None,
     peers: list[bytes] | None = None,
@@ -97,6 +99,7 @@ def make_lineage_236(
     vrepls: list[bytes] | None = None,
     vrepl_cnt_override: int | None = None,
     retired: list[bytes] | None = None,
+    rw_cnt_override: int | None = None,
     has_slot_filter: int = 0,
     slot_bmp: bytes | None = None,
     skip_len: int = 0,
@@ -111,6 +114,7 @@ def make_lineage_236(
     hcnt = len(hist) if hist_cnt_override is None else hist_cnt_override
     pcnt = len(peers) if peer_cnt_override is None else peer_cnt_override
     vcnt = len(vrepls) if vrepl_cnt_override is None else vrepl_cnt_override
+    rcnt = len(retired) if rw_cnt_override is None else rw_cnt_override
 
     hdr = (
         struct.pack("<BH", ver, src_deployment)
@@ -118,9 +122,14 @@ def make_lineage_236(
         + struct.pack("<BQQ", epoch_mode, 1, 0)
         + replid
         + replid2
-        + struct.pack("<QQB", 0, 1, hcnt)
+        + struct.pack("<QQ", 0, 1)
     )
-    assert len(hdr) == 138
+    if ver == 4:
+        hdr += struct.pack("<QHB", global_hlc_flush, global_flush_deployment, hcnt)
+        assert len(hdr) == 148
+    else:
+        hdr += struct.pack("<B", hcnt)
+        assert len(hdr) == 138
     out = bytearray([RDB_OPCODE_AA_ORIGIN_LINEAGE])
     out += hdr
     for h in hist:
@@ -131,7 +140,7 @@ def make_lineage_236(
     out += struct.pack("<I", vcnt)
     for v in vrepls:
         out += v
-    out += struct.pack("<I", len(retired))
+    out += struct.pack("<I", rcnt)
     for r in retired:
         out += r
     out += bytes([has_slot_filter])
@@ -163,10 +172,17 @@ def make_vrepl_entry(
     shard_id: bytes | None = None,
     region: int = 2,
     replid: bytes = b"c" * 40,
+    ver: int = 4,
+    last_contig_hlc: int = 0,
+    last_contig_durable_hlc: int = 0,
 ) -> bytes:
     sid = shard_id if shard_id is not None else make_shard_id(raw=bytes(range(17, 33)) + b"\x00" * 4)
     b = sid + struct.pack("<H", region) + replid + struct.pack("<QQQ", 1, 10, 10)
-    assert len(b) == 87
+    if ver == 4:
+        b += struct.pack("<QQ", last_contig_hlc, last_contig_durable_hlc)
+        assert len(b) == 103
+    else:
+        assert len(b) == 87
     return b
 
 
@@ -272,9 +288,37 @@ def main() -> int:
     )
     cases.append(("valid_rdb82_all_aa_opcodes", make_rdb(full_82_body, RDB_VERSION_AA), True))
 
+    # Valid legacy RDB 236 v3 (read-only compatibility).
+    cases.append((
+        "valid_rdb82_legacy_v3",
+        make_rdb(make_lineage_236(ver=3, vrepls=[make_vrepl_entry(ver=3)], retired=[make_retired_writer()]), RDB_VERSION_AA),
+        True,
+    ))
+    # Valid RDB 236 v4 with standalone global_hlc_flush and last_contig HLCs.
+    cases.append((
+        "valid_rdb82_v4_global_flush",
+        make_rdb(
+            make_lineage_236(
+                ver=4,
+                epoch_mode=AA_EPOCH_MODE_STANDALONE,
+                global_hlc_flush=555,
+                global_flush_deployment=1,
+                vrepls=[make_vrepl_entry(ver=4, last_contig_hlc=400, last_contig_durable_hlc=300)],
+                retired=[make_retired_writer()],
+            ),
+            RDB_VERSION_AA,
+        ),
+        True,
+    ))
+
     # Negative validation cases on RDB 82.
     cases += [
         ("reject_236_bad_ver", make_rdb(make_lineage_236(ver=2)), False),
+        ("reject_236_v4_cluster_global_flush", make_rdb(make_lineage_236(ver=4, epoch_mode=2, src_id=make_shard_id(kind=2, raw=b"\x01" * 20), global_hlc_flush=10, global_flush_deployment=1)), False),
+        ("reject_236_v4_zero_hlc_nonzero_dep", make_rdb(make_lineage_236(ver=4, global_hlc_flush=0, global_flush_deployment=1)), False),
+        ("reject_236_v4_nonzero_hlc_zero_dep", make_rdb(make_lineage_236(ver=4, global_hlc_flush=10, global_flush_deployment=0)), False),
+        ("reject_236_v3_rw_over_4096", make_rdb(make_lineage_236(ver=3, rw_cnt_override=4097)), False),
+        ("reject_236_v4_rw_over_262144", make_rdb(make_lineage_236(ver=4, rw_cnt_override=262145)), False),
         ("reject_236_deployment_0", make_rdb(make_lineage_236(src_deployment=0)), False),
         ("reject_236_deployment_65535", make_rdb(make_lineage_236(src_deployment=65535)), False),
         ("reject_236_bad_shard_kind", make_rdb(make_lineage_236(src_id=make_shard_id(kind=9))), False),

@@ -52,7 +52,7 @@ static int t_encode(ValkeyModuleCtx *ctx, ValkeyModuleKey *key, ValkeyModuleStri
 
 static size_t t_gc(void *crdt_val, const ValkeyModuleAAGcHorizon *hz) {
     (void)crdt_val;
-    if (hz && hz->version == 1 && hz->query_global_floor) {
+    if (hz && hz->version >= 1 && hz->query_global_floor) {
         (void)hz->query_global_floor(hz->ctx);
     }
     g_gc_calls++;

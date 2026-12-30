@@ -821,13 +821,17 @@ int redis_check_rdb(char *rdbfilename, FILE *fp) {
             }
             uint8_t ver = 0, hist_cnt = 0, has_slot_filter = 0;
             uint32_t peer_cnt = 0, vrepl_cnt = 0;
-            unsigned char hdr[AA_LINEAGE_RDB_HDR_BYTES];
-            if (rioRead(rdb, hdr, sizeof(hdr)) == 0) goto eoferr;
+            unsigned char hdr[AA_LINEAGE_RDB_V4_HDR_BYTES];
+            if (rioRead(rdb, &hdr[0], 1) == 0) goto eoferr;
             ver = hdr[0];
-            if (ver != AA_LINEAGE_RDB_VER) {
+            if (ver != AA_LINEAGE_RDB_VER_V3 && ver != AA_LINEAGE_RDB_VER) {
                 rdbCheckError("Unsupported RDB_OPCODE_AA_ORIGIN_LINEAGE version %u", (unsigned)ver);
                 goto err;
             }
+            size_t hdr_len = (ver == AA_LINEAGE_RDB_VER_V3)
+                                 ? AA_LINEAGE_RDB_V3_HDR_BYTES
+                                 : AA_LINEAGE_RDB_V4_HDR_BYTES;
+            if (rioRead(rdb, hdr + 1, hdr_len - 1) == 0) goto eoferr;
             uint16_t src_deployment_id = vcrGetLE16(hdr + 1);
             if (src_deployment_id == 0 || src_deployment_id > 65534) {
                 rdbCheckError("Invalid AA lineage src_deployment_id %u", (unsigned)src_deployment_id);
@@ -850,7 +854,16 @@ int redis_check_rdb(char *rdbfilename, FILE *fp) {
                 rdbCheckError("Invalid AA lineage header replid");
                 goto err;
             }
-            hist_cnt = hdr[sizeof(hdr) - 1];
+            if (ver == AA_LINEAGE_RDB_VER) {
+                uint64_t ghlc = vcrGetLE64(hdr + 137);
+                uint16_t gdep = vcrGetLE16(hdr + 145);
+                if (!aaValidateLineageRdbGlobalFlush(epoch_mode, ghlc, gdep)) {
+                    rdbCheckError("Invalid AA lineage v4 global_hlc_flush=%llu deployment=%u for epoch_mode=%u",
+                                  (unsigned long long)ghlc, (unsigned)gdep, (unsigned)epoch_mode);
+                    goto err;
+                }
+            }
+            hist_cnt = hdr[hdr_len - 1];
             if (hist_cnt > AA_LINEAGE_HISTORY_CAP) {
                 rdbCheckError("Invalid AA lineage history count %u", (unsigned)hist_cnt);
                 goto err;
@@ -898,9 +911,12 @@ int redis_check_rdb(char *rdbfilename, FILE *fp) {
                 rdbCheckError("Invalid AA lineage vrepl count %u", (unsigned)vrepl_cnt);
                 goto err;
             }
+            size_t vrepl_len = (ver == AA_LINEAGE_RDB_VER_V3)
+                                   ? AA_LINEAGE_RDB_V3_VREPL_BYTES
+                                   : AA_LINEAGE_RDB_V4_VREPL_BYTES;
             for (uint32_t i = 0; i < vrepl_cnt; i++) {
-                unsigned char vb[AA_LINEAGE_RDB_VREPL_BYTES];
-                if (rioRead(rdb, vb, sizeof(vb)) == 0) goto eoferr;
+                unsigned char vb[AA_LINEAGE_RDB_V4_VREPL_BYTES];
+                if (rioRead(rdb, vb, vrepl_len) == 0) goto eoferr;
                 aaShardId vid;
                 vcrGetShardId(vb, &vid);
                 if (!aaShardIdIsValid(&vid)) {
@@ -921,8 +937,12 @@ int redis_check_rdb(char *rdbfilename, FILE *fp) {
             unsigned char rc_buf[4];
             if (rioRead(rdb, rc_buf, sizeof(rc_buf)) == 0) goto eoferr;
             uint32_t rw_cnt = vcrGetLE32(rc_buf);
-            if (rw_cnt > AA_MAX_RETIRED_WRITERS) {
-                rdbCheckError("Invalid AA lineage retired_writers count %u", (unsigned)rw_cnt);
+            uint32_t rw_cap = (ver == AA_LINEAGE_RDB_VER_V3)
+                                  ? AA_MAX_RETIRED_WRITERS_V3
+                                  : AA_MAX_RETIRED_WRITERS_HARD;
+            if (rw_cnt > rw_cap) {
+                rdbCheckError("Invalid AA lineage retired_writers count %u (cap %u)",
+                              (unsigned)rw_cnt, (unsigned)rw_cap);
                 goto err;
             }
             for (uint32_t i = 0; i < rw_cnt; i++) {

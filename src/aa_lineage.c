@@ -16,21 +16,10 @@
 #define AA_LINEAGE_MAGIC_V3 "# AA-LINEAGE-V3"
 #define AA_LINEAGE_MAGIC_V2 "# AA-LINEAGE-V2"
 #define AA_LINEAGE_MAGIC_V1 "# AA-LINEAGE-V1"
-#define AA_LINEAGE_MAX_FILE_BYTES (4 * 1024 * 1024)
+#define AA_LINEAGE_MAX_FILE_BYTES (64 * 1024 * 1024)
 
 static int aaParseStrictU64(const char *s, size_t len, uint64_t *out) {
-    if (!s || len == 0 || !out) return 0;
-    if (len > 1 && s[0] == '0') return 0;
-    uint64_t val = 0;
-    for (size_t i = 0; i < len; i++) {
-        unsigned char c = (unsigned char)s[i];
-        if (c < '0' || c > '9') return 0;
-        uint64_t d = (uint64_t)(c - '0');
-        if (val > (UINT64_MAX - d) / 10ULL) return 0;
-        val = val * 10ULL + d;
-    }
-    *out = val;
-    return 1;
+    return aaParseStrictU64NoLeadZero(s, len, out);
 }
 
 static int aaParseStrictU16(const char *s, size_t len, uint16_t *out) {
@@ -255,7 +244,7 @@ int aaParseRetiredWritersCsv(const char *s, size_t len, tmpRetiredWriterRec **ou
         size_t start = pos;
         while (pos < len && s[pos] != ',') pos++;
         size_t tok_len = pos - start;
-        if (tok_len == 0 || cnt >= AA_MAX_RETIRED_WRITERS) {
+        if (tok_len == 0 || cnt >= AA_MAX_RETIRED_WRITERS_HARD) {
             zfree(arr);
             return C_ERR;
         }
@@ -545,11 +534,11 @@ static sds aaFormatRetiredWritersList(void) {
     sds out = sdsempty();
     int first = 1;
     if (server.aa_retired_writers) {
-        listIter li;
-        listNode *ln;
-        listRewind(server.aa_retired_writers, &li);
-        while ((ln = listNext(&li)) != NULL) {
-            aaRetiredWriter *rw = ln->value;
+        hashtableIterator it;
+        hashtableInitIterator(&it, server.aa_retired_writers, 0);
+        void *entry;
+        while (hashtableNext(&it, &entry)) {
+            aaRetiredWriter *rw = entry;
             if (rw->deployment_id == 0 || rw->replid_tag == 0) continue;
             if (!first) out = sdscatlen(out, ",", 1);
             out = sdscatprintf(out, "%u@%llu@%016llx@%llu@%u",
@@ -560,6 +549,7 @@ static sds aaFormatRetiredWritersList(void) {
                                rw->self_owned ? 1U : 0U);
             first = 0;
         }
+        hashtableCleanupIterator(&it);
     }
     if (first) out = sdscatlen(out, "-", 1);
     return out;
@@ -666,6 +656,11 @@ int aaLineageConfSaveAtomic(void) {
     sdsfree(retired_writers);
 
     int rc = C_ERR;
+    if (sdslen(body) > AA_LINEAGE_MAX_FILE_BYTES) {
+        serverLog(LL_WARNING, "AA: Lineage file body size %zu exceeds max %u bytes (post-checksum); refusing save.",
+                  sdslen(body), (unsigned)AA_LINEAGE_MAX_FILE_BYTES);
+        goto cleanup;
+    }
     int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL, 0644);
     if (fd == -1) {
         serverLog(LL_WARNING, "AA: Failed to create temp lineage file %s: %s", tmp, strerror(errno));
@@ -1207,7 +1202,7 @@ int aaLineageConfLoadAndReconcile(int data_dir_nonempty) {
                                     ret_writers[i].writer_epoch,
                                     ret_writers[i].replid_tag,
                                     ret_writers[i].retired_hlc,
-                                    1,
+                                    AA_RW_CAP_HARD,
                                     ret_writers[i].self_owned) != C_OK) {
             serverLog(LL_WARNING, "AA: Failed restoring retired_writers from '%s'.", path);
             goto fail;
@@ -1238,7 +1233,7 @@ int aaLineageConfLoadAndReconcile(int data_dir_nonempty) {
             if (aaFindRetiredWriter((uint16_t)server.aa_deployment_id, sv->epoch, rtag) == NULL) {
                 uint64_t rhlc = sv->last_applied_hlc ? sv->last_applied_hlc : server.aa_clock.last_hlc;
                 if (aaRegisterRetiredWriter((uint16_t)server.aa_deployment_id, sv->epoch,
-                                            rtag, rhlc, 1, /*self_owned=*/1) != C_OK) {
+                                            rtag, rhlc, AA_RW_CAP_HARD, /*self_owned=*/1) != C_OK) {
                     serverLog(LL_WARNING,
                               "AA: Failed staging mid-bump retired writer (%d,%llu,%016llx) on boot; refusing startup.",
                               server.aa_deployment_id, (unsigned long long)sv->epoch,
@@ -1352,12 +1347,24 @@ int aaOnLocalPromotionPersist(uint64_t base_epoch,
                 rw_prev_sweep_gen = existing->sweep_gen;
                 rw_prev_self_owned = existing->self_owned;
             }
-            if (aaRegisterRetiredWriter((uint16_t)rw_reg, rw_ep, rw_tag, server.aa_clock.last_hlc, 1, 1) == C_OK) {
+            if (aaRegisterRetiredWriter((uint16_t)rw_reg, rw_ep, rw_tag, server.aa_clock.last_hlc, AA_RW_CAP_PROMOTION, 1) == C_OK) {
                 staged_rw = 1;
             } else {
                 serverLog(LL_WARNING,
-                          "AA: Retired writer registry full; could not stage superseded writer (%u,%llu,%016llx) on promotion.",
+                          "AA: Retired writer registry full; refusing promotion without fencing superseded writer (%u,%llu,%016llx).",
                           (unsigned)rw_reg, (unsigned long long)rw_ep, (unsigned long long)rw_tag);
+                server.aa_failover_epoch = prev_epoch_field;
+                server.aa_prev_failover_epoch = prev_prev_epoch;
+                server.aa_second_replid_offset = prev_second_off;
+                server.aa_emitted_at_epoch = prev_emitted;
+                server.aa_last_emitted_epoch = prev_last_emitted;
+                memcpy(server.replid, old_replid, sizeof(old_replid));
+                memcpy(server.aa_origin_replid2, old_replid2, sizeof(old_replid2));
+                memcpy(server.aa_lineage_history, old_hist, sizeof(old_hist));
+                server.aa_lineage_hist_head = old_hist_head;
+                server.aa_lineage_hist_count = old_hist_count;
+                aaMirrorSelfLineageToBacklog();
+                return C_ERR;
             }
         }
     }
@@ -1379,17 +1386,8 @@ int aaOnLocalPromotionPersist(uint64_t base_epoch,
                     existing->sweep_gen = rw_prev_sweep_gen;
                     existing->self_owned = rw_prev_self_owned;
                 }
-            } else if (server.aa_retired_writers) {
-                listIter li;
-                listNode *ln;
-                listRewind(server.aa_retired_writers, &li);
-                while ((ln = listNext(&li)) != NULL) {
-                    aaRetiredWriter *rw = ln->value;
-                    if (rw->deployment_id == (uint16_t)rw_reg && rw->writer_epoch == rw_ep && rw->replid_tag == rw_tag) {
-                        listDelNode(server.aa_retired_writers, ln);
-                        break;
-                    }
-                }
+            } else {
+                aaDeleteRetiredWriter((uint16_t)rw_reg, rw_ep, rw_tag);
             }
         }
         server.aa_failover_epoch = prev_epoch_field;
@@ -1428,8 +1426,6 @@ int aaOnNonSyncReloadLineageRotate(const char *reason) {
     return rc;
 }
 
-
-/* ---------- RDB opcode 236 v3 (RDB_OPCODE_AA_ORIGIN_LINEAGE) ---------- */
 
 /* ---------- Deferred standby shard_id adoption ---------- */
 
@@ -1521,12 +1517,71 @@ void aaRdbDiscardPendingStandbyAdopt(void) {
     memset(&aa_pending_standby_adopt, 0, sizeof(aa_pending_standby_adopt));
 }
 
-/* ---------- RDB opcode 236 v3 (RDB_OPCODE_AA_ORIGIN_LINEAGE) ---------- */
+/* ---------- Deferred standalone global_hlc_flush commit ---------- */
+
+static struct {
+    int pending;
+    int is_merge;
+    uint64_t hlc;
+    uint16_t deployment_id;
+} aa_pending_global_flush;
+
+void aaRdbCommitPendingGlobalFlush(void) {
+    if (!aa_pending_global_flush.pending) return;
+    int is_merge = aa_pending_global_flush.is_merge;
+    uint64_t hlc = aa_pending_global_flush.hlc;
+    uint16_t dep = aa_pending_global_flush.deployment_id;
+    memset(&aa_pending_global_flush, 0, sizeof(aa_pending_global_flush));
+    if (!server.aa_enabled || server.cluster_enabled || hlc == 0) return;
+    if (aaHlcCompare(hlc, dep, server.aa_global_hlc_flush, server.aa_global_flush_deployment) > 0) {
+        server.aa_global_hlc_flush = hlc;
+        server.aa_global_flush_deployment = dep;
+        if (is_merge) {
+            for (int i = 0; i < server.dbnum; i++) {
+                serverDb *db = server.db[i];
+                if (!db) continue;
+                aaPurgeSupersededInSlots(db, NULL, hlc, dep);
+                if (aaHlcCompare(hlc, dep, db->aa_hlc_flush, db->aa_flush_deployment) > 0) {
+                    db->aa_hlc_flush = hlc;
+                    db->aa_flush_deployment = dep;
+                    db->aa_db_epoch++;
+                }
+            }
+        }
+    }
+}
+
+void aaRdbDiscardPendingGlobalFlush(void) {
+    memset(&aa_pending_global_flush, 0, sizeof(aa_pending_global_flush));
+}
+
+/* ---------- RDB opcode 236 v4 (RDB_OPCODE_AA_ORIGIN_LINEAGE) ---------- */
 
 int aaRdbSaveOriginLineage(rio *rdb, const uint8_t *slot_filter_bmp) {
+    /* Validate retired_writers count strictly before emitting opcode 236 so
+     * callers fail closed without writing a truncated preamble. */
+    uint32_t rw_cnt = 0;
+    if (!slot_filter_bmp && server.aa_retired_writers) {
+        hashtableIterator rcit;
+        hashtableInitIterator(&rcit, server.aa_retired_writers, 0);
+        void *entry;
+        while (hashtableNext(&rcit, &entry)) {
+            aaRetiredWriter *rw = entry;
+            if (rw->deployment_id == 0 || rw->deployment_id > 65534 || rw->replid_tag == 0) continue;
+            if (rw_cnt >= AA_MAX_RETIRED_WRITERS_HARD) {
+                hashtableCleanupIterator(&rcit);
+                serverLog(LL_WARNING, "AA: retired_writers count exceeds hard cap %u; aborting RDB 236 save.",
+                          (unsigned)AA_MAX_RETIRED_WRITERS_HARD);
+                return C_ERR;
+            }
+            rw_cnt++;
+        }
+        hashtableCleanupIterator(&rcit);
+    }
+
     if (rdbSaveType(rdb, RDB_OPCODE_AA_ORIGIN_LINEAGE) == -1) return C_ERR;
 
-    unsigned char hdr[AA_LINEAGE_RDB_HDR_BYTES];
+    unsigned char hdr[AA_LINEAGE_RDB_V4_HDR_BYTES];
     size_t off = 0;
     hdr[off++] = AA_LINEAGE_RDB_VER;
     aaPutLE16(hdr + off, (uint16_t)server.aa_deployment_id); off += 2;
@@ -1538,6 +1593,10 @@ int aaRdbSaveOriginLineage(rio *rdb, const uint8_t *slot_filter_bmp) {
     aaCopyReplId40((char *)(hdr + off), server.aa_origin_replid2); off += AA_REPLID_SIZE;
     aaPutLE64(hdr + off, server.aa_second_replid_offset); off += 8;
     aaPutLE64(hdr + off, server.aa_gc_floor_hlc); off += 8;
+    uint64_t emit_ghlc = server.cluster_enabled ? 0 : server.aa_global_hlc_flush;
+    uint16_t emit_gdep = (server.cluster_enabled || emit_ghlc == 0) ? 0 : server.aa_global_flush_deployment;
+    aaPutLE64(hdr + off, emit_ghlc); off += 8;
+    aaPutLE16(hdr + off, emit_gdep); off += 2;
     int hcnt = server.aa_lineage_hist_count;
     if (hcnt < 0) hcnt = 0;
     if (hcnt > AA_LINEAGE_HISTORY_CAP) hcnt = AA_LINEAGE_HISTORY_CAP;
@@ -1612,7 +1671,7 @@ int aaRdbSaveOriginLineage(rio *rdb, const uint8_t *slot_filter_bmp) {
         while ((ln = listNext(&li)) != NULL) {
             aaOriginOffset *v = ln->value;
             if (!aaShardIdIsValid(&v->shard_id) || v->deployment_id == 0 || v->deployment_id > 65534) continue;
-            unsigned char vb[AA_LINEAGE_RDB_VREPL_BYTES];
+            unsigned char vb[AA_LINEAGE_RDB_V4_VREPL_BYTES];
             size_t voff = 0;
             aaPutShardId(vb + voff, &v->shard_id); voff += AA_SHARD_ID_WIRE_BYTES;
             aaPutLE16(vb + voff, v->deployment_id); voff += 2;
@@ -1620,34 +1679,24 @@ int aaRdbSaveOriginLineage(rio *rdb, const uint8_t *slot_filter_bmp) {
             aaPutLE64(vb + voff, v->epoch); voff += 8;
             aaPutLE64(vb + voff, v->offset); voff += 8;
             aaPutLE64(vb + voff, v->durable_offset); voff += 8;
+            aaPutLE64(vb + voff, v->last_contig_hlc); voff += 8;
+            aaPutLE64(vb + voff, v->last_contig_durable_hlc); voff += 8;
             if (rdbWriteRaw(rdb, vb, sizeof(vb)) == -1) return C_ERR;
         }
     }
 
     /* Emit rw_cnt unconditionally (0 when slot_filter_bmp is set) so readers
      * always parse the same framing layout. */
-    uint32_t rw_cnt = 0;
-    if (!slot_filter_bmp && server.aa_retired_writers) {
-        listIter rcli;
-        listNode *rcln;
-        listRewind(server.aa_retired_writers, &rcli);
-        while ((rcln = listNext(&rcli)) != NULL) {
-            aaRetiredWriter *rw = rcln->value;
-            if (rw->deployment_id == 0 || rw->deployment_id > 65534 || rw->replid_tag == 0) continue;
-            if (rw_cnt == AA_MAX_RETIRED_WRITERS) break;
-            rw_cnt++;
-        }
-    }
     aaPutLE32(cnt_buf, rw_cnt);
     if (rdbWriteRaw(rdb, cnt_buf, sizeof(cnt_buf)) == -1) return C_ERR;
 
     if (rw_cnt > 0) {
         uint32_t emitted = 0;
-        listIter li;
-        listNode *ln;
-        listRewind(server.aa_retired_writers, &li);
-        while ((ln = listNext(&li)) != NULL && emitted < rw_cnt) {
-            aaRetiredWriter *rw = ln->value;
+        hashtableIterator it;
+        hashtableInitIterator(&it, server.aa_retired_writers, 0);
+        void *entry;
+        while (hashtableNext(&it, &entry) && emitted < rw_cnt) {
+            aaRetiredWriter *rw = entry;
             if (rw->deployment_id == 0 || rw->deployment_id > 65534 || rw->replid_tag == 0) continue;
             unsigned char rb[AA_LINEAGE_RDB_RETIRED_WRITER_BYTES];
             size_t roff = 0;
@@ -1656,9 +1705,13 @@ int aaRdbSaveOriginLineage(rio *rdb, const uint8_t *slot_filter_bmp) {
             aaPutLE64(rb + roff, rw->replid_tag); roff += 8;
             aaPutLE64(rb + roff, rw->retired_hlc); roff += 8;
             rb[roff++] = rw->self_owned ? 1 : 0;
-            if (rdbWriteRaw(rdb, rb, sizeof(rb)) == -1) return C_ERR;
+            if (rdbWriteRaw(rdb, rb, sizeof(rb)) == -1) {
+                hashtableCleanupIterator(&it);
+                return C_ERR;
+            }
             emitted++;
         }
+        hashtableCleanupIterator(&it);
     }
 
     uint8_t has_filter = slot_filter_bmp ? 1 : 0;
@@ -1673,15 +1726,19 @@ int aaRdbSaveOriginLineage(rio *rdb, const uint8_t *slot_filter_bmp) {
 
 
 int aaRdbLoadOriginLineage(rio *rdb, int rdbflags) {
-    unsigned char hdr[AA_LINEAGE_RDB_HDR_BYTES];
-    if (rioRead(rdb, hdr, sizeof(hdr)) == 0) return C_ERR;
+    unsigned char hdr[AA_LINEAGE_RDB_V4_HDR_BYTES];
+    if (rioRead(rdb, &hdr[0], 1) == 0) return C_ERR;
 
     size_t off = 0;
     uint8_t ver = hdr[off++];
-    if (ver != AA_LINEAGE_RDB_VER) {
+    if (ver != AA_LINEAGE_RDB_VER_V3 && ver != AA_LINEAGE_RDB_VER) {
         serverLog(LL_WARNING, "AA: Unsupported RDB_OPCODE_AA_ORIGIN_LINEAGE version %u", (unsigned)ver);
         return C_ERR;
     }
+    size_t hdr_len = (ver == AA_LINEAGE_RDB_VER_V3)
+                         ? AA_LINEAGE_RDB_V3_HDR_BYTES
+                         : AA_LINEAGE_RDB_V4_HDR_BYTES;
+    if (rioRead(rdb, hdr + 1, hdr_len - 1) == 0) return C_ERR;
     uint16_t src_deployment_id = aaGetLE16(hdr + off); off += 2;
     aaShardId src_shard_id;
     aaGetShardId(hdr + off, &src_shard_id); off += AA_SHARD_ID_WIRE_BYTES;
@@ -1706,6 +1763,19 @@ int aaRdbLoadOriginLineage(rio *rdb, int rdbflags) {
     }
     uint64_t second_replid_offset = aaGetLE64(hdr + off); off += 8;
     uint64_t gc_floor_hlc = aaGetLE64(hdr + off); off += 8;
+    uint64_t global_hlc_flush = 0;
+    uint16_t global_flush_deployment = 0;
+    if (ver == AA_LINEAGE_RDB_VER) {
+        global_hlc_flush = aaGetLE64(hdr + off); off += 8;
+        global_flush_deployment = aaGetLE16(hdr + off); off += 2;
+        if (!aaValidateLineageRdbGlobalFlush(epoch_mode, global_hlc_flush, global_flush_deployment)) {
+            serverLog(LL_WARNING,
+                      "AA: Invalid RDB 236 v4 global_hlc_flush=%llu deployment=%u for epoch_mode=%u.",
+                      (unsigned long long)global_hlc_flush, (unsigned)global_flush_deployment,
+                      (unsigned)epoch_mode);
+            return C_ERR;
+        }
+    }
     uint8_t hist_cnt = hdr[off++];
     if (hist_cnt > AA_LINEAGE_HISTORY_CAP) return C_ERR;
 
@@ -1784,6 +1854,8 @@ int aaRdbLoadOriginLineage(rio *rdb, int rdbflags) {
         uint64_t epoch;
         uint64_t offset;
         uint64_t durable_offset;
+        uint64_t last_contig_hlc;
+        uint64_t last_contig_durable_hlc;
     } tmpVReplRec;
 
     tmpVReplRec *vrepls = NULL;
@@ -1792,10 +1864,13 @@ int aaRdbLoadOriginLineage(rio *rdb, int rdbflags) {
             zfree(peers);
             return C_ERR;
         }
+        size_t vrepl_len = (ver == AA_LINEAGE_RDB_VER_V3)
+                               ? AA_LINEAGE_RDB_V3_VREPL_BYTES
+                               : AA_LINEAGE_RDB_V4_VREPL_BYTES;
         vrepls = zmalloc(vrepl_cnt * sizeof(tmpVReplRec));
         for (uint32_t i = 0; i < vrepl_cnt; i++) {
-            unsigned char vb[AA_LINEAGE_RDB_VREPL_BYTES];
-            if (rioRead(rdb, vb, sizeof(vb)) == 0) {
+            unsigned char vb[AA_LINEAGE_RDB_V4_VREPL_BYTES];
+            if (rioRead(rdb, vb, vrepl_len) == 0) {
                 zfree(vrepls);
                 zfree(peers);
                 return C_ERR;
@@ -1809,6 +1884,13 @@ int aaRdbLoadOriginLineage(rio *rdb, int rdbflags) {
             vrepls[i].epoch = aaGetLE64(vb + voff); voff += 8;
             vrepls[i].offset = aaGetLE64(vb + voff); voff += 8;
             vrepls[i].durable_offset = aaGetLE64(vb + voff); voff += 8;
+            if (ver == AA_LINEAGE_RDB_VER) {
+                vrepls[i].last_contig_hlc = aaGetLE64(vb + voff); voff += 8;
+                vrepls[i].last_contig_durable_hlc = aaGetLE64(vb + voff); voff += 8;
+            } else {
+                vrepls[i].last_contig_hlc = 0;
+                vrepls[i].last_contig_durable_hlc = 0;
+            }
             if (!aaShardIdIsValid(&vrepls[i].shard_id) ||
                 vrepls[i].deployment_id == 0 || vrepls[i].deployment_id > 65534 ||
                 !aaIsValidHex40(vrepls[i].replid, AA_REPLID_SIZE)) {
@@ -1825,9 +1907,12 @@ int aaRdbLoadOriginLineage(rio *rdb, int rdbflags) {
         return C_ERR;
     }
     uint32_t rw_cnt = aaGetLE32(cnt_buf);
+    uint32_t rw_cap = (ver == AA_LINEAGE_RDB_VER_V3)
+                          ? AA_MAX_RETIRED_WRITERS_V3
+                          : AA_MAX_RETIRED_WRITERS_HARD;
     tmpRetiredWriterRec *rws = NULL;
     if (rw_cnt > 0) {
-        if (rw_cnt > AA_MAX_RETIRED_WRITERS) {
+        if (rw_cnt > rw_cap) {
             zfree(vrepls);
             zfree(peers);
             return C_ERR;
@@ -2007,15 +2092,39 @@ int aaRdbLoadOriginLineage(rio *rdb, int rdbflags) {
                 if (in_valid) memcpy(v->origin_replid, vrepls[i].replid, AA_REPLID_SIZE + 1);
                 v->offset = vrepls[i].offset;
                 v->durable_offset = vrepls[i].durable_offset;
+                v->last_contig_hlc = vrepls[i].last_contig_hlc;
+                v->last_contig_durable_hlc = vrepls[i].last_contig_durable_hlc;
             } else if (vrepls[i].epoch == v->epoch) {
                 if (!cur_valid && in_valid) {
                     memcpy(v->origin_replid, vrepls[i].replid, AA_REPLID_SIZE + 1);
                     cur_valid = 1;
                 }
                 if (!in_valid || !cur_valid || memcmp(v->origin_replid, vrepls[i].replid, AA_REPLID_SIZE) == 0) {
-                    if (vrepls[i].offset > v->offset) v->offset = vrepls[i].offset;
-                    if (vrepls[i].durable_offset > v->durable_offset) v->durable_offset = vrepls[i].durable_offset;
+                    if (vrepls[i].offset > v->offset) {
+                        v->offset = vrepls[i].offset;
+                        v->last_contig_hlc = vrepls[i].last_contig_hlc;
+                    } else if (vrepls[i].offset == v->offset && vrepls[i].last_contig_hlc > v->last_contig_hlc) {
+                        v->last_contig_hlc = vrepls[i].last_contig_hlc;
+                    }
+                    if (vrepls[i].durable_offset > v->durable_offset) {
+                        v->durable_offset = vrepls[i].durable_offset;
+                        v->last_contig_durable_hlc = vrepls[i].last_contig_durable_hlc;
+                    } else if (vrepls[i].durable_offset == v->durable_offset &&
+                               vrepls[i].last_contig_durable_hlc > v->last_contig_durable_hlc) {
+                        v->last_contig_durable_hlc = vrepls[i].last_contig_durable_hlc;
+                    }
                 }
+            }
+        }
+        /* Stage standalone global_hlc_flush for post-EOF/CRC64 commit. */
+        if (!server.cluster_enabled && global_hlc_flush > 0) {
+            if (!aa_pending_global_flush.pending ||
+                aaHlcCompare(global_hlc_flush, global_flush_deployment,
+                             aa_pending_global_flush.hlc, aa_pending_global_flush.deployment_id) > 0) {
+                aa_pending_global_flush.pending = 1;
+                aa_pending_global_flush.is_merge = 1;
+                aa_pending_global_flush.hlc = global_hlc_flush;
+                aa_pending_global_flush.deployment_id = global_flush_deployment;
             }
         }
         /* retired_writers are intentionally skipped on is_merge so remote peers
@@ -2140,7 +2249,7 @@ int aaRdbLoadOriginLineage(rio *rdb, int rdbflags) {
                                             rws[i].writer_epoch,
                                             rws[i].replid_tag,
                                             rws[i].retired_hlc,
-                                            1,
+                                            AA_RW_CAP_HARD,
                                             rws[i].self_owned) != C_OK) {
                     serverLog(LL_WARNING, "AA: Failed restoring retired_writers from RDB 236.");
                     rc = C_ERR;
@@ -2166,15 +2275,39 @@ int aaRdbLoadOriginLineage(rio *rdb, int rdbflags) {
                 if (in_valid) memcpy(v->origin_replid, vrepls[i].replid, AA_REPLID_SIZE + 1);
                 v->offset = vrepls[i].offset;
                 v->durable_offset = vrepls[i].durable_offset;
+                v->last_contig_hlc = vrepls[i].last_contig_hlc;
+                v->last_contig_durable_hlc = vrepls[i].last_contig_durable_hlc;
             } else if (vrepls[i].epoch == v->epoch) {
                 if (!cur_valid && in_valid) {
                     memcpy(v->origin_replid, vrepls[i].replid, AA_REPLID_SIZE + 1);
                     cur_valid = 1;
                 }
                 if (!in_valid || !cur_valid || memcmp(v->origin_replid, vrepls[i].replid, AA_REPLID_SIZE) == 0) {
-                    if (vrepls[i].offset > v->offset) v->offset = vrepls[i].offset;
-                    if (vrepls[i].durable_offset > v->durable_offset) v->durable_offset = vrepls[i].durable_offset;
+                    if (vrepls[i].offset > v->offset) {
+                        v->offset = vrepls[i].offset;
+                        v->last_contig_hlc = vrepls[i].last_contig_hlc;
+                    } else if (vrepls[i].offset == v->offset && vrepls[i].last_contig_hlc > v->last_contig_hlc) {
+                        v->last_contig_hlc = vrepls[i].last_contig_hlc;
+                    }
+                    if (vrepls[i].durable_offset > v->durable_offset) {
+                        v->durable_offset = vrepls[i].durable_offset;
+                        v->last_contig_durable_hlc = vrepls[i].last_contig_durable_hlc;
+                    } else if (vrepls[i].durable_offset == v->durable_offset &&
+                               vrepls[i].last_contig_durable_hlc > v->last_contig_durable_hlc) {
+                        v->last_contig_durable_hlc = vrepls[i].last_contig_durable_hlc;
+                    }
                 }
+            }
+        }
+        /* Stage standalone global_hlc_flush for post-EOF/CRC64 commit. */
+        if (!server.cluster_enabled && global_hlc_flush > 0) {
+            if (!aa_pending_global_flush.pending ||
+                aaHlcCompare(global_hlc_flush, global_flush_deployment,
+                             aa_pending_global_flush.hlc, aa_pending_global_flush.deployment_id) > 0) {
+                aa_pending_global_flush.pending = 1;
+                aa_pending_global_flush.is_merge = 0;
+                aa_pending_global_flush.hlc = global_hlc_flush;
+                aa_pending_global_flush.deployment_id = global_flush_deployment;
             }
         }
         aaMirrorSelfLineageToBacklog();

@@ -16412,6 +16412,7 @@ typedef struct aaCrdtGcKeyCtx {
     int dbid;
     const char *key;
     size_t key_len;
+    uint8_t key_incomplete_counted;
 } aaCrdtGcKeyCtx;
 
 static uint64_t aaVmGcQueryDeployment(const void *ctx, uint16_t deployment_id) {
@@ -16480,6 +16481,26 @@ static int aaVmGcIsCanonicalForWriter(const void *ctx,
                : 0;
 }
 
+static void aaVmGcMarkWriterFoldIncomplete(const void *ctx,
+                                           uint16_t deployment_id,
+                                           uint64_t writer_epoch,
+                                           uint64_t replid_tag) {
+    aaCrdtGcKeyCtx *kc = (aaCrdtGcKeyCtx *)ctx;
+    if (!kc) return;
+    if (!kc->key_incomplete_counted) {
+        kc->key_incomplete_counted = 1;
+        aaGcNoteFoldIncompleteKey();
+    }
+    if (kc->core_hz && kc->core_hz->mark_writer_fold_incomplete) {
+        kc->core_hz->mark_writer_fold_incomplete(kc->core_hz->ctx,
+                                                 deployment_id,
+                                                 writer_epoch,
+                                                 replid_tag);
+    } else if (kc->core_hz && kc->core_hz->mark_fold_incomplete) {
+        kc->core_hz->mark_fold_incomplete();
+    }
+}
+
 static void aaCrdtGcScanCb(void *privdata, void *elem, int didx) {
     UNUSED(didx);
     const aaCrdtGcScanCtx *sc = (const aaCrdtGcScanCtx *)privdata;
@@ -16492,9 +16513,10 @@ static void aaCrdtGcScanCb(void *privdata, void *elem, int didx) {
         .dbid = sc->dbid,
         .key = ksds,
         .key_len = ksds ? sdslen(ksds) : 0,
+        .key_incomplete_counted = 0,
     };
     ValkeyModuleAAGcHorizon vm_horizon = {
-        .version = 1,
+        .version = 2,
         .query_deployment = aaVmGcQueryDeployment,
         .query_global_floor = aaVmGcQueryGlobalFloor,
         .query_writer_retired = aaVmGcQueryWriterRetired,
@@ -16504,6 +16526,7 @@ static void aaCrdtGcScanCb(void *privdata, void *elem, int didx) {
         .is_canonical_for_writer = aaVmGcIsCanonicalForWriter,
         .mark_fold_incomplete = sc->core_hz->mark_fold_incomplete,
         .ctx = &kc,
+        .mark_writer_fold_incomplete = aaVmGcMarkWriterFoldIncomplete,
     };
     moduleValue *mv = objectGetVal(o);
     e->methods.gc_tombstones(mv->value, &vm_horizon);

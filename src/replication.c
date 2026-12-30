@@ -2028,7 +2028,7 @@ void replconfCommand(client *c) {
     int has_pending_dep = 0;
 
     if (c->argc >= 2 && !strcasecmp(objectGetVal(c->argv[1]), "aa-ack")) {
-        /* REPLCONF aa-ack <shard_id> <acked_hlc> <v_repl_fsync> [replid <40hex> epoch <u64>] [sync-gen <u64>] */
+        /* REPLCONF aa-ack <shard_id> <acked_hlc> <v_repl_fsync> [replid <40hex> epoch <u64>] [sync-gen <u64>] [ack-ver 2] [fwd <obs_csv>] */
         if (!server.aa_enabled) {
             addReplyError(c, "Active-Active is not enabled");
             return;
@@ -2046,36 +2046,58 @@ void replconfCommand(client *c) {
             return;
         }
         aaShardId ack_id;
-        unsigned long long acked = 0;
-        uint64_t ack_epoch = 0, sync_gen = 0;
+        uint64_t acked = 0;
+        uint64_t ack_epoch = 0, sync_gen = 0, ack_ver = 1;
         const char *ack_replid = NULL;
+        const char *fwd_str = NULL;
+        int seen_replid = 0, seen_epoch = 0, seen_sync_gen = 0, seen_ack_ver = 0, seen_fwd = 0;
         int ok = 0;
         sds orig_sds = objectGetVal(c->argv[2]);
         if (aaShardIdFromStr(orig_sds, sdslen(orig_sds), &ack_id) == C_OK &&
-            string2ull(objectGetVal(c->argv[3]), sdslen(objectGetVal(c->argv[3])), &acked)) {
+            aaParseStrictU64NoLeadZero(objectGetVal(c->argv[3]), sdslen(objectGetVal(c->argv[3])), &acked)) {
             ok = 1;
             for (int k = 5; k < c->argc; k += 2) {
                 sds opt = objectGetVal(c->argv[k]);
                 sds val = objectGetVal(c->argv[k + 1]);
                 if (!strcasecmp(opt, "replid")) {
-                    if (!aaIsLowerHex40(val, sdslen(val))) { ok = 0; break; }
+                    if (seen_replid || !aaIsLowerHex40(val, sdslen(val))) { ok = 0; break; }
                     ack_replid = val;
+                    seen_replid = 1;
                 } else if (!strcasecmp(opt, "epoch")) {
-                    if (aaParseU64Strict(val, sdslen(val), &ack_epoch) != C_OK) { ok = 0; break; }
+                    if (seen_epoch || !aaParseStrictU64NoLeadZero(val, sdslen(val), &ack_epoch)) { ok = 0; break; }
+                    seen_epoch = 1;
                 } else if (!strcasecmp(opt, "sync-gen")) {
-                    if (aaParseU64Strict(val, sdslen(val), &sync_gen) != C_OK) { ok = 0; break; }
+                    if (seen_sync_gen || !aaParseStrictU64NoLeadZero(val, sdslen(val), &sync_gen)) { ok = 0; break; }
+                    seen_sync_gen = 1;
+                } else if (!strcasecmp(opt, "ack-ver")) {
+                    uint64_t parsed_ver = 0;
+                    if (seen_ack_ver ||
+                        !aaParseStrictU64NoLeadZero(val, sdslen(val), &parsed_ver) ||
+                        parsed_ver != AA_ACK_VER_V2) {
+                        ok = 0;
+                        break;
+                    }
+                    ack_ver = (uint32_t)parsed_ver;
+                    seen_ack_ver = 1;
+                } else if (!strcasecmp(opt, "fwd")) {
+                    if (seen_fwd) { ok = 0; break; }
+                    fwd_str = val;
+                    seen_fwd = 1;
                 } else {
                     ok = 0;
                     break;
                 }
             }
+            if (ok && seen_ack_ver && (!seen_replid || !seen_epoch)) ok = 0;
+            if (ok && seen_fwd && ack_ver != AA_ACK_VER_V2) ok = 0;
         }
         if (!ok || !aaShardIdEq(&ack_id, &c->aa->peer_shard_id)) {
             addReplyError(c, "invalid aa-ack arguments");
             return;
         }
-        aaRecordPeerAck(&ack_id, c->aa->peer_deployment_id, (uint64_t)acked,
-                        objectGetVal(c->argv[4]), ack_replid, ack_epoch, sync_gen);
+        aaRecordPeerAck(&ack_id, c->aa->peer_deployment_id, acked,
+                        objectGetVal(c->argv[4]), ack_replid, ack_epoch, sync_gen,
+                        (uint32_t)ack_ver, fwd_str);
         if (!c->flag.reply_off) addReply(c, shared.ok);
         return;
     }
