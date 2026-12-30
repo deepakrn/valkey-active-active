@@ -2206,8 +2206,8 @@ void flushAppendOnlyFile(int force) {
 
 try_fsync:
     /* Don't fsync if no-appendfsync-on-rewrite is set to yes and there are
-     * children doing I/O in the background. */
-    if (server.aof_no_fsync_on_rewrite && hasActiveChildProcess()) return;
+     * children doing I/O in the background (including FULLSYNC_AA senders). */
+    if (server.aof_no_fsync_on_rewrite && (hasActiveChildProcess() || aaHasActiveFullSyncChild())) return;
 
     /* Perform the fsync if needed. */
     if (server.aof_fsync == AOF_FSYNC_ALWAYS) {
