@@ -1853,7 +1853,8 @@ int aaRdbSaveOriginLineage(rio *rdb, const uint8_t *slot_filter_bmp) {
 }
 
 
-int aaRdbLoadOriginLineage(rio *rdb, int rdbflags) {
+int aaRdbLoadOriginLineageEx(rio *rdb, int rdbflags, int *out_has_filter, uint8_t out_bmp[AA_SLOT_BITMAP_BYTES]) {
+    if (out_has_filter) *out_has_filter = 0;
     unsigned char hdr[AA_LINEAGE_RDB_V4_HDR_BYTES];
     if (rioRead(rdb, &hdr[0], 1) == 0) return C_ERR;
 
@@ -2090,6 +2091,8 @@ int aaRdbLoadOriginLineage(rio *rdb, int rdbflags) {
             return C_ERR;
         }
     }
+    if (out_has_filter) *out_has_filter = (int)has_slot_filter;
+    if (has_slot_filter == 1 && out_bmp) memcpy(out_bmp, bmp, AA_SLOT_BITMAP_BYTES);
 
     uint64_t skip_len = rdbLoadLen(rdb, NULL);
     if (skip_len == RDB_LENERR || skip_len > AA_MAX_RDB_LINEAGE_SKIP_LEN) {
@@ -2435,6 +2438,10 @@ cleanup:
     zfree(vrepls);
     zfree(peers);
     return rc;
+}
+
+int aaRdbLoadOriginLineage(rio *rdb, int rdbflags) {
+    return aaRdbLoadOriginLineageEx(rdb, rdbflags, NULL, NULL);
 }
 
 
