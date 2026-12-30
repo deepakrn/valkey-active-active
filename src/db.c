@@ -2106,12 +2106,29 @@ long long getExpire(serverDb *db, robj *key) {
  * it themselves if necessary. */
 void deleteExpiredKeyAndPropagateWithDictIndex(serverDb *db, robj *keyobj, int dict_index) {
     mstime_t expire_latency;
+    aaKeyMeta km_copy;
+    int has_km = 0;
+    uint64_t ttl_hlc = 0;
+    if (server.aa_enabled) {
+        robj *v = dbFind(db, objectGetVal(keyobj));
+        if (v) {
+            aaKeyMeta *km = aaGetKeyMeta(v);
+            if (km) {
+                km_copy = *km;
+                has_km = 1;
+            }
+        }
+        aaTtlMetaFind(db, objectGetVal(keyobj), sdslen(objectGetVal(keyobj)), &ttl_hlc, NULL, NULL);
+    }
     latencyStartMonitor(expire_latency);
     int deleted = dbGenericDeleteWithDictIndex(db, keyobj, server.lazyfree_lazy_expire, DB_FLAG_KEY_EXPIRED, dict_index);
     serverAssertWithInfo(NULL, keyobj, deleted);
     latencyEndMonitor(expire_latency);
     latencyAddSampleIfNeeded("expire-del", expire_latency);
     latencyTraceIfNeeded(db, expire_del, expire_latency);
+    if (server.aa_enabled) {
+        aaHandleExpiredKey(db, keyobj, has_km ? &km_copy : NULL, ttl_hlc);
+    }
     notifyKeyspaceEvent(NOTIFY_EXPIRED, "expired", keyobj, db->id);
     signalModifiedKey(NULL, db, keyobj);
     propagateDeletion(db, keyobj, server.lazyfree_lazy_expire, dict_index);

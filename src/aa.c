@@ -340,6 +340,29 @@ static sds aaTempSds(const char *key, size_t key_len, char *stack_buf, size_t st
     return *heap_out;
 }
 
+static void aaClearSupersededExpiryOnCrdtReset(serverDb *db,
+                                                sds ksds,
+                                                size_t klen,
+                                                robj *cur,
+                                                aaKeyMeta *km,
+                                                uint64_t reset_hlc,
+                                                uint16_t reset_dep,
+                                                int require_ttl_meta) {
+    if (!db || !ksds || !cur) return;
+    uint64_t old_ttl_hlc = 0;
+    uint16_t old_ttl_reg = 0;
+    int has_ttl_meta = aaTtlMetaFind(db, ksds, klen, &old_ttl_hlc, &old_ttl_reg, NULL);
+    int should_clear = has_ttl_meta
+                           ? (aaHlcCompare(reset_hlc, reset_dep, old_ttl_hlc, old_ttl_reg) >= 0)
+                           : (!require_ttl_meta);
+    if (!should_clear) return;
+    robj kobj;
+    initStaticStringObject(kobj, ksds);
+    removeExpire(db, &kobj);
+    aaTtlMetaDelete(db, ksds, klen);
+    if (km) km->flags &= (uint16_t)~AA_KEY_FLAG_HAS_TTL_META;
+}
+
 /* ---------- Lifecycle & Startup Validation ---------- */
 
 void aaInitServer(void) {
@@ -1167,6 +1190,23 @@ void aaAfterCommandCall(client *c, long long dirty_delta, int propagate_flags) {
     }
 }
 
+/* ---------- Deterministic Expiry ---------- */
+
+void aaHandleExpiredKey(serverDb *db, robj *keyobj, const aaKeyMeta *meta, uint64_t ttl_hlc) {
+    if (!server.aa_enabled || !db || !keyobj) return;
+    sds key = objectGetVal(keyobj);
+    uint64_t val_hlc = meta ? meta->hlc : 0;
+    uint16_t reg = meta ? meta->deployment_id : (uint16_t)server.aa_deployment_id;
+    if (ttl_hlc > val_hlc) val_hlc = ttl_hlc;
+    if (val_hlc == 0) {
+        int stalled = 0;
+        val_hlc = aaNextLocalHlc(&stalled);
+        if (stalled) return;
+    }
+    aaTombstoneRecord(db, key, sdslen(key), val_hlc, reg, 0);
+    aaTtlMetaDelete(db, key, sdslen(key));
+}
+
 /* ---------- Remote Frame Application (AAFRAME) ---------- */
 
 static inline void aaShardIdFromHdrV4(const aaFrameHdrV4 *hdr, aaShardId *out) {
@@ -1325,7 +1365,105 @@ void aaframeCommand(client *c) {
         goto done;
     }
 
-    if (hdr.op_type == AA_OP_LWW_BLIND) {
+    if (hdr.op_type == AA_OP_TOMBSTONE) {
+        robj *cur = dbFind(db, ksds);
+        if (cur != NULL) {
+            aaKeyMeta *km = aaGetKeyMeta(cur);
+            if (km && km->hlc != 0) {
+                int cmp = aaHlcCompare(hdr.hlc, hdr.deployment_id, km->hlc, km->deployment_id);
+                if (cmp < 0) {
+                    server.aa_lww_remote_lost_total++;
+                    goto done;
+                }
+                if (cmp == 0) {
+                    aaLogSameDeploymentTie("tombstone-vs-live", &hdr_sid, hdr.deployment_id,
+                                       hdr.failover_epoch, replid_str, hdr.hlc, ksds);
+                }
+            }
+            if (aa_hooks.on_tombstone_apply) {
+                int crdt_reset = aa_hooks.on_tombstone_apply(db, ksds, klen, hdr.hlc, hdr.deployment_id);
+                if (crdt_reset == 1) {
+                    aaClearSupersededExpiryOnCrdtReset(db, ksds, klen, cur, km, hdr.hlc, hdr.deployment_id, 0);
+                    if (km) {
+                        km->hlc = hdr.hlc;
+                        km->deployment_id = hdr.deployment_id;
+                    }
+                    goto done;
+                }
+            }
+            dbSyncDelete(db, key);
+            signalModifiedKey(NULL, db, key);
+            notifyKeyspaceEvent(NOTIFY_GENERIC, "del", key, db->id);
+        } else if (aa_hooks.on_tombstone_apply) {
+            aa_hooks.on_tombstone_apply(db, ksds, klen, hdr.hlc, hdr.deployment_id);
+        }
+        aaTtlMetaDelete(db, ksds, klen);
+        aaTombstoneRecord(db, ksds, klen, hdr.hlc, hdr.deployment_id, 0);
+        if (!is_aof_replay && !is_local_ha_repl && sub_argc >= 2 && dbFind(db, ksds) == NULL) {
+            aaPropagateLocalOnly(db, sub_argv, 2);
+        }
+        server.aa_lww_remote_won_total++;
+    } else if (hdr.op_type == AA_OP_TTL_ONLY) {
+        uint64_t tomb_hlc = 0;
+        uint16_t tomb_reg = 0;
+        if (aaTombstoneFind(db, ksds, klen, &tomb_hlc, &tomb_reg, NULL) &&
+            aaHlcCompare(hdr.hlc, hdr.deployment_id, tomb_hlc, tomb_reg) <= 0) {
+            server.aa_lww_remote_lost_total++;
+            goto done;
+        }
+        int is_persist = aaStrEq(sub_argv[0], "persist");
+        long long when = EXPIRY_NONE;
+        if (!is_persist) {
+            if (sub_argc < 3 || getLongLongFromObject(sub_argv[2], &when) != C_OK) goto done;
+        }
+        uint64_t old_ttl_hlc = 0;
+        uint16_t old_ttl_reg = 0;
+        uint8_t old_persisted = 0;
+        if (aaTtlMetaFind(db, ksds, klen, &old_ttl_hlc, &old_ttl_reg, &old_persisted)) {
+            int tcmp = aaHlcCompare(hdr.hlc, hdr.deployment_id, old_ttl_hlc, old_ttl_reg);
+            if (tcmp < 0) {
+                server.aa_lww_remote_lost_total++;
+                goto done;
+            }
+            if (tcmp == 0) {
+                robj *tcur = dbFind(db, ksds);
+                long long cur_exp = tcur ? objectGetExpire(tcur) : EXPIRY_NONE;
+                long long ea = aaNormExpireForTie(when);
+                long long eb = aaNormExpireForTie(old_persisted ? EXPIRY_NONE : cur_exp);
+                if (ea < eb || (ea == eb && is_persist <= old_persisted)) {
+                    if (ea != eb || is_persist != old_persisted) {
+                        aaLogSameDeploymentTie("ttl-tie", &hdr_sid, hdr.deployment_id,
+                                           hdr.failover_epoch, replid_str, hdr.hlc, ksds);
+                    }
+                    server.aa_lww_remote_lost_total++;
+                    goto done;
+                }
+                aaLogSameDeploymentTie("ttl-tie", &hdr_sid, hdr.deployment_id,
+                                   hdr.failover_epoch, replid_str, hdr.hlc, ksds);
+            }
+        }
+        robj *cur = dbFind(db, ksds);
+        if (!cur) {
+            server.aa_lww_remote_lost_total++;
+            goto done;
+        }
+        aaKeyMeta *km = aaGetKeyMeta(cur);
+        if (km && km->hlc != 0 && aaHlcCompare(hdr.hlc, hdr.deployment_id, km->hlc, km->deployment_id) <= 0) {
+            server.aa_lww_remote_lost_total++;
+            goto done;
+        }
+        if (is_persist) {
+            removeExpire(db, key);
+        } else {
+            cur = setExpire(NULL, db, key, when);
+            km = aaGetKeyMeta(cur);
+        }
+        aaTtlMetaSet(db, ksds, klen, hdr.hlc, hdr.deployment_id, (uint8_t)is_persist);
+        if (km) km->flags |= AA_KEY_FLAG_HAS_TTL_META;
+        signalModifiedKey(NULL, db, key);
+        if (!is_aof_replay && !is_local_ha_repl) aaPropagateLocalOnly(db, sub_argv, sub_argc);
+        server.aa_lww_remote_won_total++;
+    } else if (hdr.op_type == AA_OP_LWW_BLIND) {
         uint64_t eff_val_hlc = (hdr.flags & AA_FLAG_HAS_VAL_HLC) ? val_hlc : hdr.hlc;
         uint64_t eff_ttl_hlc = hdr.hlc;
 
