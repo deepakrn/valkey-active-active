@@ -5111,6 +5111,370 @@ def test_retired_writer_maintenance_vs_stale_and_bad_e2e() -> None:
             assert c2.cmd_str("PING") == "PONG"
 
 
+def test_premature_unfence_blocked_and_merge_post_gc_rejected() -> None:
+    # Part A: startup refuses merge-post-gc when PN-Counter CRDT module is loaded.
+    with tempfile.TemporaryDirectory(prefix="valkey_aa_case_") as td:
+        rc, log = run_server_expect_exit(
+            Path(td),
+            deployment_id=1,
+            load_crdt=True,
+            extra_args=["--aa-fenced-rejoin-policy", "merge-post-gc"],
+        )
+        assert rc == 1, f"expected clean exit rc=1 with merge-post-gc + CRDT, got rc={rc}: {log}"
+        assert "merge-post-gc" in log.lower(), log
+
+    # Part A2: runtime MODULE LOAD of valkey_aa_crdt.so under merge-post-gc is rejected fail-closed.
+    crdt_so = Path(__file__).resolve().parents[2] / "modules" / "valkey_aa_crdt" / "valkey_aa_crdt.so"
+    with ValkeyNode(
+        deployment_id=1,
+        load_crdt=False,
+        extra_args=["--enable-module-command", "yes", "--aa-fenced-rejoin-policy", "merge-post-gc"],
+    ) as nm:
+        with nm.client() as cm:
+            expect_resp_error(
+                lambda: cm.cmd("MODULE", "LOAD", str(crdt_so)),
+                "",
+                "runtime MODULE LOAD valkey_aa_crdt.so rejected under merge-post-gc",
+            )
+        nmlog = nm.read_log().lower()
+        assert "merge-post-gc" in nmlog and "enable-module-command" not in nmlog, nmlog
+
+    # Part B: runtime CONFIG SET rejected + all premature unfence paths blocked until sync-gen matches.
+    with ValkeyNode(deployment_id=1, load_crdt=True) as n1:
+        u1 = n1.fetch_shard_id()
+        u2 = make_test_uuid(2)
+        p2, _ = open_authenticated_aa_peer(n1, u2, peer_deployment_id=2, replid="b" * AA_REPLID_SIZE)
+        try:
+            with n1.client() as c1:
+                expect_resp_error(
+                    lambda: c1.cmd("CONFIG", "SET", "aa-fenced-rejoin-policy", "merge-post-gc"),
+                    "merge-post-gc",
+                    "merge-post-gc runtime reject",
+                )
+                r2 = "b" * AA_REPLID_SIZE
+                n1_info_sg = c1.aa_info()
+                r1_sg = n1_info_sg["aa_origin_replid"]
+                e1_sg = int(n1_info_sg["aa_failover_epoch"])
+                now_hlc = hlc_pack(int(time.time() * 1000), 1)
+                p2.send_raw(encode_aa_ack_v2(u2, now_hlc, fmt_ack_v2_entry(u1, e1_sg, r1_sg, 0, now_hlc), r2, 0))
+                wait_until(
+                    lambda: f"{u1}=" in c1.aa_info().get("origin_stable_horizon", ""),
+                    timeout=3.0,
+                    desc="peer 2 registered via authenticated PSYNC_AA + aa-ack",
+                )
+                assert c1.cmd("AA", "EJECT", u2) == "OK"
+
+                # 1) Incremental PSYNC_AA must fail with -AAFENCED.
+                with n1.client() as cp:
+                    replconf_aa_handshake(cp, u2, 2)
+                    cp.send_raw(encode_resp("PSYNC_AA", u2, r2, "0", "0"))
+                    assert cp.read_line().decode("utf-8").startswith("-AAFENCED")
+
+                # 2) PSYNC_AA ? sends RDB but must NOT unfence yet (pending_sync_gen becomes 1).
+                with n1.client() as cp:
+                    replconf_aa_handshake(cp, u2, 2)
+                    cp.send_raw(encode_resp("PSYNC_AA", u2, r2, "0", "?"))
+                    hdr, _ = cp.read_raw_bulk_no_crlf()
+                    assert hdr.startswith("+FULLRESYNC_AA")
+                with n1.client() as cp:
+                    replconf_aa_handshake(cp, u2, 2)
+                    cp.send_raw(encode_resp("PSYNC_AA", u2, r2, "0", "0"))
+                    assert cp.read_line().decode("utf-8").startswith("-AAFENCED"), "premature unfence after PSYNC_AA ?"
+
+                # 3) FULLSYNC_AA sends RDB but must NOT unfence yet (pending_sync_gen becomes 2).
+                with n1.client() as cp:
+                    replconf_aa_handshake(cp, u2, 2)
+                    cp.send_raw(encode_resp("FULLSYNC_AA", u2, r2, "0"))
+                    hdr, _ = cp.read_raw_bulk_no_crlf()
+                    assert hdr.startswith("+FULLRESYNC_AA")
+                    assert "SYNCGEN 2" in hdr, f"expected SYNCGEN 2 in header, got {hdr!r}"
+                    # Wrong sync-gen (1 instead of 2) must keep peer fenced.
+                    cp.send_raw(
+                        encode_aa_ack_v2(u2, now_hlc + 1, fmt_ack_v2_entry(u1, e1_sg, r1_sg, 0, now_hlc + 1), r2, 0, sync_gen=1)
+                    )
+                    time.sleep(0.1)
+                    with n1.client() as cp_chk:
+                        replconf_aa_handshake(cp_chk, u2, 2)
+                        cp_chk.send_raw(encode_resp("PSYNC_AA", u2, r2, "0", "0"))
+                        assert cp_chk.read_line().decode("utf-8").startswith("-AAFENCED"), "premature unfence on stale sync-gen"
+
+                    # 4) Matching sync-gen (2) unfences peer 2 cleanly.
+                    cp.send_raw(
+                        encode_aa_ack_v2(u2, now_hlc + 2, fmt_ack_v2_entry(u1, e1_sg, r1_sg, 0, now_hlc + 2), r2, 0, sync_gen=2)
+                    )
+                    wait_until(
+                        lambda: u2 not in parse_lineage_conf(n1.lineage_path()).get("fenced_peers", "").split(","),
+                        timeout=3.0,
+                        desc="peer 2 unfenced on matching sync-gen 2",
+                    )
+                info1 = c1.aa_info()
+                r1 = info1["aa_origin_replid"]
+                e1 = info1["aa_failover_epoch"]
+                with n1.client() as cp:
+                    replconf_aa_handshake(cp, u2, 2)
+                    cp.send_raw(encode_resp("PSYNC_AA", u2, r2, "0", "1", f"{u1}:{r1}:{e1}:0"))
+                    assert cp.read_line().decode("utf-8").startswith("+CONTINUE_AA")
+        finally:
+            p2.close()
+
+def test_fetch_missing_orphan_pn_and_fullsync_crdt() -> None:
+    """AA_FETCH_MISSING rejects non-strings, foreign-orphan PN preserves deployment_id, FULLSYNC_AA merges SET vs CRDT."""
+    with (
+        ValkeyNode(deployment_id=1, load_crdt=True, extra_args=["--aa-origin-backlog-size", "1024"]) as n1,
+        ValkeyNode(deployment_id=2, load_crdt=True) as n2,
+    ):
+        u1 = n1.fetch_shard_id()
+        u3 = make_test_uuid(303)
+        u9 = make_test_uuid(309)
+        with n1.client() as c1, n2.client() as c2:
+            # Non-string AA_FETCH_MISSING returns -ERR without crashing.
+            assert c1.cmd("HSET", "fm:h", "f", "v") == 1
+            assert c1.cmd("SADD", "fm:s", "m") == 1
+            assert c1.cmd("INCRBY", "fm:pn", "3") == 3
+            for k in ("fm:h", "fm:s", "fm:pn"):
+                expect_resp_error(lambda key=k: c1.cmd("AA_FETCH_MISSING", key), "string", f"AA_FETCH_MISSING {k}")
+            assert c1.cmd("PING") == "PONG"
+
+            # Foreign-orphan PN-Counter delta preserves deployment_id=9 on SPLIT_RECONCILED so no double-count occurs.
+            cap, _ = open_authenticated_aa_peer(n1, u3, peer_deployment_id=3)
+            try:
+                assert c2.cmd("AA", "PEER", "ADD", "127.0.0.1", n1.port, u1) == "OK"
+                wait_until(lambda: any("state=9 " in s for s in c2.cmd_str("AA", "PEER", "LIST")), timeout=6.0, desc="n2 online")
+                now_hlc = hlc_pack(int(time.time() * 1000) + 100, 1)
+                tag2 = 0x123456789ABCDEF0
+                d1 = struct.pack("<BB16sQHQQ", 5, 0, (5).to_bytes(16, "little"), 0, 0, 0, 0x1111111111111111)
+                d2 = struct.pack("<BB16sQHQQ", 5, 0, (7).to_bytes(16, "little"), 0, 0, 0, tag2)
+                f1 = pack_aaframe_hdr_v4(
+                    AA_OP_CRDT_DELTA, deployment_id=9, dbid=0, flags=(1 << AA_FLAG_CRDT_TYPE_SHIFT),
+                    hlc=now_hlc, shard_id=u9, origin_replid="1" * AA_REPLID_SIZE, origin_offset=10,
+                )
+                f2 = pack_aaframe_hdr_v4(
+                    AA_OP_CRDT_DELTA, deployment_id=9, dbid=0, flags=(1 << AA_FLAG_CRDT_TYPE_SHIFT),
+                    hlc=now_hlc + 1, shard_id=u9, origin_replid="2" * AA_REPLID_SIZE, origin_offset=10,
+                )
+                p9, _ = open_authenticated_aa_peer(n1, u9, peer_deployment_id=9, replid="1" * AA_REPLID_SIZE)
+                try:
+                    p9.send_raw(encode_resp("AAFRAME", f1, "orp:pn", d1))
+                    p9.send_raw(encode_resp("AAFRAME", f2, "orp:pn", d2))
+                    wait_until(lambda: c2.cmd_str("GET", "orp:pn") == "12", timeout=6.0, desc="n2 received orp:pn=12")
+                finally:
+                    p9.close()
+                # Re-injecting the original deployment_id=9 frame on n2 must NOT double-count (12 -> 19).
+                assert c2.cmd("AAFRAME", f2, "orp:pn", d2) == "OK"
+                assert c2.cmd_str("GET", "orp:pn") == "12", "foreign-orphan SPLIT_RECONCILED double-counted PN-Counter!"
+
+                saw_reg9 = False
+                cap.sock.settimeout(2.0)
+                for _ in range(15):
+                    reply = cap.read_reply()
+                    if isinstance(reply, list) and len(reply) >= 3 and reply[0].upper() == b"AAFRAME":
+                        if len(reply[1]) == AA_FRAME_HDR_V4_LEN and b"orp:pn" in reply:
+                            h = unpack_aaframe_hdr_v4(reply[1])
+                            if (h["flags"] & AA_FLAG_SPLIT_RECONCILED) and h["deployment_id"] == 9:
+                                saw_reg9 = True
+                                break
+                assert saw_reg9, "foreign-orphan PN SPLIT_RECONCILED frame did not preserve deployment_id=9"
+            finally:
+                cap.close()
+
+    # FULLSYNC_AA with ordinary SET vs local CRDT (both cmp > 0 and cmp < 0) converges without retry loop.
+    with (
+        ValkeyNode(deployment_id=1, load_crdt=True) as s1,
+        ValkeyNode(deployment_id=2, load_crdt=True) as s2,
+    ):
+        u_s1 = s1.fetch_shard_id()
+        u_f1 = make_test_uuid(401)
+        u_f2 = make_test_uuid(402)
+        now_ms = int(time.time() * 1000)
+        with s1.client() as c1, s2.client() as c2:
+            # s1 holds plain strings: mc:gt newer than s2's CRDT, mc:lt older than s2's CRDT.
+            # Seed with foreign UUIDs (distinct from u_s1/u_s2) and timestamps within default clock skew.
+            h_gt_s = pack_aaframe_hdr_v4(
+                AA_OP_LWW_BLIND, deployment_id=3, dbid=0, flags=0, hlc=hlc_pack(now_ms + 300, 1),
+                shard_id=u_f1, origin_replid="3" * AA_REPLID_SIZE, origin_offset=1,
+            )
+            h_lt_s = pack_aaframe_hdr_v4(
+                AA_OP_LWW_BLIND, deployment_id=3, dbid=0, flags=0, hlc=hlc_pack(now_ms - 500, 1),
+                shard_id=u_f1, origin_replid="3" * AA_REPLID_SIZE, origin_offset=2,
+            )
+            assert c1.cmd("AAFRAME", h_gt_s, "SET", "mc:gt", "str_wins") == "OK"
+            assert c1.cmd("AAFRAME", h_lt_s, "SET", "mc:lt", "str_loses") == "OK"
+            assert c1.cmd_str("GET", "mc:gt") == "str_wins"
+            assert c1.cmd_str("GET", "mc:lt") == "str_loses"
+
+            pn_10 = struct.pack("<BB16sQHQQ", 5, 0, (10).to_bytes(16, "little"), 0, 0, 0, 0)
+            pn_20 = struct.pack("<BB16sQHQQ", 5, 0, (20).to_bytes(16, "little"), 0, 0, 0, 0)
+            h_gt_c = pack_aaframe_hdr_v4(
+                AA_OP_CRDT_DELTA, deployment_id=4, dbid=0, flags=(1 << AA_FLAG_CRDT_TYPE_SHIFT),
+                hlc=hlc_pack(now_ms - 200, 1), shard_id=u_f2, origin_replid="4" * AA_REPLID_SIZE, origin_offset=1,
+            )
+            h_lt_c = pack_aaframe_hdr_v4(
+                AA_OP_CRDT_DELTA, deployment_id=4, dbid=0, flags=(1 << AA_FLAG_CRDT_TYPE_SHIFT),
+                hlc=hlc_pack(now_ms + 100, 1), shard_id=u_f2, origin_replid="4" * AA_REPLID_SIZE, origin_offset=2,
+            )
+            assert c2.cmd("AAFRAME", h_gt_c, "mc:gt", pn_10) == "OK"
+            assert c2.cmd("AAFRAME", h_lt_c, "mc:lt", pn_20) == "OK"
+            assert c2.cmd_str("GET", "mc:gt") == "10"
+            assert c2.cmd_str("GET", "mc:lt") == "20"
+
+            assert c2.cmd("AA", "PEER", "ADD", "127.0.0.1", s1.port, u_s1) == "OK"
+            wait_until(
+                lambda: any("state=9 " in s for s in c2.cmd_str("AA", "PEER", "LIST")),
+                timeout=8.0,
+                desc="FULLSYNC_AA SET vs CRDT completed cleanly",
+            )
+            assert c2.cmd_str("GET", "mc:gt") == "str_wins"
+            assert c2.cmd_str("GET", "mc:lt") == "20"
+
+def test_split_reconciled_pn_no_double_count() -> None:
+    """Foreign-orphan PN-Counter re-emits idempotent AA_OP_CRDT_STATE so direct+relayed+FULLSYNC_AA sum to 5."""
+    with (
+        ValkeyNode(deployment_id=1, load_crdt=True, extra_args=["--aa-origin-backlog-size", "1024"]) as r1,
+        ValkeyNode(deployment_id=2, load_crdt=True) as r2,
+        ValkeyNode(deployment_id=3, load_crdt=True) as r3,
+    ):
+        u1 = r1.fetch_shard_id()
+        u2 = r2.fetch_shard_id()
+        u4 = make_test_uuid(404)
+        u9 = make_test_uuid(409)
+        with r1.client() as c1, r2.client() as c2, r3.client() as c3:
+            cap, _ = open_authenticated_aa_peer(r1, u4, peer_deployment_id=4)
+            try:
+                assert c2.cmd("AA", "PEER", "ADD", "127.0.0.1", r1.port, u1) == "OK"
+                wait_until(lambda: any("state=9 " in s for s in c2.cmd_str("AA", "PEER", "LIST")), timeout=6.0, desc="r2 online")
+                now_hlc = hlc_pack(int(time.time() * 1000) + 100, 1)
+                # Establish u9 stream with replid "1"*40 at offset 10, then trigger orphan with replid "2"*40 (eff_tag=0).
+                f1 = pack_aaframe_hdr_v4(
+                    AA_OP_LWW_BLIND, deployment_id=9, dbid=0, flags=0,
+                    hlc=now_hlc, shard_id=u9, origin_replid="1" * AA_REPLID_SIZE, origin_offset=10,
+                )
+                d_pn5 = struct.pack("<BB16sQHQQ", 5, 0, (5).to_bytes(16, "little"), 0, 0, 0, 0)
+                f2 = pack_aaframe_hdr_v4(
+                    AA_OP_CRDT_DELTA, deployment_id=9, dbid=0, flags=(1 << AA_FLAG_CRDT_TYPE_SHIFT),
+                    hlc=now_hlc + 1, shard_id=u9, origin_replid="2" * AA_REPLID_SIZE, origin_offset=10,
+                )
+                p9, _ = open_authenticated_aa_peer(r1, u9, peer_deployment_id=9, replid="1" * AA_REPLID_SIZE)
+                try:
+                    p9.send_raw(encode_resp("AAFRAME", f1, "SET", "sr:base", "ok"))
+                    p9.send_raw(encode_resp("AAFRAME", f2, "sr:pn", d_pn5))
+                    wait_until(lambda: c2.cmd_str("GET", "sr:pn") == "5", timeout=6.0, desc="r2 received relayed sr:pn=5")
+                finally:
+                    p9.close()
+
+                # Deliver original f2 directly onto r2 (different stream envelope from relay): must stay 5, NOT 10.
+                assert c2.cmd("AAFRAME", f2, "sr:pn", d_pn5) == "OK"
+                assert c1.cmd_str("GET", "sr:pn") == "5"
+                assert c2.cmd_str("GET", "sr:pn") == "5", "SPLIT_RECONCILED PN-Counter double-counted on direct+relayed arrival!"
+
+                # Verify relayed wire frame is idempotent AA_OP_CRDT_STATE with AA_FLAG_SPLIT_RECONCILED and deployment_id=9.
+                saw_state = False
+                cap.sock.settimeout(2.0)
+                for _ in range(15):
+                    reply = cap.read_reply()
+                    if isinstance(reply, list) and len(reply) >= 3 and reply[0].upper() == b"AAFRAME":
+                        if len(reply[1]) == AA_FRAME_HDR_V4_LEN and b"sr:pn" in reply:
+                            h = unpack_aaframe_hdr_v4(reply[1])
+                            if (
+                                h["op_type"] == AA_OP_CRDT_STATE
+                                and (h["flags"] & AA_FLAG_SPLIT_RECONCILED)
+                                and h["deployment_id"] == 9
+                            ):
+                                saw_state = True
+                                break
+                assert saw_state, "foreign-orphan CRDT delta was not re-emitted as AA_OP_CRDT_STATE w/ SPLIT_RECONCILED + deployment_id=9"
+
+                # Fresh r3 FULLSYNC_AA from r2 (and r1 merge) must remain 5.
+                assert c3.cmd("AA", "PEER", "ADD", "127.0.0.1", r2.port, u2) == "OK"
+                wait_until(lambda: c3.cmd_str("GET", "sr:pn") == "5", timeout=6.0, desc="r3 synced sr:pn=5")
+                assert c3.cmd("AAFRAME", f2, "sr:pn", d_pn5) == "OK"
+                assert c3.cmd_str("GET", "sr:pn") == "5", "FULLSYNC_AA + direct orphan double-counted PN-Counter!"
+            finally:
+                cap.close()
+
+def test_post_promotion_pre_closure_orphan_crdt_delta_reemitted() -> None:
+    """Live orphaned AA_OP_CRDT_DELTA arriving pre-closure after promotion is applied and re-emitted SPLIT_RECONCILED."""
+    with (
+        ValkeyNode(
+            deployment_id=1, load_crdt=True,
+            extra_args=["--repl-diskless-sync-delay", "0", "--aa-peer-eject-timeout-ms", "600000"],
+        ) as primary,
+        ValkeyNode(
+            deployment_id=1, load_crdt=True,
+            extra_args=["--aa-peer-eject-timeout-ms", "600000"],
+        ) as standby,
+    ):
+        with primary.client() as cp, standby.client() as cs:
+            assert cp.cmd("INCRBY", "po:pn", "5") == 5
+            p_info = cp.aa_info()
+            sid = p_info["aa_shard_id"]
+            old_ep = int(p_info["aa_failover_epoch"])
+            old_rid = p_info["aa_origin_replid"]
+            cutover_off = parse_v_repl2(p_info["v_repl2"])[sid][3]
+            cs.cmd("REPLICAOF", "127.0.0.1", str(primary.port))
+            wait_until(
+                lambda: cs.cmd_str("GET", "po:pn") == "5" and cs.aa_info()["aa_shard_id"] == sid,
+                timeout=8.0,
+                desc="standby synced primary po:pn=5 and inherited shard_id",
+            )
+            pre_promo_rid = cs.aa_info()["aa_origin_replid"]
+            cs.cmd("REPLICAOF", "NO", "ONE")
+            wait_until(
+                lambda: int(cs.aa_info()["aa_failover_epoch"]) > old_ep
+                and cs.aa_info()["aa_origin_replid"] != pre_promo_rid,
+                timeout=6.0,
+                desc="standby promoted with bumped epoch and rotated replid",
+            )
+            # Keep silent capture peer cap3 in region 3 connected so global_floor_hlc stays <= retired_hlc.
+            # Request offset 0 on the post-promotion replid (v_repl2[sid] still holds the pre-promotion cutover offset).
+            s_info = cs.aa_info()
+            new_rid = s_info["aa_origin_replid"]
+            new_ep = s_info["aa_failover_epoch"]
+            cap3 = standby.client(timeout=5.0)
+            try:
+                replconf_aa_handshake(cap3, make_test_uuid(303), 3)
+                cap3.send_raw(encode_resp("PSYNC_AA", make_test_uuid(303), "3" * 40, "0", "1", f"{sid}:{new_rid}:{new_ep}:0"))
+                rep = cap3.read_line().decode("utf-8", errors="replace")
+                assert rep.startswith(f"+CONTINUE_AA {sid} "), f"expected +CONTINUE_AA on post-promo replid off=0, got {rep!r}"
+                rw_pre = parse_lineage_conf_v3(standby.lineage_path())["retired_writers_parsed"]
+                old_tag = fnv1a64(pre_promo_rid.encode("ascii"))
+                matching_pre = [x for x in rw_pre if x[0] == 1 and x[1] == old_ep and x[2] == old_tag]
+                assert matching_pre, f"expected retired writer for promoted old epoch: {rw_pre}"
+                pre_retired_hlc = matching_pre[0][3]
+                orphan_hlc = max(pre_retired_hlc + 1000, hlc_pack(int(time.time() * 1000) + 50, 1))
+                pn_plus_7 = struct.pack("<BB16sQHQQ", 5, 0, (7).to_bytes(16, "little"), 0, 0, 0, 0)
+                orp_hdr = pack_aaframe_hdr_v4(
+                    AA_OP_CRDT_DELTA,
+                    deployment_id=1,
+                    dbid=0,
+                    flags=(1 << AA_FLAG_CRDT_TYPE_SHIFT),
+                    hlc=orphan_hlc,
+                    shard_id=sid,
+                    failover_epoch=old_ep,
+                    origin_offset=cutover_off + 200,
+                    origin_replid=pre_promo_rid,
+                )
+                assert cs.cmd("AAFRAME", orp_hdr, "po:pn", pn_plus_7) == "OK"
+                assert cs.cmd_str("GET", "po:pn") == "12", (
+                    "pre-closure live orphaned AA_OP_CRDT_DELTA was silently dropped after promotion!"
+                )
+                cap3.sock.settimeout(2.0)
+                saw_split = False
+                for _ in range(10):
+                    msg = cap3.read_reply()
+                    if isinstance(msg, list) and len(msg) >= 3 and msg[0].upper() == b"AAFRAME" and b"po:pn" in msg:
+                        mh = unpack_aaframe_hdr_v4(msg[1])
+                        if (mh["flags"] & AA_FLAG_SPLIT_RECONCILED) != 0 and mh["deployment_id"] == 1:
+                            saw_split = True
+                            break
+                assert saw_split, "pre-closure live orphaned AA_OP_CRDT_DELTA was not re-emitted with SPLIT_RECONCILED"
+                rw_post = parse_lineage_conf_v3(standby.lineage_path())["retired_writers_parsed"]
+                matching_post = [x for x in rw_post if x[0] == 1 and x[1] == old_ep and x[2] == old_tag]
+                assert matching_post and matching_post[0][3] >= orphan_hlc, (
+                    f"retired_hlc did not extend to cover pre-closure orphan ({orphan_hlc}): {matching_post}"
+                )
+            finally:
+                cap3.close()
+
 def _build_canon_lww_frame(
     dep_id: int,
     flags: int,
@@ -5570,6 +5934,10 @@ TESTS: List[Tuple[str, Callable[[], None]]] = [
     ("same-deployment-tiebreak-3deployment", test_same_deployment_tiebreak_3deployment_convergence),
     ("mixed-type-set-crdt-convergence", test_mixed_type_set_crdt_convergence),
     ("crdt-maint-vs-stale-bad", test_retired_writer_maintenance_vs_stale_and_bad_e2e),
+    ("sync-gen-unfence", test_premature_unfence_blocked_and_merge_post_gc_rejected),
+    ("fetch-missing-orphan-pn", test_fetch_missing_orphan_pn_and_fullsync_crdt),
+    ("split-reconciled-pn-no-double-count", test_split_reconciled_pn_no_double_count),
+    ("post-promo-orphan-crdt", test_post_promotion_pre_closure_orphan_crdt_delta_reemitted),
     ("bug1-relayed-hub-diamond-fsync", test_bug1_relayed_hub_and_spoke_diamond_and_fsync_chain),
     ("bug2-dedup-fifo-resize", test_bug2_sustained_dedup_fifo_and_config_resize),
 ]
