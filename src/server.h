@@ -2698,6 +2698,7 @@ struct valkeyServer {
     bool aa_deployment_id_set; /* Distinguish an explicit zero from the default. */
     bool aa_deployment_id_conflict;
     char *aa_shard_uuid_cfg;
+    char *aa_cluster_peers;
     char *aa_peer_user;
     char *aa_peer_allowed_sans;
     aaShardId aa_shard_id;
@@ -2717,20 +2718,27 @@ struct valkeyServer {
     uint64_t aa_frames_sent_total;
     uint64_t aa_overflow_drop_total;
     uint64_t aa_fork_detected_total;
+    uint64_t aa_tls_reloads_total;
+    uint64_t aa_spoofed_admin_aaframe_total;
+    uint64_t aa_unexpected_evict_blocked_total;
     uint64_t aa_lww_remote_won_total;
     uint64_t aa_lww_remote_lost_total;
     uint64_t aa_type_clash_total;
     unsigned long long aa_max_tombstone_bytes;
-    uint64_t aa_tls_reloads_total;
-    uint64_t aa_spoofed_admin_aaframe_total;
-    uint64_t aa_unexpected_evict_blocked_total;
+    unsigned long long aa_max_known_peers;
+    unsigned long long aa_max_acked_origins;
+    uint64_t aa_known_peers_cap_reject_total;
+    uint64_t aa_acked_origins_cap_reject_total;
     _Atomic size_t aa_tombstone_mem;
     _Atomic size_t aa_ttl_meta_mem;
     unsigned long long aa_ttl_inline_value_bytes;
     unsigned long long aa_origin_backlog_size;
     unsigned long long aa_max_total_backlog_bytes;
     unsigned long long aa_dedup_max_entries;
+    unsigned long long aa_max_retired_writers;
     uint64_t aa_dedup_evictions_total;
+    uint64_t aa_global_hlc_flush;
+    uint16_t aa_global_flush_deployment;
     aaLineageHistEntry aa_lineage_history[AA_LINEAGE_HISTORY_CAP];
     int aa_lineage_hist_head;
     int aa_lineage_hist_count;
@@ -2738,6 +2746,9 @@ struct valkeyServer {
     size_t aa_backlog_total_bytes;
     uint64_t aa_backlog_budget_exhausted_total;
     list *aa_v_repl;
+    list *aa_known_peers;
+    hashtable *aa_retired_writers;
+    list *aa_peer_links;
     list *aa_outbound_peers;
     uint64_t aa_applied_hlc_watermark;
     uint64_t aa_durable_hlc_watermark;
@@ -2749,8 +2760,6 @@ struct valkeyServer {
     int aa_embed_threshold_bytes;
     uint64_t aa_failover_epoch;
     hlcClock aa_clock;
-    uint64_t aa_global_hlc_flush;
-    uint16_t aa_global_flush_deployment;
 };
 
 #define MAX_KEYS_BUFFER 256
