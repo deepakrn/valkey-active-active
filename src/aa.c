@@ -7,6 +7,7 @@
 #include <arpa/inet.h>
 
 #define AA_PEER_MAX_CTRL_LINE_LEN (64U * 1024U)
+#define AA_PEER_MAX_VECTOR_LINE_LEN (1024U * 1024U)
 
 static int aa_takeover_pending = 0;
 static uint64_t aa_takeover_prev_epoch = 0;
@@ -464,6 +465,8 @@ void aaInitServer(void) {
     server.aa_frames_sent_total = 0;
     server.aa_overflow_drop_total = 0;
     server.aa_fork_detected_total = 0;
+    server.aa_peer_auth_failures_total = 0;
+    server.aa_peer_tls_failures_total = 0;
     server.aa_lww_remote_won_total = 0;
     server.aa_lww_remote_lost_total = 0;
     server.aa_type_clash_total = 0;
@@ -1749,12 +1752,14 @@ int aaIsInboundTlsAllowed(client *c) {
         if (!connHasVerifiedPeerCert(c->conn) ||
             (server.aa_peer_allowed_sans && server.aa_peer_allowed_sans[0] != '\0' &&
              !connPeerCertMatchesAnySan(c->conn, server.aa_peer_allowed_sans))) {
+            server.aa_peer_tls_failures_total++;
             return 0;
         }
         return 1;
     }
     /* Non-TLS connection: fail closed unless aa-allow-insecure-plaintext is explicitly enabled. */
     if (server.aa_allow_insecure_plaintext) return 1;
+    server.aa_peer_tls_failures_total++;
     return 0;
 }
 
@@ -1783,6 +1788,7 @@ int aaCheckInboundPeerPrincipal(client *c, const char *cmdname) {
     if (server.aa_peer_user && server.aa_peer_user[0] != '\0') {
         if (!c || !c->user || !c->user->name || strcmp(c->user->name, server.aa_peer_user) != 0) {
             static mstime_t last_warn_ms = 0;
+            server.aa_peer_auth_failures_total++;
             mstime_t now = mstime();
             if (now - last_warn_ms >= 1000) {
                 last_warn_ms = now;
@@ -1870,6 +1876,23 @@ void aaOnPeerAuthConfigChanged(int sans_changed) {
             freeClientAsync(c);
         }
     }
+}
+
+sds aaFormatAuthReq(sds user, sds pass) {
+    if (!pass) return NULL;
+    sds req = sdsempty();
+    if (user && sdslen(user) > 0) {
+        req = sdscatprintf(req, "*3\r\n$4\r\nAUTH\r\n$%zu\r\n", sdslen(user));
+        req = sdscatlen(req, user, sdslen(user));
+        req = sdscatprintf(req, "\r\n$%zu\r\n", sdslen(pass));
+        req = sdscatlen(req, pass, sdslen(pass));
+        req = sdscatlen(req, "\r\n", 2);
+    } else {
+        req = sdscatprintf(req, "*2\r\n$4\r\nAUTH\r\n$%zu\r\n", sdslen(pass));
+        req = sdscatlen(req, pass, sdslen(pass));
+        req = sdscatlen(req, "\r\n", 2);
+    }
+    return req;
 }
 
 static int aaRdbTypeToObjType(int rdbtype) {
@@ -4441,7 +4464,7 @@ static void aaPeerOnlineReadHandler(connection *conn) {
     }
 }
 
-__attribute__((unused)) static void aaPromoteLinkToOnline(aaPeerLink *link) {
+static void aaPromoteLinkToOnline(aaPeerLink *link) {
     connection *conn = link->conn;
     link->conn = NULL;
     client *icr_c = createClient(conn);
@@ -4511,7 +4534,7 @@ static int aaPeerQueueWrite(aaPeerLink *link, connection *conn, const char *buf,
     return (link->conn != NULL) ? C_OK : C_ERR;
 }
 
-__attribute__((unused)) static int aaSendPeerReplconf(aaPeerLink *link, connection *conn) {
+static int aaSendPeerReplconf(aaPeerLink *link, connection *conn) {
     aaRefreshPeerLinkFilterSlots(link);
     char u_str[AA_SHARD_ID_STR_MAX + 1], reg_str[32], e_str[32];
     aaShardIdToStr(&server.aa_shard_id, u_str);
@@ -4612,6 +4635,489 @@ void aaParseStreamStartHeader(aaPeerLink *link, const char *line_after_uuid, int
         aaFreePendingSync(link);
     }
     sdsfreesplitres(parts, argc);
+}
+
+static void aaPeerSyncHandler(connection *conn) {
+    aaPeerLink *link = connGetPrivateData(conn);
+    if (!link) return;
+
+    if (connGetState(conn) == CONN_STATE_ERROR) {
+        if (connIsTLS(conn)) server.aa_peer_tls_failures_total++;
+        long long bo = aaNextJitteredBackoff(&link->auth_backoff_ms);
+        link->next_connect_mstime = mstime() + bo;
+        aaSetLinkError(link, aaFindKnownPeerForLink(link), connIsTLS(conn) ? "tls-error" : "connect-error");
+        aaPeerLinkResetConn(link);
+        return;
+    }
+
+    if (link->state == AA_PEER_STATE_CONNECTING) {
+        /* TLS-before-AUTH gate: verify TLS transport and peer certificate before sending credentials. */
+        if (server.tls_replication || connIsTLS(conn)) {
+            if (!connIsTLS(conn)) {
+                server.aa_peer_tls_failures_total++;
+                long long bo = aaNextJitteredBackoff(&link->auth_backoff_ms);
+                link->next_connect_mstime = mstime() + bo;
+                aaSetLinkError(link, aaFindKnownPeerForLink(link), "tls-required");
+                aaPeerLinkResetConn(link);
+                return;
+            }
+            if (!connHasVerifiedPeerCert(conn)) {
+                server.aa_peer_tls_failures_total++;
+                long long bo = aaNextJitteredBackoff(&link->auth_backoff_ms);
+                link->next_connect_mstime = mstime() + bo;
+                aaSetLinkError(link, aaFindKnownPeerForLink(link), "tls-peer-cert-missing");
+                aaPeerLinkResetConn(link);
+                return;
+            }
+        }
+        if (link->auth_pass && sdslen(link->auth_pass) > 0) {
+            sds req = aaFormatAuthReq(link->auth_user, link->auth_pass);
+            link->state = AA_PEER_STATE_WAIT_AUTH;
+            connSetReadHandler(conn, aaPeerSyncHandler);
+            if (aaPeerQueueWrite(link, conn, req, sdslen(req)) != C_OK) {
+                server.aa_peer_auth_failures_total++;
+                aaSdsFreeSecure(req);
+                return;
+            }
+            aaSdsFreeSecure(req);
+        } else {
+            link->state = AA_PEER_STATE_WAIT_PING;
+            connSetReadHandler(conn, aaPeerSyncHandler);
+            (void)aaPeerQueueWrite(link, conn, "*1\r\n$4\r\nPING\r\n", 14);
+        }
+        return;
+    }
+
+    char buf[16384];
+    ssize_t nread = connRead(conn, buf, sizeof(buf));
+    if (nread <= 0) {
+        if (nread == -1 && connGetState(conn) == CONN_STATE_CONNECTED) return;
+        if (link->state != AA_PEER_STATE_ONLINE) {
+            int in_tls_hs = connIsTLS(conn) &&
+                            (link->state == AA_PEER_STATE_CONNECTING ||
+                             link->state == AA_PEER_STATE_WAIT_PING ||
+                             link->state == AA_PEER_STATE_WAIT_AUTH ||
+                             link->state == AA_PEER_STATE_WAIT_REPLCONF);
+            if (in_tls_hs) server.aa_peer_tls_failures_total++;
+            long long bo = aaNextJitteredBackoff(&link->auth_backoff_ms);
+            link->next_connect_mstime = mstime() + bo;
+            aaSetLinkError(link, aaFindKnownPeerForLink(link),
+                           in_tls_hs ? "tls-handshake-failed" : "peer-eof");
+        }
+        aaPeerLinkResetConn(link);
+        return;
+    }
+    if (!link->recv_buf) link->recv_buf = sdsempty();
+    link->recv_buf = sdscatlen(link->recv_buf, buf, (size_t)nread);
+
+    char peer_uuid_str[AA_SHARD_ID_STR_MAX + 1];
+    aaShardIdToStr(&link->peer_shard_id, peer_uuid_str);
+
+    while (link->state != AA_PEER_STATE_ONLINE) {
+        size_t max_line = (link->state == AA_PEER_STATE_WAIT_PSYNC)
+                              ? AA_PEER_MAX_VECTOR_LINE_LEN
+                              : AA_PEER_MAX_CTRL_LINE_LEN;
+        char *crlf = strstr(link->recv_buf, "\r\n");
+        if (!crlf) {
+            if (sdslen(link->recv_buf) > max_line) {
+                serverLog(LL_WARNING, "AA: Peer handshake line exceeded max length (%zu) in state=%d from uuid=%s",
+                          max_line, (int)link->state, peer_uuid_str);
+                long long bo = aaNextJitteredBackoff(&link->auth_backoff_ms);
+                link->next_connect_mstime = mstime() + bo;
+                aaSetLinkError(link, aaFindKnownPeerForLink(link), "line-too-long");
+                aaPeerLinkResetConn(link);
+            }
+            return;
+        }
+        size_t line_len = (size_t)(crlf - link->recv_buf);
+        if (line_len > max_line) {
+            serverLog(LL_WARNING, "AA: Peer handshake line exceeded max length (%zu) in state=%d from uuid=%s",
+                      max_line, (int)link->state, peer_uuid_str);
+            long long bo = aaNextJitteredBackoff(&link->auth_backoff_ms);
+            link->next_connect_mstime = mstime() + bo;
+            aaSetLinkError(link, aaFindKnownPeerForLink(link), "line-too-long");
+            aaPeerLinkResetConn(link);
+            return;
+        }
+        sds line = sdsnewlen(link->recv_buf, line_len);
+        sdsrange(link->recv_buf, line_len + 2, -1);
+
+        if (link->state == AA_PEER_STATE_WAIT_PING) {
+            if (line[0] != '+') {
+                serverLog(LL_WARNING, "AA: Peer PING failed to %s:%d: %s", link->host, link->port, line);
+                aaSetLinkError(link, aaFindKnownPeerForLink(link), "ping-failed");
+                sdsfree(line);
+                aaPeerLinkResetConn(link);
+                return;
+            }
+            if (aaSendPeerReplconf(link, conn) != C_OK) {
+                sdsfree(line);
+                return;
+            }
+        } else if (link->state == AA_PEER_STATE_WAIT_AUTH) {
+            if (line[0] != '+') {
+                server.aa_peer_auth_failures_total++;
+                long long bo = aaNextJitteredBackoff(&link->auth_backoff_ms);
+                link->next_connect_mstime = mstime() + bo;
+                aaSetLinkError(link, aaFindKnownPeerForLink(link), "auth-failed");
+                serverLog(LL_WARNING, "AA: Peer AUTH failed to %s:%d: %s", link->host, link->port, line);
+                sdsfree(line);
+                aaPeerLinkResetConn(link);
+                return;
+            }
+            if (aaSendPeerReplconf(link, conn) != C_OK) {
+                sdsfree(line);
+                return;
+            }
+        } else if (link->state == AA_PEER_STATE_WAIT_REPLCONF) {
+            if (!strncmp(line, "-DUPLICATE_SHARD_ID", 19)) {
+                server.aa_duplicate_shard_id_total++;
+                long long bo = aaNextJitteredBackoff(&link->auth_backoff_ms);
+                link->next_connect_mstime = mstime() + bo;
+                aaSetLinkError(link, aaFindKnownPeerForLink(link), "duplicate-shard-id");
+                serverLog(LL_WARNING, "AA: Peer %s:%d rejected REPLCONF: %s", link->host, link->port, line);
+                sdsfree(line);
+                aaPeerLinkResetConn(link);
+                return;
+            }
+            if (!strncmp(line, "-AARETIRED", 10)) {
+                link->retired = 1;
+                link->next_connect_mstime = 0;
+                aaSetLinkError(link, aaFindKnownPeerForLink(link), "stream-retired");
+                serverLog(LL_WARNING, "AA: Peer %s:%d reported stream retired; stopping reconnects",
+                          link->host, link->port);
+                sdsfree(line);
+                aaPeerLinkResetConn(link);
+                return;
+            }
+            if (line[0] != '+') {
+                long long bo = aaNextJitteredBackoff(&link->auth_backoff_ms);
+                link->next_connect_mstime = mstime() + bo;
+                aaSetLinkError(link, aaFindKnownPeerForLink(link), line);
+                sdsfree(line);
+                aaPeerLinkResetConn(link);
+                return;
+            }
+            aaRefreshPeerLinkFilterSlots(link);
+            if (link->has_last_requested_slots) {
+                int expanded = 0;
+                if (!link->has_filter_slots) {
+                    for (int bi = 0; bi < AA_SLOT_BITMAP_BYTES; bi++) {
+                        if (link->last_requested_slots[bi] != 0xFF) {
+                            expanded = 1;
+                            break;
+                        }
+                    }
+                } else {
+                    for (int bi = 0; bi < AA_SLOT_BITMAP_BYTES; bi++) {
+                        if ((link->filter_slots[bi] & (uint8_t)~link->last_requested_slots[bi]) != 0) {
+                            expanded = 1;
+                            break;
+                        }
+                    }
+                }
+                if (expanded) link->force_fullsync = 1;
+            }
+            aaKnownPeer *hs_kp = aaFindKnownPeerForLink(link);
+            aaOriginOffset *pv = (link->has_peer_uuid && aaShardIdIsValid(&link->peer_shard_id))
+                                     ? aaFindVRepl(&link->peer_shard_id)
+                                     : NULL;
+            int can_resume_fresh = (link->has_peer_uuid && aaShardIdIsValid(&link->peer_shard_id) &&
+                                    (!hs_kp || (!hs_kp->reintegration_fenced && !hs_kp->force_fullsync_persisted)) &&
+                                    pv && pv->offset > 0 &&
+                                    aaIsHex40(pv->origin_replid, AA_REPLID_SIZE) &&
+                                    !aaIsAllZeroHex40(pv->origin_replid));
+            int try_psync = (!link->force_fullsync &&
+                             (link->has_synced_once || (!link->has_filter_slots && can_resume_fresh)));
+            char u_str[AA_SHARD_ID_STR_MAX + 1], e_str[32], r_str[AA_REPLID_SIZE + 1];
+            aaShardIdToStr(&server.aa_shard_id, u_str);
+            int e_len = snprintf(e_str, sizeof(e_str), "%llu", (unsigned long long)aaCurrentEpoch());
+            aaCopyReplid(r_str, server.replid);
+            sds req;
+            if (!try_psync) {
+                if (link->has_filter_slots) {
+                    sds rle = aaSlotBitmapEncodeRle(link->filter_slots);
+                    req = sdscatprintf(sdsempty(),
+                                       "*6\r\n$11\r\nFULLSYNC_AA\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n$5\r\nSLOTS\r\n$%zu\r\n%s\r\n",
+                                       (int)strlen(u_str), u_str, AA_REPLID_SIZE, r_str, e_len, e_str, sdslen(rle), rle);
+                    sdsfree(rle);
+                } else {
+                    req = sdscatprintf(sdsempty(),
+                                       "*5\r\n$8\r\nPSYNC_AA\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n$1\r\n?\r\n",
+                                       (int)strlen(u_str), u_str, AA_REPLID_SIZE, r_str, e_len, e_str);
+                }
+            } else {
+                sds body = sdsempty();
+                size_t cnt = 0;
+                if (server.aa_v_repl) {
+                    listIter li;
+                    listNode *ln;
+                    listRewind(server.aa_v_repl, &li);
+                    while ((ln = listNext(&li)) != NULL) {
+                        aaOriginOffset *v = ln->value;
+                        if (v->offset == 0 &&
+                            (v->origin_replid[0] == '\0' || aaIsAllZeroHex40(v->origin_replid))) {
+                            continue;
+                        }
+                        char vu[AA_SHARD_ID_STR_MAX + 1];
+                        char vr[AA_REPLID_SIZE + 1];
+                        aaShardIdToStr(&v->shard_id, vu);
+                        aaCopyReplid(vr, v->origin_replid);
+                        char pair[192];
+                        int plen = snprintf(pair, sizeof(pair), "%s:%s:%llu:%llu",
+                                            vu, vr, (unsigned long long)v->epoch,
+                                            (unsigned long long)v->offset);
+                        body = sdscatprintf(body, "$%d\r\n%s\r\n", plen, pair);
+                        cnt++;
+                    }
+                }
+                if (cnt == 0) {
+                    sdsfree(body);
+                    req = sdscatprintf(sdsempty(),
+                                       "*5\r\n$8\r\nPSYNC_AA\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n$1\r\n?\r\n",
+                                       (int)strlen(u_str), u_str, AA_REPLID_SIZE, r_str, e_len, e_str);
+                } else {
+                    char c_str[32];
+                    int c_len = snprintf(c_str, sizeof(c_str), "%zu", cnt);
+                    req = sdscatprintf(sdsempty(),
+                                       "*%zu\r\n$8\r\nPSYNC_AA\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n",
+                                       5 + cnt, (int)strlen(u_str), u_str, AA_REPLID_SIZE, r_str, e_len, e_str, c_len, c_str);
+                    req = sdscatlen(req, body, sdslen(body));
+                    sdsfree(body);
+                }
+            }
+            link->state = AA_PEER_STATE_WAIT_PSYNC;
+            if (aaPeerQueueWrite(link, conn, req, sdslen(req)) != C_OK) {
+                sdsfree(req);
+                sdsfree(line);
+                return;
+            }
+            sdsfree(req);
+        } else if (link->state == AA_PEER_STATE_WAIT_PSYNC) {
+            if (!strncmp(line, "-DUPLICATE_SHARD_ID", 19)) {
+                server.aa_duplicate_shard_id_total++;
+                long long bo = aaNextJitteredBackoff(&link->auth_backoff_ms);
+                link->next_connect_mstime = mstime() + bo;
+                aaSetLinkError(link, aaFindKnownPeerForLink(link), "duplicate-shard-id");
+                serverLog(LL_WARNING, "AA: Peer %s:%d rejected sync: %s", link->host, link->port, line);
+                sdsfree(line);
+                aaPeerLinkResetConn(link);
+                return;
+            } else if (!strncmp(line, "-AAOVERFLOW_CAP", 15)) {
+                long long bo = aaNextJitteredBackoff(&link->auth_backoff_ms);
+                link->next_connect_mstime = mstime() + bo;
+                aaSetLinkError(link, aaFindKnownPeerForLink(link), "overflow-cap");
+                serverLog(LL_WARNING, "AA: Peer %s:%d hit overflow cap (%s); backing off %lld ms",
+                          link->host, link->port, line, bo);
+                sdsfree(line);
+                aaPeerLinkResetConn(link);
+                return;
+            } else if (!strncmp(line, "-AARETIRED", 10)) {
+                link->retired = 1;
+                link->next_connect_mstime = 0;
+                aaSetLinkError(link, aaFindKnownPeerForLink(link), "stream-retired");
+                serverLog(LL_WARNING, "AA: Peer %s:%d reported stream retired; stopping reconnects",
+                          link->host, link->port);
+                sdsfree(line);
+                aaPeerLinkResetConn(link);
+                return;
+            } else if (!strncmp(line, "-TRYAGAIN", 9)) {
+                static mstime_t last_tryagain_log_ms = 0;
+                uint32_t rv = 0;
+                getRandomBytes((unsigned char *)&rv, sizeof(rv));
+                long long bo = 250 + (long long)(rv % 1251);
+                mstime_t tnow = mstime();
+                link->next_connect_mstime = tnow + bo;
+                const char *err_lbl = strstr(line, "max concurrent FULLSYNC_AA")
+                                          ? "fullsync-busy"
+                                          : (strstr(line, "self-fenced") ? "quorum-self-fenced" : "tryagain-busy");
+                aaSetLinkError(link, aaFindKnownPeerForLink(link), err_lbl);
+                if (tnow - last_tryagain_log_ms >= 5000) {
+                    last_tryagain_log_ms = tnow;
+                    serverLog(LL_NOTICE, "AA: Peer %s:%d returned %s (%s); retrying in %lld ms",
+                              link->host, link->port, err_lbl, line, bo);
+                }
+                sdsfree(line);
+                aaPeerLinkResetConn(link);
+                return;
+            } else if (!strncmp(line, "-AAFENCED", 9)) {
+                link->force_fullsync = 1;
+                long long bo = aaNextJitteredBackoff(&link->auth_backoff_ms);
+                link->next_connect_mstime = mstime() + bo;
+                aaSetLinkError(link, aaFindKnownPeerForLink(link), line);
+                sdsfree(line);
+                aaPeerLinkResetConn(link);
+                return;
+            } else if (!strncmp(line, "+CONTINUE_AA ", 13)) {
+                aaShardId puuid;
+                const char *rest = line + 13;
+                const char *sp = strchr(rest, ' ');
+                if (!sp || aaShardIdFromStr(rest, (size_t)(sp - rest), &puuid) != C_OK || !aaShardIdIsValid(&puuid)) {
+                    long long bo = aaNextJitteredBackoff(&link->auth_backoff_ms);
+                    link->next_connect_mstime = mstime() + bo;
+                    aaSetLinkError(link, aaFindKnownPeerForLink(link), "invalid-continue-uuid");
+                    sdsfree(line);
+                    aaPeerLinkResetConn(link);
+                    return;
+                }
+                if (link->has_peer_uuid && !aaShardIdEq(&link->peer_shard_id, &puuid)) {
+                    long long bo = aaNextJitteredBackoff(&link->auth_backoff_ms);
+                    link->next_connect_mstime = mstime() + bo;
+                    aaSetLinkError(link, aaFindKnownPeerForLink(link), "peer-uuid-mismatch");
+                    sdsfree(line);
+                    aaPeerLinkResetConn(link);
+                    return;
+                }
+                link->peer_shard_id = puuid;
+                link->has_peer_uuid = 1;
+                aaShardIdToStr(&link->peer_shard_id, peer_uuid_str);
+                aaParseStreamStartHeader(link, sp + 1, 0);
+                link->has_synced_once = 1;
+                link->force_fullsync = 0;
+                aaKnownPeer *kp = aaGetOrCreateKnownPeerEx(&link->peer_shard_id, link->peer_deployment_id, 0, AA_KP_CAP_HARD);
+                if (!kp) {
+                    long long bo = aaNextJitteredBackoff(&link->auth_backoff_ms);
+                    link->next_connect_mstime = mstime() + bo;
+                    aaSetLinkError(link, NULL, "known-peers-cap");
+                    sdsfree(line);
+                    aaPeerLinkResetConn(link);
+                    return;
+                }
+                if (!kp->retired && !kp->reintegration_fenced) {
+                    kp->active_in_quorum = 1;
+                }
+                kp->last_ack_mstime = mstime();
+                sdsfree(line);
+                aaPromoteLinkToOnline(link);
+                return;
+            } else {
+                /* Full RDB reception (+FULLRESYNC_AA / RECV_RDB) lands with full-sync support. */
+                long long bo = aaNextJitteredBackoff(&link->auth_backoff_ms);
+                link->next_connect_mstime = mstime() + bo;
+                aaSetLinkError(link, aaFindKnownPeerForLink(link),
+                               !strncmp(line, "+FULLRESYNC_AA ", 15) ? "fullsync-not-enabled" : line);
+                sdsfree(line);
+                aaPeerLinkResetConn(link);
+                return;
+            }
+        }
+        sdsfree(line);
+    }
+}
+
+void aaConnectPeerLink(aaPeerLink *link) {
+    /* Refuse outbound peer dials while not primary so an HA standby never
+     * advertises a throwaway pre-FULLRESYNC shard_id. */
+    if (!link || link->state != AA_PEER_STATE_NONE || !iAmPrimary() || link->retired) return;
+    if (!server.tls_replication && !server.aa_allow_insecure_plaintext) {
+        server.aa_peer_tls_failures_total++;
+        long long bo = aaNextJitteredBackoff(&link->auth_backoff_ms);
+        link->next_connect_mstime = mstime() + bo;
+        aaSetLinkError(link, aaFindKnownPeerForLink(link), "tls-required");
+        serverLog(LL_WARNING,
+                  "AA: Refusing plaintext peer link to %s:%d (enable tls-replication yes, or set aa-allow-insecure-plaintext yes for local testing)",
+                  link->host, link->port);
+        return;
+    }
+    link->last_connect_try = mstime();
+    connection *conn = connCreate(connTypeOfReplication());
+    if (!conn) return;
+    if (connGetState(conn) == CONN_STATE_ERROR) {
+        if (connIsTLS(conn)) server.aa_peer_tls_failures_total++;
+        long long bo = aaNextJitteredBackoff(&link->auth_backoff_ms);
+        link->next_connect_mstime = mstime() + bo;
+        aaSetLinkError(link, aaFindKnownPeerForLink(link), connIsTLS(conn) ? "tls-error" : "connect-error");
+        connClose(conn);
+        return;
+    }
+    connSetPrivateData(conn, link);
+    link->conn = conn;
+    if (connIsTLS(conn) && connTLSSetVerifyHost(conn, link->host) != C_OK) {
+        server.aa_peer_tls_failures_total++;
+        long long bo = aaNextJitteredBackoff(&link->auth_backoff_ms);
+        link->next_connect_mstime = mstime() + bo;
+        aaSetLinkError(link, aaFindKnownPeerForLink(link), "tls-error");
+        aaPeerLinkResetConn(link);
+        return;
+    }
+    link->state = AA_PEER_STATE_CONNECTING;
+    if (connConnect(conn, link->host, link->port, server.bind_source_addr, 0, aaPeerSyncHandler) == C_ERR) {
+        if (connIsTLS(conn)) server.aa_peer_tls_failures_total++;
+        long long bo = aaNextJitteredBackoff(&link->auth_backoff_ms);
+        link->next_connect_mstime = mstime() + bo;
+        aaSetLinkError(link, aaFindKnownPeerForLink(link), "connect-failed");
+        aaPeerLinkResetConn(link);
+        return;
+    }
+    int ka_interval = (server.repl_ping_replica_period > 0) ? server.repl_ping_replica_period : 10;
+    if (server.tcpkeepalive > 0 && server.tcpkeepalive < ka_interval) {
+        ka_interval = server.tcpkeepalive;
+    }
+    if (connKeepAlive(conn, ka_interval) == C_ERR) {
+        serverLog(LL_WARNING, "AA: Failed to enable TCP keepalive (interval=%ds) on peer link %s:%d",
+                  ka_interval, link->host, link->port);
+    }
+}
+
+void aaCron(void) {
+    if (!server.aa_enabled) return;
+    mstime_t now = mstime();
+    aaCheckClusterTopology();
+    if (server.aa_peer_links) {
+        listIter li;
+        listNode *ln;
+        listRewind(server.aa_peer_links, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            aaPeerLink *link = ln->value;
+            if (!link->retired && link->state == AA_PEER_STATE_NONE) {
+                long long ready_at = (link->next_connect_mstime > 0)
+                                         ? link->next_connect_mstime
+                                         : (link->last_connect_try + 500);
+                if (now >= ready_at) aaConnectPeerLink(link);
+            } else if (!link->retired &&
+                       link->state >= AA_PEER_STATE_CONNECTING &&
+                       link->state <= AA_PEER_STATE_WAIT_PSYNC) {
+                if (link->last_connect_try > 0 &&
+                    (now - link->last_connect_try) > AA_PEER_HANDSHAKE_TIMEOUT_MS) {
+                    int in_tls_hs = (link->conn && connIsTLS(link->conn) &&
+                                     link->state == AA_PEER_STATE_CONNECTING);
+                    if (in_tls_hs) server.aa_peer_tls_failures_total++;
+                    long long bo = aaNextJitteredBackoff(&link->auth_backoff_ms);
+                    link->next_connect_mstime = now + bo;
+                    aaSetLinkError(link, aaFindKnownPeerForLink(link), "handshake-timeout");
+                    serverLog(LL_WARNING,
+                              "AA: Peer %s:%d handshake timed out in state=%d after %lld ms",
+                              link->host, link->port, (int)link->state, (long long)(now - link->last_connect_try));
+                    aaPeerLinkResetConn(link);
+                }
+            } else if (!link->retired && link->state == AA_PEER_STATE_ONLINE) {
+                if (link->auth_backoff_ms > 0 && link->last_online_mstime > 0 &&
+                    (now - link->last_online_mstime) >= AA_PEER_STABLE_ONLINE_MS) {
+                    link->auth_backoff_ms = 0;
+                    link->skew_backoff_ms = 0;
+                    link->next_connect_mstime = 0;
+                }
+                aaKnownPeer *kp = aaFindKnownPeerForLink(link);
+                const char *astate = aaPeerAckHealthState(link, kp, now);
+                if (!strcmp(astate, "missing") && !link->ack_missing_warned) {
+                    link->ack_missing_warned = 1;
+                    char us[AA_SHARD_ID_STR_MAX + 1];
+                    if (link->has_peer_uuid && aaShardIdIsValid(&link->peer_shard_id)) {
+                        aaShardIdToStr(&link->peer_shard_id, us);
+                    } else {
+                        us[0] = '-';
+                        us[1] = '\0';
+                    }
+                    serverLog(LL_WARNING,
+                              "AA: Outbound link %s:%d (shard_id=%s) is ONLINE but missing reciprocal aa-ack",
+                              link->host, link->port, us);
+                    if (!link->last_error || sdslen(link->last_error) == 0) {
+                        aaSetLinkError(link, kp, "peer-ack-missing");
+                    }
+                }
+            }
+        }
+    }
 }
 
 void psyncAACommand(client *c) {

@@ -166,6 +166,7 @@ typedef struct ConnectionType {
 
     /* TLS specified methods */
     sds (*get_peer_cert)(struct connection *conn);
+    int (*set_verify_host)(struct connection *conn, const char *host);
     int (*has_verified_peer_cert)(struct connection *conn);
     int (*peer_cert_matches_any_san)(struct connection *conn, const char *allowed_csv);
 
@@ -466,6 +467,15 @@ static inline sds connGetPeerCert(connection *conn) {
     }
 
     return NULL;
+}
+
+/* Configure expected hostname/IP SAN verification on an outbound TLS connection.
+ * Fails closed (C_ERR) when unsupported or invalid. */
+static inline int connTLSSetVerifyHost(connection *conn, const char *host) {
+    if (!conn || !conn->type || !conn->type->set_verify_host) {
+        return -1; /* C_ERR (connection.h is included before server.h defines C_ERR) */
+    }
+    return conn->type->set_verify_host(conn, host);
 }
 
 /* Return 1 iff conn carries a peer certificate verified with X509_V_OK
