@@ -3526,7 +3526,7 @@ void aaOnDurableCommit(uint64_t committed_seq, int partial_err) {
                                          batch->deployment_overflow, batch->deployment_overflow_len);
             }
             aaOriginOffset *v = aaFindVRepl(&batch->shard_id);
-            if (v && batch->end_offset > v->durable_offset) {
+            if (v && batch->end_offset <= v->offset && batch->end_offset > v->durable_offset) {
                 v->durable_offset = batch->end_offset;
             }
             if (v && batch->hlc_watermark > v->last_durable_hlc) {
@@ -6953,7 +6953,34 @@ static void aaReemitOrphanFrame(serverDb *db,
                                 int sub_argc) {
     uint16_t rec_flags = (uint16_t)((h->flags & ~(AA_FLAG_LOCAL_HA_REPL | AA_FLAG_HAS_DEPLOYMENT_OVERFLOW)) |
                                     AA_FLAG_SPLIT_RECONCILED);
-    UNUSED(db);
+    if ((h->op_type == AA_OP_CRDT_DELTA || h->op_type == AA_OP_CRDT_STATE) && sub_argc >= 1) {
+        /* Re-emit orphan CRDT mutations as idempotent AA_OP_CRDT_STATE so every
+         * writer's exact (deployment_id, author_epoch, replid_tag) travels inside the
+         * state payload regardless of the relay's (epoch, replid) envelope. */
+        robj *key_obj = sub_argv[0];
+        robj *live = dbFind(db, objectGetVal(key_obj));
+        if (!live) return;
+        uint8_t cid = 0;
+        sds state_sds = aaCrdtEncodeObjStateForAA(live, &cid);
+        if (!state_sds) return;
+        robj *state_obj = createStringObject(state_sds, sdslen(state_sds));
+        sdsfree(state_sds);
+        uint16_t crdt_flags = (uint16_t)AA_FRAME_SET_CRDT_TYPE(rec_flags, cid);
+        long long exp = objectGetExpire(live);
+        if (exp >= 0) {
+            robj *pxat_obj = createStringObjectFromLongLong(exp);
+            robj *state_argv[4] = {key_obj, state_obj, shared.pxat, pxat_obj};
+            aaEmitFrame(AA_OP_CRDT_STATE, h->dbid, crdt_flags, h->hlc,
+                        h->deployment_id, &server.aa_shard_id, 0, 0, 0, state_argv, 4);
+            decrRefCount(pxat_obj);
+        } else {
+            robj *state_argv[2] = {key_obj, state_obj};
+            aaEmitFrame(AA_OP_CRDT_STATE, h->dbid, crdt_flags, h->hlc,
+                        h->deployment_id, &server.aa_shard_id, 0, 0, 0, state_argv, 2);
+        }
+        decrRefCount(state_obj);
+        return;
+    }
     /* Non-CRDT ops preserve original author deployment_id for LWW/tombstone tie-break. */
     aaEmitFrame(h->op_type, h->dbid, rec_flags, h->hlc,
                 h->deployment_id, &server.aa_shard_id,
@@ -7271,16 +7298,6 @@ void aaframeCommand(client *c) {
         }
     } else {
         hlcReceive(&server.aa_clock, hdr.hlc, mstime(), -1, NULL);
-        if (is_aof_replay || is_local_ha_repl) {
-            aaAdvanceVReplEx(&hdr_sid, hdr.deployment_id, replid_str, hdr.failover_epoch,
-                             hdr.origin_offset, (uint64_t)canon_len, hdr.hlc, 1);
-            if (is_aof_replay) {
-                aaOriginOffset *v = aaGetOrCreateVRepl(&hdr_sid, hdr.deployment_id);
-                if (v->offset > v->durable_offset) v->durable_offset = v->offset;
-                if (v->last_applied_hlc > v->last_durable_hlc) v->last_durable_hlc = v->last_applied_hlc;
-                if (v->last_contig_hlc > v->last_contig_durable_hlc) v->last_contig_durable_hlc = v->last_contig_hlc;
-            }
-        }
     }
 
     if (hdr.dbid >= server.dbnum) {
@@ -7290,6 +7307,87 @@ void aaframeCommand(client *c) {
     /* Defer DB creation until a frame is owned (or DB_EPOCH) so unowned slots
      * never instantiate empty DB structs on a relay shard. */
     serverDb *db = NULL;
+
+    /* Fail closed on CRDT frames before slot filtering so malformed or unknown
+     * payloads never advance cursors or enter the relay backlog on unowned shards. */
+    int is_maintenance = 0;
+    int is_split_hdr = (hdr.flags & AA_FLAG_SPLIT_RECONCILED) != 0;
+    aaRetiredWriter *rw = NULL;
+    int writer_closed = 0;
+    if (hdr.op_type == AA_OP_CRDT_DELTA || hdr.op_type == AA_OP_CRDT_STATE) {
+        if (!aa_hooks.on_remote_apply) {
+            if (is_aof_replay) {
+                serverLog(LL_WARNING, "Fatal: AOF contains Active-Active CRDT frame but no CRDT module is loaded");
+                exit(1);
+            }
+            if (is_local_ha_repl) {
+                serverLog(LL_WARNING, "AA: Dropping CRDT frame from local HA primary (no CRDT module loaded); closing link");
+                freeClientAsync(c);
+            } else if (!c->flag.reply_off) {
+                addReplyError(c, "no CRDT module loaded for Active-Active CRDT frame");
+            }
+            sdsfree(canon_frame);
+            return;
+        }
+        if ((hdr.op_type == AA_OP_CRDT_DELTA && sub_argc != 2) ||
+            (hdr.op_type == AA_OP_CRDT_STATE && sub_argc != 2 && sub_argc != 4)) {
+            if (is_aof_replay) {
+                serverLog(LL_WARNING, "Fatal: AOF contains Active-Active CRDT frame with invalid arity");
+                exit(1);
+            }
+            if (is_local_ha_repl) {
+                serverLog(LL_WARNING, "AA: Dropping CRDT frame from local HA primary (invalid arity); closing link");
+                freeClientAsync(c);
+            } else if (!c->flag.reply_off) {
+                addReplyError(c, "invalid AAFRAME CRDT arity");
+            }
+            sdsfree(canon_frame);
+            return;
+        }
+        if (hdr.op_type == AA_OP_CRDT_DELTA) {
+            uint8_t crdt_id = (uint8_t)AA_FRAME_GET_CRDT_TYPE(hdr.flags);
+            robj *payload_dec = getDecodedObject(sub_argv[1]);
+            const char *dp = objectGetVal(payload_dec);
+            size_t dlen = sdslen(dp);
+            int dclass = aa_hooks.on_classify_delta
+                             ? aa_hooks.on_classify_delta(crdt_id, dp, dlen)
+                             : AA_DELTA_CLASS_UNKNOWN_TYPE;
+            decrRefCount(payload_dec);
+            if (dclass == AA_DELTA_CLASS_UNKNOWN_TYPE) {
+                if (is_aof_replay) {
+                    serverLog(LL_WARNING, "Fatal: AOF contains Active-Active CRDT frame with unknown type id=%u",
+                              (unsigned)crdt_id);
+                    exit(1);
+                }
+                if (is_local_ha_repl) {
+                    serverLog(LL_WARNING, "AA: Dropping CRDT frame from local HA primary (unknown type id=%u); closing link",
+                              (unsigned)crdt_id);
+                    freeClientAsync(c);
+                } else if (!c->flag.reply_off) {
+                    addReplyError(c, "unknown CRDT type id");
+                }
+                sdsfree(canon_frame);
+                return;
+            }
+            if (dclass != AA_DELTA_CLASS_MUTATION && dclass != AA_DELTA_CLASS_MAINTENANCE) {
+                if (is_aof_replay) {
+                    serverLog(LL_WARNING, "Fatal: AOF contains invalid Active-Active CRDT delta for type id=%u",
+                              (unsigned)crdt_id);
+                    exit(1);
+                }
+                if (is_local_ha_repl) {
+                    serverLog(LL_WARNING, "AA: Dropping invalid CRDT delta from local HA primary (type id=%u); closing link",
+                              (unsigned)crdt_id);
+                    freeClientAsync(c);
+                } else if (!c->flag.reply_off) {
+                    addReplyError(c, "invalid CRDT delta payload");
+                }
+                sdsfree(canon_frame);
+                return;
+            }
+            is_maintenance = (dclass == AA_DELTA_CLASS_MAINTENANCE);
+        }
+    }
 
     if (hdr.op_type == AA_OP_DB_EPOCH) {
         db = createDatabaseIfNeeded(hdr.dbid);
@@ -7378,41 +7476,30 @@ void aaframeCommand(client *c) {
 
     db = createDatabaseIfNeeded(hdr.dbid);
 
-    /* Reject late CRDT deltas from retired streams/writers without stalling the
-     * relaying peer's cursor (is_pn_archive exemption lands with CRDT hooks). */
+    /* Retired-stream and closed-writer drops run after slot filtering so unowned
+     * frames count solely under aa_slot_filtered_total and never mutate rw->retired_hlc. */
     if (!is_aof_replay && !is_slot_migration && !is_local_ha_repl) {
-        int is_split_hdr = (hdr.flags & AA_FLAG_SPLIT_RECONCILED) != 0;
-        aaRetiredWriter *rw = NULL;
-        int writer_closed = 0;
-        if (hdr.op_type == AA_OP_CRDT_DELTA && !is_split_hdr) {
+        if (hdr.op_type == AA_OP_CRDT_STATE && aaIsShardIdRetired(&hdr_sid)) {
+            server.aa_lww_remote_lost_total++;
+            lost_frame = 1;
+            goto relay_and_aof;
+        }
+        if (!is_maintenance && hdr.op_type == AA_OP_CRDT_DELTA && !is_split_hdr) {
             rw = aaFindRetiredWriter(hdr.deployment_id, hdr.failover_epoch, aaReplidTag64(replid_str));
             if (rw != NULL && rw->retired_hlc > 0 && aaComputeGlobalCausalFloor() > rw->retired_hlc) {
                 writer_closed = 1;
             }
         }
-        if (aaIsShardIdRetired(&hdr_sid) || writer_closed) {
+        if (!is_maintenance && (aaIsShardIdRetired(&hdr_sid) || writer_closed)) {
             server.aa_lww_remote_lost_total++;
             lost_frame = 1;
             goto relay_and_aof;
         }
-        if (rw != NULL && !writer_closed && hdr.hlc > rw->retired_hlc) {
-            uint64_t prev_rw_hlc = rw->retired_hlc;
-            uint64_t prev_rw_gen = rw->sweep_gen;
-            rw->retired_hlc = hdr.hlc;
-            rw->sweep_gen = 0;
-            if (aaLineageConfSaveAtomic() != C_OK) {
-                rw->retired_hlc = prev_rw_hlc;
-                rw->sweep_gen = prev_rw_gen;
-                serverLog(LL_WARNING,
-                          "AA: Failed persisting extended retired_hlc for deployment=%u epoch=%llu; dropping frame",
-                          (unsigned)hdr.deployment_id, (unsigned long long)hdr.failover_epoch);
-                server.aa_lww_remote_lost_total++;
-                lost_frame = 1;
-                goto relay_and_aof;
-            }
-        }
     }
-    robj *raw_key = sub_argv[1];
+
+    robj *raw_key = (hdr.op_type == AA_OP_CRDT_DELTA || hdr.op_type == AA_OP_CRDT_STATE)
+                        ? sub_argv[0]
+                        : sub_argv[1];
     key_dec = sdsEncodedObject(raw_key) ? NULL : getDecodedObject(raw_key);
     robj *key = key_dec ? key_dec : raw_key;
     sds ksds = objectGetVal(key);
@@ -7427,6 +7514,41 @@ void aaframeCommand(client *c) {
         goto relay_and_aof;
     }
 
+
+    if (hdr.op_type == AA_OP_CRDT_DELTA || hdr.op_type == AA_OP_CRDT_STATE) {
+        if (aa_hooks.on_remote_apply(c, &hdr, sub_argv, sub_argc, prev_hlc, val_hlc, is_maintenance) == C_OK) {
+            /* Extend open retired writer's HLC strictly after apply succeeds (C3). */
+            if (!is_aof_replay && !is_slot_migration && !is_local_ha_repl &&
+                rw != NULL && !writer_closed && !is_maintenance && hdr.hlc > rw->retired_hlc) {
+                rw->retired_hlc = hdr.hlc;
+                rw->sweep_gen = 0;
+                if (aaLineageConfSaveAtomic() != C_OK) {
+                    serverLog(LL_WARNING,
+                              "AA: Failed persisting extended retired_hlc for deployment=%u epoch=%llu; holding v_repl fail-closed",
+                              (unsigned)hdr.deployment_id, (unsigned long long)hdr.failover_epoch);
+                    if (!c->flag.reply_off && !is_aof_replay) {
+                        addReplyError(c, "failed to persist extended retired_hlc");
+                    }
+                    sdsfree(canon_frame);
+                    goto cleanup_noreply;
+                }
+            }
+            server.aa_lww_remote_won_total++;
+            goto relay_and_aof;
+        }
+        if (is_aof_replay) {
+            serverLog(LL_WARNING, "Fatal: AOF CRDT frame apply failed");
+            exit(1);
+        }
+        if (is_local_ha_repl) {
+            serverLog(LL_WARNING, "AA: Local HA primary CRDT frame apply failed; closing link");
+            freeClientAsync(c);
+        } else if (!c->flag.reply_off) {
+            addReplyError(c, "CRDT apply failed");
+        }
+        sdsfree(canon_frame);
+        goto cleanup_noreply;
+    }
 
     if (hdr.op_type == AA_OP_TOMBSTONE) {
         robj *cur = dbFind(db, ksds);
@@ -7453,6 +7575,7 @@ void aaframeCommand(client *c) {
                         km->hlc = hdr.hlc;
                         km->deployment_id = hdr.deployment_id;
                     }
+                    if (!is_aof_replay && !is_local_ha_repl) aaCrdtPropagateLocalState(db, key, cur);
                     goto relay_and_aof;
                 }
             }
@@ -7464,8 +7587,11 @@ void aaframeCommand(client *c) {
         }
         aaTtlMetaDelete(db, ksds, klen);
         aaTombstoneRecord(db, ksds, klen, hdr.hlc, hdr.deployment_id, 0);
-        if (!is_aof_replay && !is_local_ha_repl && sub_argc >= 2 && dbFind(db, ksds) == NULL) {
-            aaPropagateLocalOnly(db, sub_argv, 2);
+        if (!is_aof_replay && !is_local_ha_repl && sub_argc >= 2) {
+            if (dbFind(db, ksds) == NULL)
+                aaPropagateLocalOnly(db, sub_argv, 2);
+            else
+                aaCrdtPropagateLocalState(db, key, dbFind(db, ksds));
         }
         server.aa_lww_remote_won_total++;
     } else if (hdr.op_type == AA_OP_TTL_ONLY) {
@@ -7645,7 +7771,22 @@ void aaframeCommand(client *c) {
                         goto relay_and_aof;
                     }
                 } else if (cmp_val < 0) {
-                    if ((hdr.flags & AA_FLAG_HAS_VAL_HLC) &&
+                    /* Apply losing non-CRDT write as a CRDT reset at eff_val_hlc (not TTL
+                     * hdr.hlc) so live AAFRAME matches aaMergeRdbEntry() and CRDT merge
+                     * semantics (e.g., SADD x@50 + SET "old"@100 + SADD y@200 -> {y}). */
+                    int crdt_survived = 1;
+                    if ((km->flags & AA_KEY_FLAG_IS_CRDT) && aa_hooks.on_tombstone_apply) {
+                        server.aa_type_clash_total++;
+                        crdt_survived = aa_hooks.on_tombstone_apply(db, ksds, klen, eff_val_hlc, hdr.deployment_id);
+                        signalModifiedKey(NULL, db, key);
+                        server.dirty++;
+                        cur = crdt_survived ? dbFind(db, ksds) : NULL;
+                        km = cur ? aaGetKeyMeta(cur) : NULL;
+                        if (crdt_survived && cur) {
+                            aaClearSupersededExpiryOnCrdtReset(db, ksds, klen, cur, km, eff_val_hlc, hdr.deployment_id, 1);
+                        }
+                    }
+                    if (crdt_survived && cur && km && (hdr.flags & AA_FLAG_HAS_VAL_HLC) &&
                         aaHlcCompare(eff_ttl_hlc, hdr.deployment_id, km->hlc, km->deployment_id) > 0) {
                         uint64_t old_ttl_hlc = 0;
                         uint16_t old_ttl_reg = 0;
@@ -7842,6 +7983,15 @@ relay_and_aof:
             !aaIsCoveredByContigOffset(dv, replid_str, hdr.failover_epoch, hdr.origin_offset, is_split, 0)) {
             (void)aaDedupInsert(dv, replid_str, hdr.origin_offset, is_split);
         }
+    } else if (is_aof_replay || is_local_ha_repl) {
+        aaAdvanceVReplEx(&hdr_sid, hdr.deployment_id, replid_str, hdr.failover_epoch,
+                         hdr.origin_offset, (uint64_t)canon_len, hdr.hlc, 1);
+        if (is_aof_replay) {
+            aaOriginOffset *v = aaGetOrCreateVRepl(&hdr_sid, hdr.deployment_id);
+            if (v->offset > v->durable_offset) v->durable_offset = v->offset;
+            if (v->last_applied_hlc > v->last_durable_hlc) v->last_durable_hlc = v->last_applied_hlc;
+            if (v->last_contig_hlc > v->last_contig_durable_hlc) v->last_contig_durable_hlc = v->last_contig_hlc;
+        }
     }
     if (!is_aof_replay) {
         if (!is_slot_migration) {
@@ -7901,6 +8051,13 @@ done:
     }
     if (!c->flag.reply_off && c->id != CLIENT_ID_AOF) {
         addReply(c, shared.ok);
+    }
+    return;
+
+cleanup_noreply:
+    if (key_dec) {
+        decrRefCount(key_dec);
+        key_dec = NULL;
     }
 }
 
@@ -8623,7 +8780,13 @@ int aaMergeRdbEntry(serverDb *db,
             }
         }
         /* hcmp > 0 (or uninitialized cur_meta): fall through to replace CRDT with string. */
-    } else if (val_is_crdt && aa_hooks.on_fullsync_merge) {
+    } else if (val_is_crdt) {
+        if (!aa_hooks.on_fullsync_merge) {
+            serverLog(LL_WARNING, "AA: CRDT fullsync merge hook missing for key '%s'; rejecting fail-closed", key);
+            decrRefCount(val);
+            *valref = NULL;
+            return -1;
+        }
         if (cur != NULL && !cur_is_crdt && cur_meta && cur_meta->hlc != 0 &&
             aaHlcCompare(remote_hlc, remote_reg, cur_meta->hlc, cur_meta->deployment_id) == 0) {
             aaLogSameDeploymentTie("rdb-crdt-vs-str", NULL, remote_reg, 0, NULL, remote_hlc, key);
