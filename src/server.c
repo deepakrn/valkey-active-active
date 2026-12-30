@@ -32,6 +32,7 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 #include "server.h"
+#include "aa_lineage.h"
 #include "hotkeys.h"
 #include "ordered_index.h"
 #include "connection.h"
@@ -8563,8 +8564,14 @@ __attribute__((weak)) int main(int argc, char **argv) {
         if (server.aa_enabled) {
             aaCheckStartupConfig();
         }
+        int aa_data_nonempty = server.aa_enabled ? aaCheckNonEmptyDataDir() : 0;
         aofLoadManifestFromDisk();
+        if (server.aa_enabled) aaClearLoadedRdbIdentity();
         loadDataFromDisk();
+        if (server.aa_enabled && aaLineageConfLoadAndReconcile(aa_data_nonempty) != C_OK) {
+            serverLog(LL_WARNING, "AA: Failed to load or reconcile aa-lineage.conf on startup; aborting");
+            exit(1);
+        }
         aofOpenIfNeededOnServerStart();
         aofDelHistoryFiles();
         if (server.cluster_enabled) {
