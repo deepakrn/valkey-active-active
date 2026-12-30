@@ -2701,6 +2701,9 @@ struct valkeyServer {
     char *aa_shard_uuid_cfg;
     char *aa_cluster_peers;
     aaShardId aa_shard_id;
+    char *aa_lineage_filename;
+    int aa_zombie_write_fenced;
+    int aa_zombie_fenced;
     int aa_topology_fenced;
     mstime_t aa_failover_grace_until;
     char aa_failover_former_primary[AA_CLUSTER_SHARD_HEX]; /* Matches CLUSTER_NAMELEN */
@@ -2752,6 +2755,10 @@ struct valkeyServer {
     long long aa_max_clock_skew_ms;
     int aa_embed_threshold_bytes;
     uint64_t aa_failover_epoch;
+    uint64_t aa_prev_failover_epoch;
+    char aa_origin_replid2[CONFIG_RUN_ID_SIZE + 1];
+    uint64_t aa_second_replid_offset;
+    uint64_t aa_gc_floor_hlc;
     hlcClock aa_clock;
 };
 
