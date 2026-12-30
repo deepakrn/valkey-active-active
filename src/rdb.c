@@ -3922,6 +3922,10 @@ static int rdbLoadOneItem(rio *rdb,
      * prevents a crafted RDB from invoking arbitrary commands through the
      * fake client, which bypasses ACL checks. */
     if (type == RDB_OPCODE_UPDATE) {
+        if (rdbflags & RDBFLAGS_AA_MERGE) {
+            serverLog(LL_WARNING, "AA: Rejecting RDB_OPCODE_UPDATE inside AA merge snapshot");
+            goto loaderr;
+        }
         if (rdbver < 81) {
             serverLog(LL_WARNING, "Opcode %d requires RDB version 81 or newer", type);
             goto loaderr;
@@ -4318,7 +4322,7 @@ static int rdbLoadOneItem(rio *rdb,
             goto eoferr;
         }
     } else if (s->expiretime < -1 ||
-               (iAmPrimary() && !(rdbflags & RDBFLAGS_AOF_PREAMBLE) && s->expiretime != -1 && s->expiretime < now)) {
+               (iAmPrimary() && !(rdbflags & (RDBFLAGS_AOF_PREAMBLE | RDBFLAGS_AA_MERGE)) && s->expiretime != -1 && s->expiretime < now)) {
         /* A negative expire is dropped on every node, not just a primary,
          * since active expire asserts that expire times are non-negative. */
         if (rdbflags & RDBFLAGS_FEED_REPL) {
@@ -4336,6 +4340,17 @@ static int rdbLoadOneItem(rio *rdb,
         sdsfree(key);
         decrRefCount(val);
         server.rdb_last_load_keys_expired++;
+    } else if (rdbflags & RDBFLAGS_AA_MERGE) {
+        aaTtlMeta ttl_tmp;
+        memset(&ttl_tmp, 0, sizeof(ttl_tmp));
+        ttl_tmp.ttl_hlc = s->pending_ttl_hlc;
+        ttl_tmp.deployment_id = s->pending_ttl_deployment_id;
+        ttl_tmp.persisted = s->pending_ttl_persisted;
+        if (aaMergeRdbEntry(s->db, key, &val, s->expiretime, &s->pending_aa_meta, s->has_aa_meta, &ttl_tmp, s->has_aa_ttl) < 0) {
+            sdsfree(key);
+            goto loaderr;
+        }
+        sdsfree(key);
     } else {
         robj keyobj;
         initStaticStringObject(keyobj, key);
