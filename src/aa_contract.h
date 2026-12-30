@@ -58,6 +58,10 @@ AA_STATIC_ASSERT(sizeof(aaShardId) == AA_SHARD_ID_WIRE_BYTES, "aaShardId must be
 #define AA_DEDUP_MAX_ENTRIES_DEFAULT 65536U
 #define AA_DEDUP_MAX_ENTRIES_LIMIT   16777216ULL /* 2^24 cap: prevents ULLONG_MAX wrap; seen_idx_cap = 2^25 < UINT32_MAX */
 #define AA_DEDUP_INIT_CAP            1024U
+#define AA_MAX_RETIRED_WRITERS_V3         4096U   /* Legacy RDB 236 v3 check only */
+#define AA_MAX_RETIRED_WRITERS_DEFAULT    65536U  /* Default aa-max-retired-writers soft cap */
+#define AA_RETIRED_WRITERS_PROMO_HEADROOM 1024U   /* Reserved headroom for self_owned promotions */
+#define AA_MAX_RETIRED_WRITERS_HARD       262144U /* Hard cap (RDB v4: 6.75 MiB, conf: <=16.75 MiB) */
 #define AA_EMBED_THRESHOLD_DEFAULT 128U
 
 #define AA_EPOCH_MODE_STANDALONE 1
