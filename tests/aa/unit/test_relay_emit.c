@@ -166,7 +166,7 @@ static void case_overflow_sibling_replay_and_cap(void) {
     size_t raw_len = sdslen(f_sds);
     memcpy(raw_frame, f_sds, raw_len);
     uint16_t side_ov[1] = {66};
-    aaBacklogAppendEx(&origin68, 68, raw_frame, raw_len, 9200, side_ov, 1);
+    aaBacklogAppendEx(&origin68, 68, raw_frame, raw_len, 9200, 0, NULL, 0, side_ov, 1);
     aaOriginBacklog *ob = aaFindOriginBacklog(&origin68);
     sdsfree(f_sds);
 

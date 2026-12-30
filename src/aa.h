@@ -239,6 +239,9 @@ void aaBacklogAppendEx(const aaShardId *shard_uuid,
                        const char *data,
                        size_t len,
                        uint64_t hlc,
+                       uint64_t canon_end_offset,
+                       const char *origin_replid,
+                       uint64_t failover_epoch,
                        const uint16_t *overflow,
                        size_t overflow_len);
 void aaBacklogAppend(const aaShardId *shard_uuid, uint16_t deployment_id, const char *data, size_t len, uint64_t hlc);
@@ -300,6 +303,8 @@ uint64_t aaComputeOriginStableHorizon(const aaShardId *shard_id);
 uint64_t aaComputeDeploymentStableHorizon(uint16_t deployment_id);
 uint64_t aaComputeGlobalCausalFloor(void);
 void aaBuildGcHorizon(aaGcHorizon *out);
+int aaIsFsyncGated(void);
+int aaEvaluateLocalAckOverflow(void);
 void aaRecordPeerAck(const aaShardId *shard_id,
                      uint16_t deployment_id,
                      uint64_t acked_hlc,
@@ -308,7 +313,8 @@ void aaRecordPeerAck(const aaShardId *shard_id,
                      uint64_t ack_epoch,
                      uint64_t sync_gen,
                      uint32_t ack_ver,
-                     const char *fwd_str);
+                     const char *fwd_str,
+                     const char *obs_deps_str);
 void aaWritePeerProto(client *c, const char *buf, size_t len);
 void aaPeerOnDisconnect(client *c);
 
@@ -346,6 +352,46 @@ int aaEmitFrame(uint8_t op_type,
 int aaDbHasSlotData(struct serverDb *db, int hashslot);
 int aaRewriteSlotExtrasRio(rio *aof, int db_num, int hashslot, size_t *key_count);
 int aaEmitSlotFlushEpoch(struct serverDb *db, int slot, uint64_t hlc, uint16_t deployment_id, uint64_t epoch);
+typedef struct aaFwdPairKey {
+    aaShardId observer_id;
+    aaShardId origin_id;
+} aaFwdPairKey;
+
+typedef struct aaPeerFwdAck {
+    aaFwdPairKey key;
+    uint64_t epoch;
+    uint64_t replid_tag;
+    uint64_t acked_offset;
+    uint64_t acked_hlc;
+    uint8_t hops;     /* 1..AA_MAX_ACK_HOPS (16) */
+    uint8_t conflict; /* 1 on equal-epoch distinct non-zero tag */
+} aaPeerFwdAck;
+
+typedef struct aaPeerObsDep {
+    aaShardId observer_id;
+    uint16_t deployment_id; /* 0 = conflicting cross-sender disagreement (fail-closed) */
+} aaPeerObsDep;
+
+typedef struct aaPostSyncPromoteEntry {
+    aaShardId shard_id;
+    char origin_replid[AA_REPLID_SIZE + 1];
+    uint64_t epoch;
+    uint64_t offset;
+    uint64_t last_contig_hlc;
+    uint64_t merge_gen;
+} aaPostSyncPromoteEntry;
+
+void aaStagePendingPostSyncPromote(const aaShardId *shard_id,
+                                   const char *origin_replid,
+                                   uint64_t epoch,
+                                   uint64_t offset,
+                                   uint64_t last_contig_hlc);
+void aaRdbCommitPendingPostSyncPromote(void);
+void aaRdbDiscardPendingPostSyncPromote(void);
+void aaSchedulePostFullSyncAofRewrite(void);
+void aaOnPostFullSyncAofRewriteDone(int success);
+int aaIsOriginPendingPostSyncPromote(const aaShardId *shard_id);
+
 /* Retired CRDT writer identity persisted until post-retirement GC sweep completes */
 typedef struct aaRetiredWriter {
     uint16_t deployment_id;
@@ -355,6 +401,7 @@ typedef struct aaRetiredWriter {
     uint64_t sweep_gen;           /* 0 while awaiting a full CRDT GC sweep generation */
     uint64_t fold_incomplete_gen; /* == next_sweep_gen while this writer failed to fold */
     uint8_t self_owned;           /* 1 when locally retired; owning primary may fold without global canonicality */
+    uint8_t pending_prune;        /* 1 while awaiting save-first aaLineageConfSaveAtomic() */
 } aaRetiredWriter;
 
 /* Per-stream acknowledged watermark received from a specific peer */
@@ -388,6 +435,13 @@ typedef struct aaKnownPeer {
     aaPeerOriginAck *acked_origins;
     size_t acked_origin_count;
     size_t acked_origin_cap;
+    int has_direct_ack;         /* 1 iff >= 1 direct aa-ack received from this peer */
+    int fwd_overflow;           /* 1 iff latest ack carried "fwd overflow:<src>|<hops>" */
+    aaShardId fwd_overflow_src; /* Originator of active overflow sentinel */
+    uint8_t fwd_overflow_hops;  /* 1..AA_MAX_ACK_HOPS (16) */
+    long long last_fwd_mstime;  /* Last time an active direct sender reported this peer in fwd */
+    hashtable *fwd_acks;        /* Lazily allocated on ack-ver 2 fwd; key = aaFwdPairKey */
+    hashtable *obs_deps;        /* Lazily allocated on ack-ver 2 obs-deps; key = aaShardId */
 } aaKnownPeer;
 
 /* Outbound-initiated TCP connection to pull from a remote AA primary */

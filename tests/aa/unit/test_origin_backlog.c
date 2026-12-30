@@ -72,7 +72,7 @@ static void case_lazy_overflow_and_wraparound(void) {
 
     /* Fourth frame wraps 1024-byte ring and advances start_offset strictly to boundary 300. */
     uint16_t ov[] = {65};
-    aaBacklogAppendEx(&sid, 10, f4, sizeof(f4), 400, ov, 1);
+    aaBacklogAppendEx(&sid, 10, f4, sizeof(f4), 400, 0, NULL, 0, ov, 1);
     assert(b->start_offset == 300 && b->end_offset == 1200);
     assert(aaBacklogHasBoundary(b, 300) == 1);
     assert(aaBacklogHasBoundary(b, 600) == 1);

@@ -86,7 +86,22 @@ static sds aaBuildOriginLineageFrame(int promote_durable) {
     hdr.hlc = server.aa_clock.last_hlc;
     hdr.seen_mask = 0;
     hdr.failover_epoch = cur_ep;
-    hdr.origin_offset = bl ? bl->end_offset : 0;
+    uint64_t self_off = 0;
+    if (bl) {
+        self_off = bl->end_offset;
+    } else {
+        aaOriginOffset *self_v = aaFindVRepl(&server.aa_shard_id);
+        if (self_v && self_v->epoch == cur_ep &&
+            aaIsValidHex40(self_v->origin_replid, strnlen(self_v->origin_replid, AA_REPLID_SIZE)) &&
+            strcmp(self_v->origin_replid, server.replid) == 0) {
+            int all_zero = 1;
+            for (size_t i = 0; i < AA_REPLID_SIZE; i++) {
+                if (self_v->origin_replid[i] != '0') { all_zero = 0; break; }
+            }
+            if (!all_zero) self_off = self_v->offset;
+        }
+    }
+    hdr.origin_offset = self_off;
     hdr.shard_id_kind = server.aa_shard_id.kind;
     memcpy(hdr.shard_id_raw, server.aa_shard_id.raw, AA_SHARD_ID_RAW_BYTES);
     size_t rlen = strnlen(server.replid, AA_REPLID_SIZE);
@@ -4425,6 +4440,7 @@ void backgroundRewriteDoneHandler(int exitcode, int bysignal) {
             sdsfree(new_base_filepath);
             server.aof_lastbgrewrite_status = C_ERR;
             server.stat_aofrw_consecutive_failures++;
+            aaOnPostFullSyncAofRewriteDone(0);
             goto cleanup;
         }
         latencyEndMonitor(latency);
@@ -4454,6 +4470,7 @@ void backgroundRewriteDoneHandler(int exitcode, int bysignal) {
                 sdsfree(temp_incr_aof_name);
                 server.aof_lastbgrewrite_status = C_ERR;
                 server.stat_aofrw_consecutive_failures++;
+                aaOnPostFullSyncAofRewriteDone(0);
                 goto cleanup;
             }
             latencyEndMonitor(latency);
@@ -4512,6 +4529,7 @@ void backgroundRewriteDoneHandler(int exitcode, int bysignal) {
                 if (active_incr_path) sdsfree(active_incr_path);
                 server.aof_lastbgrewrite_status = C_ERR;
                 server.stat_aofrw_consecutive_failures++;
+                aaOnPostFullSyncAofRewriteDone(0);
                 goto cleanup;
             }
         }
@@ -4579,6 +4597,7 @@ void backgroundRewriteDoneHandler(int exitcode, int bysignal) {
             if (active_incr_path) sdsfree(active_incr_path);
             server.aof_lastbgrewrite_status = C_ERR;
             server.stat_aofrw_consecutive_failures++;
+            aaOnPostFullSyncAofRewriteDone(0);
             goto cleanup;
         }
         sdsfree(new_base_filepath);
@@ -4613,11 +4632,13 @@ void backgroundRewriteDoneHandler(int exitcode, int bysignal) {
                 atomic_load_explicit(&server.fsynced_reploff_pending, memory_order_relaxed);
             server.fsynced_reploff = fsynced_reploff_pending;
         }
+        if (server.aa_enabled) aaOnPostFullSyncAofRewriteDone(1);
 
         serverLog(LL_VERBOSE, "Background AOF rewrite signal handler took %lldus", ustime() - now);
     } else if (!bysignal && exitcode != 0) {
         server.aof_lastbgrewrite_status = C_ERR;
         server.stat_aofrw_consecutive_failures++;
+        if (server.aa_enabled) aaOnPostFullSyncAofRewriteDone(0);
 
         serverLog(LL_WARNING, "Background AOF rewrite terminated with error");
     } else {
@@ -4627,6 +4648,7 @@ void backgroundRewriteDoneHandler(int exitcode, int bysignal) {
             server.aof_lastbgrewrite_status = C_ERR;
             server.stat_aofrw_consecutive_failures++;
         }
+        if (server.aa_enabled) aaOnPostFullSyncAofRewriteDone(0);
 
         serverLog(LL_WARNING, "Background AOF rewrite terminated by signal %d", bysignal);
     }

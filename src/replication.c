@@ -2028,7 +2028,7 @@ void replconfCommand(client *c) {
     int has_pending_dep = 0;
 
     if (c->argc >= 2 && !strcasecmp(objectGetVal(c->argv[1]), "aa-ack")) {
-        /* REPLCONF aa-ack <shard_id> <acked_hlc> <v_repl_fsync> [replid <40hex> epoch <u64>] [sync-gen <u64>] [ack-ver 2] [fwd <obs_csv>] */
+        /* REPLCONF aa-ack <shard_id> <acked_hlc> <v_repl_fsync> [replid <40hex> epoch <u64>] [sync-gen <u64>] [ack-ver 2] [fwd <obs_csv>] [obs-deps <obs_dep_csv>] */
         if (!server.aa_enabled) {
             addReplyError(c, "Active-Active is not enabled");
             return;
@@ -2050,7 +2050,8 @@ void replconfCommand(client *c) {
         uint64_t ack_epoch = 0, sync_gen = 0, ack_ver = 1;
         const char *ack_replid = NULL;
         const char *fwd_str = NULL;
-        int seen_replid = 0, seen_epoch = 0, seen_sync_gen = 0, seen_ack_ver = 0, seen_fwd = 0;
+        const char *obs_deps_str = NULL;
+        int seen_replid = 0, seen_epoch = 0, seen_sync_gen = 0, seen_ack_ver = 0, seen_fwd = 0, seen_obs_deps = 0;
         int ok = 0;
         sds orig_sds = objectGetVal(c->argv[2]);
         if (aaShardIdFromStr(orig_sds, sdslen(orig_sds), &ack_id) == C_OK &&
@@ -2083,6 +2084,10 @@ void replconfCommand(client *c) {
                     if (seen_fwd) { ok = 0; break; }
                     fwd_str = val;
                     seen_fwd = 1;
+                } else if (!strcasecmp(opt, "obs-deps")) {
+                    if (seen_obs_deps) { ok = 0; break; }
+                    obs_deps_str = val;
+                    seen_obs_deps = 1;
                 } else {
                     ok = 0;
                     break;
@@ -2090,6 +2095,7 @@ void replconfCommand(client *c) {
             }
             if (ok && seen_ack_ver && (!seen_replid || !seen_epoch)) ok = 0;
             if (ok && seen_fwd && ack_ver != AA_ACK_VER_V2) ok = 0;
+            if (ok && seen_obs_deps && ack_ver != AA_ACK_VER_V2) ok = 0;
         }
         if (!ok || !aaShardIdEq(&ack_id, &c->aa->peer_shard_id)) {
             addReplyError(c, "invalid aa-ack arguments");
@@ -2097,7 +2103,7 @@ void replconfCommand(client *c) {
         }
         aaRecordPeerAck(&ack_id, c->aa->peer_deployment_id, acked,
                         objectGetVal(c->argv[4]), ack_replid, ack_epoch, sync_gen,
-                        (uint32_t)ack_ver, fwd_str);
+                        (uint32_t)ack_ver, fwd_str, obs_deps_str);
         if (!c->flag.reply_off) addReply(c, shared.ok);
         return;
     }

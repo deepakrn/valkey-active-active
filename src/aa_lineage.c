@@ -3,6 +3,7 @@
 #include "aa_lineage.h"
 #include "cluster.h"
 #include "cluster_legacy.h"
+#include "cluster_migrateslots.h"
 #include "crc64.h"
 
 #include <dirent.h>
@@ -539,6 +540,7 @@ static sds aaFormatRetiredWritersList(void) {
         void *entry;
         while (hashtableNext(&it, &entry)) {
             aaRetiredWriter *rw = entry;
+            if (rw->pending_prune) continue;
             if (rw->deployment_id == 0 || rw->replid_tag == 0) continue;
             if (!first) out = sdscatlen(out, ",", 1);
             out = sdscatprintf(out, "%u@%llu@%016llx@%llu@%u",
@@ -1517,7 +1519,7 @@ void aaRdbDiscardPendingStandbyAdopt(void) {
     memset(&aa_pending_standby_adopt, 0, sizeof(aa_pending_standby_adopt));
 }
 
-/* ---------- Deferred standalone global_hlc_flush commit ---------- */
+/* ---------- Deferred standalone global_hlc_flush & merge lineage commit ---------- */
 
 static struct {
     int pending;
@@ -1526,13 +1528,184 @@ static struct {
     uint16_t deployment_id;
 } aa_pending_global_flush;
 
+typedef struct aaPendingMergeRw {
+    uint16_t deployment_id;
+    uint64_t writer_epoch;
+    uint64_t replid_tag;
+    uint64_t retired_hlc;
+} aaPendingMergeRw;
+
+typedef struct aaPendingMergeVRepl {
+    aaShardId shard_id;
+    uint16_t deployment_id;
+    char replid[AA_REPLID_SIZE + 1];
+    uint64_t epoch;
+    uint64_t offset;
+    uint64_t durable_offset;
+    uint64_t last_contig_hlc;
+    uint64_t last_contig_durable_hlc;
+} aaPendingMergeVRepl;
+
+static aaPendingMergeRw *aa_pending_merge_rws = NULL;
+static size_t aa_pending_merge_rw_cnt = 0;
+static size_t aa_pending_merge_rw_cap = 0;
+
+static aaPendingMergeVRepl *aa_pending_merge_vrepls = NULL;
+static size_t aa_pending_merge_vrepl_cnt = 0;
+static size_t aa_pending_merge_vrepl_cap = 0;
+
+static uint64_t aa_pending_merge_gc_floor_hlc = 0;
+
+static void aaStagePendingMergeRw(uint16_t dep, uint64_t ep, uint64_t tag, uint64_t hlc) {
+    if (aa_pending_merge_rw_cnt == aa_pending_merge_rw_cap) {
+        size_t ncap = aa_pending_merge_rw_cap ? aa_pending_merge_rw_cap * 2 : 16;
+        aa_pending_merge_rws = zrealloc(aa_pending_merge_rws, ncap * sizeof(*aa_pending_merge_rws));
+        aa_pending_merge_rw_cap = ncap;
+    }
+    aa_pending_merge_rws[aa_pending_merge_rw_cnt].deployment_id = dep;
+    aa_pending_merge_rws[aa_pending_merge_rw_cnt].writer_epoch = ep;
+    aa_pending_merge_rws[aa_pending_merge_rw_cnt].replid_tag = tag;
+    aa_pending_merge_rws[aa_pending_merge_rw_cnt].retired_hlc = hlc;
+    aa_pending_merge_rw_cnt++;
+}
+
+static void aaStagePendingMergeVRepl(const aaShardId *sid,
+                                     uint16_t dep,
+                                     const char replid[AA_REPLID_SIZE + 1],
+                                     uint64_t ep,
+                                     uint64_t off,
+                                     uint64_t dur_off,
+                                     uint64_t contig_hlc,
+                                     uint64_t contig_dur_hlc) {
+    if (aa_pending_merge_vrepl_cnt == aa_pending_merge_vrepl_cap) {
+        size_t ncap = aa_pending_merge_vrepl_cap ? aa_pending_merge_vrepl_cap * 2 : 16;
+        aa_pending_merge_vrepls = zrealloc(aa_pending_merge_vrepls, ncap * sizeof(*aa_pending_merge_vrepls));
+        aa_pending_merge_vrepl_cap = ncap;
+    }
+    aaPendingMergeVRepl *mv = &aa_pending_merge_vrepls[aa_pending_merge_vrepl_cnt++];
+    mv->shard_id = *sid;
+    mv->deployment_id = dep;
+    memcpy(mv->replid, replid, AA_REPLID_SIZE + 1);
+    mv->epoch = ep;
+    mv->offset = off;
+    mv->durable_offset = dur_off;
+    mv->last_contig_hlc = contig_hlc;
+    mv->last_contig_durable_hlc = contig_dur_hlc;
+}
+
+static void aaApplyMergedVRepl(const aaPendingMergeVRepl *mv, int fsync_gated) {
+    if (aaShardIdEq(&mv->shard_id, &server.aa_shard_id)) return;
+    if (aaIsShardIdRetired(&mv->shard_id)) return;
+    aaOriginOffset *v = aaGetOrCreateVRepl(&mv->shard_id, mv->deployment_id);
+    if (!v) return;
+    int in_valid = !aaIsAllZeroHex40(mv->replid);
+    int cur_valid = aaIsValidHex40(v->origin_replid, strnlen(v->origin_replid, AA_REPLID_SIZE)) &&
+                    !aaIsAllZeroHex40(v->origin_replid);
+    if (mv->epoch > v->epoch) {
+        v->epoch = mv->epoch;
+        if (in_valid) {
+            memcpy(v->origin_replid, mv->replid, AA_REPLID_SIZE + 1);
+            v->offset = mv->offset;
+            v->last_contig_hlc = mv->last_contig_hlc;
+            if (fsync_gated) {
+                v->durable_offset = 0;
+                v->last_contig_durable_hlc = 0;
+            } else {
+                uint64_t dur = mv->durable_offset;
+                uint64_t dur_hlc = mv->last_contig_durable_hlc;
+                if (dur > v->offset) dur = v->offset;
+                if (dur_hlc > v->last_contig_hlc) dur_hlc = v->last_contig_hlc;
+                v->durable_offset = dur;
+                v->last_contig_durable_hlc = dur_hlc;
+            }
+            aaDedupReset(v);
+        } else if (fsync_gated) {
+            v->durable_offset = 0;
+            v->last_contig_durable_hlc = 0;
+        }
+    } else if (mv->epoch == v->epoch) {
+        if (!cur_valid && in_valid) {
+            memcpy(v->origin_replid, mv->replid, AA_REPLID_SIZE + 1);
+            cur_valid = 1;
+        }
+        if (!in_valid || !cur_valid || memcmp(v->origin_replid, mv->replid, AA_REPLID_SIZE) == 0) {
+            if (mv->offset > v->offset) {
+                v->offset = mv->offset;
+                v->last_contig_hlc = mv->last_contig_hlc;
+            } else if (mv->offset == v->offset && mv->last_contig_hlc > v->last_contig_hlc) {
+                v->last_contig_hlc = mv->last_contig_hlc;
+            }
+            if (!fsync_gated) {
+                if (mv->durable_offset > v->durable_offset) {
+                    v->durable_offset = mv->durable_offset;
+                    v->last_contig_durable_hlc = mv->last_contig_durable_hlc;
+                } else if (mv->durable_offset == v->durable_offset &&
+                           mv->last_contig_durable_hlc > v->last_contig_durable_hlc) {
+                    v->last_contig_durable_hlc = mv->last_contig_durable_hlc;
+                }
+                if (v->durable_offset > v->offset) v->durable_offset = v->offset;
+                if (v->last_contig_durable_hlc > v->last_contig_hlc) {
+                    v->last_contig_durable_hlc = v->last_contig_hlc;
+                }
+            }
+        }
+    }
+    if (fsync_gated && server.aof_state != AOF_OFF && in_valid &&
+        mv->epoch == v->epoch &&
+        memcmp(v->origin_replid, mv->replid, AA_REPLID_SIZE) == 0 &&
+        (mv->offset > v->durable_offset ||
+         mv->last_contig_hlc > v->last_contig_durable_hlc)) {
+        aaStagePendingPostSyncPromote(&v->shard_id, v->origin_replid, v->epoch,
+                                      v->offset, v->last_contig_hlc);
+    }
+}
+
 void aaRdbCommitPendingGlobalFlush(void) {
-    if (!aa_pending_global_flush.pending) return;
     int is_merge = aa_pending_global_flush.is_merge;
     uint64_t hlc = aa_pending_global_flush.hlc;
     uint16_t dep = aa_pending_global_flush.deployment_id;
+    int has_flush = aa_pending_global_flush.pending;
     memset(&aa_pending_global_flush, 0, sizeof(aa_pending_global_flush));
-    if (!server.aa_enabled || server.cluster_enabled || hlc == 0) return;
+
+    uint64_t gc_floor = aa_pending_merge_gc_floor_hlc;
+    aa_pending_merge_gc_floor_hlc = 0;
+
+    aaPendingMergeVRepl *vrepls = aa_pending_merge_vrepls;
+    size_t vrepl_cnt = aa_pending_merge_vrepl_cnt;
+    aa_pending_merge_vrepls = NULL;
+    aa_pending_merge_vrepl_cnt = 0;
+    aa_pending_merge_vrepl_cap = 0;
+
+    aaPendingMergeRw *rws = aa_pending_merge_rws;
+    size_t rw_cnt = aa_pending_merge_rw_cnt;
+    aa_pending_merge_rws = NULL;
+    aa_pending_merge_rw_cnt = 0;
+    aa_pending_merge_rw_cap = 0;
+
+    if (server.aa_enabled && gc_floor > server.aa_gc_floor_hlc) {
+        server.aa_gc_floor_hlc = gc_floor;
+    }
+    if (server.aa_enabled && vrepls && vrepl_cnt > 0) {
+        int fsync_gated = aaIsFsyncGated();
+        for (size_t i = 0; i < vrepl_cnt; i++) {
+            aaApplyMergedVRepl(&vrepls[i], fsync_gated);
+        }
+    }
+    zfree(vrepls);
+
+    if (server.aa_enabled && rws && rw_cnt > 0) {
+        for (size_t i = 0; i < rw_cnt; i++) {
+            if (aaRegisterRetiredWriter(rws[i].deployment_id, rws[i].writer_epoch,
+                                        rws[i].replid_tag, rws[i].retired_hlc,
+                                        AA_RW_CAP_HARD, 0) != C_OK) {
+                serverLog(LL_WARNING,
+                          "AA: Failed committing deferred remote retired_writer after RDB 236 CRC64.");
+            }
+        }
+    }
+    zfree(rws);
+
+    if (!has_flush || !server.aa_enabled || server.cluster_enabled || hlc == 0) return;
     if (aaHlcCompare(hlc, dep, server.aa_global_hlc_flush, server.aa_global_flush_deployment) > 0) {
         server.aa_global_hlc_flush = hlc;
         server.aa_global_flush_deployment = dep;
@@ -1553,6 +1726,19 @@ void aaRdbCommitPendingGlobalFlush(void) {
 
 void aaRdbDiscardPendingGlobalFlush(void) {
     memset(&aa_pending_global_flush, 0, sizeof(aa_pending_global_flush));
+    aa_pending_merge_gc_floor_hlc = 0;
+    if (aa_pending_merge_vrepls) {
+        zfree(aa_pending_merge_vrepls);
+        aa_pending_merge_vrepls = NULL;
+    }
+    aa_pending_merge_vrepl_cnt = 0;
+    aa_pending_merge_vrepl_cap = 0;
+    if (aa_pending_merge_rws) {
+        zfree(aa_pending_merge_rws);
+        aa_pending_merge_rws = NULL;
+    }
+    aa_pending_merge_rw_cnt = 0;
+    aa_pending_merge_rw_cap = 0;
 }
 
 /* ---------- RDB opcode 236 v4 (RDB_OPCODE_AA_ORIGIN_LINEAGE) ---------- */
@@ -1943,6 +2129,8 @@ int aaRdbLoadOriginLineage(rio *rdb, int rdbflags) {
     }
 
     uint8_t has_slot_filter = 0;
+    unsigned char bmp[AA_SLOT_BITMAP_BYTES];
+    memset(bmp, 0, sizeof(bmp));
     if (rioRead(rdb, &has_slot_filter, 1) == 0 || has_slot_filter > 1) {
         zfree(rws);
         zfree(vrepls);
@@ -1950,7 +2138,6 @@ int aaRdbLoadOriginLineage(rio *rdb, int rdbflags) {
         return C_ERR;
     }
     if (has_slot_filter == 1) {
-        unsigned char bmp[AA_SLOT_BITMAP_BYTES];
         if (rioRead(rdb, bmp, sizeof(bmp)) == 0) {
             zfree(rws);
             zfree(vrepls);
@@ -2051,8 +2238,8 @@ int aaRdbLoadOriginLineage(rio *rdb, int rdbflags) {
                 serverLog(LL_WARNING, "AA: Failed to persist zombie fence state from RDB 236.");
             }
         }
-        if (gc_floor_hlc > server.aa_gc_floor_hlc) {
-            server.aa_gc_floor_hlc = gc_floor_hlc;
+        if (gc_floor_hlc > aa_pending_merge_gc_floor_hlc) {
+            aa_pending_merge_gc_floor_hlc = gc_floor_hlc;
         }
         if (!has_slot_filter) {
             for (uint32_t i = 0; i < peer_cnt; i++) {
@@ -2078,43 +2265,15 @@ int aaRdbLoadOriginLineage(rio *rdb, int rdbflags) {
                 }
             }
         }
+        int covers_self = !has_slot_filter || aaSlotBitmapCoversSelf(bmp);
         for (uint32_t i = 0; i < vrepl_cnt; i++) {
-            if (has_slot_filter) continue;
+            if (!covers_self) continue;
             if (aaShardIdEq(&vrepls[i].shard_id, &server.aa_shard_id)) continue;
             if (aaIsShardIdRetired(&vrepls[i].shard_id)) continue;
-            aaOriginOffset *v = aaGetOrCreateVRepl(&vrepls[i].shard_id, vrepls[i].deployment_id);
-            if (!v) continue;
-            int in_valid = !aaIsAllZeroHex40(vrepls[i].replid);
-            int cur_valid = aaIsValidHex40(v->origin_replid, strnlen(v->origin_replid, AA_REPLID_SIZE)) &&
-                            !aaIsAllZeroHex40(v->origin_replid);
-            if (vrepls[i].epoch > v->epoch) {
-                v->epoch = vrepls[i].epoch;
-                if (in_valid) memcpy(v->origin_replid, vrepls[i].replid, AA_REPLID_SIZE + 1);
-                v->offset = vrepls[i].offset;
-                v->durable_offset = vrepls[i].durable_offset;
-                v->last_contig_hlc = vrepls[i].last_contig_hlc;
-                v->last_contig_durable_hlc = vrepls[i].last_contig_durable_hlc;
-            } else if (vrepls[i].epoch == v->epoch) {
-                if (!cur_valid && in_valid) {
-                    memcpy(v->origin_replid, vrepls[i].replid, AA_REPLID_SIZE + 1);
-                    cur_valid = 1;
-                }
-                if (!in_valid || !cur_valid || memcmp(v->origin_replid, vrepls[i].replid, AA_REPLID_SIZE) == 0) {
-                    if (vrepls[i].offset > v->offset) {
-                        v->offset = vrepls[i].offset;
-                        v->last_contig_hlc = vrepls[i].last_contig_hlc;
-                    } else if (vrepls[i].offset == v->offset && vrepls[i].last_contig_hlc > v->last_contig_hlc) {
-                        v->last_contig_hlc = vrepls[i].last_contig_hlc;
-                    }
-                    if (vrepls[i].durable_offset > v->durable_offset) {
-                        v->durable_offset = vrepls[i].durable_offset;
-                        v->last_contig_durable_hlc = vrepls[i].last_contig_durable_hlc;
-                    } else if (vrepls[i].durable_offset == v->durable_offset &&
-                               vrepls[i].last_contig_durable_hlc > v->last_contig_durable_hlc) {
-                        v->last_contig_durable_hlc = vrepls[i].last_contig_durable_hlc;
-                    }
-                }
-            }
+            aaStagePendingMergeVRepl(&vrepls[i].shard_id, vrepls[i].deployment_id,
+                                     vrepls[i].replid, vrepls[i].epoch,
+                                     vrepls[i].offset, vrepls[i].durable_offset,
+                                     vrepls[i].last_contig_hlc, vrepls[i].last_contig_durable_hlc);
         }
         /* Stage standalone global_hlc_flush for post-EOF/CRC64 commit. */
         if (!server.cluster_enabled && global_hlc_flush > 0) {
@@ -2127,8 +2286,32 @@ int aaRdbLoadOriginLineage(rio *rdb, int rdbflags) {
                 aa_pending_global_flush.deployment_id = global_flush_deployment;
             }
         }
-        /* retired_writers are intentionally skipped on is_merge so remote peers
-         * never drop in-flight deltas from non-failover configEpoch bumps. */
+        /* Stage remote stream retirements (self_owned == 0) for post-CRC64 commit
+         * while skipping self_owned == 1 so peers never drop non-failover epoch bumps. */
+        if (!has_slot_filter) {
+            size_t cur_rws = server.aa_retired_writers ? hashtableSize(server.aa_retired_writers) : 0;
+            size_t new_remote = 0;
+            for (uint32_t i = 0; i < rw_cnt; i++) {
+                if (rws[i].self_owned != 0) continue;
+                if (rws[i].deployment_id == 0 || rws[i].deployment_id > 65534 || rws[i].replid_tag == 0) {
+                    rc = C_ERR;
+                    goto cleanup;
+                }
+                if (!aaFindRetiredWriter(rws[i].deployment_id, rws[i].writer_epoch, rws[i].replid_tag)) {
+                    new_remote++;
+                }
+            }
+            if (cur_rws + new_remote > AA_MAX_RETIRED_WRITERS_HARD) {
+                serverLog(LL_WARNING, "AA: Remote retired_writers in RDB 236 merge exceed HARD cap.");
+                rc = C_ERR;
+                goto cleanup;
+            }
+            for (uint32_t i = 0; i < rw_cnt; i++) {
+                if (rws[i].self_owned != 0) continue;
+                aaStagePendingMergeRw(rws[i].deployment_id, rws[i].writer_epoch,
+                                      rws[i].replid_tag, rws[i].retired_hlc);
+            }
+        }
     } else {
         /* Non-merge load (local restart or HA standby FULLRESYNC inheritance). */
         uint8_t expected_mode = server.cluster_enabled ? AA_EPOCH_MODE_CLUSTER : AA_EPOCH_MODE_STANDALONE;
@@ -2213,8 +2396,8 @@ int aaRdbLoadOriginLineage(rio *rdb, int rdbflags) {
             server.aa_prev_failover_epoch = prev_failover_epoch;
             lineage_advanced = 1;
         }
-        if (gc_floor_hlc > server.aa_gc_floor_hlc) {
-            server.aa_gc_floor_hlc = gc_floor_hlc;
+        if (gc_floor_hlc > aa_pending_merge_gc_floor_hlc) {
+            aa_pending_merge_gc_floor_hlc = gc_floor_hlc;
         }
         if (server.aa_lineage_hist_count == 0 && hist_cnt > 0) {
             memcpy(server.aa_lineage_history, hist, sizeof(hist));
@@ -2262,8 +2445,9 @@ int aaRdbLoadOriginLineage(rio *rdb, int rdbflags) {
                 aa_pending_standby_adopt.persist_lineage = 1;
             }
         }
+        int covers_self = !has_slot_filter || aaSlotBitmapCoversSelf(bmp);
         for (uint32_t i = 0; i < vrepl_cnt; i++) {
-            if (has_slot_filter) continue;
+            if (!covers_self) continue;
             if (aaIsShardIdRetired(&vrepls[i].shard_id)) continue;
             aaOriginOffset *v = aaGetOrCreateVRepl(&vrepls[i].shard_id, vrepls[i].deployment_id);
             if (!v) continue;
@@ -2272,11 +2456,18 @@ int aaRdbLoadOriginLineage(rio *rdb, int rdbflags) {
                             !aaIsAllZeroHex40(v->origin_replid);
             if (vrepls[i].epoch > v->epoch) {
                 v->epoch = vrepls[i].epoch;
-                if (in_valid) memcpy(v->origin_replid, vrepls[i].replid, AA_REPLID_SIZE + 1);
-                v->offset = vrepls[i].offset;
-                v->durable_offset = vrepls[i].durable_offset;
-                v->last_contig_hlc = vrepls[i].last_contig_hlc;
-                v->last_contig_durable_hlc = vrepls[i].last_contig_durable_hlc;
+                if (in_valid) {
+                    memcpy(v->origin_replid, vrepls[i].replid, AA_REPLID_SIZE + 1);
+                    v->offset = vrepls[i].offset;
+                    v->last_contig_hlc = vrepls[i].last_contig_hlc;
+                    uint64_t dur = vrepls[i].durable_offset;
+                    uint64_t dur_hlc = vrepls[i].last_contig_durable_hlc;
+                    if (dur > v->offset) dur = v->offset;
+                    if (dur_hlc > v->last_contig_hlc) dur_hlc = v->last_contig_hlc;
+                    v->durable_offset = dur;
+                    v->last_contig_durable_hlc = dur_hlc;
+                    aaDedupReset(v);
+                }
             } else if (vrepls[i].epoch == v->epoch) {
                 if (!cur_valid && in_valid) {
                     memcpy(v->origin_replid, vrepls[i].replid, AA_REPLID_SIZE + 1);
@@ -2296,6 +2487,10 @@ int aaRdbLoadOriginLineage(rio *rdb, int rdbflags) {
                                vrepls[i].last_contig_durable_hlc > v->last_contig_durable_hlc) {
                         v->last_contig_durable_hlc = vrepls[i].last_contig_durable_hlc;
                     }
+                    if (v->durable_offset > v->offset) v->durable_offset = v->offset;
+                    if (v->last_contig_durable_hlc > v->last_contig_hlc) {
+                        v->last_contig_durable_hlc = v->last_contig_hlc;
+                    }
                 }
             }
         }
@@ -2314,6 +2509,10 @@ int aaRdbLoadOriginLineage(rio *rdb, int rdbflags) {
     }
 
 cleanup:
+    if (rc != C_OK) {
+        aaRdbDiscardPendingPostSyncPromote();
+        aaRdbDiscardPendingGlobalFlush();
+    }
     zfree(rws);
     zfree(vrepls);
     zfree(peers);
@@ -2409,4 +2608,25 @@ void aaSlotBitmapGetSelf(uint8_t out_bmp[AA_SLOT_BITMAP_BYTES]) {
             out_bmp[s >> 3] |= (uint8_t)(1U << (s & 7));
         }
     }
+}
+
+int aaSlotBitmapCoversSelf(const uint8_t bmp[AA_SLOT_BITMAP_BYTES]) {
+    if (!bmp) return 0;
+    uint8_t req_bmp[AA_SLOT_BITMAP_BYTES];
+    aaSlotBitmapGetSelf(req_bmp);
+    if (server.cluster_enabled) {
+        for (int s = 0; s < CLUSTER_SLOTS; s++) {
+            if (clusterIsSlotImporting(s) ||
+                getImportingSlotSource(s) != NULL ||
+                clusterIsSlotPendingAaExportDrain(s)) {
+                req_bmp[s >> 3] |= (uint8_t)(1U << (s & 7));
+            }
+        }
+    }
+    int nonzero = 0;
+    for (int i = 0; i < AA_SLOT_BITMAP_BYTES; i++) {
+        if (req_bmp[i] != 0) nonzero = 1;
+        if ((req_bmp[i] & (uint8_t)~bmp[i]) != 0) return 0;
+    }
+    return nonzero;
 }

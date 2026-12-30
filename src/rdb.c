@@ -3713,6 +3713,7 @@ int rdbLoadRioWithLoadingCtx(rio *rdb,
         server.skip_checksum_validation;
     aaRdbDiscardPendingStandbyAdopt();
     aaRdbDiscardPendingGlobalFlush();
+    aaRdbDiscardPendingPostSyncPromote();
     rdbStreamReaderInitResult init_rc =
         rdbInitStreamReader(rdb, &stream_reader, skip_codec_checksum_validation, &compression_algo);
     if (init_rc == RDB_STREAM_READER_INIT_INCOMPATIBLE) {
@@ -3778,8 +3779,10 @@ int rdbLoadRioWithLoadingCtx(rio *rdb,
         /* Standalone global_hlc_flush commits after EOF/CRC64 on all load modes
          * (restart, primary, AOF preamble, and replication). */
         aaRdbCommitPendingGlobalFlush();
+        aaRdbCommitPendingPostSyncPromote();
     } else {
         aaRdbDiscardPendingGlobalFlush();
+        aaRdbDiscardPendingPostSyncPromote();
     }
     return retval;
 }
@@ -4850,6 +4853,7 @@ rdbIncrLoadState *rdbInitIncrLoadAA(int fd,
                                     char *errbuf,
                                     size_t errbuf_len) {
     aaRdbDiscardPendingGlobalFlush();
+    aaRdbDiscardPendingPostSyncPromote();
     if (fd < 0) {
         rdbSetErrBuf(errbuf, errbuf_len, "invalid RDB temp fd");
         return NULL;
@@ -5009,6 +5013,7 @@ int rdbLoadSingleEntryAA(rdbIncrLoadState *s, int *out_was_key) {
 int rdbFinishIncrLoadAA(rdbIncrLoadState *s, char *errbuf, size_t errbuf_len) {
     if (!s || !s->eof_reached) {
         aaRdbDiscardPendingGlobalFlush();
+        aaRdbDiscardPendingPostSyncPromote();
         rdbSetErrBuf(errbuf, errbuf_len, "incremental RDB load not at EOF");
         return C_ERR;
     }
@@ -5020,6 +5025,7 @@ int rdbFinishIncrLoadAA(rdbIncrLoadState *s, char *errbuf, size_t errbuf_len) {
 
         if (rioRead(&s->rdb, &cksum, 8) == 0) {
             aaRdbDiscardPendingGlobalFlush();
+            aaRdbDiscardPendingPostSyncPromote();
             rdbSetErrBuf(errbuf, errbuf_len, "truncated RDB checksum trailer");
             return C_ERR;
         }
@@ -5029,6 +5035,7 @@ int rdbFinishIncrLoadAA(rdbIncrLoadState *s, char *errbuf, size_t errbuf_len) {
             if (!(s->rdb.flags & RIO_FLAG_SKIP_RDB_CHECKSUM)) {
                 if (cksum == 0) {
                     aaRdbDiscardPendingGlobalFlush();
+                    aaRdbDiscardPendingPostSyncPromote();
                     rdbSetErrBuf(errbuf, errbuf_len, "zero RDB checksum disallowed for FULLSYNC_AA");
                     return C_ERR;
                 }
@@ -5037,6 +5044,7 @@ int rdbFinishIncrLoadAA(rdbIncrLoadState *s, char *errbuf, size_t errbuf_len) {
                               "AA: Wrong incremental RDB checksum expected=(%llx) got=(%llx)",
                               (unsigned long long)expected, (unsigned long long)cksum);
                     aaRdbDiscardPendingGlobalFlush();
+                    aaRdbDiscardPendingPostSyncPromote();
                     rdbSetErrBuf(errbuf, errbuf_len, "RDB CRC64 mismatch");
                     return C_ERR;
                 }
@@ -5044,11 +5052,13 @@ int rdbFinishIncrLoadAA(rdbIncrLoadState *s, char *errbuf, size_t errbuf_len) {
         }
     }
     aaRdbCommitPendingGlobalFlush();
+    aaRdbCommitPendingPostSyncPromote();
     return C_OK;
 }
 
 void rdbFreeIncrLoadAA(rdbIncrLoadState *s) {
     aaRdbDiscardPendingGlobalFlush();
+    aaRdbDiscardPendingPostSyncPromote();
     if (!s) return;
     if (s->loading_ctx.update_client) {
         freeClient(s->loading_ctx.update_client);
@@ -5209,6 +5219,7 @@ cleanup:
     if (ret != RDB_OK) {
         aaRdbDiscardPendingStandbyAdopt();
         aaRdbDiscardPendingGlobalFlush();
+        aaRdbDiscardPendingPostSyncPromote();
     }
     if (rdb_loading_ctx->update_client) {
         freeClient(rdb_loading_ctx->update_client);
@@ -5248,6 +5259,7 @@ int rdbLoad(char *filename, rdbSaveInfo *rsi, int rdbflags) {
     if (retval != RDB_OK) {
         aaRdbDiscardPendingStandbyAdopt();
         aaRdbDiscardPendingGlobalFlush();
+        aaRdbDiscardPendingPostSyncPromote();
     }
 
     fclose(fp);

@@ -420,7 +420,7 @@ static void test_b5_placeholder_v_repl_guard(const char *tmpdir) {
     char vbuf[256];
     snprintf(vbuf, sizeof(vbuf), "33333333-3333-4333-8333-333333333333:0:%016llx=0@5000",
              (unsigned long long)aaReplidTag64(r3));
-    aaRecordPeerAck(&id2, 2, 5000, vbuf, r2, 0, 0, 2, NULL);
+    aaRecordPeerAck(&id2, 2, 5000, vbuf, r2, 0, 0, 2, NULL, NULL);
 
     /* Dedup-only placeholder (offset=0, durable_offset=0, epoch=0, zero replid) allows idle horizon. */
     aaOriginOffset *dv = aaGetOrCreateVRepl(&id3, 3);
@@ -572,16 +572,16 @@ static void test_b5_unfence_save_failure_keeps_conflict(const char *tmpdir) {
     char vbuf[512];
     snprintf(vbuf, sizeof(vbuf), "33333333-3333-4333-8333-333333333333:1:%016llx=10@1000",
              (unsigned long long)aaReplidTag64(r3a));
-    aaRecordPeerAck(&id2, 2, 1000, vbuf, r2, 1, 0, 2, NULL);
+    aaRecordPeerAck(&id2, 2, 1000, vbuf, r2, 1, 0, 2, NULL, NULL);
     snprintf(vbuf, sizeof(vbuf), "33333333-3333-4333-8333-333333333333:1:%016llx=20@2000",
              (unsigned long long)aaReplidTag64(r3b));
-    aaRecordPeerAck(&id2, 2, 2000, vbuf, r2, 1, 0, 2, NULL);
+    aaRecordPeerAck(&id2, 2, 2000, vbuf, r2, 1, 0, 2, NULL, NULL);
     assert(p2->acked_origin_count == 1 && p2->acked_origins[0].conflict == 1 && p2->acked_origins[0].acked_hlc == 0);
 
     /* Attempt sync-gen unfence while aaLineageConfSaveAtomic fails -> conflict MUST stay 1. */
     p2->reintegration_fenced = 1;
     p2->pending_sync_gen = 9;
-    aaRecordPeerAck(&id2, 2, 3000, vbuf, r2, 1, 9, 2, NULL);
+    aaRecordPeerAck(&id2, 2, 3000, vbuf, r2, 1, 9, 2, NULL, NULL);
     assert(p2->reintegration_fenced == 1);
     assert(p2->acked_origin_count == 1 && p2->acked_origins[0].conflict == 1);
     printf("  PASS T-B5-2 failed_unfence_preserves_conflict\n");
