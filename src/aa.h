@@ -35,6 +35,7 @@ extern hashtableType aaTtlMetaKVStoreType;
 
 /* Heap-allocated per-client Active-Active state (NULL when AA disabled/inactive) */
 struct aaFullSyncSender;
+struct rdbIncrLoadState;
 
 typedef struct aaMultiSubOp {
     uint8_t sub_op_type;
@@ -648,6 +649,19 @@ void aaCleanupTempFiles(void);
 void aaAbortActiveFullSyncSenders(void);
 int aaTryReapFullSyncChild(pid_t pid, int exitcode, int bysignal);
 void fullsyncAACommand(struct client *c);
+
+typedef struct aaIncrRdbLoadState {
+    aaPeerLink *link;
+    aaShardId peer_shard_id;
+    uint16_t peer_deployment_id;
+    sds tmpfile;
+    struct rdbIncrLoadState *rdb_state;
+    long long timer_id;
+    int is_destructive;
+    int aborted;
+} aaIncrRdbLoadState;
+
+void aaCancelIncrRdbLoad(void);
 void aaCommand(client *c);
 void psyncAACommand(client *c);
 

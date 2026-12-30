@@ -1982,6 +1982,9 @@ typedef struct aaHoldBatch {
     sds frame;
 } aaHoldBatch;
 
+#define AA_REJOIN_DESTRUCTIVE 0
+#define AA_REJOIN_MERGE_POST_GC 1
+
 struct valkeyServer {
     /* General */
     pid_t pid;                                        /* Main process pid. */
@@ -2760,6 +2763,12 @@ struct valkeyServer {
     int aa_max_concurrent_fullsyncs;
     long long aa_fullsync_stall_timeout_ms;
     unsigned long long aa_max_fullsync_rdb_bytes;
+    long long aa_fullsync_load_budget_us;
+    int aa_fullsync_load_max_keys;
+    int aa_fenced_rejoin_policy;
+    char *aa_fenced_rejoin_dump_path;
+    struct aaIncrRdbLoadState *aa_incr_load;
+    uint64_t aa_fenced_drops_total;
     int aa_active_fullsyncs;
     size_t aa_fullsync_last_cow_size;
     size_t aa_fullsync_current_cow_peak;
