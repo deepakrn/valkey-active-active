@@ -139,6 +139,7 @@ uint64_t aaEstimateCommandHlcTicks(struct client *c);
 int aaCanReserveCommandHlc(struct client *c, int is_exec);
 void aaMultiFreeClientBatch(struct client *c);
 void aaMultiFreeSubOps(aaMultiSubOp *ops, size_t count);
+long long aaGetTlsCertExpirySeconds(void);
 int aaGetSlotFlushMeta(struct serverDb *db, int slot, aaSlotFlushMeta *out);
 int aaSetSlotFlushMeta(struct serverDb *db, int slot, uint64_t hlc, uint16_t deployment_id, uint64_t epoch);
 void aaMaxFlushMetaForKey(struct serverDb *db, sds key, uint64_t *out_hlc, uint16_t *out_deployment);
@@ -547,6 +548,9 @@ void aaPeerTriggerOverflowCapBackoff(aaPeerLink *link, const char *detail);
 void aaConnectPeerLink(aaPeerLink *link);
 void aaCron(void);
 
+sds aaFormatVReplString(int durable_only);
+sds aaFormatVRepl2String(int durable_only);
+void aaCommand(client *c);
 void psyncAACommand(client *c);
 
 #endif /* VALKEY_AA_H */
