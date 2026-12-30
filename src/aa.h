@@ -461,6 +461,10 @@ void aaFreePeerLink(aaPeerLink *link);
 void aaSeedClusterPeersConfig(void);
 void aaSetLinkError(aaPeerLink *link, aaKnownPeer *kp, const char *msg);
 long long aaNextJitteredBackoff(long long *cur_ms);
+ssize_t aaRespNextMultibulkLen(const char *buf, size_t len);
+int aaPeerDrainOnlineRecvBuf(aaPeerLink *link);
+void aaParseStreamStartHeader(aaPeerLink *link, const char *line_after_uuid, int is_fullsync);
+void aaPeerTriggerOverflowCapBackoff(aaPeerLink *link, const char *detail);
 
 void psyncAACommand(client *c);
 
