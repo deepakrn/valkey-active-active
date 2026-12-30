@@ -2713,6 +2713,7 @@ struct valkeyServer {
     uint64_t aa_frames_recv_total;
     uint64_t aa_frames_sent_total;
     uint64_t aa_overflow_drop_total;
+    uint64_t aa_fork_detected_total;
     uint64_t aa_lww_remote_won_total;
     uint64_t aa_lww_remote_lost_total;
     uint64_t aa_type_clash_total;
