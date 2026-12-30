@@ -74,7 +74,9 @@ AA_STATIC_ASSERT(sizeof(aaShardId) == AA_SHARD_ID_WIRE_BYTES, "aaShardId must be
 #define AA_SEEN_MASK_MAX_DEPLOYMENT     64U
 #define AA_DEPLOYMENT_HAS_MASK_BIT(reg) ((reg) >= 1U && (reg) <= AA_SEEN_MASK_MAX_DEPLOYMENT)
 #define AA_DEPLOYMENT_MASK_BIT(reg)     (1ULL << ((uint32_t)(reg) - 1U))
-#define AA_MAX_DEPLOYMENT_OVERFLOW      64U /* 64 * 2 B = 128 B max wire-only trailer */
+#define AA_MAX_DEPLOYMENT_OVERFLOW      64U   /* 64 * 2 B = 128 B max LE16 wire-only trailer */
+#define AA_DEPLOYMENT_OVERFLOW_BITMAP_BYTES 8192U /* 65,536-bit wire-only bitmap for >=65 distinct IDs >=65 */
+#define AA_OV_SLOT_BITMAP_SENTINEL      0xFFU /* bound_overflow_len[i] marker for 8,192 B bitmap slot */
 #define AA_LINEAGE_HISTORY_CAP 8
 #define AA_SLOT_BITMAP_BYTES 2048 /* 16384 bits */
 

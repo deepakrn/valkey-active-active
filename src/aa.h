@@ -139,4 +139,43 @@ sds aaBuildFrameResp(uint8_t op_type,
                      robj **sub_argv,
                      int sub_argc);
 
+/* Wire-only seen-region overflow helpers (regions >= 65) */
+typedef struct aaDeploymentOverflowSet {
+    uint16_t list[AA_MAX_DEPLOYMENT_OVERFLOW]; /* Used when !is_bitmap (0..64 entries) */
+    size_t len;                                /* 0..64 when !is_bitmap; popcount (>=65) when is_bitmap */
+    uint8_t *bitmap;                           /* Heap 8,192 B when is_bitmap == 1; byte = id>>3, bit = 1<<(id&7) */
+    int is_bitmap;
+} aaDeploymentOverflowSet;
+
+void aaOverflowSetInit(aaDeploymentOverflowSet *set);
+void aaOverflowSetFree(aaDeploymentOverflowSet *set);
+int aaOverflowSetContains(const aaDeploymentOverflowSet *set, uint16_t target);
+int aaOverflowSetMerge(const aaDeploymentOverflowSet *a,
+                       const uint16_t *b_list,
+                       size_t b_len,
+                       uint16_t extra_reg,
+                       aaDeploymentOverflowSet *out);
+void aaOverflowSetRemove(aaDeploymentOverflowSet *set, uint16_t target);
+int aaOverflowParseWire(const uint8_t *buf, size_t len, aaDeploymentOverflowSet *out);
+int aaDeploymentOverflowContains(const uint16_t *ov, size_t count, uint16_t target);
+int aaDeploymentOverflowMerge(const uint16_t *a,
+                          size_t a_len,
+                          const uint16_t *b,
+                          size_t b_len,
+                          uint16_t extra_reg,
+                          uint16_t out[AA_MAX_DEPLOYMENT_OVERFLOW],
+                          size_t *out_len);
+int aaExtractHdrFromRawFrame(const char *buf, size_t len, size_t *out_hdr_off, aaFrameHdrV4 *out_hdr);
+int aaAppendDeploymentOverflowSetToFrame(const char *canon,
+                                         size_t len,
+                                         const aaDeploymentOverflowSet *in_ov,
+                                         uint16_t extra_reg,
+                                         sds *out_wire);
+int aaAppendDeploymentOverflowToFrame(const char *canon,
+                                  size_t len,
+                                  const uint16_t *in_overflow,
+                                  size_t in_count,
+                                  uint16_t extra_reg,
+                                  sds *out_wire);
+
 #endif /* VALKEY_AA_H */
