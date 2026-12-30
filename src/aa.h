@@ -283,5 +283,6 @@ int aaEmitFrame(uint8_t op_type,
                 robj **sub_argv,
                 int sub_argc);
 int aaEmitSlotFlushEpoch(struct serverDb *db, int slot, uint64_t hlc, uint16_t deployment_id, uint64_t epoch);
+void psyncAACommand(client *c);
 
 #endif /* VALKEY_AA_H */
