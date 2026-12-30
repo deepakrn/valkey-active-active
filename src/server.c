@@ -5750,6 +5750,7 @@ int finishShutdown(void) {
     }
 
     aaAbortActiveFullSyncSenders();
+    aaCancelIncrRdbLoad();
 
     /* Create a new RDB file before exiting. */
     if ((server.saveparamslen > 0 && !nosave) || save) {
