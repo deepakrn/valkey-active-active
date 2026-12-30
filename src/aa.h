@@ -305,6 +305,8 @@ void aaStagePendingPostSyncPromote(const aaShardId *shard_id,
                                    uint64_t last_contig_hlc);
 void aaRdbCommitPendingPostSyncPromote(void);
 void aaRdbDiscardPendingPostSyncPromote(void);
+void aaSchedulePostFullSyncAofRewrite(void);
+void aaOnPostFullSyncAofRewriteDone(int success);
 int aaIsOriginPendingPostSyncPromote(const aaShardId *shard_id);
 
 /* Retired CRDT writer identity persisted until post-retirement GC sweep completes */
@@ -454,6 +456,7 @@ sds aaFormatVReplString(int durable_only);
 sds aaFormatVRepl2String(int durable_only);
 sds aaFormatVRepl2StringForFlush(int promote_durable);
 void aaApplyAofLineageHeader(const char *vrepl, size_t vrepl_len, const char *vrepl2, size_t vrepl2_len);
+void aaOnDurableCommit(uint64_t committed_seq, int partial_err);
 void aaCommand(client *c);
 void psyncAACommand(client *c);
 

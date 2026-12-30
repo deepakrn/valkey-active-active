@@ -5238,6 +5238,36 @@ int processCommand(client *c) {
         return C_OK;
     }
     if (server.aa_enabled && !c->flag.icr_peer && !c->flag.primary && !c->slot_migration_job &&
+        c->id != CLIENT_ID_AOF && c->cmd->proc != aaframeCommand && c->cmd->proc != psyncAACommand &&
+        c->cmd->proc != aaCommand && c->cmd->proc != replconfCommand &&
+        (is_exec || is_write_command)) {
+        if (server.aa_max_outbound_hold_bytes > 0 &&
+            (server.aa_sim_fsync_hold || (server.aof_state != AOF_OFF && server.aof_fsync == AOF_FSYNC_ALWAYS))) {
+            size_t est_bytes = c->argv_len_sum + 160;
+            if (is_exec && c->mstate) {
+                est_bytes = 0;
+                for (int mi = 0; mi < c->mstate->count; mi++) {
+                    est_bytes += 160;
+                    for (int ai = 0; ai < c->mstate->commands[mi].argc; ai++) {
+                        robj *a = c->mstate->commands[mi].argv[ai];
+                        est_bytes += (a->encoding == OBJ_ENCODING_INT) ? 24 : stringObjectLen(a) + 16;
+                    }
+                }
+            }
+            if (server.aa_outbound_hold_bytes >= server.aa_max_outbound_hold_bytes ||
+                server.aa_outbound_hold_bytes + est_bytes > server.aa_max_outbound_hold_bytes) {
+                if (is_exec) discardTransaction(c);
+                rejectCommandFormat(c, 1, "-ERR AA AOF durable hold cap exceeded");
+                return C_OK;
+            }
+        } else if (server.aa_max_outbound_hold_bytes > 0 &&
+                   server.aa_outbound_hold_bytes >= server.aa_max_outbound_hold_bytes) {
+            if (is_exec) discardTransaction(c);
+            rejectCommandFormat(c, 1, "-ERR AA AOF durable hold cap exceeded");
+            return C_OK;
+        }
+    }
+    if (server.aa_enabled && !c->flag.icr_peer && !c->flag.primary && !c->slot_migration_job &&
         c->id != CLIENT_ID_AOF && c->cmd->proc != aaframeCommand &&
         (is_exec || is_write_command) && aaHlcBorrowExhausted()) {
         server.aa_clock.borrow_stalls_total++;
@@ -7231,6 +7261,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                             "ttl_meta_count:%zu\r\n"
                             "applied_hlc_watermark:%llu\r\n"
                             "durable_hlc_watermark:%llu\r\n"
+                            "outbound_hold_bytes:%zu\r\n"
                             "aa_backlog_total_bytes:%zu\r\n"
                             "frames_sent_total:%llu\r\n"
                             "frames_recv_total:%llu\r\n"
@@ -7265,6 +7296,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                             ttl_metas,
                             (unsigned long long)server.aa_applied_hlc_watermark,
                             (unsigned long long)server.aa_durable_hlc_watermark,
+                            server.aa_outbound_hold_bytes,
                             server.aa_backlog_total_bytes,
                             (unsigned long long)server.aa_frames_sent_total,
                             (unsigned long long)server.aa_frames_recv_total,
