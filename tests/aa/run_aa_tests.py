@@ -4365,6 +4365,148 @@ def test_orset_concurrent_srem_vs_del_and_del_deployment() -> None:
             assert c1.cmd("AAFRAME", add_hdr, "os:ooo", add_delta) == "OK"
             assert "late_m" not in c1.cmd_str("SMEMBERS", "os:ooo"), "out-of-order REM_V2 resurrected member"
 
+
+def _encode_uleb128(val: int) -> bytes:
+    out = bytearray()
+    while True:
+        b = val & 0x7F
+        val >>= 7
+        if val:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            return bytes(out)
+
+def test_hash_equal_hlc_reset_tiebreak_and_hsetex() -> None:
+    with (
+        ValkeyNode(deployment_id=1, load_crdt=True) as n1,
+        ValkeyNode(deployment_id=2, load_crdt=True) as n2,
+    ):
+        connect_mesh([n1, n2])
+        with n1.client() as c1, n2.client() as c2:
+            c1.cmd("HSET", "hs:k", "f1", "v1")
+            c1.cmd("HINCRBY", "hs:k", "cnt", "5")
+            c2.cmd("HINCRBY", "hs:k", "cnt", "7")
+            c1.cmd("HSETEX", "hs:k", "EX", "60", "FIELDS", "1", "tf", "tv")
+            wait_until(
+                lambda: c1.cmd_str("HGET", "hs:k", "cnt") == "12"
+                and c2.cmd_str("HGET", "hs:k", "cnt") == "12"
+                and c2.cmd_str("HGET", "hs:k", "tf") == "tv"
+                and c2.cmd("HTTL", "hs:k", "FIELDS", "1", "tf")[0] > 0,
+                timeout=6.0,
+                desc="Hash HINCRBY + HSETEX convergence",
+            )
+
+            # Equal-HLC reset tie-break across remote regions 3 < 4 regardless of arrival order.
+            tie_hlc = hlc_pack(int(time.time() * 1000) + 50, 3)
+            tomb_o3 = pack_aaframe_hdr_v4(
+                AA_OP_TOMBSTONE, deployment_id=3, dbid=0, flags=0, hlc=tie_hlc, shard_id=make_test_uuid(3),
+                origin_replid="3" * 40, origin_offset=20,
+            )
+            tomb_o4 = pack_aaframe_hdr_v4(
+                AA_OP_TOMBSTONE, deployment_id=4, dbid=0, flags=0, hlc=tie_hlc, shard_id=make_test_uuid(4),
+                origin_replid="4" * 40, origin_offset=20,
+            )
+            assert c1.cmd("AAFRAME", tomb_o4, "DEL", "hs:k") == "OK"
+            assert c1.cmd("AAFRAME", tomb_o3, "DEL", "hs:k") == "OK"
+            assert c2.cmd("AAFRAME", tomb_o3, "DEL", "hs:k") == "OK"
+            assert c2.cmd("AAFRAME", tomb_o4, "DEL", "hs:k") == "OK"
+            assert c1.cmd("HGETALL", "hs:k") == []
+            assert c2.cmd("HGETALL", "hs:k") == []
+            m1 = c1.cmd_str("AA", "META", "hs:k")
+            m2 = c2.cmd_str("AA", "META", "hs:k")
+            assert (m1.startswith("live ") or m1.startswith("tombstone ")) and "deployment=4" in m1, (
+                f"expected winning deployment=4 on n1, got {m1!r}"
+            )
+            assert (m2.startswith("live ") or m2.startswith("tombstone ")) and "deployment=4" in m2, (
+                f"expected winning deployment=4 on n2, got {m2!r}"
+            )
+
+def test_hincrbyfloat_nan_rollback() -> None:
+    """HINCRBYFLOAT nan/inf must roll back atomically without leaving keys, wiping HF_STR, or resurrecting tombstones."""
+    with ValkeyNode(deployment_id=1, load_crdt=True) as n1:
+        with n1.client() as c:
+            # 1) Missing key stays absent.
+            expect_resp_error(lambda: c.cmd("HINCRBYFLOAT", "hf:miss", "f", "nan"), "not a valid float", "missing key nan")
+            assert c.cmd("EXISTS", "hf:miss") == 0
+
+            # 2) Existing HF_STR field value untouched.
+            assert c.cmd("HSET", "hf:str", "f", "12.5") == 1
+            expect_resp_error(lambda: c.cmd("HINCRBYFLOAT", "hf:str", "f", "nan"), "not a valid float", "HF_STR nan")
+            assert c.cmd_str("HGET", "hf:str", "f") == "12.5"
+            expect_resp_error(lambda: c.cmd("HINCRBYFLOAT", "hf:str", "f", "inf"), "not a valid float", "HF_STR inf")
+            assert c.cmd_str("HGET", "hf:str", "f") == "12.5"
+
+            # 3) Field with HSETEX TTL preserves both value and TTL after failed nan increment.
+            assert c.cmd("HSETEX", "hf:ttl", "EX", "60", "FIELDS", "1", "f", "3.25") == 1
+            expect_resp_error(lambda: c.cmd("HINCRBYFLOAT", "hf:ttl", "f", "nan"), "not a valid float", "TTL field nan")
+            assert c.cmd_str("HGET", "hf:ttl", "f") == "3.25"
+            assert c.cmd("HTTL", "hf:ttl", "FIELDS", "1", "f")[0] > 10
+
+            # 4) Tombstoned field stays deleted (not resurrected) after failed nan increment.
+            assert c.cmd("HSET", "hf:tomb", "f", "7.0") == 1
+            assert c.cmd("HDEL", "hf:tomb", "f") == 1
+            expect_resp_error(lambda: c.cmd("HINCRBYFLOAT", "hf:tomb", "f", "nan"), "not a valid float", "tomb field nan")
+            assert c.cmd("HGET", "hf:tomb", "f") is None
+            assert c.cmd("HLEN", "hf:tomb") == 0
+
+def test_hash_pn_base_and_archive() -> None:
+    """HSET base '42' + HINCRBY 5 converges to 47 on both nodes, and Hash OP_ARCHIVE preserves AA META hlc."""
+    with (
+        ValkeyNode(deployment_id=1, load_crdt=True) as n1,
+        ValkeyNode(deployment_id=2, load_crdt=True) as n2,
+    ):
+        connect_mesh([n1, n2])
+        with n1.client() as c1, n2.client() as c2:
+            assert c1.cmd("HSET", "hpn:k", "f", "42") == 1
+            wait_until(lambda: c2.cmd_str("HGET", "hpn:k", "f") == "42", timeout=6.0, desc="HSET 42 replicated")
+            assert c1.cmd("HINCRBY", "hpn:k", "f", "5") == 47
+            wait_until(lambda: c2.cmd_str("HGET", "hpn:k", "f") == "47", timeout=6.0, desc="HINCRBY 5 kept base 42")
+            assert c1.cmd_str("HGET", "hpn:k", "f") == "47"
+
+            # Hash-wrapped 78 B OP_ARCHIVE with high fold_hlc must NOT advance whole-key aaKeyMeta.hlc.
+            meta_before = c2.cmd_str("AA", "META", "hpn:k")
+            hlc_before = int(meta_before.split("hlc=", 1)[1].split(" ", 1)[0])
+            fold_hlc = hlc_before + hlc_pack(500, 1)
+            arch_inner = struct.pack(
+                "<BQHHQQ16s16sQQB",
+                PN_DELTA_OP_ARCHIVE,
+                0,
+                0,
+                9,
+                0,
+                0xCAFEBABE12345678,
+                (0).to_bytes(16, "little"),
+                (0).to_bytes(16, "little"),
+                hlc_before,
+                fold_hlc,
+                0,
+            )
+            assert len(arch_inner) == PN_DELTA_ARCHIVE_BYTES
+            h_payload = (
+                bytes([0x13])
+                + struct.pack("<QH", 0, 0)
+                + _encode_uleb128(1)
+                + b"f"
+                + _encode_uleb128(len(arch_inner))
+                + arch_inner
+            )
+            h_hdr = pack_aaframe_hdr_v4(
+                AA_OP_CRDT_DELTA,
+                deployment_id=1,
+                dbid=0,
+                flags=(3 << AA_FLAG_CRDT_TYPE_SHIFT),
+                hlc=fold_hlc,
+                shard_id=n1.fetch_shard_id(),
+                origin_replid=c1.aa_info()["aa_origin_replid"],
+                origin_offset=99999,
+            )
+            assert c2.cmd("AAFRAME", h_hdr, "hpn:k", h_payload) == "OK"
+            meta_after = c2.cmd_str("AA", "META", "hpn:k")
+            hlc_after = int(meta_after.split("hlc=", 1)[1].split(" ", 1)[0])
+            assert hlc_after == hlc_before, f"Hash OP_ARCHIVE bumped whole-key hlc: {hlc_before} -> {hlc_after}"
+            assert c2.cmd_str("HGET", "hpn:k", "f") == "47"
+
 TESTS: List[Tuple[str, Callable[[], None]]] = [
     ("mesh-hop-v1", test_mesh_v2_hop_overflow_and_v1_gate),
     ("force-fullsync", test_persisted_force_fullsync_across_restart),
@@ -4414,6 +4556,9 @@ TESTS: List[Tuple[str, Callable[[], None]]] = [
     ("pncounter-128", test_pncounter_128bit_and_overflow_e2e),
     ("sticky-zombie-crdt-borrow", test_sticky_zombie_fence_and_crdt_borrow_gate),
     ("orset-del-deployment", test_orset_concurrent_srem_vs_del_and_del_deployment),
+    ("hash-tiebreak", test_hash_equal_hlc_reset_tiebreak_and_hsetex),
+    ("hincrbyfloat-nan-rollback", test_hincrbyfloat_nan_rollback),
+    ("hash-pn-base-and-archive", test_hash_pn_base_and_archive),
 ]
 
 
@@ -4424,7 +4569,7 @@ def main() -> int:
     parser.add_argument("--filter", default="", help="Only run tests whose ID or name contains this substring")
     args = parser.parse_args()
 
-    verify_binaries_exist(require_check_rdb=True, require_check_aof=True, require_crdt_module=True)
+    verify_binaries_exist()
     selected = [
         (cid, fn)
         for cid, fn in TESTS

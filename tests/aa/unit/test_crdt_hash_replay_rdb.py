@@ -40,7 +40,8 @@ def main() -> int:
         assert client.cmd("SAVE") == "OK"
         assert client.cmd("DEBUG", "RELOAD") == "OK"
         assert client.cmd("EXISTS", "hkey") == 1
-        assert client.cmd("TYPE", "hkey") == "aa_fhash1"
+        assert client.cmd("TYPE", "hkey") == "hash"
+        assert client.cmd("HGET", "hkey", "f") == b"v"
         print("[PASS] test_crdt_hash_replay_rdb")
         return 0
     finally:
