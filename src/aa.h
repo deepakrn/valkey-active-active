@@ -156,4 +156,44 @@ int aaAppendDeploymentOverflowToFrame(const char *canon,
                                   uint16_t extra_reg,
                                   sds *out_wire);
 
+/* Rolling canonical frame backlog per origin shard stream */
+typedef struct aaOriginBacklog {
+    aaShardId shard_id;
+    uint16_t deployment_id;
+    char active_replid[AA_REPLID_SIZE + 1];
+    uint64_t failover_epoch;
+    aaLineageHistEntry history[AA_LINEAGE_HISTORY_CAP];
+    int hist_head;
+    int hist_count;
+    char *buf;
+    size_t cap;
+    uint64_t start_offset;
+    uint64_t end_offset;
+    uint64_t latest_hlc;
+    uint64_t *bounds;
+    uint16_t **bound_overflow;   /* Lazily allocated on first >=65-deployment frame (0 B for <=64 deployments) */
+    uint8_t *bound_overflow_len; /* Parallel counts (0..AA_MAX_DEPLOYMENT_OVERFLOW) */
+    size_t bound_head;
+    size_t bound_count;
+    size_t bound_cap;
+} aaOriginBacklog;
+
+aaOriginBacklog *aaFindOriginBacklog(const aaShardId *shard_uuid);
+aaOriginBacklog *aaGetOrCreateOriginBacklog(const aaShardId *shard_uuid, uint16_t deployment_id);
+int aaBacklogMatchesLineage(const aaOriginBacklog *b, const char *replid, uint64_t epoch, uint64_t off);
+int aaBacklogHasBoundary(const aaOriginBacklog *b, uint64_t off);
+void aaBacklogAppendEx(const aaShardId *shard_uuid,
+                       uint16_t deployment_id,
+                       const char *data,
+                       size_t len,
+                       uint64_t hlc,
+                       uint64_t canon_end_offset,
+                       const char *origin_replid,
+                       uint64_t failover_epoch,
+                       const uint16_t *overflow,
+                       size_t overflow_len);
+void aaBacklogAppend(const aaShardId *shard_uuid, uint16_t deployment_id, const char *data, size_t len, uint64_t hlc);
+void aaBacklogCopyBytes(const aaOriginBacklog *b, uint64_t off, char *dst, size_t len);
+int aaWriteAllFd(int fd, const char *buf, size_t len);
+
 #endif /* VALKEY_AA_H */
