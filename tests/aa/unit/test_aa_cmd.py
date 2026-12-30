@@ -121,7 +121,7 @@ def main():
             kv = parse_kv(body)
             assert kv["aa_enabled"] == "0"
             t, msg = cmd(s, "AA", "UNKNOWN")
-            assert t == "-" and "unknown AA subcommand" in msg
+            assert t == "-" and "syntax error" in msg
             print("  PASS disabled_aa_info")
 
         with_server(bin_path, td, ["--aa-enabled", "no"], check_disabled)
@@ -132,6 +132,7 @@ def main():
             kv = parse_kv(body)
             assert kv["aa_enabled"] == "1"
             assert kv["aa_proto_version"] == "4"
+            assert kv["aa_deployment_id"] == "1"
             assert kv["aa_region_id"] == "1"
             assert kv["aa_shard_id"] == SELF_UUID
             assert kv["aa_shard_id_kind"] == "uuid4"
@@ -144,7 +145,7 @@ def main():
             assert t == "$" and m.startswith(b"live hlc=") and b"deployment=1" in m, m
             assert cmd(s, "PEXPIRE", "k1", "60000") == (":", 1)
             t, m = cmd(s, "AA", "META", "k1")
-            assert t == "$" and b"ttl_hlc=" in m and b"persisted=0" in m, m
+            assert t == "$" and b"ttl_hlc=" in m and b"ttl_deployment=1" in m and b"persisted=0" in m, m
             assert cmd(s, "DEL", "k1") == (":", 1)
             t, m = cmd(s, "AA", "META", "k1")
             assert t == "$" and m.startswith(b"tombstone hlc="), m

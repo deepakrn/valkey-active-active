@@ -2721,6 +2721,7 @@ struct valkeyServer {
     char *aa_peer_allowed_sans;
     aaShardId aa_shard_id;
     char *aa_lineage_filename;
+    int aa_debug_sim_fenced;
     int aa_zombie_write_fenced;
     int aa_zombie_fenced;
     int aa_topology_fenced;
