@@ -204,6 +204,18 @@ int aaOnClusterReset(int hard) {
             server.aa_shard_id = new_id;
         }
     }
+    if (server.db) {
+        for (int i = 0; i < server.dbnum; i++) {
+            if (server.db[i]) {
+                aaResetDbState(server.db[i], 1, 0);
+                server.db[i]->aa_hlc_flush = 0;
+                server.db[i]->aa_flush_deployment = 0;
+                server.db[i]->aa_db_epoch = 0;
+            }
+        }
+    }
+    server.aa_global_hlc_flush = 0;
+    server.aa_global_flush_deployment = 0;
     server.aa_emitted_at_epoch = 0;
     server.aa_last_emitted_epoch = 0;
     server.aa_failover_grace_until = 0;
@@ -231,6 +243,102 @@ int aaOnSelfClusterShardIdChanged(const char *old_hex40, const char *new_hex40) 
     return C_OK;
 }
 
+/* ---------- Tombstone & TTL-meta kvstore helpers ---------- */
+
+static const void *aaTombstoneEntryGetKey(const void *entry) {
+    const aaTombstone *t = entry;
+    return t->key_data + t->key_hdr_size;
+}
+
+static void aaTombstoneDestructor(void *entry) {
+    /* BIO lazyfree threads can invoke entry destructors concurrently with the
+     * main thread, so decrement aa_tombstone_mem with a saturating C11 CAS loop
+     * instead of a non-atomic read-modify-write or underflowing subtraction. */
+    aaTombstone *t = entry;
+    size_t sz = zmalloc_size(t);
+    size_t cur = atomic_load_explicit(&server.aa_tombstone_mem, memory_order_relaxed);
+    while (1) {
+        size_t next = (cur >= sz) ? (cur - sz) : 0;
+        if (atomic_compare_exchange_weak_explicit(&server.aa_tombstone_mem, &cur, next,
+                                                  memory_order_relaxed, memory_order_relaxed))
+            break;
+    }
+    zfree(t);
+}
+
+hashtableType aaTombstoneKVStoreType = {
+    .entryGetKey = aaTombstoneEntryGetKey,
+    .hashFunction = dictSdsHash,
+    .keyCompare = dictSdsKeyCompare,
+    .entryDestructor = aaTombstoneDestructor,
+    .rehashingStarted = kvstoreHashtableRehashingStarted,
+    .rehashingCompleted = kvstoreHashtableRehashingCompleted,
+    .trackMemUsage = kvstoreHashtableTrackMemUsage,
+    .getMetadataSize = kvstoreHashtableMetadataSize,
+};
+
+static const void *aaTtlMetaEntryGetKey(const void *entry) {
+    const aaTtlMeta *m = entry;
+    return m->key_data + m->key_hdr_size;
+}
+
+static void aaTtlMetaDestructor(void *entry) {
+    zfree(entry);
+}
+
+hashtableType aaTtlMetaKVStoreType = {
+    .entryGetKey = aaTtlMetaEntryGetKey,
+    .hashFunction = dictSdsHash,
+    .keyCompare = dictSdsKeyCompare,
+    .entryDestructor = aaTtlMetaDestructor,
+    .rehashingStarted = kvstoreHashtableRehashingStarted,
+    .rehashingCompleted = kvstoreHashtableRehashingCompleted,
+    .trackMemUsage = kvstoreHashtableTrackMemUsage,
+    .getMetadataSize = kvstoreHashtableMetadataSize,
+};
+
+static aaTombstone *aaAllocTombstone(const char *key, size_t key_len, uint64_t delete_hlc, uint16_t deployment_id, uint8_t flags) {
+    char sds_type = sdsReqType(key_len);
+    size_t sds_sz = sdsReqSize(key_len, sds_type);
+    size_t usable = 0;
+    aaTombstone *t = zmalloc_usable(sizeof(aaTombstone) + sds_sz, &usable);
+    t->delete_hlc = delete_hlc;
+    t->deployment_id = deployment_id;
+    t->flags = flags;
+    t->key_hdr_size = (uint8_t)sdsHdrSize(sds_type);
+    sdswrite(t->key_data, sds_sz, sds_type, key, key_len);
+    atomic_fetch_add_explicit(&server.aa_tombstone_mem, usable, memory_order_relaxed);
+    return t;
+}
+
+static aaTtlMeta *aaAllocTtlMeta(const char *key, size_t key_len, uint64_t ttl_hlc, uint16_t deployment_id, uint8_t persisted) {
+    char sds_type = sdsReqType(key_len);
+    size_t sds_sz = sdsReqSize(key_len, sds_type);
+    aaTtlMeta *m = zmalloc(sizeof(aaTtlMeta) + sds_sz);
+    m->ttl_hlc = ttl_hlc;
+    m->deployment_id = deployment_id;
+    m->persisted = persisted;
+    m->key_hdr_size = (uint8_t)sdsHdrSize(sds_type);
+    sdswrite(m->key_data, sds_sz, sds_type, key, key_len);
+    return m;
+}
+
+static int aaKeyIndex(const char *key, size_t key_len) {
+    return server.cluster_enabled ? (int)keyHashSlot((char *)key, (int)key_len) : 0;
+}
+
+/* Stack sds wrapper for read lookups without heap allocs when key_len fits. */
+static sds aaTempSds(const char *key, size_t key_len, char *stack_buf, size_t stack_cap, sds *heap_out) {
+    *heap_out = NULL;
+    char sds_type = sdsReqType(key_len);
+    size_t need = sdsReqSize(key_len, sds_type);
+    if (need <= stack_cap) {
+        return sdswrite(stack_buf, need, sds_type, key, key_len);
+    }
+    *heap_out = sdsnewlen(key, key_len);
+    return *heap_out;
+}
+
 /* ---------- Lifecycle & Startup Validation ---------- */
 
 void aaInitServer(void) {
@@ -242,11 +350,14 @@ void aaInitServer(void) {
     memset(server.aa_failover_former_primary, 0, sizeof(server.aa_failover_former_primary));
     server.aa_last_emitted_epoch = 0;
     server.aa_emitted_at_epoch = 0;
+    server.aa_global_hlc_flush = 0;
+    server.aa_global_flush_deployment = 0;
     server.aa_failover_epoch = 0;
     server.aa_duplicate_shard_id_total = 0;
     server.aa_same_deployment_tie_total = 0;
     server.aa_pfcount_suppressed_total = 0;
     server.aa_unsafe_fallback_total = 0;
+    atomic_store_explicit(&server.aa_tombstone_mem, 0, memory_order_relaxed);
     if (server.aa_enabled) {
         /* Slot 0 MUST register before Slot 1 (BgIteration) so aaKeyMeta stays at offset 0. */
         objectRegisterMetadataSlot(AA_META_SLOT_KEY, sizeof(aaKeyMeta));
@@ -286,6 +397,56 @@ void aaCheckPreClusterStartupConfig(void) {
 void aaCheckStartupConfig(void) {
     if (!server.aa_enabled) return;
     aaCheckPreClusterStartupConfig();
+}
+
+void aaFreeServerState(void) {
+    if (server.db) {
+        for (int i = 0; i < server.dbnum; i++) {
+            if (server.db[i]) aaFreeDb(server.db[i]);
+        }
+    }
+}
+
+void aaInitDb(serverDb *db) {
+    if (!server.aa_enabled) {
+        db->tombstones = NULL;
+        db->ttl_meta = NULL;
+        db->aa_db_epoch = 0;
+        db->aa_hlc_flush = 0;
+        db->aa_flush_deployment = 0;
+        db->aa_slot_flush_meta = NULL;
+        return;
+    }
+    int slot_bits = server.cluster_enabled ? CLUSTER_SLOT_MASK_BITS : 0;
+    int flags = KVSTORE_ALLOCATE_HASHTABLES_ON_DEMAND;
+    if (server.cluster_enabled) flags |= KVSTORE_FREE_EMPTY_HASHTABLES;
+
+    db->tombstones = kvstoreCreate(&aaTombstoneKVStoreType, slot_bits, flags);
+    db->ttl_meta = kvstoreCreate(&aaTtlMetaKVStoreType, slot_bits, flags);
+    db->aa_db_epoch = 0;
+    db->aa_hlc_flush = 0;
+    db->aa_flush_deployment = 0;
+    db->aa_slot_flush_meta = NULL;
+}
+
+void aaFreeDb(serverDb *db) {
+    if (db->tombstones) kvstoreRelease(db->tombstones);
+    if (db->ttl_meta) kvstoreRelease(db->ttl_meta);
+    if (db->aa_slot_flush_meta) zfree(db->aa_slot_flush_meta);
+    db->tombstones = NULL;
+    db->ttl_meta = NULL;
+    db->aa_slot_flush_meta = NULL;
+}
+
+void aaResetDbState(serverDb *db, int clear_kvstores, int async) {
+    if (!db) return;
+    if (clear_kvstores && !async) {
+        if (db->tombstones) kvstoreEmpty(db->tombstones, NULL);
+        if (db->ttl_meta) kvstoreEmpty(db->ttl_meta, NULL);
+    }
+    if (db->aa_slot_flush_meta) {
+        memset(db->aa_slot_flush_meta, 0, sizeof(aaSlotFlushMeta) * CLUSTER_SLOTS);
+    }
 }
 
 /* ---------- Key Metadata & HLC ---------- */
@@ -331,6 +492,156 @@ int aaHlcBorrowExhausted(void) {
     uint16_t prev_log = AA_HLC_LOGICAL(server.aa_clock.last_hlc);
     return (now_u <= prev_ms && prev_log >= AA_HLC_LOGICAL_MASK &&
             server.aa_clock.local_borrowed_ms >= server.aa_max_hlc_borrow_ms);
+}
+
+int aaGetSlotFlushMeta(serverDb *db, int slot, aaSlotFlushMeta *out) {
+    if (!db || !db->aa_slot_flush_meta || slot < 0 || slot >= CLUSTER_SLOTS) return 0;
+    aaSlotFlushMeta *m = &db->aa_slot_flush_meta[slot];
+    if (m->flush_hlc == 0) return 0;
+    if (out) *out = *m;
+    return 1;
+}
+
+int aaSetSlotFlushMeta(serverDb *db, int slot, uint64_t hlc, uint16_t deployment_id, uint64_t epoch) {
+    if (!db || slot < 0 || slot >= CLUSTER_SLOTS || hlc == 0) return 0;
+    if (!db->aa_slot_flush_meta) {
+        db->aa_slot_flush_meta = zcalloc(sizeof(aaSlotFlushMeta) * CLUSTER_SLOTS);
+    }
+    aaSlotFlushMeta *m = &db->aa_slot_flush_meta[slot];
+    if (aaHlcCompare(hlc, deployment_id, m->flush_hlc, m->flush_deployment) > 0) {
+        m->flush_hlc = hlc;
+        m->flush_deployment = deployment_id;
+        if (epoch > m->flush_epoch) m->flush_epoch = epoch;
+        return 1;
+    }
+    return 0;
+}
+
+void aaMaxFlushMetaForKey(serverDb *db, sds key, uint64_t *out_hlc, uint16_t *out_deployment) {
+    if (out_hlc) *out_hlc = 0;
+    if (out_deployment) *out_deployment = 0;
+    if (!db) return;
+    uint64_t best_hlc = db->aa_hlc_flush;
+    uint16_t best_reg = db->aa_flush_deployment;
+    if (!server.cluster_enabled && server.aa_global_hlc_flush > 0 &&
+        aaHlcCompare(server.aa_global_hlc_flush, server.aa_global_flush_deployment, best_hlc, best_reg) > 0) {
+        best_hlc = server.aa_global_hlc_flush;
+        best_reg = server.aa_global_flush_deployment;
+    }
+    if (server.cluster_enabled && db->aa_slot_flush_meta && key) {
+        int slot = (int)keyHashSlot(key, (int)sdslen(key));
+        aaSlotFlushMeta *sm = &db->aa_slot_flush_meta[slot];
+        if (sm->flush_hlc > 0 && aaHlcCompare(sm->flush_hlc, sm->flush_deployment, best_hlc, best_reg) > 0) {
+            best_hlc = sm->flush_hlc;
+            best_reg = sm->flush_deployment;
+        }
+    }
+    if (out_hlc) *out_hlc = best_hlc;
+    if (out_deployment) *out_deployment = best_reg;
+}
+
+/* ---------- Tombstones & TTL Meta ---------- */
+
+void aaTombstoneRecord(serverDb *db, const char *key, size_t key_len, uint64_t delete_hlc, uint16_t deployment_id, uint8_t flags) {
+    if (!db || !db->tombstones || !key) return;
+    int didx = aaKeyIndex(key, key_len);
+    char sbuf[128];
+    sds heap = NULL;
+    sds ksds = aaTempSds(key, key_len, sbuf, sizeof(sbuf), &heap);
+
+    void *existing = NULL;
+    if (kvstoreHashtableFind(db->tombstones, didx, ksds, &existing)) {
+        aaTombstone *cur = existing;
+        if (aaHlcCompare(delete_hlc, deployment_id, cur->delete_hlc, cur->deployment_id) <= 0) {
+            if (heap) sdsfree(heap);
+            return;
+        }
+        kvstoreHashtableDelete(db->tombstones, didx, ksds);
+    }
+    aaTombstone *t = aaAllocTombstone(key, key_len, delete_hlc, deployment_id, flags);
+    bool added = kvstoreHashtableAdd(db->tombstones, didx, t);
+    serverAssert(added);
+    if (heap) sdsfree(heap);
+}
+
+int aaTombstoneFind(serverDb *db, const char *key, size_t key_len, uint64_t *out_hlc, uint16_t *out_deployment_id, uint8_t *out_flags) {
+    if (!db || !db->tombstones || !key || kvstoreSize(db->tombstones) == 0) return 0;
+    int didx = aaKeyIndex(key, key_len);
+    char sbuf[128];
+    sds heap = NULL;
+    sds ksds = aaTempSds(key, key_len, sbuf, sizeof(sbuf), &heap);
+
+    void *entry = NULL;
+    int found = kvstoreHashtableFind(db->tombstones, didx, ksds, &entry) ? 1 : 0;
+    if (found) {
+        aaTombstone *t = entry;
+        if (out_hlc) *out_hlc = t->delete_hlc;
+        if (out_deployment_id) *out_deployment_id = t->deployment_id;
+        if (out_flags) *out_flags = t->flags;
+    }
+    if (heap) sdsfree(heap);
+    return found;
+}
+
+void aaTombstoneRemove(serverDb *db, const char *key, size_t key_len) {
+    if (!db || !db->tombstones || !key || kvstoreSize(db->tombstones) == 0) return;
+    int didx = aaKeyIndex(key, key_len);
+    char sbuf[128];
+    sds heap = NULL;
+    sds ksds = aaTempSds(key, key_len, sbuf, sizeof(sbuf), &heap);
+    kvstoreHashtableDelete(db->tombstones, didx, ksds);
+    if (heap) sdsfree(heap);
+}
+
+void aaTtlMetaSet(serverDb *db, const char *key, size_t key_len, uint64_t ttl_hlc, uint16_t deployment_id, uint8_t persisted) {
+    if (!db || !db->ttl_meta || !key) return;
+    int didx = aaKeyIndex(key, key_len);
+    char sbuf[128];
+    sds heap = NULL;
+    sds ksds = aaTempSds(key, key_len, sbuf, sizeof(sbuf), &heap);
+
+    void *existing = NULL;
+    if (kvstoreHashtableFind(db->ttl_meta, didx, ksds, &existing)) {
+        aaTtlMeta *cur = existing;
+        if (aaHlcCompare(ttl_hlc, deployment_id, cur->ttl_hlc, cur->deployment_id) < 0) {
+            if (heap) sdsfree(heap);
+            return;
+        }
+        kvstoreHashtableDelete(db->ttl_meta, didx, ksds);
+    }
+    aaTtlMeta *m = aaAllocTtlMeta(key, key_len, ttl_hlc, deployment_id, persisted);
+    bool added = kvstoreHashtableAdd(db->ttl_meta, didx, m);
+    serverAssert(added);
+    if (heap) sdsfree(heap);
+}
+
+int aaTtlMetaFind(serverDb *db, const char *key, size_t key_len, uint64_t *out_ttl_hlc, uint16_t *out_deployment_id, uint8_t *out_persisted) {
+    if (!db || !db->ttl_meta || !key || kvstoreSize(db->ttl_meta) == 0) return 0;
+    int didx = aaKeyIndex(key, key_len);
+    char sbuf[128];
+    sds heap = NULL;
+    sds ksds = aaTempSds(key, key_len, sbuf, sizeof(sbuf), &heap);
+
+    void *entry = NULL;
+    int found = kvstoreHashtableFind(db->ttl_meta, didx, ksds, &entry) ? 1 : 0;
+    if (found) {
+        aaTtlMeta *m = entry;
+        if (out_ttl_hlc) *out_ttl_hlc = m->ttl_hlc;
+        if (out_deployment_id) *out_deployment_id = m->deployment_id;
+        if (out_persisted) *out_persisted = m->persisted;
+    }
+    if (heap) sdsfree(heap);
+    return found;
+}
+
+void aaTtlMetaDelete(serverDb *db, const char *key, size_t key_len) {
+    if (!db || !db->ttl_meta || !key || kvstoreSize(db->ttl_meta) == 0) return;
+    int didx = aaKeyIndex(key, key_len);
+    char sbuf[128];
+    sds heap = NULL;
+    sds ksds = aaTempSds(key, key_len, sbuf, sizeof(sbuf), &heap);
+    kvstoreHashtableDelete(db->ttl_meta, didx, ksds);
+    if (heap) sdsfree(heap);
 }
 
 /* ---------- Same-Deployment Equal-(hlc, deployment_id) ACI Tie-Break Helpers ---------- */
@@ -752,12 +1063,47 @@ void aaAfterCommandCall(client *c, long long dirty_delta, int propagate_flags) {
         if (aa_hooks.on_local_mutation(c, c->db->id, c->argv, c->argc, c->slot, hlc) == C_OK) return;
     }
 
-    /* Tombstone/TTL-meta persistence and frame emission land in their owning slices. */
-    if (c->cmd->proc == flushdbCommand || c->cmd->proc == flushallCommand) return;
+    if (c->cmd->proc == flushdbCommand || c->cmd->proc == flushallCommand) {
+        if (c->cmd->proc == flushallCommand) {
+            if (!server.cluster_enabled &&
+                aaHlcCompare(hlc, reg, server.aa_global_hlc_flush, server.aa_global_flush_deployment) > 0) {
+                server.aa_global_hlc_flush = hlc;
+                server.aa_global_flush_deployment = reg;
+            }
+            serverDb *db;
+            forEachCreatedDb(db) {
+                if (aaHlcCompare(hlc, reg, db->aa_hlc_flush, db->aa_flush_deployment) > 0) {
+                    db->aa_db_epoch++;
+                    db->aa_hlc_flush = hlc;
+                    db->aa_flush_deployment = reg;
+                }
+            }
+        } else {
+            if (aaHlcCompare(hlc, reg, c->db->aa_hlc_flush, c->db->aa_flush_deployment) > 0) {
+                c->db->aa_db_epoch++;
+                c->db->aa_hlc_flush = hlc;
+                c->db->aa_flush_deployment = reg;
+            }
+        }
+        return;
+    }
 
     if (c->cmd->proc == delCommand || c->cmd->proc == unlinkCommand) {
         aaClientState *aas = c->aa;
         if (aas && aas->del_exists_bmp) {
+            if (!aaHlcBorrowExhausted()) {
+                for (int j = 1; j < c->argc; j++) {
+                    size_t ki = (size_t)(j - 1);
+                    if (ki >= aas->del_exists_count) continue;
+                    if ((aas->del_exists_bmp[ki >> 3] & (uint8_t)(1U << (ki & 7))) == 0) continue;
+                    sds ksds = objectGetVal(c->argv[j]);
+                    int kstalled = 0;
+                    uint64_t khlc = aaNextLocalHlc(&kstalled);
+                    if (kstalled) break;
+                    aaTtlMetaDelete(c->db, ksds, sdslen(ksds));
+                    aaTombstoneRecord(c->db, ksds, sdslen(ksds), khlc, reg, 0);
+                }
+            }
             zfree(aas->del_exists_bmp);
             aas->del_exists_bmp = NULL;
             aas->del_exists_count = 0;
@@ -773,6 +1119,8 @@ void aaAfterCommandCall(client *c, long long dirty_delta, int propagate_flags) {
             int kstalled = 0;
             uint64_t khlc = aaNextLocalHlc(&kstalled);
             if (kstalled) return;
+            aaTombstoneRemove(c->db, ksds, sdslen(ksds));
+            aaTtlMetaDelete(c->db, ksds, sdslen(ksds));
             aaStampKeyMeta(val, khlc, reg, 0);
         }
         return;
@@ -781,8 +1129,16 @@ void aaAfterCommandCall(client *c, long long dirty_delta, int propagate_flags) {
     if (c->cmd->proc == expireCommand || c->cmd->proc == expireatCommand ||
         c->cmd->proc == pexpireCommand || c->cmd->proc == pexpireatCommand ||
         c->cmd->proc == persistCommand) {
-        robj *val = (c->argc >= 2) ? dbFind(c->db, objectGetVal(c->argv[1])) : NULL;
-        if (val) {
+        if (c->argc >= 2) {
+            sds ksds = objectGetVal(c->argv[1]);
+            robj *val = dbFind(c->db, ksds);
+            if (!val) {
+                aaTombstoneRecord(c->db, ksds, sdslen(ksds), hlc, reg, 0);
+                return;
+            }
+            long long new_exp = objectGetExpire(val);
+            int is_persist = (c->cmd->proc == persistCommand || new_exp == EXPIRY_NONE);
+            aaTtlMetaSet(c->db, ksds, sdslen(ksds), hlc, reg, (uint8_t)is_persist);
             aaKeyMeta *km = aaGetKeyMeta(val);
             if (km) {
                 if (km->hlc == 0) km->hlc = hlc;
@@ -794,7 +1150,11 @@ void aaAfterCommandCall(client *c, long long dirty_delta, int propagate_flags) {
     }
 
     if (c->argc >= 2) {
-        robj *val = dbFind(c->db, objectGetVal(c->argv[1]));
-        if (val) aaStampKeyMeta(val, hlc, reg, 0);
-    }
-}
+        sds ksds = objectGetVal(c->argv[1]);
+        robj *val = dbFind(c->db, ksds);
+        if (val) {
+            aaTombstoneRemove(c->db, ksds, sdslen(ksds));
+            aaTtlMetaDelete(c->db, ksds, sdslen(ksds));
+            aaStampKeyMeta(val, hlc, reg, 0);
+        }
+    }}

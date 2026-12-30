@@ -670,9 +670,13 @@ long long emptyDbStructure(serverDb **dbarray, int dbnum, int async, void(callba
     }
 
     for (int j = startdb; j <= enddb; j++) {
-        if (dbarray[j] == NULL || kvstoreSize(dbarray[j]->keys) == 0) continue;
+        if (dbarray[j] == NULL) continue;
+        size_t ksz = kvstoreSize(dbarray[j]->keys);
+        size_t tsz = dbarray[j]->tombstones ? kvstoreSize(dbarray[j]->tombstones) : 0;
+        size_t msz = dbarray[j]->ttl_meta ? kvstoreSize(dbarray[j]->ttl_meta) : 0;
+        if (ksz == 0 && tsz == 0 && msz == 0) continue;
 
-        removed += kvstoreSize(dbarray[j]->keys);
+        removed += ksz;
         if (async) {
             emptyDbAsync(dbarray[j]);
         } else {
@@ -680,6 +684,7 @@ long long emptyDbStructure(serverDb **dbarray, int dbnum, int async, void(callba
             kvstoreEmpty(dbarray[j]->expires, callback);
             kvstoreEmpty(dbarray[j]->keys_with_volatile_items, callback);
         }
+        aaResetDbState(dbarray[j], 1, async);
         /* Because all keys of database are removed, reset average ttl. */
         resetDbExpiryState(dbarray[j]);
     }
@@ -765,6 +770,7 @@ void discardTempDb(serverDb **tempDb) {
             kvstoreRelease(tempDb[i]->keys);
             kvstoreRelease(tempDb[i]->expires);
             kvstoreRelease(tempDb[i]->keys_with_volatile_items);
+            aaFreeDb(tempDb[i]);
 
             /* These are expected to be empty on temporary databases */
             serverAssert(dictSize(tempDb[i]->blocking_keys) == 0);
