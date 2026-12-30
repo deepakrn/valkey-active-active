@@ -58,11 +58,13 @@ def wait_ping(port, proc, timeout=5.0):
 
 def expect_boot_fail(server_bin, tmpdir, extra_args, substr):
     port = free_port()
-    cmd = [
-        server_bin, "--port", str(port), "--dir", tmpdir,
-        "--save", "", "--appendonly", "no", "--unixsocket", "",
-    ] + extra_args
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+    cport_args = ["--cluster-port", str(free_port())] if "--cluster-enabled" in extra_args else []
+    with tempfile.TemporaryDirectory(dir=tmpdir) as boot_dir:
+        cmd = [
+            server_bin, "--port", str(port), "--dir", boot_dir,
+            "--save", "", "--appendonly", "no", "--unixsocket", "",
+        ] + cport_args + extra_args
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
     assert res.returncode != 0, f"expected boot failure for {extra_args}"
     combined = res.stdout + res.stderr
     assert substr in combined, f"expected {substr!r} in:\n{combined}"
@@ -71,22 +73,24 @@ def expect_boot_fail(server_bin, tmpdir, extra_args, substr):
 
 def start_and_check(server_bin, tmpdir, extra_args, checks):
     port = free_port()
-    cmd = [
-        server_bin, "--port", str(port), "--dir", tmpdir,
-        "--save", "", "--appendonly", "no", "--unixsocket", "",
-    ] + extra_args
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    try:
-        wait_ping(port, proc)
-        with socket.create_connection(("127.0.0.1", port), timeout=2.0) as s:
-            checks(s)
-    finally:
-        proc.terminate()
+    cport_args = ["--cluster-port", str(free_port())] if "--cluster-enabled" in extra_args else []
+    with tempfile.TemporaryDirectory(dir=tmpdir) as boot_dir:
+        cmd = [
+            server_bin, "--port", str(port), "--dir", boot_dir,
+            "--save", "", "--appendonly", "no", "--unixsocket", "",
+        ] + cport_args + extra_args
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
+            wait_ping(port, proc)
+            with socket.create_connection(("127.0.0.1", port), timeout=2.0) as s:
+                checks(s)
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
 
 
 def main():
