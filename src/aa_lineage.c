@@ -2,6 +2,7 @@
 #include "aa_lineage.h"
 #include "cluster.h"
 #include "cluster_legacy.h"
+#include "cluster_migrateslots.h"
 
 #include <limits.h>
 #include <string.h>
@@ -114,6 +115,19 @@ void aaSlotBitmapGetSelf(uint8_t out_bmp[AA_SLOT_BITMAP_BYTES]) {
     for (int s = 0; s < CLUSTER_SLOTS; s++) {
         if (server.cluster->slots[s] == owner) {
             out_bmp[s >> 3] |= (uint8_t)(1U << (s & 7));
+        }
+    }
+}
+
+void aaSlotBitmapGetSelfWithMigrations(uint8_t out_bmp[AA_SLOT_BITMAP_BYTES]) {
+    aaSlotBitmapGetSelf(out_bmp);
+    if (server.cluster_enabled) {
+        for (int s = 0; s < CLUSTER_SLOTS; s++) {
+            if (clusterIsSlotImporting(s) ||
+                clusterIsSlotExporting(s) ||
+                getImportingSlotSource(s) != NULL) {
+                out_bmp[s >> 3] |= (uint8_t)(1U << (s & 7));
+            }
         }
     }
 }
