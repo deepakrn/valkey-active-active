@@ -3180,6 +3180,8 @@ struct serverCommand {
                                     * (not the fullname), and the value is the serverCommand structure pointer. */
     struct serverCommand *parent;
     struct ValkeyModuleCommand *module_cmd; /* A pointer to the module command data (NULL if native command) */
+    uint8_t aa_crdt_write_id;               /* Registered AA CRDT writer type ID (0 = native/non-CRDT) */
+    uint8_t aa_crdt_read_id;                /* Registered AA CRDT reader type ID (0 = native/non-CRDT) */
     sds info_cache[RESP_CACHE_INDEX_MAX];   /* Cached COMMAND INFO response: [0]=RESP2, [1]=RESP3 */
 };
 
