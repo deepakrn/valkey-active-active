@@ -172,9 +172,9 @@ static void case_overflow_sibling_replay_and_cap(void) {
 
     f66.bufpos = 0;
     f67.bufpos = 0;
-    assert(aaBacklogReplayOtherUnseen(ob, &f66, 66, ob->end_offset) == C_OK);
+    assert(aaBacklogReplayOtherUnseen(ob, &f66, NULL, 66, ob->end_offset) == C_OK);
     assert(f66.bufpos == 0); /* suppressed by side_ov=[66] */
-    assert(aaBacklogReplayOtherUnseen(ob, &f67, 67, ob->end_offset) == C_OK);
+    assert(aaBacklogReplayOtherUnseen(ob, &f67, NULL, 67, ob->end_offset) == C_OK);
     assert(f67.bufpos > 0);
     aaFrameHdrV4 h67 = {0};
     assert(aaExtractHdrFromRawFrame(f67.buf, f67.bufpos, NULL, &h67) == 1);
