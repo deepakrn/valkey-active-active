@@ -1529,7 +1529,8 @@ void checkChildrenDone(void) {
             }
             resetChildState();
         } else {
-            if (!scriptingEngineDebuggerRemoveChild(pid)) {
+            if (!aaTryReapFullSyncChild(pid, exitcode, bysignal) &&
+                !scriptingEngineDebuggerRemoveChild(pid)) {
                 serverLog(LL_WARNING, "Warning, detected child with unmatched pid: %ld", (long)pid);
             }
         }
@@ -5747,6 +5748,8 @@ int finishShutdown(void) {
         serverLog(LL_WARNING, "There is a slot migration child. Killing it!");
         killSlotMigrationChild();
     }
+
+    aaAbortActiveFullSyncSenders();
 
     /* Create a new RDB file before exiting. */
     if ((server.saveparamslen > 0 && !nosave) || save) {
