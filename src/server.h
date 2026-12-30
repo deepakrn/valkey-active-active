@@ -1929,6 +1929,14 @@ typedef enum childInfoType {
     CHILD_INFO_TYPE_REPL_OUTPUT_BYTES
 } childInfoType;
 
+/* Bounded lineage history entry for clean failover continuity */
+typedef struct aaLineageHistEntry {
+    char replid[CONFIG_RUN_ID_SIZE + 1]; /* NUL-terminated 40-char lowercase hex */
+    uint64_t failover_epoch;
+    uint64_t start_offset; /* inclusive canonical offset */
+    uint64_t end_offset;   /* exclusive canonical cutover */
+} aaLineageHistEntry;
+
 struct valkeyServer {
     /* General */
     pid_t pid;                                        /* Main process pid. */
@@ -2679,6 +2687,15 @@ struct valkeyServer {
     unsigned long long aa_max_tombstone_bytes;
     _Atomic size_t aa_tombstone_mem;
     unsigned long long aa_ttl_inline_value_bytes;
+    unsigned long long aa_origin_backlog_size;
+    unsigned long long aa_max_total_backlog_bytes;
+    aaLineageHistEntry aa_lineage_history[AA_LINEAGE_HISTORY_CAP];
+    int aa_lineage_hist_head;
+    int aa_lineage_hist_count;
+    list *aa_origin_backlogs;
+    size_t aa_backlog_total_bytes;
+    uint64_t aa_backlog_budget_exhausted_total;
+    uint64_t aa_backlog_oversize_reset_total;
     long long aa_expire_grace_ms;
     long long aa_max_hlc_borrow_ms;
     long long aa_max_clock_skew_ms;
