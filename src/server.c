@@ -4557,6 +4557,7 @@ void call(client *c, int flags) {
                     c->id != CLIENT_ID_AOF &&
                     c->cmd->proc != aaframeCommand && c->cmd->proc != psyncAACommand &&
                     c->cmd->proc != fullsyncAACommand && c->cmd->proc != aaCommand &&
+                    c->cmd->proc != aaFetchMissingCommand &&
                     c->cmd->proc != clusterCommand &&
                     c->cmd->proc != publishCommand && c->cmd->proc != spublishCommand &&
                     c->cmd->proc != replconfCommand && c->cmd->proc != syncCommand &&
@@ -5293,7 +5294,7 @@ int processCommand(client *c) {
         c->id != CLIENT_ID_AOF &&
         c->cmd->proc != aaframeCommand && c->cmd->proc != psyncAACommand &&
         c->cmd->proc != fullsyncAACommand && c->cmd->proc != aaCommand &&
-        c->cmd->proc != replconfCommand &&
+        c->cmd->proc != aaFetchMissingCommand && c->cmd->proc != replconfCommand &&
         (is_exec || is_write_command)) {
         if (server.aa_max_outbound_hold_bytes > 0 &&
             (server.aa_sim_fsync_hold || (server.aof_state != AOF_OFF && server.aof_fsync == AOF_FSYNC_ALWAYS))) {
@@ -7328,6 +7329,9 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                             "aa_slot_filtered_total:%llu\r\n"
                             "fenced_drops_total:%llu\r\n"
                             "fork_detected_total:%llu\r\n"
+                            "fork_sibling_merged_total:%llu\r\n"
+                            "fork_orphan_ring_evicted_total:%llu\r\n"
+                            "aa_v1_downgrade_frames_total:%llu\r\n"
                             "aa_peer_auth_failures_total:%llu\r\n"
                             "aa_peer_tls_failures_total:%llu\r\n"
                             "aa_backlog_oversize_reset_total:%llu\r\n"
@@ -7370,6 +7374,9 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                             (unsigned long long)server.aa_slot_filtered_total,
                             (unsigned long long)server.aa_fenced_drops_total,
                             (unsigned long long)server.aa_fork_detected_total,
+                            (unsigned long long)server.aa_fork_sibling_merged_total,
+                            (unsigned long long)server.aa_fork_orphan_ring_evicted_total,
+                            (unsigned long long)server.aa_v1_downgrade_frames_total,
                             (unsigned long long)server.aa_peer_auth_failures_total,
                             (unsigned long long)server.aa_peer_tls_failures_total,
                             (unsigned long long)server.aa_backlog_oversize_reset_total,

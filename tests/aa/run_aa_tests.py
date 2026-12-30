@@ -1926,6 +1926,114 @@ def test_persisted_force_fullsync_across_restart() -> None:
                 n2.stop(cleanup_dir=False)
 
 
+
+
+def test_t4_ring_orphan_and_split_reconciled() -> None:
+    """Multi-hop orphan injection verifies v_repl isolation and AA_FLAG_SPLIT_RECONCILED relay."""
+    with (
+        ValkeyNode(
+            deployment_id=1,
+            extra_args=["--aa-origin-backlog-size", "1024", "--aa-max-total-backlog-bytes", "65536"],
+        ) as n1,
+        ValkeyNode(deployment_id=2) as n2,
+    ):
+        u1 = n1.fetch_shard_id()
+        u3 = make_test_uuid(3)
+        u9 = make_test_uuid(9)
+        with n1.client() as c1, n2.client() as c2:
+            cap, _ = open_authenticated_aa_peer(n1, u3, peer_deployment_id=3)
+            try:
+                assert c2.cmd("AA", "PEER", "ADD", "127.0.0.1", n1.port, u1) == "OK"
+                wait_until(lambda: any("state=9 " in s for s in c2.cmd_str("AA", "PEER", "LIST")), desc="n2 online")
+                orig_replid1 = c1.aa_info()["aa_origin_replid"]
+                now_hlc = hlc_pack(int(time.time() * 1000) + 50, 1)
+
+                # 1) Self-UUID orphan (shard_id=u1, foreign replid="f"*40) must NOT poison v_repl2[u1]
+                #    and must re-broadcast with AA_FLAG_SPLIT_RECONCILED.
+                orphan_self = pack_aaframe_hdr_v4(
+                    AA_OP_LWW_BLIND,
+                    deployment_id=1,
+                    dbid=0,
+                    flags=0,
+                    hlc=now_hlc,
+                    shard_id=u1,
+                    origin_replid="f" * AA_REPLID_SIZE,
+                    origin_offset=50,
+                )
+                assert c1.cmd("AAFRAME", orphan_self, "SET", "orp:self", "reconciled") == "OK"
+                wait_until(lambda: c2.cmd_str("GET", "orp:self") == "reconciled", timeout=5.0, desc="self orphan relayed")
+                info1 = c1.aa_info()
+                assert int(info1["fork_detected_total"]) >= 1
+                assert int(info1["fork_sibling_merged_total"]) >= 1
+                assert ("f" * AA_REPLID_SIZE) not in info1.get("v_repl2", ""), (
+                    f"self orphan poisoned v_repl2: {info1.get('v_repl2')}"
+                )
+                assert orig_replid1 in info1.get("v_repl2", "") or info1["aa_origin_replid"] == orig_replid1
+
+                saw_split_self = False
+                cap.sock.settimeout(2.0)
+                for _ in range(10):
+                    reply = cap.read_reply()
+                    if isinstance(reply, list) and len(reply) >= 2 and reply[0].upper() == b"AAFRAME":
+                        hdr_bytes = reply[1]
+                        if len(hdr_bytes) == AA_FRAME_HDR_V4_LEN:
+                            h = unpack_aaframe_hdr_v4(hdr_bytes)
+                            if h["shard_id"] == u1 and (h["flags"] & AA_FLAG_SPLIT_RECONCILED):
+                                saw_split_self = True
+                                break
+                assert saw_split_self, "relayed self-UUID orphan lacked AA_FLAG_SPLIT_RECONCILED"
+
+                # 2) Foreign orphan (shard u9, deployment=9: establish replid "1"*40 via icr_peer, then conflicting "2"*40 at epoch=0).
+                f1 = pack_aaframe_hdr_v4(
+                    AA_OP_LWW_BLIND,
+                    deployment_id=9,
+                    dbid=0,
+                    flags=0,
+                    hlc=now_hlc + 1,
+                    shard_id=u9,
+                    origin_replid="1" * AA_REPLID_SIZE,
+                    origin_offset=10,
+                )
+                f2 = pack_aaframe_hdr_v4(
+                    AA_OP_LWW_BLIND,
+                    deployment_id=9,
+                    dbid=0,
+                    flags=0,
+                    hlc=now_hlc + 2,
+                    shard_id=u9,
+                    origin_replid="2" * AA_REPLID_SIZE,
+                    origin_offset=10,
+                )
+                p9, _ = open_authenticated_aa_peer(n1, u9, peer_deployment_id=9, replid="1" * AA_REPLID_SIZE)
+                try:
+                    p9.send_raw(encode_resp("AAFRAME", f1, "SET", "orp:f1", "a"))
+                    p9.send_raw(encode_resp("AAFRAME", f2, "SET", "orp:f2", "b"))
+                    wait_until(lambda: c2.cmd_str("GET", "orp:f2") == "b", timeout=5.0, desc="foreign orphan relayed")
+                finally:
+                    p9.close()
+                # Foreign orphan is re-emitted under self shard_id=u1 / server.replid with AA_FLAG_SPLIT_RECONCILED
+                # so it never poisons foreign stream u9's canonical backlog.
+                saw_split_foreign = False
+                for _ in range(10):
+                    reply = cap.read_reply()
+                    if isinstance(reply, list) and len(reply) >= 2 and reply[0].upper() == b"AAFRAME":
+                        hdr_bytes = reply[1]
+                        if len(hdr_bytes) == AA_FRAME_HDR_V4_LEN:
+                            h = unpack_aaframe_hdr_v4(hdr_bytes)
+                            if (
+                                h["shard_id"] == u1
+                                and h["deployment_id"] == 9
+                                and h["origin_replid"] == orig_replid1
+                                and (h["flags"] & AA_FLAG_SPLIT_RECONCILED)
+                                and b"orp:f2" in reply
+                            ):
+                                saw_split_foreign = True
+                                break
+                assert saw_split_foreign, "relayed foreign orphan lacked AA_FLAG_SPLIT_RECONCILED (re-emitted as self)"
+            finally:
+                cap.close()
+
+
 TESTS: List[Tuple[str, Callable[[], None]]] = [
     ("mesh-hop-v1", test_mesh_v2_hop_overflow_and_v1_gate),
     ("force-fullsync", test_persisted_force_fullsync_across_restart),
@@ -1943,6 +2051,7 @@ TESTS: List[Tuple[str, Callable[[], None]]] = [
     ("rdb81-default-off", test_rdb_version_81_default_off_parity),
     ("vanilla-ha-rdb81", test_vanilla_ha_replica_gets_rdb81_and_capa_aa_gets_rdb82),
     ("filtered-slot-nonwipe", test_filtered_slot_fullsync_non_wipe),
+    ("t4-ring-orphan-split", test_t4_ring_orphan_and_split_reconciled),
     ("fullsync-caps-dos", test_fullsync_concurrency_cap_and_rlen_dos_cap),
     ("uuid-lifecycle", test_uuid_lifecycle_and_v1_lineage_refusal),
     ("ha-uuid-inheritance-failover", test_ha_uuid_inheritance_and_failover),

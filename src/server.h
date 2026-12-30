@@ -2737,6 +2737,9 @@ struct valkeyServer {
     uint64_t aa_frames_sent_total;
     uint64_t aa_overflow_drop_total;
     uint64_t aa_fork_detected_total;
+    uint64_t aa_fork_sibling_merged_total;
+    uint64_t aa_fork_orphan_ring_evicted_total;
+    uint64_t aa_v1_downgrade_frames_total;
     uint64_t aa_peer_auth_failures_total;
     uint64_t aa_peer_tls_failures_total;
     uint64_t aa_lww_remote_won_total;
