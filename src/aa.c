@@ -466,20 +466,25 @@ void aaInitServer(void) {
     server.aa_outbound_peers = listCreate();
     server.aa_applied_hlc_watermark = 0;
     server.aa_durable_hlc_watermark = 0;
-    server.aa_router_reroutes_total = 0;
-    server.aa_failover_epoch = 0;
+    if (server.aa_max_outbound_hold_bytes == 0) server.aa_max_outbound_hold_bytes = AA_MAX_OUTBOUND_HOLD_BYTES_DEFAULT;
+    server.aa_outbound_hold_list = listCreate();
+    server.aa_outbound_hold_bytes = 0;
+    server.aa_aof_batch_seq_next = 0;
+    server.aa_aof_batch_seq_committed = 0;
+    server.aa_aof_lineage_dirty = 0;
     server.aa_post_sync_aof_rewrite_pending = 0;
     server.aa_rewrite_promote_ready = 0;
     server.aa_post_sync_merge_gen = 0;
     server.aa_rewrite_promote_gen = 0;
     server.aa_post_sync_promote = NULL;
     server.aa_rewrite_promote_snap = NULL;
+    server.aa_router_reroutes_total = 0;
+    server.aa_failover_epoch = 0;
     server.aa_prev_failover_epoch = 0;
     server.aa_origin_replid2[0] = '\0';
     server.aa_second_replid_offset = 0;
     server.aa_gc_floor_hlc = 0;
     server.aa_aof_hdr_max_epoch = 0;
-    server.aa_aof_lineage_dirty = 0;
     server.aa_zombie_fenced = 0;
     server.aa_zombie_write_fenced = 0;
     server.aa_duplicate_shard_id_total = 0;
@@ -547,6 +552,22 @@ void aaCheckStartupConfig(void) {
 }
 
 void aaFreeServerState(void) {
+    if (server.aa_outbound_hold_list) {
+        while (listLength(server.aa_outbound_hold_list) > 0) {
+            listNode *ln = listFirst(server.aa_outbound_hold_list);
+            aaHoldBatch *batch = ln->value;
+            if (batch) {
+                zfree(batch->deployment_overflow);
+                zfree(batch->deployment_overflow_bmp);
+                sdsfree(batch->frame);
+                zfree(batch);
+            }
+            listDelNode(server.aa_outbound_hold_list, ln);
+        }
+        listRelease(server.aa_outbound_hold_list);
+        server.aa_outbound_hold_list = NULL;
+        server.aa_outbound_hold_bytes = 0;
+    }
     if (server.aa_origin_backlogs) {
         while (listLength(server.aa_origin_backlogs) > 0) {
             listNode *ln = listFirst(server.aa_origin_backlogs);
@@ -967,7 +988,8 @@ static int aaIsAllZeroHex40(const char *s) {
 }
 
 int aaIsFsyncGated(void) {
-    return (server.aof_state != AOF_OFF && server.aof_fsync == AOF_FSYNC_ALWAYS);
+    return (server.aa_sim_fsync_hold ||
+            (server.aof_state != AOF_OFF && server.aof_fsync == AOF_FSYNC_ALWAYS));
 }
 
 static void aaCopyReplid(char dst[AA_REPLID_SIZE + 1], const char *src) {
@@ -3259,6 +3281,139 @@ static void aaFeedLocalHaReplicasFrame(uint16_t dbid,
     if (argv != stack_argv) zfree(argv);
 }
 
+static void aaPeerOnlineReadHandler(connection *conn);
+
+static void aaPauseInboundPullClients(int pause) {
+    if (!server.aa_peer_links) return;
+    listIter li;
+    listNode *ln;
+    listRewind(server.aa_peer_links, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        aaPeerLink *link = ln->value;
+        /* Never pause outbound control sockets; only pause inbound pull data links. */
+        if (link->state != AA_PEER_STATE_ONLINE || !link->icr_client || !link->icr_client->conn) continue;
+        if (pause) {
+            connSetReadHandler(link->icr_client->conn, NULL);
+        } else {
+            connSetReadHandler(link->icr_client->conn, aaPeerOnlineReadHandler);
+        }
+    }
+}
+
+size_t aaEstimateCommandHoldBytes(struct serverCommand *cmd,
+                                  robj **argv,
+                                  int argc,
+                                  size_t argv_len_sum,
+                                  serverDb *db) {
+    size_t est = (argv_len_sum > SIZE_MAX - 256) ? SIZE_MAX : (argv_len_sum + 256);
+    if (!cmd || !argv || argc < 2 || !db) return est;
+    if (cmd->proc == expireCommand || cmd->proc == expireatCommand ||
+        cmd->proc == pexpireCommand || cmd->proc == pexpireatCommand ||
+        cmd->proc == persistCommand) {
+        robj *kdec = sdsEncodedObject(argv[1]) ? argv[1] : getDecodedObject(argv[1]);
+        robj *val = dbFind(db, objectGetVal(kdec));
+        if (kdec != argv[1]) decrRefCount(kdec);
+        if (val && val->type == OBJ_STRING &&
+            (cmd->proc == persistCommand || objectGetExpire(val) != EXPIRY_NONE)) {
+            size_t vlen = stringObjectLen(val);
+            if (vlen <= server.aa_ttl_inline_value_bytes) {
+                est = (est > SIZE_MAX - vlen) ? SIZE_MAX : (est + vlen);
+            }
+        }
+    }
+    return est;
+}
+
+static void aaSendFrameToOutboundPeersSetEx(const char *frame,
+                                            size_t len,
+                                            uint64_t hdr_seen_mask,
+                                            const aaShardId *shard_id,
+                                            uint16_t deployment_id,
+                                            uint64_t end_offset,
+                                            uint64_t hlc,
+                                            const aaDeploymentOverflowSet *in_ov) {
+    if (aaIsFsyncGated()) {
+        if (!server.aa_outbound_hold_list) server.aa_outbound_hold_list = listCreate();
+        size_t ov_bytes = (in_ov && in_ov->is_bitmap) ? AA_DEPLOYMENT_OVERFLOW_BITMAP_BYTES : 0;
+        size_t hold_add = (len > SIZE_MAX - ov_bytes) ? SIZE_MAX : (len + ov_bytes);
+        if (server.aa_max_outbound_hold_bytes > 0 &&
+            (hold_add > server.aa_max_outbound_hold_bytes ||
+             server.aa_outbound_hold_bytes > server.aa_max_outbound_hold_bytes - hold_add)) {
+            /* Safety valve (only reachable if a post-mutation delta grew past its
+             * pre-mutation estimate): never drop the already-applied frame, pause
+             * inbound pulls with backoff, and record the overshoot explicitly. */
+            server.aa_hold_cap_overshoot_total++;
+            aaPauseInboundPullClients(1);
+            if (server.current_client && server.current_client->flag.icr_peer) {
+                if (server.current_client->aa && server.current_client->aa->peer_link) {
+                    aaPeerLink *pl = server.current_client->aa->peer_link;
+                    if (pl->recv_buf) sdsclear(pl->recv_buf);
+                    long long bo = aaNextJitteredBackoff(&pl->auth_backoff_ms);
+                    pl->next_connect_mstime = mstime() + bo;
+                }
+                freeClientAsync(server.current_client);
+            }
+            serverLog(LL_WARNING, "AA: Outbound durable hold cap (%llu) exceeded post-mutation (+%zu B); pausing inbound pull",
+                      server.aa_max_outbound_hold_bytes, hold_add);
+        }
+        aaHoldBatch *batch = zmalloc(sizeof(*batch));
+        batch->seq = ++server.aa_aof_batch_seq_next;
+        batch->shard_id = *shard_id;
+        batch->deployment_id = deployment_id;
+        batch->end_offset = end_offset;
+        batch->hlc_watermark = hlc;
+        batch->deployment_overflow = NULL;
+        batch->deployment_overflow_len = 0;
+        batch->deployment_overflow_bmp = NULL;
+        if (in_ov && in_ov->len > 0) {
+            if (in_ov->is_bitmap && in_ov->bitmap) {
+                batch->deployment_overflow_bmp = zmalloc(AA_DEPLOYMENT_OVERFLOW_BITMAP_BYTES);
+                memcpy(batch->deployment_overflow_bmp, in_ov->bitmap, AA_DEPLOYMENT_OVERFLOW_BITMAP_BYTES);
+            } else {
+                size_t obytes = in_ov->len * sizeof(uint16_t);
+                batch->deployment_overflow = zmalloc(obytes);
+                memcpy(batch->deployment_overflow, in_ov->list, obytes);
+                batch->deployment_overflow_len = in_ov->len;
+            }
+        }
+        batch->frame = sdsnewlen(frame, len);
+        listAddNodeTail(server.aa_outbound_hold_list, batch);
+        server.aa_outbound_hold_bytes = (hold_add > SIZE_MAX - server.aa_outbound_hold_bytes)
+                                            ? SIZE_MAX
+                                            : (server.aa_outbound_hold_bytes + hold_add);
+        if (server.aa_max_outbound_hold_bytes > 0 &&
+            server.aa_outbound_hold_bytes >= server.aa_max_outbound_hold_bytes) {
+            aaPauseInboundPullClients(1);
+        }
+        return;
+    }
+    aaSendSingleFrameToPeersSetEx(frame, len, hdr_seen_mask, in_ov);
+}
+
+static void aaSendFrameToOutboundPeers(const char *frame,
+                                       size_t len,
+                                       uint64_t hdr_seen_mask,
+                                       const aaShardId *shard_id,
+                                       uint16_t deployment_id,
+                                       uint64_t end_offset,
+                                       uint64_t hlc,
+                                       const uint16_t *in_overflow,
+                                       size_t in_overflow_len) {
+    if (in_overflow && in_overflow_len > 0) {
+        aaDeploymentOverflowSet set;
+        aaOverflowSetInit(&set);
+        if (aaOverflowSetMerge(NULL, in_overflow, in_overflow_len, 0, &set) == C_OK) {
+            aaSendFrameToOutboundPeersSetEx(frame, len, hdr_seen_mask, shard_id, deployment_id,
+                                            end_offset, hlc, &set);
+            aaOverflowSetFree(&set);
+            return;
+        }
+        aaOverflowSetFree(&set);
+    }
+    aaSendFrameToOutboundPeersSetEx(frame, len, hdr_seen_mask, shard_id, deployment_id,
+                                    end_offset, hlc, NULL);
+}
+
 static list *aa_pending_post_sync_promote = NULL;
 
 static void aaFreePromoteEntry(void *ptr) {
@@ -3337,7 +3492,7 @@ void aaRdbCommitPendingPostSyncPromote(void) {
         listAddNodeTail(server.aa_post_sync_promote, e);
     }
     aaRdbDiscardPendingPostSyncPromote();
-    server.aa_post_sync_aof_rewrite_pending = 1;
+    aaSchedulePostFullSyncAofRewrite();
 }
 
 int aaIsOriginPendingPostSyncPromote(const aaShardId *shard_id) {
@@ -3350,6 +3505,187 @@ int aaIsOriginPendingPostSyncPromote(const aaShardId *shard_id) {
         if (aaShardIdEq(&e->shard_id, shard_id)) return 1;
     }
     return 0;
+}
+
+static void aaDrainRewritePromoteSnap(void) {
+    if (!server.aa_rewrite_promote_ready || server.aa_sim_fsync_hold) return;
+    if (server.aa_rewrite_promote_snap) {
+        listIter li;
+        listNode *ln;
+        listRewind(server.aa_rewrite_promote_snap, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            aaPostSyncPromoteEntry *snap = ln->value;
+            aaOriginOffset *v = aaFindVRepl(&snap->shard_id);
+            if (v && v->epoch == snap->epoch &&
+                strcmp(v->origin_replid, snap->origin_replid) == 0 &&
+                v->offset >= snap->offset) {
+                if (snap->offset > v->durable_offset) {
+                    v->durable_offset = snap->offset;
+                }
+                if (snap->last_contig_hlc <= v->last_contig_hlc &&
+                    snap->last_contig_hlc > v->last_contig_durable_hlc) {
+                    v->last_contig_durable_hlc = snap->last_contig_hlc;
+                }
+            }
+        }
+        listEmpty(server.aa_rewrite_promote_snap);
+    }
+    if (server.aa_post_sync_promote) {
+        listIter li;
+        listNode *ln;
+        listRewind(server.aa_post_sync_promote, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            aaPostSyncPromoteEntry *e = ln->value;
+            if (e->merge_gen <= server.aa_rewrite_promote_gen) {
+                listDelNode(server.aa_post_sync_promote, ln);
+            }
+        }
+    }
+    server.aa_rewrite_promote_ready = 0;
+    server.aa_aof_lineage_dirty = 1;
+    if (server.aa_post_sync_promote && listLength(server.aa_post_sync_promote) > 0) {
+        server.aa_post_sync_aof_rewrite_pending = 1;
+    } else {
+        server.aa_post_sync_aof_rewrite_pending = 0;
+    }
+}
+
+void aaSchedulePostFullSyncAofRewrite(void) {
+    if (!server.aa_enabled) return;
+    if (server.aof_state == AOF_OFF) {
+        if (server.aa_post_sync_promote) listEmpty(server.aa_post_sync_promote);
+        if (server.aa_rewrite_promote_snap) listEmpty(server.aa_rewrite_promote_snap);
+        server.aa_post_sync_aof_rewrite_pending = 0;
+        server.aa_rewrite_promote_ready = 0;
+        return;
+    }
+    server.aa_post_sync_aof_rewrite_pending = 1;
+    if (server.aof_state == AOF_WAIT_REWRITE) return;
+    if (server.aa_rewrite_promote_ready) return;
+    if (hasActiveSaveOrChild()) return;
+    if (!server.aa_post_sync_promote || listLength(server.aa_post_sync_promote) == 0) {
+        server.aa_post_sync_aof_rewrite_pending = 0;
+        return;
+    }
+    aaEnsurePromoteList(&server.aa_rewrite_promote_snap);
+    listEmpty(server.aa_rewrite_promote_snap);
+    listIter li;
+    listNode *ln;
+    listRewind(server.aa_post_sync_promote, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        aaPostSyncPromoteEntry *src = ln->value;
+        aaPostSyncPromoteEntry *copy = zmalloc(sizeof(*copy));
+        *copy = *src;
+        listAddNodeTail(server.aa_rewrite_promote_snap, copy);
+    }
+    server.aa_rewrite_promote_gen = server.aa_post_sync_merge_gen;
+    if (rewriteAppendOnlyFileBackground() != C_OK) {
+        listEmpty(server.aa_rewrite_promote_snap);
+        server.aa_post_sync_aof_rewrite_pending = 1;
+    }
+}
+
+void aaOnPostFullSyncAofRewriteDone(int success) {
+    if (!server.aa_enabled) return;
+    if (!server.aa_rewrite_promote_snap || listLength(server.aa_rewrite_promote_snap) == 0) {
+        return;
+    }
+    if (success) {
+        server.aa_rewrite_promote_ready = 1;
+        if (!server.aa_sim_fsync_hold) {
+            aaDrainRewritePromoteSnap();
+        }
+    } else {
+        listEmpty(server.aa_rewrite_promote_snap);
+        server.aa_rewrite_promote_ready = 0;
+        server.aa_post_sync_aof_rewrite_pending = 1;
+    }
+}
+
+void aaOnDurableCommit(uint64_t committed_seq, int partial_err) {
+    if (!server.aa_enabled) return;
+    if (server.aa_sim_fsync_hold || partial_err) return;
+
+    if (server.aa_rewrite_promote_ready) {
+        aaDrainRewritePromoteSnap();
+    }
+
+    if (committed_seq > server.aa_aof_batch_seq_committed) {
+        server.aa_aof_batch_seq_committed = committed_seq;
+    }
+
+    if (server.aa_outbound_hold_list) {
+        while (listLength(server.aa_outbound_hold_list) > 0) {
+            listNode *head = listFirst(server.aa_outbound_hold_list);
+            aaHoldBatch *batch = head->value;
+            if (batch->seq > committed_seq) break;
+            if (batch->deployment_overflow_bmp) {
+                aaDeploymentOverflowSet bmp_ov;
+                aaOverflowSetInit(&bmp_ov);
+                if (aaOverflowParseWire(batch->deployment_overflow_bmp,
+                                        AA_DEPLOYMENT_OVERFLOW_BITMAP_BYTES, &bmp_ov) == C_OK) {
+                    aaSendSingleFrameToPeersSetEx(batch->frame, sdslen(batch->frame), 0, &bmp_ov);
+                }
+                aaOverflowSetFree(&bmp_ov);
+            } else {
+                aaSendSingleFrameToPeers(batch->frame, sdslen(batch->frame), 0,
+                                         batch->deployment_overflow, batch->deployment_overflow_len);
+            }
+            aaOriginOffset *v = aaFindVRepl(&batch->shard_id);
+            if (v && !aaIsOriginPendingPostSyncPromote(&v->shard_id)) {
+                if (batch->end_offset > v->durable_offset) {
+                    v->durable_offset = batch->end_offset;
+                }
+                if (batch->hlc_watermark > v->last_durable_hlc) {
+                    v->last_durable_hlc = batch->hlc_watermark;
+                }
+                if (batch->end_offset <= v->offset &&
+                    batch->hlc_watermark <= v->last_contig_hlc &&
+                    batch->hlc_watermark > v->last_contig_durable_hlc) {
+                    v->last_contig_durable_hlc = batch->hlc_watermark;
+                }
+            }
+            if (batch->hlc_watermark > server.aa_durable_hlc_watermark) {
+                server.aa_durable_hlc_watermark = batch->hlc_watermark;
+            }
+            size_t flen = sdslen(batch->frame) +
+                          (batch->deployment_overflow_bmp ? AA_DEPLOYMENT_OVERFLOW_BITMAP_BYTES : 0);
+            if (server.aa_outbound_hold_bytes >= flen)
+                server.aa_outbound_hold_bytes -= flen;
+            else
+                server.aa_outbound_hold_bytes = 0;
+            if (batch->deployment_overflow) zfree(batch->deployment_overflow);
+            if (batch->deployment_overflow_bmp) zfree(batch->deployment_overflow_bmp);
+            sdsfree(batch->frame);
+            zfree(batch);
+            listDelNode(server.aa_outbound_hold_list, head);
+        }
+    }
+
+    /* Advance durable watermarks strictly when no held batches remain and committed_seq catches up. */
+    if ((!server.aa_outbound_hold_list || listLength(server.aa_outbound_hold_list) == 0) &&
+        committed_seq >= server.aa_aof_batch_seq_next) {
+        if (server.aa_v_repl) {
+            listIter li;
+            listNode *ln;
+            listRewind(server.aa_v_repl, &li);
+            while ((ln = listNext(&li)) != NULL) {
+                aaOriginOffset *v = ln->value;
+                if (aaIsOriginPendingPostSyncPromote(&v->shard_id)) continue;
+                if (v->offset > v->durable_offset) v->durable_offset = v->offset;
+                if (v->last_applied_hlc > v->last_durable_hlc) v->last_durable_hlc = v->last_applied_hlc;
+                if (v->last_contig_hlc > v->last_contig_durable_hlc) v->last_contig_durable_hlc = v->last_contig_hlc;
+            }
+        }
+        if (server.aa_applied_hlc_watermark > server.aa_durable_hlc_watermark) {
+            server.aa_durable_hlc_watermark = server.aa_applied_hlc_watermark;
+        }
+    }
+
+    if (server.aa_max_outbound_hold_bytes == 0 ||
+        server.aa_outbound_hold_bytes < server.aa_max_outbound_hold_bytes / 2) {
+        aaPauseInboundPullClients(0);
+    }
 }
 
 int aaEmitFrame(uint8_t op_type,
@@ -3444,7 +3780,7 @@ int aaEmitFrame(uint8_t op_type,
             }
         }
     }
-    aaSendSingleFrameToPeers(frame, sdslen(frame), seen_mask, self_ov, self_ov_len);
+    aaSendFrameToOutboundPeers(frame, sdslen(frame), seen_mask, eff_id, eff_deployment, end_off, hlc, self_ov, self_ov_len);
     aaFeedLocalHaReplicasFrame(dbid, &hdr, prev_hlc, val_hlc, sub_argv, sub_argc, 1);
 
     /* Persist canonical AAFRAME into local AOF. */
@@ -4199,6 +4535,27 @@ void aaCron(void) {
             }
         }
     }
+    if (server.aa_rewrite_promote_ready && !server.aa_sim_fsync_hold) {
+        aaDrainRewritePromoteSnap();
+    }
+    static long long next_post_sync_rw_retry_ms = 0;
+    static long long post_sync_rw_backoff_ms = 100;
+    if (server.aa_post_sync_aof_rewrite_pending && !server.aa_rewrite_promote_ready && !hasActiveSaveOrChild()) {
+        if (now >= next_post_sync_rw_retry_ms) {
+            aaSchedulePostFullSyncAofRewrite();
+            if (server.child_type == CHILD_TYPE_AOF) {
+                post_sync_rw_backoff_ms = 100;
+                next_post_sync_rw_retry_ms = 0;
+            } else {
+                next_post_sync_rw_retry_ms = now + post_sync_rw_backoff_ms;
+                if (post_sync_rw_backoff_ms < 1000) post_sync_rw_backoff_ms *= 2;
+                if (post_sync_rw_backoff_ms > 1000) post_sync_rw_backoff_ms = 1000;
+            }
+        }
+    } else if (!server.aa_post_sync_aof_rewrite_pending) {
+        post_sync_rw_backoff_ms = 100;
+        next_post_sync_rw_retry_ms = 0;
+    }
 }
 
 sds aaFormatVReplString(int durable_only) {
@@ -4232,7 +4589,8 @@ sds aaFormatVRepl2StringForFlush(int promote_durable) {
         char r[AA_REPLID_SIZE + 1];
         aaShardIdToStr(&v->shard_id, ustr);
         aaCopyReplid(r, v->origin_replid);
-        uint64_t dur = (promote_durable && v->offset > v->durable_offset)
+        int can_promote = promote_durable && !aaIsOriginPendingPostSyncPromote(&v->shard_id);
+        uint64_t dur = (can_promote && v->offset > v->durable_offset)
                            ? v->offset
                            : v->durable_offset;
         out = sdscatprintf(out, "%s%s@%u=%s:%llu:%llu:%llu",
@@ -4324,6 +4682,7 @@ void aaCommand(client *c) {
                                 "unsafe_fallback_total:%llu\r\n"
                                 "pfcount_suppressed_total:%llu\r\n"
                                 "type_clash_total:%llu\r\n"
+                                "outbound_hold_bytes:%zu\r\n"
                                 "aa_backlog_total_bytes:%zu\r\n"
                                 "v_repl:%s\r\n"
                                 "v_repl_fsync:%s\r\n"
@@ -4371,6 +4730,7 @@ void aaCommand(client *c) {
                                 (unsigned long long)server.aa_unsafe_fallback_total,
                                 (unsigned long long)server.aa_pfcount_suppressed_total,
                                 (unsigned long long)server.aa_type_clash_total,
+                                server.aa_outbound_hold_bytes,
                                 server.aa_backlog_total_bytes,
                                 vr,
                                 vrd,
