@@ -48,6 +48,7 @@ int aaOnNonSyncReloadLineageRotate(const char *reason);
 
 /* RDB opcode 236 preamble (written BEFORE any DBs load; explicit LE encoding). */
 int aaRdbSaveOriginLineage(rio *rdb, const uint8_t *slot_filter_bmp);
+int aaRdbLoadOriginLineageEx(rio *rdb, int rdbflags, int *out_has_filter, uint8_t out_bmp[AA_SLOT_BITMAP_BYTES]);
 int aaRdbLoadOriginLineage(rio *rdb, int rdbflags);
 /* Deferred standalone global_hlc_flush commit (strictly after RDB EOF/CRC). */
 void aaRdbCommitPendingGlobalFlush(void);
