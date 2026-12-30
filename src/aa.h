@@ -496,6 +496,8 @@ int aaRdbLoadReplVector(rio *rdb, int rdbflags);
 
 sds aaFormatVReplString(int durable_only);
 sds aaFormatVRepl2String(int durable_only);
+sds aaFormatVRepl2StringForFlush(int promote_durable);
+void aaApplyAofLineageHeader(const char *vrepl, size_t vrepl_len, const char *vrepl2, size_t vrepl2_len);
 void aaCommand(client *c);
 void psyncAACommand(client *c);
 

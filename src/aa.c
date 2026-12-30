@@ -479,6 +479,7 @@ void aaInitServer(void) {
     server.aa_second_replid_offset = 0;
     server.aa_gc_floor_hlc = 0;
     server.aa_aof_hdr_max_epoch = 0;
+    server.aa_aof_lineage_dirty = 0;
     server.aa_zombie_fenced = 0;
     server.aa_zombie_write_fenced = 0;
     server.aa_duplicate_shard_id_total = 0;
@@ -4218,8 +4219,7 @@ sds aaFormatVReplString(int durable_only) {
     return out;
 }
 
-sds aaFormatVRepl2String(int durable_only) {
-    UNUSED(durable_only);
+sds aaFormatVRepl2StringForFlush(int promote_durable) {
     sds out = sdsempty();
     if (!server.aa_v_repl) return out;
     listIter li;
@@ -4232,6 +4232,9 @@ sds aaFormatVRepl2String(int durable_only) {
         char r[AA_REPLID_SIZE + 1];
         aaShardIdToStr(&v->shard_id, ustr);
         aaCopyReplid(r, v->origin_replid);
+        uint64_t dur = (promote_durable && v->offset > v->durable_offset)
+                           ? v->offset
+                           : v->durable_offset;
         out = sdscatprintf(out, "%s%s@%u=%s:%llu:%llu:%llu",
                            first ? "" : ",",
                            ustr,
@@ -4239,10 +4242,15 @@ sds aaFormatVRepl2String(int durable_only) {
                            r,
                            (unsigned long long)v->epoch,
                            (unsigned long long)v->offset,
-                           (unsigned long long)v->durable_offset);
+                           (unsigned long long)dur);
         first = 0;
     }
     return out;
+}
+
+sds aaFormatVRepl2String(int durable_only) {
+    UNUSED(durable_only);
+    return aaFormatVRepl2StringForFlush(0);
 }
 
 void aaCommand(client *c) {
@@ -4951,6 +4959,87 @@ void aaframeCommand(client *c) {
 
     robj **sub_argv = &c->argv[idx];
     int sub_argc = c->argc - idx;
+
+    /* AA_OP_ORIGIN_LINEAGE is applied only during local AOF replay or from the
+     * local HA primary (AA_FLAG_LOCAL_HA_REPL) for filtered unowned streams. */
+    if (hdr.op_type == AA_OP_ORIGIN_LINEAGE) {
+        if ((!is_aof_replay && !is_local_ha_repl) || sub_argc < 3 || !aaStrEq(sub_argv[0], "LINEAGE")) {
+            goto done;
+        }
+        int self_id_loaded = aaShardIdIsValid(&server.aa_shard_id);
+        int id_mismatch = (hdr.deployment_id != (uint16_t)server.aa_deployment_id);
+        if (!id_mismatch) {
+            if (self_id_loaded) {
+                id_mismatch = !aaShardIdEq(&hdr_sid, &server.aa_shard_id);
+            } else {
+                /* Early boot loads AOF before aaLineageConfLoadAndReconcile(): check known identity sources. */
+                uint8_t expect_kind = server.cluster_enabled ? AA_SHARD_ID_CLUSTER_HEX40 : AA_SHARD_ID_UUID4;
+                if (hdr_sid.kind != expect_kind) {
+                    id_mismatch = 1;
+                } else if (server.cluster_enabled && server.cluster && getMyClusterNode()) {
+                    aaShardId cid;
+                    if (aaShardIdFromStr(clusterNodeGetShardId(getMyClusterNode()), CLUSTER_NAMELEN, &cid) != C_OK ||
+                        !aaShardIdEq(&hdr_sid, &cid)) {
+                        id_mismatch = 1;
+                    }
+                } else if (!server.cluster_enabled && server.aa_shard_uuid_cfg && server.aa_shard_uuid_cfg[0] != '\0') {
+                    aaShardId cfg_id;
+                    if (aaShardIdFromStr(server.aa_shard_uuid_cfg, strlen(server.aa_shard_uuid_cfg), &cfg_id) != C_OK ||
+                        !aaShardIdEq(&hdr_sid, &cfg_id)) {
+                        id_mismatch = 1;
+                    }
+                }
+                if (!id_mismatch) {
+                    uint8_t mode = (hdr_sid.kind == AA_SHARD_ID_CLUSTER_HEX40)
+                                       ? AA_EPOCH_MODE_CLUSTER
+                                       : AA_EPOCH_MODE_STANDALONE;
+                    if (aaStashLoadedIdentity(hdr.deployment_id, &hdr_sid, mode) != C_OK) {
+                        id_mismatch = 1;
+                    }
+                }
+            }
+        }
+        if (id_mismatch) {
+            char hs[AA_SHARD_ID_STR_MAX + 1], ls[AA_SHARD_ID_STR_MAX + 1];
+            aaShardIdToStr(&hdr_sid, hs);
+            aaShardIdToStr(&server.aa_shard_id, ls);
+            if (is_aof_replay) {
+                serverLog(LL_WARNING,
+                          "Fatal: AOF AA_OP_ORIGIN_LINEAGE identity mismatch (got deployment=%u shard_id=%s, local deployment=%d shard_id=%s)",
+                          (unsigned)hdr.deployment_id, hs, server.aa_deployment_id, ls);
+                exit(1);
+            }
+            serverLog(LL_WARNING,
+                      "AA: Dropping local HA AA_OP_ORIGIN_LINEAGE identity mismatch (got deployment=%u shard_id=%s, local deployment=%d shard_id=%s); closing link",
+                      (unsigned)hdr.deployment_id, hs, server.aa_deployment_id, ls);
+            freeClientAsync(c);
+            return;
+        }
+        if (is_aof_replay) {
+            uint64_t rec_epoch = 0;
+            if (!server.cluster_enabled &&
+                aaParseU64(objectGetVal(sub_argv[1]), sdslen(objectGetVal(sub_argv[1])), &rec_epoch) == C_OK) {
+                if (rec_epoch > server.aa_aof_hdr_max_epoch) server.aa_aof_hdr_max_epoch = rec_epoch;
+                if (rec_epoch > server.aa_failover_epoch) server.aa_failover_epoch = rec_epoch;
+            }
+        }
+        sds v2 = objectGetVal(sub_argv[2]);
+        if (!(sdslen(v2) == 1 && v2[0] == '-')) {
+            aaApplyAofLineageHeader(NULL, 0, v2, sdslen(v2));
+        }
+        /* Restore the persisted HLC high-water mark so writes after AOF compaction
+         * and a backward clock step across restart stay strictly monotonic. */
+        if (hdr.hlc > 0) {
+            hlcReceive(&server.aa_clock, hdr.hlc, mstime(), -1, NULL);
+        }
+        if (is_local_ha_repl &&
+            (server.aof_state == AOF_ON ||
+             (server.aof_state == AOF_WAIT_REWRITE && server.child_type == CHILD_TYPE_AOF))) {
+            server.aa_aof_lineage_dirty = 1;
+        }
+        goto done;
+    }
+
     uint16_t self_reg = (uint16_t)server.aa_deployment_id;
     char replid_str[AA_REPLID_SIZE + 1];
     memcpy(replid_str, hdr.origin_replid, AA_REPLID_SIZE);
@@ -5556,4 +5645,91 @@ int aaRdbLoadReplVector(rio *rdb, int rdbflags) {
         if (rioRead(rdb, ent, sizeof(ent)) == 0) return C_ERR;
     }
     return C_OK;
+}
+
+void aaParseVReplHeaderField(const char *val, size_t len) {
+    if (!val || len == 0) return;
+    sds copy = sdsnewlen(val, len);
+    int cnt = 0;
+    sds *parts = sdssplitlen(copy, (int)sdslen(copy), ",", 1, &cnt);
+    for (int i = 0; i < cnt; i++) {
+        char *eq = strchr(parts[i], '=');
+        if (!eq) continue;
+        aaShardId u;
+        uint64_t off = 0;
+        if (aaShardIdFromStr(parts[i], (size_t)(eq - parts[i]), &u) == C_OK && aaShardIdIsValid(&u) &&
+            aaParseU64(eq + 1, strlen(eq + 1), &off) == C_OK) {
+            aaSetVReplDurable(&u, 0, off);
+        }
+    }
+    sdsfreesplitres(parts, cnt);
+    sdsfree(copy);
+}
+
+void aaApplyAofLineageHeader(const char *vrepl, size_t vrepl_len, const char *vrepl2, size_t vrepl2_len) {
+    if (vrepl && vrepl_len > 0) {
+        aaParseVReplHeaderField(vrepl, vrepl_len);
+    }
+    if (!vrepl2 || vrepl2_len == 0) return;
+    sds copy = sdsnewlen(vrepl2, vrepl2_len);
+    int cnt = 0;
+    sds *parts = sdssplitlen(copy, (int)sdslen(copy), ",", 1, &cnt);
+    for (int i = 0; i < cnt; i++) {
+        char *eq = strchr(parts[i], '=');
+        if (!eq) continue;
+        char *at = memchr(parts[i], '@', (size_t)(eq - parts[i]));
+        if (!at) continue;
+        aaShardId u;
+        uint64_t reg = 0;
+        if (aaShardIdFromStr(parts[i], (size_t)(at - parts[i]), &u) != C_OK || !aaShardIdIsValid(&u)) continue;
+        if (aaParseU64(at + 1, (size_t)(eq - (at + 1)), &reg) != C_OK || reg == 0 || reg > 65534) continue;
+        char *c1 = strchr(eq + 1, ':');
+        char *c2 = c1 ? strchr(c1 + 1, ':') : NULL;
+        if (!c1 || !c2) continue;
+        size_t rlen = (size_t)(c1 - (eq + 1));
+        if (!aaIsHex40(eq + 1, rlen)) continue;
+        uint64_t ep = 0, app_off = 0, dur_off = 0;
+        if (aaParseU64(c1 + 1, (size_t)(c2 - (c1 + 1)), &ep) != C_OK) continue;
+        char *c3 = strchr(c2 + 1, ':');
+        if (!c3) continue;
+        if (aaParseU64(c2 + 1, (size_t)(c3 - (c2 + 1)), &app_off) != C_OK) continue;
+        if (aaParseU64(c3 + 1, strlen(c3 + 1), &dur_off) != C_OK) continue;
+
+        if (rlen != AA_REPLID_SIZE) continue;
+        char rbuf[AA_REPLID_SIZE + 1];
+        memcpy(rbuf, eq + 1, AA_REPLID_SIZE);
+        rbuf[AA_REPLID_SIZE] = '\0';
+
+        /* Mirror aaAdvanceVReplEx() lineage transition rules: ignore stale epochs,
+         * reset byte offsets when a higher epoch switches to a new valid replid,
+         * populate an unset replid at the same epoch, and never advance offsets from
+         * mismatched or synthetic all-zero replids over an established lineage. */
+        aaOriginOffset *v = aaGetOrCreateVRepl(&u, (uint16_t)reg);
+        if (ep < v->epoch) continue;
+        int new_valid = !aaIsAllZeroHex40(rbuf);
+        int had_valid = (v->origin_replid[0] != '\0' && !aaIsAllZeroHex40(v->origin_replid));
+        if (ep > v->epoch) {
+            if (new_valid && had_valid && strcmp(v->origin_replid, rbuf) != 0) {
+                v->offset = 0;
+                v->durable_offset = 0;
+                v->last_contig_hlc = 0;
+                v->last_contig_durable_hlc = 0;
+            }
+            v->epoch = ep;
+            if (new_valid) {
+                memcpy(v->origin_replid, rbuf, AA_REPLID_SIZE + 1);
+            }
+        } else if (!had_valid && new_valid) {
+            memcpy(v->origin_replid, rbuf, AA_REPLID_SIZE + 1);
+        }
+        if (!had_valid || (new_valid && strcmp(v->origin_replid, rbuf) == 0)) {
+            if (app_off > v->offset) v->offset = app_off;
+            if (dur_off > v->durable_offset) v->durable_offset = dur_off;
+        }
+        if (aaShardIdEq(&u, &server.aa_shard_id) && ep > server.aa_aof_hdr_max_epoch) {
+            server.aa_aof_hdr_max_epoch = ep;
+        }
+    }
+    sdsfreesplitres(parts, cnt);
+    sdsfree(copy);
 }

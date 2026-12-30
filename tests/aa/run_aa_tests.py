@@ -331,8 +331,8 @@ def test_rdb_version_81_default_off_parity() -> None:
         assert aa_rdb[:9] == b"VALKEY082", f"expected VALKEY082 magic when aa-enabled yes, got {aa_rdb[:9]!r}"
 
 
-def test_valkey_check_rdb_235_236() -> None:
-    """Real RDB with opcodes 236 and 235 (even when DB is empty post-FLUSHDB) passes valkey-check-rdb."""
+def test_corrupt_aof_hdr_crc_and_valkey_check_rdb_235_236() -> None:
+    """Real RDB with opcodes 236 and 235 passes valkey-check-rdb; corrupt AOF #HDR CRC fails closed."""
     with ValkeyNode(deployment_id=1) as n1:
         with n1.client() as c:
             c.cmd("SET", "ck:k", "v")
@@ -345,12 +345,200 @@ def test_valkey_check_rdb_235_236() -> None:
         chk = subprocess.run([str(VALKEY_CHECK_RDB), str(rdb_path)], capture_output=True, text=True, check=False)
         assert chk.returncode == 0, f"valkey-check-rdb failed on 236/235 RDB: {chk.stdout} {chk.stderr}"
 
+    # Part B: corrupt CRC64 on AOF #HDR (with trailing `;` and `--aof-integrity-check yes`)
+    # containing ;vrepl2:9=...:99:999:999 must be rejected by both valkey-check-aof and valkey-server.
+    with tempfile.TemporaryDirectory(prefix="valkey_aa_case_") as td:
+        d = Path(td)
+        aof_args = [
+            "--appendonly", "yes",
+            "--appendfsync", "always",
+            "--aof-use-rdb-preamble", "yes",
+            "--aof-integrity-check", "yes",
+        ]
+        n1 = ValkeyNode(data_dir=d, deployment_id=1, extra_args=aof_args)
+        try:
+            n1.start()
+            with n1.client() as c:
+                c.cmd("SET", "hdr:k", "1")
+        finally:
+            n1.stop(cleanup_dir=False)
+
+        aof_dir = d / "appendonlydir"
+        incr = sorted(aof_dir.glob("*.incr.aof"))[-1]
+        poison_hdr = (
+            f"#HDR:v1;len:0;vrepl2:9={'f' * 40}:99:999:999;checksum:0000000000000000;\r\n"
+        ).encode("ascii")
+        incr.write_bytes(incr.read_bytes() + poison_hdr)
+
+        manifest = next(aof_dir.glob("*.manifest"))
+        chk = subprocess.run([str(VALKEY_CHECK_AOF), str(manifest)], capture_output=True, text=True, check=False)
+        assert chk.returncode != 0, f"valkey-check-aof accepted corrupt #HDR CRC64: {chk.stdout} {chk.stderr}"
+
+        n1 = ValkeyNode(data_dir=d, deployment_id=1, extra_args=aof_args)
+        try:
+            n1.start(wait_ready=False)
+            deadline = time.monotonic() + 5.0
+            ready = False
+            exited_rc = None
+            while time.monotonic() < deadline:
+                exited_rc = n1.proc.poll() if n1.proc is not None else -1
+                if exited_rc is not None:
+                    break
+                try:
+                    with n1.client(timeout=1.0) as c:
+                        if c.cmd("PING") == "PONG":
+                            ready = True
+                            break
+                except RespError as exc:
+                    if "LOADING" in str(exc):
+                        time.sleep(0.05)
+                        continue
+                    raise
+                except OSError:
+                    time.sleep(0.05)
+            assert exited_rc == 1, (
+                f"expected clean integrity-check exit rc=1 on corrupt AOF #HDR, got rc={exited_rc}, ready={ready}: "
+                f"{n1.read_log_tail()}"
+            )
+            corrupt_log = n1.read_log().lower()
+            assert "aof-integrity-check" in corrupt_log or "checksum" in corrupt_log, (
+                f"expected integrity-check error log on corrupt AOF #HDR, got: {n1.read_log_tail()}"
+            )
+        finally:
+            n1.stop(cleanup_dir=False)
+
+
+def test_aof_preamble_enforcement_and_bgrewrite_tombstones() -> None:
+    """Non-CRDT slice: preamble enforcement, BGREWRITEAOF 0x07 tail, and lineage restore across restart."""
+    with tempfile.TemporaryDirectory(prefix="valkey_aa_case_") as td:
+        d = Path(td)
+        rc, log = run_server_expect_exit(
+            d / "bad",
+            deployment_id=1,
+            extra_args=["--appendonly", "yes", "--aof-use-rdb-preamble", "no"],
+        )
+        assert rc == 1, f"expected clean exit rc=1 when aof-use-rdb-preamble is no, got rc={rc}: {log}"
+        assert "aof-use-rdb-preamble" in log.lower()
+
+        good_dir = d / "good"
+        aof_args = [
+            "--appendonly", "yes",
+            "--appendfsync", "always",
+            "--aof-use-rdb-preamble", "yes",
+            "--aof-integrity-check", "yes",
+        ]
+        n1 = ValkeyNode(data_dir=good_dir, deployment_id=1, extra_args=aof_args)
+        try:
+            n1.start()
+            with n1.client() as c:
+                c.cmd("SET", "aof:live", "alive")
+                c.cmd("SET", "aof:tomb", "gone")
+                c.cmd("DEL", "aof:tomb")
+                assert "tombstone" in c.cmd_str("AA", "META", "aof:tomb")
+                c.cmd("SAVE")
+                c.cmd("DEBUG", "RELOAD")
+                epoch_bumped = int(c.aa_info()["aa_failover_epoch"])
+                assert epoch_bumped > 0, f"expected epoch > 0 after DEBUG RELOAD, got {epoch_bumped}"
+                meta_live = c.cmd_str("AA", "META", "aof:live")
+                replid1 = c.aa_info()["aa_origin_replid"]
+                c.cmd("BGREWRITEAOF")
+                wait_until(
+                    lambda: "aof_rewrite_in_progress:0" in c.cmd_str("INFO", "persistence"),
+                    timeout=8.0,
+                    desc="BGREWRITEAOF completion",
+                )
+            aof_dir = good_dir / "appendonlydir"
+            incr_files = sorted(aof_dir.glob("*.incr.aof"))
+            assert incr_files, "missing .incr.aof after BGREWRITEAOF"
+            tail_bytes = b"".join(p.read_bytes() for p in incr_files)
+            hdr_matches = list(re.finditer(rb"#HDR:v1;[^\r\n]*;checksum:(\d+);\r\n", tail_bytes))
+            assert hdr_matches, (
+                f"missing full #HDR:v1;...;checksum:<digits>;\\r\\n header in .incr.aof: {tail_bytes!r}"
+            )
+            with n1.client() as ci:
+                info1_pre = ci.aa_info()
+                c1_uuid = info1_pre["aa_shard_id"]
+            parsed_frames = parse_aof_aaframe_v4(tail_bytes)
+            lin_frames = [(h, sub) for (h, sub) in parsed_frames if h["op_type"] == AA_OP_ORIGIN_LINEAGE]
+            assert lin_frames, f"structurally parsed AA_OP_ORIGIN_LINEAGE (0x07) frame missing: {parsed_frames!r}"
+            lin_hdr, lin_sub = lin_frames[-1]
+            assert lin_hdr["ver"] == 4 and lin_sub[0] == b"LINEAGE", f"unexpected 0x07 frame: {lin_hdr} {lin_sub}"
+            assert int(lin_sub[1]) == epoch_bumped, f"0x07 epoch mismatch: {lin_sub!r} != {epoch_bumped}"
+            # Local write emission into v_repl2 is wired later; verify empty marker '-' here.
+            assert lin_sub[2] == b"-", (
+                f"unexpected 0x07 v_repl2 payload before write emission is wired: {lin_sub[2]!r}"
+            )
+
+            probe_epoch = epoch_bumped + 7
+            probe_uuid2 = make_test_uuid(202)
+            probe_replid2 = "2" * AA_REPLID_SIZE
+            probe_v2 = f"{probe_uuid2}@2={probe_replid2}:9:777:555"
+            last_incr = incr_files[-1]
+            base_cksum = int(hdr_matches[-1].group(1))
+            hdr_07 = pack_aaframe_hdr_v4(
+                AA_OP_ORIGIN_LINEAGE,
+                deployment_id=1,
+                dbid=0,
+                flags=0,
+                hlc=lin_hdr["hlc"],
+                shard_id=c1_uuid,
+                failover_epoch=probe_epoch,
+                origin_offset=lin_hdr["origin_offset"],
+                origin_replid=replid1,
+            )
+            frame_07 = encode_resp("AAFRAME", hdr_07, "LINEAGE", str(probe_epoch), probe_v2)
+            hdr_prefix = f"#HDR:v1;len:{len(frame_07)};checksum:".encode("ascii")
+            new_cksum = crc64_valkey(hdr_prefix, base_cksum)
+            new_cksum = crc64_valkey(b";\r\n", new_cksum)
+            new_cksum = crc64_valkey(frame_07, new_cksum)
+            last_incr.write_bytes(
+                last_incr.read_bytes() + hdr_prefix + f"{new_cksum};\r\n".encode("ascii") + frame_07
+            )
+
+            manifest = next(aof_dir.glob("*.manifest"))
+            chk = subprocess.run([str(VALKEY_CHECK_AOF), str(manifest)], capture_output=True, text=True, check=False)
+            assert chk.returncode == 0, f"valkey-check-aof failed ({chk.returncode}): {chk.stdout} {chk.stderr}"
+
+            raw_lin_lines = n1.lineage_path().read_text(encoding="utf-8").splitlines(keepends=True)
+            body_lines = []
+            for ln in raw_lin_lines:
+                if ln.startswith("checksum "):
+                    continue
+                if ln.startswith("failover_epoch "):
+                    body_lines.append("failover_epoch 0\n")
+                else:
+                    body_lines.append(ln)
+            body_bytes = "".join(body_lines).encode("utf-8")
+            lin_ck = crc64_valkey(body_bytes, 0)
+            n1.lineage_path().write_bytes(body_bytes + f"checksum {lin_ck:016x}\n".encode("ascii"))
+        finally:
+            n1.stop(cleanup_dir=False)
+
+        n1 = ValkeyNode(data_dir=good_dir, deployment_id=1, extra_args=aof_args)
+        try:
+            n1.start()
+            with n1.client() as c:
+                assert c.cmd_str("GET", "aof:live") == "alive"
+                assert c.cmd_str("AA", "META", "aof:live") == meta_live
+                assert c.cmd("GET", "aof:tomb") is None
+                assert "tombstone" in c.cmd_str("AA", "META", "aof:tomb")
+                info_after = c.aa_info()
+                assert int(info_after["aa_failover_epoch"]) == probe_epoch, (
+                    f"0x07 did not restore failover_epoch={probe_epoch} over stale aa-lineage.conf: {info_after}"
+                )
+                assert probe_v2.rsplit(":", 1)[0] + ":" in info_after.get("v_repl2", ""), (
+                    f"0x07 did not restore {probe_v2!r} (epoch/replid/offset) into v_repl2: {info_after.get('v_repl2')!r}"
+                )
+        finally:
+            n1.stop(cleanup_dir=False)
+
 
 TESTS: List[Tuple[str, Callable[[], None]]] = [
     ("vanilla-ha-rdb81", test_vanilla_ha_replica_gets_rdb81_and_capa_aa_gets_rdb82),
     ("inline-ttl-del-convergence", test_inline_ttl_del_convergence),
     ("rdb81-parity", test_rdb_version_81_default_off_parity),
-    ("check-rdb-235-236", test_valkey_check_rdb_235_236),
+    ("aof-hdr-crc-and-check-rdb", test_corrupt_aof_hdr_crc_and_valkey_check_rdb_235_236),
+    ("aof-preamble-bgrewrite", test_aof_preamble_enforcement_and_bgrewrite_tombstones),
 ]
 
 
@@ -361,7 +549,7 @@ def main() -> int:
     parser.add_argument("--filter", default="", help="Only run tests whose ID or name contains this substring")
     args = parser.parse_args()
 
-    verify_binaries_exist(require_check_rdb=True, require_check_aof=False, require_crdt_module=False)
+    verify_binaries_exist(require_check_rdb=True, require_check_aof=True, require_crdt_module=False)
     selected = [
         (cid, fn)
         for cid, fn in TESTS

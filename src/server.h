@@ -2755,6 +2755,7 @@ struct valkeyServer {
     list *aa_outbound_peers;
     uint64_t aa_applied_hlc_watermark;
     uint64_t aa_durable_hlc_watermark;
+    int aa_aof_lineage_dirty;
     int aa_post_sync_aof_rewrite_pending;
     int aa_rewrite_promote_ready;
     uint64_t aa_post_sync_merge_gen;
