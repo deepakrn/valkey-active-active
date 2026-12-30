@@ -2765,6 +2765,7 @@ struct valkeyServer {
     char aa_origin_replid2[CONFIG_RUN_ID_SIZE + 1];
     uint64_t aa_second_replid_offset;
     uint64_t aa_gc_floor_hlc;
+    uint64_t aa_aof_hdr_max_epoch;
     hlcClock aa_clock;
 };
 

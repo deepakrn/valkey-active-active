@@ -460,6 +460,7 @@ void aaInitServer(void) {
     server.aa_origin_replid2[0] = '\0';
     server.aa_second_replid_offset = 0;
     server.aa_gc_floor_hlc = 0;
+    server.aa_aof_hdr_max_epoch = 0;
     server.aa_zombie_fenced = 0;
     server.aa_zombie_write_fenced = 0;
     server.aa_duplicate_shard_id_total = 0;
