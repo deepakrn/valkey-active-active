@@ -2781,6 +2781,7 @@ struct valkeyServer {
     int aa_restore_awaiting_hlc_sync;
     int aa_gc_drain_in_progress;
     long long aa_last_eject_mstime;
+    uint64_t aa_slot_fence_seq;
     int aa_fenced_rejoin_policy;
     char *aa_fenced_rejoin_dump_path;
     struct aaIncrRdbLoadState *aa_incr_load;

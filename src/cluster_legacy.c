@@ -46,6 +46,8 @@
 #include "aa_lineage.h"
 #include "forkless.h"
 #include "endianconv.h"
+
+extern bool clusterIsSlotPendingAaExportDrain(int slot);
 #include "connection.h"
 #include "connhelpers.h"
 #include "module.h"
@@ -3843,6 +3845,10 @@ void clusterUpdateSlotsConfigWith(clusterNode *sender, uint64_t senderConfigEpoc
 
     if (delete_dirty_slots) {
         for (int j = 0; j < dirty_slots_count; j++) {
+            if (server.aa_enabled && clusterIsSlotPendingAaExportDrain(dirty_slots[j])) {
+                serverLog(LL_NOTICE, "AA: Retaining keys in dirty slot %d pending export tail drain.", dirty_slots[j]);
+                continue;
+            }
             serverLog(LL_NOTICE, "Deleting keys in dirty slot %d on node %.40s (%s) in shard %.40s", dirty_slots[j],
                       myself->name, humanNodename(myself), myself->shard_id);
             delKeysInSlot(dirty_slots[j], server.lazyfree_lazy_server_del, true, false);
@@ -7900,6 +7906,10 @@ int verifyClusterConfigWithData(void) {
                       j);
             clusterAddSlot(myself, j);
         } else if (in != slot_owner) {
+            if (server.aa_enabled && clusterIsSlotPendingAaExportDrain(j)) {
+                serverLog(LL_NOTICE, "AA: Retaining keys in slot %d pending export tail drain.", j);
+                continue;
+            }
             if (in == NULL) {
                 serverLog(LL_NOTICE,
                           "I have keys for slot %d, but the slot is "
