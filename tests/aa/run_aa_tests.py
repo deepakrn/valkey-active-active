@@ -575,6 +575,442 @@ def test_aof_fsync_always_sigkill_recovery() -> None:
             n1.stop(cleanup_dir=False)
 
 
+def test_per_peer_isolated_auth_and_metrics() -> None:
+    with (
+        ValkeyNode(deployment_id=1, extra_args=["--primaryauth", "unrelated_primary_pw"]) as n1,
+        ValkeyNode(
+            deployment_id=2,
+            auth_user="peeruser",
+            auth_pass="peerpass",
+            extra_args=["--requirepass", "peerpass", "--user", "peeruser", "on", ">peerpass", "+@all", "~*"],
+        ) as n2,
+    ):
+        u2 = n2.fetch_shard_id()
+        with n1.client() as c1, n2.client() as c2:
+            # Wrong password increments auth failure counter and sets last_error.
+            assert c1.cmd("AA", "PEER", "ADD", "127.0.0.1", n2.port, u2, "AUTH", "peeruser", "wrongpw") == "OK"
+            wait_until(
+                lambda: int(c1.aa_info()["aa_peer_auth_failures_total"]) >= 1
+                and any("last_error=auth-failed" in s for s in c1.cmd_str("AA", "PEER", "LIST")),
+                timeout=6.0,
+                desc="auth failure metric + last_error",
+            )
+            assert c1.cmd("AA", "PEER", "DEL", "127.0.0.1", n2.port) == "OK"
+
+            # Correct per-peer AUTH connects cleanly despite unrelated primaryauth.
+            assert c1.cmd("AA", "PEER", "ADD", "127.0.0.1", n2.port, u2, "AUTH", "peeruser", "peerpass") == "OK"
+            c2.cmd("AUTH", "peeruser", "peerpass")
+            c2.cmd("SET", "auth:ok", "yes")
+            wait_until(lambda: c1.cmd_str("GET", "auth:ok") == "yes", timeout=6.0, desc="authenticated sync")
+
+
+
+def test_rdb_merge_rejects_missing_keymeta() -> None:
+    # Generate a real Valkey RDB with a plain string key and NO AA keymeta (no opcode 241).
+    with ValkeyNode(aa_enabled=False) as plain:
+        with plain.client() as cp:
+            cp.cmd("SET", "nometa:k", "badval")
+            cp.cmd("SAVE")
+        plain_rdb = (plain.data_dir / "dump.rdb").read_bytes()
+    assert not rdb_find_opcode_after_preamble(plain_rdb, 241)
+
+    u1 = make_test_uuid(1)
+
+    def serve_plain_rdb(conn, _idx: int) -> None:
+        buf = bytearray()
+        while True:
+            argv = read_resp_command_from_sock(conn, buf)
+            cmd = argv[0].decode("ascii", errors="replace").upper()
+            if cmd == "PING":
+                conn.sendall(b"+PONG\r\n")
+            elif cmd == "REPLCONF":
+                conn.sendall(b"+OK\r\n")
+            elif cmd == "PSYNC_AA":
+                hdr = f"+FULLRESYNC_AA {u1} {'a' * 40} 0 0 SYNC 1 {u1}:{'a' * 40}:0:0\r\n${len(plain_rdb)}\r\n"
+                conn.sendall(hdr.encode("ascii") + plain_rdb)
+                return
+            else:
+                conn.sendall(b"+OK\r\n")
+
+    with WirePeerServer(serve_plain_rdb) as wp, ValkeyNode(deployment_id=2) as n2:
+        with n2.client() as c2:
+            assert c2.cmd("AA", "PEER", "ADD", "127.0.0.1", wp.port, u1) == "OK"
+            wait_until(
+                lambda: "missing valid aakeymeta" in n2.read_log().lower(),
+                timeout=5.0,
+                desc="RDB merge failure logged for !has_meta",
+            )
+            assert c2.cmd("GET", "nometa:k") is None
+            assert c2.cmd("PING") == "PONG"
+
+
+
+def test_filtered_slot_fullsync_non_wipe() -> None:
+    """Slot-filtered FULLSYNC_AA clears/replaces ONLY requested slots; unrelated slots stay untouched."""
+    s_sync, s_keep = 100, 9000
+    k_new = make_key_for_slot("newS", s_sync)
+    k_old = make_key_for_slot("oldS", s_sync)
+    k_keep = make_key_for_slot("keepK", s_keep)
+    k_other = make_key_for_slot("otherK", s_keep)
+    with (
+        ValkeyNode(deployment_id=1, cluster_enabled=True) as n1,
+        ValkeyNode(deployment_id=2, cluster_enabled=True) as n2,
+    ):
+        with n1.client() as c1, n2.client() as c2:
+            c1.cmd("CLUSTER", "ADDSLOTSRANGE", "0", "16383")
+            c2.cmd("CLUSTER", "ADDSLOTSRANGE", "0", "16383")
+            wait_cluster_ok(c1)
+            wait_cluster_ok(c2)
+            c1.cmd("SET", k_new, "from_n1_slot100")
+            c1.cmd("SET", k_other, "should_not_leak")
+            c2.cmd("SET", k_old, "stale_slot100_on_n2")
+            c2.cmd("SET", k_keep, "must_survive_slot9000")
+
+            info1 = c1.aa_info()
+            u1_f = info1["aa_shard_id"]
+            u2_f = n2.fetch_shard_id()
+            hdr, rdb_bytes = fetch_fullsync_rdb(
+                n1, u2_f, 2, peer_replid=info1["aa_origin_replid"], peer_epoch=int(info1["aa_failover_epoch"]), slots=str(s_sync)
+            )
+            assert hdr.startswith("+FULLRESYNC_AA")
+
+            def serve_filtered(conn, _idx: int) -> None:
+                buf = bytearray()
+                while True:
+                    argv = read_resp_command_from_sock(conn, buf)
+                    cmd = argv[0].decode("ascii", errors="replace").upper()
+                    if cmd == "PING":
+                        conn.sendall(b"+PONG\r\n")
+                    elif cmd == "REPLCONF":
+                        conn.sendall(b"+OK\r\n")
+                    elif cmd == "PSYNC_AA":
+                        conn.sendall(f"{hdr}\r\n${len(rdb_bytes)}\r\n".encode("ascii") + rdb_bytes)
+                        return
+                    else:
+                        conn.sendall(b"+OK\r\n")
+
+            with WirePeerServer(serve_filtered) as wp:
+                assert c2.cmd("AA", "PEER", "ADD", "127.0.0.1", wp.port, u1_f) == "OK"
+                wait_until(
+                    lambda: c2.cmd_str("GET", k_new) == "from_n1_slot100",
+                    timeout=6.0,
+                    desc="filtered slot 100 imported",
+                )
+                assert c2.cmd_str("GET", k_keep) == "must_survive_slot9000", "unrelated slot 9000 was wiped!"
+                assert c2.cmd("GET", k_other) is None, "unrequested slot 9000 leaked from sender"
+                assert c2.cmd_str("GET", k_old) == "stale_slot100_on_n2", "non-destructive merge wiped slot 100"
+
+        # Now test destructive slot-filtered replace: clears slot 100 ONLY, leaves slot 9000 untouched.
+        with ValkeyNode(
+            deployment_id=3,
+            cluster_enabled=True,
+            extra_args=["--aa-fenced-rejoin-policy", "destructive"],
+        ) as n3:
+            u3_f = n3.fetch_shard_id()
+            with n1.client() as c1, n3.client() as c3:
+                c3.cmd("CLUSTER", "ADDSLOTSRANGE", "0", "16383")
+                wait_cluster_ok(c3)
+                c3.cmd("SET", k_old, "stale_slot100_on_n3")
+                c3.cmd("SET", k_keep, "must_survive_slot9000_on_n3")
+                info1 = c1.aa_info()
+                u1_f = info1["aa_shard_id"]
+                hdr3, rdb3 = fetch_fullsync_rdb(
+                    n1, u3_f, 3, peer_replid=info1["aa_origin_replid"], peer_epoch=int(info1["aa_failover_epoch"]), slots=str(s_sync)
+                )
+                assert hdr3.startswith("+FULLRESYNC_AA")
+                loaded_once = threading.Event()
+
+                def serve_filtered_destructive(conn, idx: int) -> None:
+                    buf = bytearray()
+                    while True:
+                        argv = read_resp_command_from_sock(conn, buf)
+                        cmd = argv[0].decode("ascii", errors="replace").upper()
+                        if cmd == "PING":
+                            conn.sendall(b"+PONG\r\n")
+                        elif cmd == "REPLCONF":
+                            conn.sendall(b"+OK\r\n")
+                        elif cmd == "PSYNC_AA":
+                            if idx == 1:
+                                conn.sendall(f"{hdr3}\r\n${len(rdb3)}\r\n".encode("ascii") + rdb3)
+                                loaded_once.wait(timeout=5.0)
+                                return
+                            elif b"?" in argv:
+                                conn.sendall(f"{hdr3}\r\n${len(rdb3)}\r\n".encode("ascii") + rdb3)
+                                return
+                            else:
+                                conn.sendall(b"-AAFENCED FULLSYNC_AA required\r\n")
+                                return
+                        else:
+                            conn.sendall(b"+OK\r\n")
+
+                with WirePeerServer(serve_filtered_destructive) as wp3:
+                    assert c3.cmd("AA", "PEER", "ADD", "127.0.0.1", wp3.port, u1_f) == "OK"
+                    wait_until(
+                        lambda: c3.cmd_str("GET", k_new) == "from_n1_slot100",
+                        timeout=6.0,
+                        desc="initial filtered sync on n3",
+                    )
+                    loaded_once.set()
+                    wait_until(
+                        lambda: c3.cmd("GET", k_old) is None,
+                        timeout=10.0,
+                        desc="destructive slot-filtered FULLSYNC_AA cleared stale slot 100 key",
+                    )
+                    assert c3.cmd_str("GET", k_new) == "from_n1_slot100", (
+                        "destructive slot-filtered FULLSYNC_AA failed to re-import slot 100 key!"
+                    )
+                    assert c3.cmd_str("GET", k_keep) == "must_survive_slot9000_on_n3", (
+                        "destructive slot-filtered FULLSYNC_AA wiped unrelated slot 9000!"
+                    )
+                    assert c3.cmd("GET", k_other) is None, "unrequested slot 9000 leaked into n3"
+
+
+
+def test_fullsync_concurrency_cap_and_rlen_dos_cap() -> None:
+    """Verify aa-max-concurrent-fullsyncs=2 and receiver rlen anti-DoS cap."""
+    # Part A: Server caps concurrent FULLSYNC_AA senders at 2 and rejects the 3rd with -TRYAGAIN.
+    with ValkeyNode(
+        deployment_id=1,
+        extra_args=["--aa-max-concurrent-fullsyncs", "2"],
+    ) as n1:
+        with n1.client(timeout=15.0) as c1:
+            big_val = "x" * 1024
+            for base in range(0, 10000, 500):
+                res = c1.cmd_pipeline([("SET", f"cap:k:{i}", big_val) for i in range(base, base + 500)])
+                assert all(r == "OK" for r in res)
+
+            # Open 2 FULLSYNC_AA sockets and intentionally DO NOT drain their receive buffers so they stay active.
+            u2c, u3c, u4c = make_test_uuid(2), make_test_uuid(3), make_test_uuid(4)
+            s1 = n1.client(timeout=5.0)
+            s2 = n1.client(timeout=5.0)
+            s3 = n1.client(timeout=5.0)
+            try:
+                replconf_aa_handshake(s1, u2c, 2)
+                replconf_aa_handshake(s2, u3c, 3)
+                replconf_aa_handshake(s3, u4c, 4)
+                s1.send_raw(encode_resp("FULLSYNC_AA", u2c, "2" * 40, "0"))
+                s2.send_raw(encode_resp("FULLSYNC_AA", u3c, "3" * 40, "0"))
+                wait_until(
+                    lambda: int(c1.aa_info()["aa_active_fullsyncs"]) == 2,
+                    timeout=5.0,
+                    desc="2 active FULLSYNC_AA senders",
+                )
+                s3.send_raw(encode_resp("FULLSYNC_AA", u4c, "4" * 40, "0"))
+                line = s3.read_line().decode("utf-8", errors="replace")
+                assert line.startswith("-TRYAGAIN max concurrent FULLSYNC_AA"), f"expected -TRYAGAIN cap, got {line!r}"
+                assert int(c1.aa_info()["aa_active_fullsyncs"]) == 2
+            finally:
+                s1.close()
+                s2.close()
+                s3.close()
+            wait_until(
+                lambda: int(c1.aa_info()["aa_active_fullsyncs"]) == 0,
+                timeout=6.0,
+                desc="active FULLSYNC_AA count drained to 0 after disconnect",
+            )
+
+    # Part B: Receiver enforces aa-max-fullsync-rdb-bytes and rejects rlen > cap, rlen == 0, rlen == -1.
+    u1_dos = make_test_uuid(1)
+    for bad_rlen in (2048, 0, -1):
+        def serve_bad_rlen(conn, _idx: int, blen: int = bad_rlen) -> None:
+            buf = bytearray()
+            while True:
+                argv = read_resp_command_from_sock(conn, buf)
+                cmd = argv[0].decode("ascii", errors="replace").upper()
+                if cmd == "PING":
+                    conn.sendall(b"+PONG\r\n")
+                elif cmd == "REPLCONF":
+                    conn.sendall(b"+OK\r\n")
+                elif cmd == "PSYNC_AA":
+                    hdr = f"+FULLRESYNC_AA {u1_dos} {'a' * 40} 0 0 SYNC 1 {u1_dos}:{'a' * 40}:0:0\r\n${blen}\r\n"
+                    conn.sendall(hdr.encode("ascii"))
+                    time.sleep(0.2)
+                    return
+                else:
+                    conn.sendall(b"+OK\r\n")
+
+        with (
+            WirePeerServer(serve_bad_rlen) as wp,
+            ValkeyNode(
+                deployment_id=2,
+                extra_args=["--aa-max-fullsync-rdb-bytes", "1024"],
+            ) as n2,
+        ):
+            with n2.client() as c2:
+                assert c2.cmd("AA", "PEER", "ADD", "127.0.0.1", wp.port, u1_dos) == "OK"
+                wait_until(
+                    lambda blen=bad_rlen: any("last_error=fullsync-rdb-too-large" in s for s in c2.cmd_str("AA", "PEER", "LIST"))
+                    and f"payload size={blen} (cap=1024)" in n2.read_log(),
+                    timeout=5.0,
+                    desc=f"rlen={bad_rlen} rejected by anti-DoS cap",
+                )
+                assert c2.cmd("PING") == "PONG"
+
+
+
+def test_fullsync_fault_recovery_and_cleanup() -> None:
+    """Mid-RECV_RDB disconnect, corrupt Phase-B EOF CRC64, and sender child SIGKILL leave 0 zombies/temp files."""
+    budget_args = [
+        "--aa-fullsync-load-budget-us", "2000",
+        "--aa-fullsync-load-max-keys", "256",
+    ]
+    with ValkeyNode(deployment_id=1, extra_args=budget_args) as sender:
+        u_s = sender.fetch_shard_id()
+        u_r = make_test_uuid(2)
+        with sender.client(timeout=15.0) as cs:
+            for base in range(0, 6000, 500):
+                res = cs.cmd_pipeline([("SET", f"flt:k:{i}", "x" * 128) for i in range(base, base + 500)])
+                assert all(r == "OK" for r in res)
+            info1 = cs.aa_info()
+        hdr, valid_rdb = fetch_fullsync_rdb(
+            sender, u_r, 2, peer_replid=info1["aa_origin_replid"], peer_epoch=int(info1["aa_failover_epoch"])
+        )
+        assert hdr.startswith("+FULLRESYNC_AA") and len(valid_rdb) > 1000
+
+        # 1) Mid-stream disconnect (half RDB) followed by corrupt EOF CRC64, then clean recovery.
+        corrupt_rdb = valid_rdb[:-1] + bytes([valid_rdb[-1] ^ 0xFF])
+        attempts: list[int] = []
+
+        def fault_handler(conn, idx: int) -> None:
+            buf = bytearray()
+            while True:
+                argv = read_resp_command_from_sock(conn, buf)
+                cmd = argv[0].decode("ascii", errors="replace").upper()
+                if cmd == "PING":
+                    conn.sendall(b"+PONG\r\n")
+                elif cmd == "REPLCONF":
+                    conn.sendall(b"+OK\r\n")
+                elif cmd == "PSYNC_AA":
+                    attempts.append(idx)
+                    if idx == 1:
+                        half = valid_rdb[: len(valid_rdb) // 2]
+                        conn.sendall(f"{hdr}\r\n${len(valid_rdb)}\r\n".encode("ascii") + half)
+                        return
+                    if idx == 2:
+                        conn.sendall(f"{hdr}\r\n${len(corrupt_rdb)}\r\n".encode("ascii") + corrupt_rdb)
+                        return
+                    conn.sendall(f"{hdr}\r\n${len(valid_rdb)}\r\n".encode("ascii") + valid_rdb)
+                    time.sleep(2.0)
+                    return
+                else:
+                    conn.sendall(b"+OK\r\n")
+
+        with WirePeerServer(fault_handler) as wp, ValkeyNode(deployment_id=2, shard_uuid=u_r, extra_args=budget_args) as recv:
+            with recv.client(timeout=10.0) as cr:
+                assert cr.cmd("AA", "PEER", "ADD", "127.0.0.1", wp.port, u_s) == "OK"
+                wait_until(
+                    lambda: len(attempts) >= 3
+                    and any("state=9 " in s for s in cr.cmd_str("AA", "PEER", "LIST"))
+                    and cr.cmd_str("GET", "flt:k:5999") == "x" * 128,
+                    timeout=15.0,
+                    desc="recovery after mid-RECV_RDB disconnect + corrupt EOF CRC64",
+                )
+            assert "eof verify failed" in recv.read_log().lower() or "checksum" in recv.read_log().lower()
+            assert recv.proc is not None
+            assert not defunct_child_pids(recv.proc.pid), "defunct child left on receiver"
+            assert not temp_aa_files(recv.data_dir), f"leftover temp-aa files on receiver: {temp_aa_files(recv.data_dir)}"
+
+        # 2) Sender child SIGKILL: seed incompressible ~38 MiB so forked RDB child lives long enough to catch deterministically.
+        with sender.client(timeout=15.0) as cs:
+            assert cs.cmd("CONFIG", "SET", "aa-max-concurrent-fullsyncs", "4") == "OK"
+            rand_blocks = [os.urandom(65536) for _ in range(16)]
+            for base in range(0, 600, 20):
+                res = cs.cmd_pipeline(
+                    [("SET", f"flt:big:{i}", rand_blocks[i % len(rand_blocks)]) for i in range(base, base + 20)]
+                )
+                assert all(r == "OK" for r in res)
+            assert sender.proc is not None
+            killed = False
+            for attempt in range(3):
+                u_kill = make_test_uuid(90 + attempt)
+                raw_fs = socket.create_connection(("127.0.0.1", sender.port), timeout=5.0)
+                try:
+                    raw_fs.sendall(
+                        encode_resp("REPLCONF", "aa-proto", "4", "aa-peer", u_kill, "region-id", str(90 + attempt))
+                    )
+                    raw_fs.recv(64)
+                    raw_fs.sendall(encode_resp("FULLSYNC_AA", u_kill, "9" * 40, "0"))
+                    deadline = time.monotonic() + 2.0
+                    while time.monotonic() < deadline:
+                        kids = child_pids(sender.proc.pid)
+                        if kids:
+                            os.kill(kids[0], signal.SIGKILL)
+                            killed = True
+                            break
+                        time.sleep(0.0005)
+                    time.sleep(0.15)
+                finally:
+                    raw_fs.close()
+                if killed:
+                    break
+            assert killed, "failed to observe and SIGKILL forked FULLSYNC_AA child across 3 attempts"
+            wait_until(
+                lambda: int(cs.aa_info()["aa_active_fullsyncs"]) == 0,
+                timeout=6.0,
+                desc="aa_active_fullsyncs drained to 0 after child SIGKILL/disconnect",
+            )
+            assert cs.cmd("PING") == "PONG"
+            wait_until(
+                lambda: not defunct_child_pids(sender.proc.pid) and not temp_aa_files(sender.data_dir),
+                timeout=4.0,
+                desc="0 defunct children and 0 leftover temp-aa-* files on sender",
+            )
+
+
+
+def test_uuid_lifecycle_and_v1_lineage_refusal() -> None:
+    """UUIDv4 auto-gen, persistence, conflict refusal, and legacy lineage refusal."""
+    with tempfile.TemporaryDirectory(prefix="valkey_aa_case_") as td:
+        d = Path(td) / "node"
+        # 1) Empty boot auto-generates valid lowercase RFC 4122 UUIDv4.
+        n = ValkeyNode(data_dir=d, deployment_id=1)
+        try:
+            n.start()
+            with n.client() as c:
+                info = c.aa_info()
+                gen_uuid = info["aa_shard_id"]
+                assert is_valid_uuid_v4(gen_uuid), f"invalid auto-generated UUIDv4: {gen_uuid!r}"
+                assert info["aa_deployment_id"] == "1"
+                assert info["aa_region_id"] == "1"
+                assert info["aa_proto_version"] == "4"
+                assert n.lineage_path().read_text(encoding="utf-8").startswith("# AA-LINEAGE-V3\n")
+        finally:
+            n.stop(cleanup_dir=False)
+
+        # 2) Restart preserves exact auto-generated UUID.
+        n = ValkeyNode(data_dir=d, deployment_id=1)
+        try:
+            n.start()
+            assert n.fetch_shard_id() == gen_uuid, "restart changed persisted shard_uuid"
+        finally:
+            n.stop(cleanup_dir=False)
+
+        # 3) Conflicting --aa-shard-uuid and --aa-deployment-id refuse startup cleanly.
+        wrong_uuid = make_test_uuid(999)
+        assert wrong_uuid != gen_uuid
+        rc_u, log_u = run_server_expect_exit(d, deployment_id=1, shard_uuid=wrong_uuid)
+        assert rc_u == 1, f"expected rc=1 on conflicting --aa-shard-uuid, got {rc_u}: {log_u[-400:]}"
+        rc_r, log_r = run_server_expect_exit(d, deployment_id=2)
+        assert rc_r == 1, f"expected rc=1 on conflicting --aa-deployment-id, got {rc_r}: {log_r[-400:]}"
+        rc_inv, log_inv = run_server_expect_exit(Path(td) / "inv", deployment_id=1, shard_uuid="NOT-A-UUID")
+        assert rc_inv == 1, f"expected rc=1 on invalid --aa-shard-uuid, got {rc_inv}: {log_inv[-400:]}"
+
+        # 4) Legacy # AA-LINEAGE-V1 and # AA-LINEAGE-V2 files refuse startup cleanly.
+        for magic in (
+            b"# AA-LINEAGE-V1\norigin_id 1\nfailover_epoch 0\n",
+            b"# AA-LINEAGE-V2\nversion 2\nregion_id 1\nshard_uuid " + make_test_uuid(1).encode() + b"\nfailover_epoch 0\n",
+        ):
+            tag = "v1" if b"V1" in magic else "v2"
+            vdir = Path(td) / tag
+            vdir.mkdir()
+            ck = crc64_valkey(magic, 0)
+            (vdir / "aa-lineage.conf").write_bytes(magic + f"checksum {ck:016x}\n".encode("ascii"))
+            rc_v, log_v = run_server_expect_exit(vdir, deployment_id=1)
+            assert rc_v == 1, f"expected rc=1 on {tag}, got {rc_v}: {log_v[-400:]}"
+            assert "aa-lineage-v3" in log_v.lower() or f"aa-lineage-{tag}" in log_v.lower()
+
+
+
 TESTS: List[Tuple[str, Callable[[], None]]] = [
     ("vanilla-ha-rdb81", test_vanilla_ha_replica_gets_rdb81_and_capa_aa_gets_rdb82),
     ("inline-ttl-del-convergence", test_inline_ttl_del_convergence),
@@ -582,6 +1018,12 @@ TESTS: List[Tuple[str, Callable[[], None]]] = [
     ("aof-hdr-crc-and-check-rdb", test_corrupt_aof_hdr_crc_and_valkey_check_rdb_235_236),
     ("aof-preamble-bgrewrite", test_aof_preamble_enforcement_and_bgrewrite_tombstones),
     ("aof-always-sigkill", test_aof_fsync_always_sigkill_recovery),
+    ("peer-auth", test_per_peer_isolated_auth_and_metrics),
+    ("rdb-missing-meta", test_rdb_merge_rejects_missing_keymeta),
+    ("filtered-slot-nonwipe", test_filtered_slot_fullsync_non_wipe),
+    ("fullsync-caps-dos", test_fullsync_concurrency_cap_and_rlen_dos_cap),
+    ("fullsync-fault-recovery", test_fullsync_fault_recovery_and_cleanup),
+    ("uuid-lifecycle", test_uuid_lifecycle_and_v1_lineage_refusal),
 ]
 
 
