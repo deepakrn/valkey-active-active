@@ -1042,6 +1042,13 @@ int redis_check_rdb(char *rdbfilename, FILE *fp) {
             }
             char buf[11];
             if (rioRead(rdb, buf, sizeof(buf)) == 0) goto eoferr;
+            uint16_t dep = vcrGetLE16((unsigned char *)buf + 8);
+            uint8_t persisted = (uint8_t)buf[10];
+            if (!aaValidateTtlMetaFields(dep, persisted)) {
+                rdbCheckError("Invalid AA TTL meta (deployment_id=%u persisted=%u)",
+                              (unsigned)dep, (unsigned)persisted);
+                goto err;
+            }
             continue;
         } else if (type == RDB_OPCODE_AA_TOMBSTONE) {
             if (rdbver < RDB_VERSION_AA) {

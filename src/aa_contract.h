@@ -116,6 +116,10 @@ AA_STATIC_ASSERT(AA_LINEAGE_RDB_RETIRED_WRITER_BYTES == 2 + 8 + 8 + 8 + 1, "reti
 #define AA_MAX_ACK_FWD_EMIT               4096U /* Covers full N <= 64 mesh (64 * 63 = 4,032) */
 #define AA_MAX_ACK_OBS_DEPS_EMIT          4096U /* O(N) observer -> deployment_id map */
 #define AA_MAX_RETIRE_WRITERS_CSV         16U   /* Bound for AA_OP_STREAM_RETIRE writers CSV */
+#define AA_MAX_KNOWN_PEERS_DEFAULT        1024U
+#define AA_MAX_KNOWN_PEERS_HARD           65536U
+#define AA_MAX_ACKED_ORIGINS_DEFAULT      1024U
+#define AA_MAX_ACKED_ORIGINS_HARD         65536U
 #define AA_EMBED_THRESHOLD_DEFAULT 128U
 
 #define AA_EPOCH_MODE_STANDALONE 1
@@ -146,6 +150,11 @@ static inline int aaValidateLineageRdbGlobalFlush(uint8_t epoch_mode,
     }
     if (global_hlc_flush == 0) return (global_flush_deployment == 0);
     return (global_flush_deployment >= 1 && global_flush_deployment <= 65534);
+}
+
+/* Shared RDB 82 AA_TTL_META (opcode 237) field validator. */
+static inline int aaValidateTtlMetaFields(uint16_t deployment_id, uint8_t persisted) {
+    return (deployment_id >= 1U && deployment_id <= 65534U && persisted <= 1U);
 }
 
 #define AA_REPLID_SIZE 40

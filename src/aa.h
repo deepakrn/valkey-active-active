@@ -464,6 +464,7 @@ typedef struct aaKnownPeer {
     uint16_t deployment_id;
     uint64_t last_acked_hlc;
     long long last_ack_mstime;
+    long long last_direct_ack_recv_mstime; /* Updated strictly in aaRecordPeerAck(), never handshake */
     int active_in_quorum;
     int reintegration_fenced;
     int retired;
@@ -536,6 +537,11 @@ typedef struct aaPeerLink {
     char remote_replid[AA_REPLID_SIZE + 1];
     uint8_t filter_slots[AA_SLOT_BITMAP_BYTES];
     int has_filter_slots;
+    uint8_t last_requested_slots[AA_SLOT_BITMAP_BYTES];
+    uint8_t last_received_slots[AA_SLOT_BITMAP_BYTES];
+    int has_last_requested_slots;
+    int has_last_received_slots;
+    int ack_missing_warned;
     uint64_t awaiting_sync_gen;
     uint64_t sync_gen_counter;
     sds last_error;
@@ -573,7 +579,21 @@ int aaDeleteRetiredWriter(uint16_t deployment_id, uint64_t writer_epoch, uint64_
 int aaIsShardIdRetired(const aaShardId *shard_id);
 
 /* Known peer & outbound peer-link lifecycle */
+typedef enum aaKpCapMode {
+    AA_KP_CAP_SOFT = 0, /* Admission: server.aa_max_known_peers (0 = HARD) */
+    AA_KP_CAP_HARD = 1  /* Recovery / persisted lineage / retire / dialed link */
+} aaKpCapMode;
+
+size_t aaGetKnownPeersSoftCap(void);
+size_t aaGetAckedOriginsSoftCap(void);
+int aaHostEq(const char *a, const char *b);
+void aaRefreshPeerLinkFilterSlots(aaPeerLink *link);
+const char *aaPeerAckHealthState(const aaPeerLink *link, const aaKnownPeer *kp, mstime_t now);
 aaKnownPeer *aaFindKnownPeer(const aaShardId *shard_uuid);
+aaKnownPeer *aaGetOrCreateKnownPeerEx(const aaShardId *shard_uuid,
+                                      uint16_t deployment_id,
+                                      int activate_in_quorum,
+                                      aaKpCapMode cap_mode);
 aaKnownPeer *aaGetOrCreateKnownPeer(const aaShardId *shard_uuid, uint16_t deployment_id, int activate_in_quorum);
 void aaRegisterPeerMeta(const aaShardId *shard_id, uint16_t deployment_id);
 void aaFreeKnownPeer(aaKnownPeer *p);
@@ -600,6 +620,7 @@ int aaMergeRdbEntry(struct serverDb *db,
                     int has_ttl_meta);
 int aaRdbSaveDbExtras(rio *rdb, struct serverDb *db, int rdbver, const uint8_t *slot_filter_bmp);
 int aaRdbSaveReplVector(rio *rdb);
+int aaRdbLoadTombstoneEx(rio *rdb, struct serverDb *db, int rdbflags, int *out_is_load_err);
 int aaRdbLoadTombstone(rio *rdb, struct serverDb *db, int rdbflags);
 int aaRdbLoadDbEpoch(rio *rdb, struct serverDb *db, int rdbflags, int is_v2);
 int aaRdbLoadReplVector(rio *rdb, int rdbflags);

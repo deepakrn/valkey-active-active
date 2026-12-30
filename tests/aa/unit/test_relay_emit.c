@@ -100,13 +100,13 @@ static void case_emit_and_fanout_seen_mask(void) {
     assert(aaExtractHdrFromRawFrame(p2.buf, p2.bufpos, NULL, &h2) == 1);
     assert(aaExtractHdrFromRawFrame(p3.buf, p3.bufpos, NULL, &h3) == 1);
     assert(h2.origin_offset == sb->end_offset && h3.origin_offset == sb->end_offset);
-    /* Self bit (1) set; recipient bit cleared; other recipient bit set. */
+    /* Self bit (1) set; recipient bits are not pre-stamped so healthy triangles can relay immediately. */
     assert((h2.seen_mask & AA_DEPLOYMENT_MASK_BIT(1)) != 0);
     assert((h2.seen_mask & AA_DEPLOYMENT_MASK_BIT(2)) == 0);
-    assert((h2.seen_mask & AA_DEPLOYMENT_MASK_BIT(3)) != 0);
+    assert((h2.seen_mask & AA_DEPLOYMENT_MASK_BIT(3)) == 0);
     assert((h3.seen_mask & AA_DEPLOYMENT_MASK_BIT(1)) != 0);
     assert((h3.seen_mask & AA_DEPLOYMENT_MASK_BIT(3)) == 0);
-    assert((h3.seen_mask & AA_DEPLOYMENT_MASK_BIT(2)) != 0);
+    assert((h3.seen_mask & AA_DEPLOYMENT_MASK_BIT(2)) == 0);
 
     free_peer_client(&p2);
     free_peer_client(&p3);

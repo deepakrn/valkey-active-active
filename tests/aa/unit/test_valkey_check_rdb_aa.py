@@ -207,8 +207,8 @@ def make_key_meta(ver: int = 1, mlen: int = 12) -> bytes:
     return bytes([RDB_OPCODE_AA_KEY_META, ver]) + enc_len(mlen) + (b"\x01" * mlen)
 
 
-def make_ttl_meta() -> bytes:
-    return bytes([RDB_OPCODE_AA_TTL_META]) + struct.pack("<QHB", 100, 1, 0)
+def make_ttl_meta(region: int = 1, persisted: int = 0) -> bytes:
+    return bytes([RDB_OPCODE_AA_TTL_META]) + struct.pack("<QHB", 100, region, persisted)
 
 
 def make_tombstone(key: bytes = b"delk", region: int = 1) -> bytes:
@@ -341,6 +341,10 @@ def main() -> int:
         ("reject_241_len_too_long", make_rdb(make_key_meta(ver=1, mlen=4097)), False),
         ("reject_240_deployment_0", make_rdb(make_tombstone(region=0)), False),
         ("reject_240_deployment_65535", make_rdb(make_tombstone(region=65535)), False),
+        ("reject_237_deployment_0", make_rdb(make_ttl_meta(region=0, persisted=0)), False),
+        ("reject_237_deployment_65535", make_rdb(make_ttl_meta(region=65535, persisted=0)), False),
+        ("reject_237_persisted_2", make_rdb(make_ttl_meta(region=1, persisted=2)), False),
+        ("reject_237_persisted_255", make_rdb(make_ttl_meta(region=1, persisted=255)), False),
         ("reject_238_slot_oob", make_rdb(make_db_epoch_v1(slots=[CLUSTER_SLOTS])), False),
         ("reject_239_cnt_overflow", make_rdb(make_repl_vector(entries=0, cnt_override=AA_MAX_RDB_VECTOR_ENTRIES + 1)), False),
     ]
@@ -350,7 +354,103 @@ def main() -> int:
         for name, data, expect_ok in cases:
             run_check(checker, td, name, data, expect_ok)
 
-    print(f"PASS test_valkey_check_rdb_aa ({len(cases)}/{len(cases)} cases)")
+    server_bin = Path(sys.argv[2]) if len(sys.argv) > 2 else checker.with_name("valkey-server")
+    live_cases = 0
+    if server_bin.is_file():
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from aa_testlib import ValkeyNode, alloc_free_port, encode_resp, make_test_uuid, read_resp_command_from_sock, wait_until
+        import socket
+        import threading
+
+        bad_fixtures = [
+            ("ttl_dep0", make_rdb(make_lineage_236() + bytes([RDB_OPCODE_SELECTDB]) + enc_len(0) + make_ttl_meta(region=0, persisted=0) + bytes([RDB_TYPE_STRING]) + enc_str(b"tk") + enc_str(b"tv"))),
+            ("ttl_dep65535", make_rdb(make_lineage_236() + bytes([RDB_OPCODE_SELECTDB]) + enc_len(0) + make_ttl_meta(region=65535, persisted=0) + bytes([RDB_TYPE_STRING]) + enc_str(b"tk") + enc_str(b"tv"))),
+            ("ttl_pers2", make_rdb(make_lineage_236() + bytes([RDB_OPCODE_SELECTDB]) + enc_len(0) + make_ttl_meta(region=1, persisted=2) + bytes([RDB_TYPE_STRING]) + enc_str(b"tk") + enc_str(b"tv"))),
+            ("ttl_pers255", make_rdb(make_lineage_236() + bytes([RDB_OPCODE_SELECTDB]) + enc_len(0) + make_ttl_meta(region=1, persisted=255) + bytes([RDB_TYPE_STRING]) + enc_str(b"tk") + enc_str(b"tv"))),
+            ("tomb_dep0", make_rdb(make_lineage_236() + bytes([RDB_OPCODE_SELECTDB]) + enc_len(0) + make_tombstone(b"gone", region=0))),
+            ("tomb_dep65535", make_rdb(make_lineage_236() + bytes([RDB_OPCODE_SELECTDB]) + enc_len(0) + make_tombstone(b"gone", region=65535))),
+        ]
+        # 1. Live boot rejects corrupt RDBs with load error rather than EOF.
+        for label, payload in bad_fixtures:
+            with tempfile.TemporaryDirectory(prefix=f"aa_bad_rdb_{label}_") as td_str:
+                td = Path(td_str)
+                (td / "dump.rdb").write_bytes(payload)
+                proc = subprocess.run(
+                    [str(server_bin), "--port", "0", "--dir", str(td),
+                     "--aa-enabled", "yes", "--aa-deployment-id", "1",
+                     "--aa-shard-uuid", "11111111-1111-4111-8111-111111111111",
+                     "--dbfilename", "dump.rdb", "--appendonly", "no"],
+                    capture_output=True, text=True, timeout=10, check=False,
+                )
+                combined = proc.stdout + proc.stderr
+                assert proc.returncode != 0, f"boot unexpectedly succeeded for {label}"
+                assert "Short read" not in combined and "unexpected EOF" not in combined.lower(), (label, combined)
+                live_cases += 1
+
+        # 2. Live FULLSYNC_AA receiver rejects invalid opcode 237 and 240 frames.
+        for label, payload in (bad_fixtures[0], bad_fixtures[2], bad_fixtures[3], bad_fixtures[4], bad_fixtures[5]):
+            port = alloc_free_port()
+            stop = threading.Event()
+            srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv_sock.bind(("127.0.0.1", port))
+            srv_sock.listen(4)
+            srv_sock.settimeout(0.2)
+            fake_sid = make_test_uuid(88)
+            fake_repl = "e" * 40
+
+            def serve(rdb_blob: bytes = payload) -> None:
+                while not stop.is_set():
+                    try:
+                        conn, _ = srv_sock.accept()
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                    try:
+                        conn.settimeout(2.0)
+                        rbuf = bytearray()
+                        while not stop.is_set():
+                            args = read_resp_command_from_sock(conn, rbuf)
+                            if not args:
+                                break
+                            op = args[0].upper()
+                            if op == b"PING":
+                                conn.sendall(b"+PONG\r\n")
+                            elif op == b"REPLCONF":
+                                conn.sendall(b"+OK\r\n")
+                            elif op in (b"PSYNC_AA", b"FULLSYNC_AA"):
+                                hdr = (
+                                    f"+FULLRESYNC_AA {fake_sid} {fake_repl} 1 0 SYNC 1 "
+                                    f"{fake_sid}:{fake_repl}:1:0 SYNCGEN 0\r\n"
+                                ).encode()
+                                conn.sendall(hdr + f"${len(rdb_blob)}\r\n".encode() + rdb_blob)
+                                stop.wait(1.0)
+                                break
+                    except OSError:
+                        pass
+                    finally:
+                        conn.close()
+
+            th = threading.Thread(target=serve, daemon=True)
+            th.start()
+            try:
+                with ValkeyNode(deployment_id=2) as dst:
+                    with dst.client() as cd:
+                        assert cd.cmd("AA", "PEER", "ADD", "127.0.0.1", port, fake_sid) == "OK"
+                        wait_until(
+                            lambda: any("last_error=rdb-load-failed" in s for s in cd.cmd_str("AA", "PEER", "LIST")),
+                            timeout=8.0,
+                            desc=f"FULLSYNC_AA rejects {label}",
+                        )
+                        assert cd.cmd("GET", "tk") is None
+            finally:
+                stop.set()
+                srv_sock.close()
+                th.join(timeout=2.0)
+            live_cases += 1
+
+    print(f"PASS test_valkey_check_rdb_aa ({len(cases)}/{len(cases)} checker + {live_cases} live cases)")
     return 0
 
 

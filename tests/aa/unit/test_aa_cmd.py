@@ -161,6 +161,23 @@ def main():
             assert t == "*" and len(peers) == 1
             entry = peers[0][1].decode()
             assert f"127.0.0.1:6380 shard_id={PEER_UUID}" in entry and "last_error=tls-required" in entry, entry
+            assert "ack_state=" in entry, entry
+
+            # Duplicate endpoint (case-insensitive / IPv6 canonical) and duplicate shard_id rejected.
+            assert cmd(s, "AA", "PEER", "ADD", "127.0.0.1", "6380")[0] == "-"
+            assert cmd(s, "AA", "PEER", "ADD", "127.0.0.1", "6381", PEER_UUID)[0] == "-"
+            assert cmd(s, "AA", "PEER", "ADD", "LOCALHOST", "6382") == ("+", "OK")
+            assert cmd(s, "AA", "PEER", "ADD", "localhost", "6382")[0] == "-"
+            assert cmd(s, "AA", "PEER", "ADD", "::1", "6383") == ("+", "OK")
+            assert cmd(s, "AA", "PEER", "ADD", "0:0:0:0:0:0:0:1", "6383")[0] == "-"
+            assert cmd(s, "AA", "PEER", "DEL", "localhost", "6382") == ("+", "OK")
+            assert cmd(s, "AA", "PEER", "DEL", "0:0:0:0:0:0:0:1", "6383") == ("+", "OK")
+
+            # Exact arity enforced on INFO, META, PEER LIST, PEER DEL.
+            assert cmd(s, "AA", "INFO", "extra")[0] == "-"
+            assert cmd(s, "AA", "META", "k1", "extra")[0] == "-"
+            assert cmd(s, "AA", "PEER", "LIST", "extra")[0] == "-"
+            assert cmd(s, "AA", "PEER", "DEL", "127.0.0.1", "6380", "extra")[0] == "-"
 
             t, body = cmd(s, "AA", "INFO")
             assert int(parse_kv(body)["aa_peer_tls_failures_total"]) >= 1
@@ -176,7 +193,23 @@ def main():
             check_enabled,
         )
 
-    print("PASS test_aa_cmd (2/2 live server cases)")
+        # aa-cluster-peers deduplicates duplicate entries on startup.
+        def check_seed_dedup(s):
+            t, peers = cmd(s, "AA", "PEER", "LIST")
+            assert t == "*" and len(peers) == 1, peers
+            assert cmd(s, "AA", "PEER", "DEL", "LOCALHOST", "6390") == ("+", "OK")
+            assert cmd(s, "AA", "PEER", "LIST") == ("*", [])
+            print("  PASS cluster_peers_config_dedup")
+
+        with tempfile.TemporaryDirectory() as td2:
+            with_server(
+                bin_path, td2,
+                ["--aa-enabled", "yes", "--aa-deployment-id", "1", "--aa-shard-uuid", SELF_UUID,
+                 "--aa-cluster-peers", f"LOCALHOST:6390:{PEER_UUID},localhost:6390:{PEER_UUID},127.0.0.1:6391:{PEER_UUID}"],
+                check_seed_dedup,
+            )
+
+    print("PASS test_aa_cmd (3/3 live server cases)")
 
 
 if __name__ == "__main__":

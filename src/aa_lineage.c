@@ -1182,21 +1182,31 @@ int aaLineageConfLoadAndReconcile(int data_dir_nonempty) {
     }
 
     for (size_t i = 0; i < force_cnt; i++) {
-        aaKnownPeer *p = aaGetOrCreateKnownPeer(&force_ids[i].id, 0, 0);
-        if (p) p->force_fullsync_persisted = 1;
+        aaKnownPeer *p = aaGetOrCreateKnownPeerEx(&force_ids[i].id, 0, 0, AA_KP_CAP_HARD);
+        if (!p) {
+            serverLog(LL_WARNING, "AA: Failed restoring force_fullsync peer from '%s' (known-peers cap).", path);
+            goto fail;
+        }
+        p->force_fullsync_persisted = 1;
     }
     for (size_t i = 0; i < fenced_cnt; i++) {
-        aaKnownPeer *p = aaGetOrCreateKnownPeer(&fenced_ids[i].id, 0, 0);
-        if (p) p->reintegration_fenced = 1;
+        aaKnownPeer *p = aaGetOrCreateKnownPeerEx(&fenced_ids[i].id, 0, 0, AA_KP_CAP_HARD);
+        if (!p) {
+            serverLog(LL_WARNING, "AA: Failed restoring fenced peer from '%s' (known-peers cap).", path);
+            goto fail;
+        }
+        p->reintegration_fenced = 1;
     }
     for (size_t i = 0; i < ret_stream_cnt; i++) {
-        aaKnownPeer *p = aaGetOrCreateKnownPeer(&ret_streams[i].id, ret_streams[i].deployment_id, 0);
-        if (p) {
-            p->retired = 1;
-            p->active_in_quorum = 0;
-            if (ret_streams[i].retired_hlc > p->retired_hlc) {
-                p->retired_hlc = ret_streams[i].retired_hlc;
-            }
+        aaKnownPeer *p = aaGetOrCreateKnownPeerEx(&ret_streams[i].id, ret_streams[i].deployment_id, 0, AA_KP_CAP_HARD);
+        if (!p) {
+            serverLog(LL_WARNING, "AA: Failed restoring retired stream from '%s' (known-peers cap).", path);
+            goto fail;
+        }
+        p->retired = 1;
+        p->active_in_quorum = 0;
+        if (ret_streams[i].retired_hlc > p->retired_hlc) {
+            p->retired_hlc = ret_streams[i].retired_hlc;
         }
     }
     for (size_t i = 0; i < ret_writer_cnt; i++) {
@@ -1279,7 +1289,8 @@ fail:
 int aaLineageSetPeerForceFullsync(const aaShardId *shard_id, uint16_t deployment_id, int force) {
     if (!aaShardIdIsValid(shard_id)) return C_ERR;
     int want = force ? 1 : 0;
-    aaKnownPeer *p = want ? aaGetOrCreateKnownPeer(shard_id, deployment_id, 0) : aaFindKnownPeer(shard_id);
+    aaKnownPeer *p = want ? aaGetOrCreateKnownPeerEx(shard_id, deployment_id, 0, AA_KP_CAP_HARD)
+                          : aaFindKnownPeer(shard_id);
     if (!p) return want ? C_ERR : C_OK;
     if (p->force_fullsync_persisted == want) return C_OK;
     int prev = p->force_fullsync_persisted;
@@ -1929,7 +1940,8 @@ int aaRdbSaveOriginLineage(rio *rdb, const uint8_t *slot_filter_bmp) {
 }
 
 
-int aaRdbLoadOriginLineage(rio *rdb, int rdbflags) {
+int aaRdbLoadOriginLineageEx(rio *rdb, int rdbflags, int *out_has_filter, uint8_t out_bmp[AA_SLOT_BITMAP_BYTES]) {
+    if (out_has_filter) *out_has_filter = 0;
     unsigned char hdr[AA_LINEAGE_RDB_V4_HDR_BYTES];
     if (rioRead(rdb, &hdr[0], 1) == 0) return C_ERR;
 
@@ -2163,6 +2175,8 @@ int aaRdbLoadOriginLineage(rio *rdb, int rdbflags) {
             return C_ERR;
         }
     }
+    if (out_has_filter) *out_has_filter = (int)has_slot_filter;
+    if (has_slot_filter == 1 && out_bmp) memcpy(out_bmp, bmp, AA_SLOT_BITMAP_BYTES);
 
     uint64_t skip_len = rdbLoadLen(rdb, NULL);
     if (skip_len == RDB_LENERR || skip_len > AA_MAX_RDB_LINEAGE_SKIP_LEN) {
@@ -2264,7 +2278,7 @@ int aaRdbLoadOriginLineage(rio *rdb, int rdbflags) {
                 if (aaShardIdEq(&peers[i].shard_id, &server.aa_shard_id)) continue;
                 aaKnownPeer *existing = aaFindKnownPeer(&peers[i].shard_id);
                 if (!existing && !peers[i].retired && !peers[i].reintegration_fenced) continue;
-                aaKnownPeer *p = existing ? existing : aaGetOrCreateKnownPeer(&peers[i].shard_id, peers[i].deployment_id, 0);
+                aaKnownPeer *p = existing ? existing : aaGetOrCreateKnownPeerEx(&peers[i].shard_id, peers[i].deployment_id, 0, AA_KP_CAP_HARD);
                 if (!p) continue;
                 if (p->deployment_id == 0) p->deployment_id = peers[i].deployment_id;
                 if (peers[i].last_acked_hlc > p->last_acked_hlc) {
@@ -2432,7 +2446,7 @@ int aaRdbLoadOriginLineage(rio *rdb, int rdbflags) {
                 if (aaShardIdEq(&peers[i].shard_id, effective_self_id)) continue;
                 aaKnownPeer *existing = aaFindKnownPeer(&peers[i].shard_id);
                 if (!existing && !peers[i].retired && !peers[i].reintegration_fenced) continue;
-                aaKnownPeer *p = existing ? existing : aaGetOrCreateKnownPeer(&peers[i].shard_id, peers[i].deployment_id, 0);
+                aaKnownPeer *p = existing ? existing : aaGetOrCreateKnownPeerEx(&peers[i].shard_id, peers[i].deployment_id, 0, AA_KP_CAP_HARD);
                 if (!p) continue;
                 if (p->deployment_id == 0) p->deployment_id = peers[i].deployment_id;
                 if (peers[i].last_acked_hlc > p->last_acked_hlc) p->last_acked_hlc = peers[i].last_acked_hlc;
@@ -2538,6 +2552,10 @@ cleanup:
     return rc;
 }
 
+int aaRdbLoadOriginLineage(rio *rdb, int rdbflags) {
+    return aaRdbLoadOriginLineageEx(rdb, rdbflags, NULL, NULL);
+}
+
 
 /* ---------- RLE slot bitmap helpers (16384 slots) ---------- */
 
@@ -2629,19 +2647,24 @@ void aaSlotBitmapGetSelf(uint8_t out_bmp[AA_SLOT_BITMAP_BYTES]) {
     }
 }
 
-int aaSlotBitmapCoversSelf(const uint8_t bmp[AA_SLOT_BITMAP_BYTES]) {
-    if (!bmp) return 0;
-    uint8_t req_bmp[AA_SLOT_BITMAP_BYTES];
-    aaSlotBitmapGetSelf(req_bmp);
+void aaSlotBitmapGetSelfWithMigrations(uint8_t out_bmp[AA_SLOT_BITMAP_BYTES]) {
+    aaSlotBitmapGetSelf(out_bmp);
     if (server.cluster_enabled) {
         for (int s = 0; s < CLUSTER_SLOTS; s++) {
             if (clusterIsSlotImporting(s) ||
                 getImportingSlotSource(s) != NULL ||
+                clusterIsSlotExporting(s) ||
                 clusterIsSlotPendingAaExportDrain(s)) {
-                req_bmp[s >> 3] |= (uint8_t)(1U << (s & 7));
+                out_bmp[s >> 3] |= (uint8_t)(1U << (s & 7));
             }
         }
     }
+}
+
+int aaSlotBitmapCoversSelf(const uint8_t bmp[AA_SLOT_BITMAP_BYTES]) {
+    if (!bmp) return 0;
+    uint8_t req_bmp[AA_SLOT_BITMAP_BYTES];
+    aaSlotBitmapGetSelfWithMigrations(req_bmp);
     int nonzero = 0;
     for (int i = 0; i < AA_SLOT_BITMAP_BYTES; i++) {
         if (req_bmp[i] != 0) nonzero = 1;

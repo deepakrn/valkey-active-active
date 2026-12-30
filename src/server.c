@@ -7551,6 +7551,8 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                             "aa_fullsync_stalled_total:%llu\r\n"
                             "aa_crdt_apply_fail_total:%llu\r\n"
                             "aa_fullsync_backlog_evicted_total:%llu\r\n"
+                            "aa_known_peers_cap_reject_total:%llu\r\n"
+                            "aa_acked_origins_cap_reject_total:%llu\r\n"
                             "type_clash_total:%llu\r\n"
                             "same_deployment_tie_total:%llu\r\n"
                             "same_region_tie_total:%llu\r\n"
@@ -7606,6 +7608,8 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                             (unsigned long long)server.aa_fullsync_stalled_total,
                             (unsigned long long)server.aa_crdt_apply_fail_total,
                             (unsigned long long)server.aa_fullsync_backlog_evicted_total,
+                            (unsigned long long)server.aa_known_peers_cap_reject_total,
+                            (unsigned long long)server.aa_acked_origins_cap_reject_total,
                             (unsigned long long)server.aa_type_clash_total,
                             (unsigned long long)server.aa_same_deployment_tie_total,
                             (unsigned long long)server.aa_same_deployment_tie_total,
@@ -7723,10 +7727,14 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                     peer_id_str[1] = '\0';
                 }
                 long long ack_ms = kp ? (now - kp->last_ack_mstime) : -1;
+                long long ack_recv_ms = (kp && kp->last_direct_ack_recv_mstime > 0)
+                                            ? (now - kp->last_direct_ack_recv_mstime)
+                                            : -1;
+                const char *ack_state = aaPeerAckHealthState(link, kp, now);
                 const char *lerr = (link->last_error && sdslen(link->last_error)) ? link->last_error :
                                    (kp && kp->last_error && sdslen(kp->last_error)) ? kp->last_error : "none";
                 info = sdscatprintf(info,
-                                    "peer%d:shard_id=%s,deployment=%u,replid=%s,epoch=%llu,state=%d,ack_ms=%lld,last_error=%s,fenced=%d,quorum=%d,retired=%d,obuf=%zu\r\n",
+                                    "peer%d:shard_id=%s,deployment=%u,replid=%s,epoch=%llu,state=%d,ack_ms=%lld,last_error=%s,fenced=%d,quorum=%d,retired=%d,obuf=%zu,ack_state=%s,ack_recv_ms=%lld\r\n",
                                     idx++,
                                     peer_id_str,
                                     (unsigned)link->peer_deployment_id,
@@ -7738,7 +7746,9 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                                     kp ? kp->reintegration_fenced : 0,
                                     kp ? kp->active_in_quorum : 0,
                                     (link->retired || (kp && kp->retired)) ? 1 : 0,
-                                    link->icr_client ? getClientOutputBufferMemoryUsage(link->icr_client) : 0);
+                                    link->icr_client ? getClientOutputBufferMemoryUsage(link->icr_client) : 0,
+                                    ack_state,
+                                    ack_recv_ms);
             }
         }
     }

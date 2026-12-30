@@ -4069,14 +4069,23 @@ static int rdbLoadOneItem(rio *rdb,
     } else if (type == RDB_OPCODE_AA_TTL_META) {
         unsigned char tm_buf[11];
         if (rioRead(rdb, tm_buf, sizeof(tm_buf)) == 0) goto eoferr;
+        uint16_t dep = rdbAaGetLE16(tm_buf + 8);
+        uint8_t persisted = tm_buf[10];
+        if (!aaValidateTtlMetaFields(dep, persisted)) {
+            serverLog(LL_WARNING, "AA: Invalid RDB_OPCODE_AA_TTL_META (deployment_id=%u persisted=%u)",
+                      (unsigned)dep, (unsigned)persisted);
+            goto loaderr;
+        }
         s->pending_ttl_hlc = rdbAaGetLE64(tm_buf);
-        s->pending_ttl_deployment_id = rdbAaGetLE16(tm_buf + 8);
-        s->pending_ttl_persisted = tm_buf[10];
+        s->pending_ttl_deployment_id = dep;
+        s->pending_ttl_persisted = persisted;
         s->has_aa_ttl = 1;
         s->opcodes_processed++;
         return RDB_INCR_MORE;
     } else if (type == RDB_OPCODE_AA_ORIGIN_LINEAGE) {
-        if (aaRdbLoadOriginLineage(rdb, rdbflags) == C_ERR) goto loaderr;
+        if (aaRdbLoadOriginLineageEx(rdb, rdbflags, &s->loaded_has_slot_filter, s->loaded_slot_filter_bmp) == C_ERR) {
+            goto loaderr;
+        }
         s->preamble_seen = 1;
         s->opcodes_processed++;
         return RDB_INCR_MORE;
@@ -4085,7 +4094,11 @@ static int rdbLoadOneItem(rio *rdb,
         s->opcodes_processed++;
         return RDB_INCR_MORE;
     } else if (type == RDB_OPCODE_AA_TOMBSTONE) {
-        if (aaRdbLoadTombstone(rdb, s->db, rdbflags) == C_ERR) goto eoferr;
+        int is_load_err = 0;
+        if (aaRdbLoadTombstoneEx(rdb, s->db, rdbflags, &is_load_err) == C_ERR) {
+            if (is_load_err) goto loaderr;
+            goto eoferr;
+        }
         s->opcodes_processed++;
         return RDB_INCR_MORE;
     } else if (type == RDB_OPCODE_AA_DB_EPOCH) {
@@ -5007,9 +5020,15 @@ rdbIncrLoadState *rdbInitIncrLoadAA(int fd,
             rdbFreeIncrLoadAA(s);
             return NULL;
         }
-        if (has_236 && peek_has_filter && !s->has_filter_slots) {
-            s->has_filter_slots = 1;
-            memcpy(s->filter_slots, peek_bmp, AA_SLOT_BITMAP_BYTES);
+        if (has_236 && peek_has_filter) {
+            if (!s->has_filter_slots) {
+                s->has_filter_slots = 1;
+                memcpy(s->filter_slots, peek_bmp, AA_SLOT_BITMAP_BYTES);
+            } else {
+                for (int bi = 0; bi < AA_SLOT_BITMAP_BYTES; bi++) {
+                    s->filter_slots[bi] &= peek_bmp[bi];
+                }
+            }
         }
 
         if (s->has_filter_slots && server.cluster_enabled) {
@@ -5142,9 +5161,15 @@ int rdbVerifyStepAA(rdbIncrLoadState *s, size_t max_bytes, char *errbuf, size_t 
             rdbSetErrBuf(errbuf, errbuf_len, "zombie-fenced");
             return RDB_INCR_ERR;
         }
-        if (has_236 && peek_has_filter && !s->has_filter_slots) {
-            s->has_filter_slots = 1;
-            memcpy(s->filter_slots, peek_bmp, AA_SLOT_BITMAP_BYTES);
+        if (has_236 && peek_has_filter) {
+            if (!s->has_filter_slots) {
+                s->has_filter_slots = 1;
+                memcpy(s->filter_slots, peek_bmp, AA_SLOT_BITMAP_BYTES);
+            } else {
+                for (int bi = 0; bi < AA_SLOT_BITMAP_BYTES; bi++) {
+                    s->filter_slots[bi] &= peek_bmp[bi];
+                }
+            }
         }
         if (s->has_filter_slots && server.cluster_enabled) {
             s->clear_pending = 1;

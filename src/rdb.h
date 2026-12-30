@@ -282,6 +282,8 @@ typedef struct rdbIncrLoadState {
     int rdbflags;              /* Always includes RDBFLAGS_AA_MERGE */
     int has_filter_slots;
     uint8_t filter_slots[AA_SLOT_BITMAP_BYTES];
+    int loaded_has_slot_filter;
+    uint8_t loaded_slot_filter_bmp[AA_SLOT_BITMAP_BYTES];
     int header_done;           /* Slice 0 complete */
     int preamble_seen;         /* 236 seen (or first DB/key seen) */
     int eof_reached;           /* RDB_OPCODE_EOF hit */

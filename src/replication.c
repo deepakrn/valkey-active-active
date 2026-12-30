@@ -2192,6 +2192,8 @@ void replconfCommand(client *c) {
     }
 
     initClientReplicationData(c);
+    int saw_aa_peer = 0;
+    int saw_aa_slots = 0;
 
     /* Process every option-value pair. */
     for (j = 1; j < c->argc; j += 2) {
@@ -2435,6 +2437,7 @@ void replconfCommand(client *c) {
             }
             aas->peer_shard_id = peer_id;
             aas->has_peer_uuid = 1;
+            saw_aa_peer = 1;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "deployment-id") ||
                    !strcasecmp(objectGetVal(c->argv[j]), "region-id")) {
             if (aaHandleReplconfDeploymentId(c,
@@ -2505,6 +2508,7 @@ void replconfCommand(client *c) {
                 return;
             }
             aas->peer_has_slots = 1;
+            saw_aa_slots = 1;
         } else {
             addReplyErrorFormat(c, "Unrecognized REPLCONF option: %s", (char *)objectGetVal(c->argv[j]));
             return;
@@ -2512,6 +2516,9 @@ void replconfCommand(client *c) {
     }
     if (has_pending_dep) {
         aaEnsureClientState(c)->peer_deployment_id = pending_dep;
+    }
+    if (saw_aa_peer && !saw_aa_slots && c->aa) {
+        c->aa->peer_has_slots = 0;
     }
     if (c->flag.icr_peer && c->aa && c->aa->has_peer_uuid && c->aa->peer_deployment_id > 0) {
         aaRegisterPeerMeta(&c->aa->peer_shard_id, c->aa->peer_deployment_id);

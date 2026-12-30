@@ -2779,6 +2779,8 @@ struct valkeyServer {
     int aa_sim_fsync_hold;
     unsigned long long aa_dedup_max_entries;
     unsigned long long aa_max_retired_writers;
+    unsigned long long aa_max_known_peers;
+    unsigned long long aa_max_acked_origins;
     uint64_t aa_dedup_evictions_total;
     uint64_t aa_backlog_budget_exhausted_total;
     uint64_t aa_hold_cap_reject_total;
@@ -2786,6 +2788,8 @@ struct valkeyServer {
     uint64_t aa_fullsync_stalled_total;
     uint64_t aa_crdt_apply_fail_total;
     uint64_t aa_fullsync_backlog_evicted_total;
+    uint64_t aa_known_peers_cap_reject_total;
+    uint64_t aa_acked_origins_cap_reject_total;
     int aa_lineage_save_dirty;
     uint64_t aa_global_hlc_flush;
     uint16_t aa_global_flush_deployment;

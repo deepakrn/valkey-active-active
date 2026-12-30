@@ -159,6 +159,8 @@ def main():
                 "aa_fullsync_stalled_total",
                 "aa_crdt_apply_fail_total",
                 "aa_fullsync_backlog_evicted_total",
+                "aa_known_peers_cap_reject_total",
+                "aa_acked_origins_cap_reject_total",
                 "frames_recv_total",
                 "aa_slot_filtered_total",
             ):
@@ -167,14 +169,16 @@ def main():
             for raw_text in (info_raw.decode(), cmd(s, "AA", "INFO")[1].decode()):
                 keys = [line.split(":", 1)[0] for line in raw_text.splitlines() if ":" in line]
                 idx = keys.index("aa_dedup_evictions_total")
-                assert keys[idx + 1 : idx + 7] == [
+                assert keys[idx + 1 : idx + 9] == [
                     "aa_backlog_budget_exhausted_total",
                     "aa_hold_cap_reject_total",
                     "aa_hold_cap_overshoot_total",
                     "aa_fullsync_stalled_total",
                     "aa_crdt_apply_fail_total",
                     "aa_fullsync_backlog_evicted_total",
-                ], keys[idx : idx + 8]
+                    "aa_known_peers_cap_reject_total",
+                    "aa_acked_origins_cap_reject_total",
+                ], keys[idx : idx + 10]
                 oh_idx = keys.index("outbound_hold_bytes")
                 assert keys[oh_idx : oh_idx + 3] == [
                     "outbound_hold_bytes",
