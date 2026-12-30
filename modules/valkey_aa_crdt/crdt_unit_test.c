@@ -279,6 +279,9 @@ static void test_orset_intset_and_add_wins(void) {
 
 
 static void test_hash_listpack_ttl_and_clash(void) {
+    int exp_res = 0;
+    char *got = NULL;
+    size_t gl = 0;
     /* 1. 50-field crdt_listpack RSS check */
     aaHash *lh = aaHashCreate();
     const char *flds[50], *vals[50];
@@ -300,7 +303,70 @@ static void test_hash_listpack_ttl_and_clash(void) {
     crdtBufFree(&hd);
     aaHashFree(lh);
 
-    printf("[PASS] test_hash_listpack_ttl_and_clash (listpack subset)\n");
+    /* 2. Type clash SET@105 vs HSET f0@100 + HSET f1@110 */
+    aaHash *h1 = aaHashCreate();
+    aaHash *h2 = aaHashCreate();
+    const char *f0 = "f0", *v0 = "v0", *f1 = "f1", *v1 = "v1";
+    size_t fl0 = 2, vl0 = 2, fl1 = 2, vl1 = 2;
+    crdtBuf d0, d1;
+    aaHashLocalSet(h1, &f0, &fl0, &v0, &vl0, 1, -1, 100, 100, 1, &d0, &cr);
+    aaHashLocalSet(h1, &f1, &fl1, &v1, &vl1, 1, -1, 110, 110, 1, &d1, &cr);
+    crdtBufFree(&d0);
+
+    /* DC-2 had SET "str"@105 -> receives d1@110 */
+    aaHashOnReset(h2, 105, 2);
+    assert(aaHashMergeDelta(h2, (const char *)d1.data, d1.len, 110, 1, 0, 0) >= 0);
+    crdtBufFree(&d1);
+
+    /* DC-1 receives SET "str"@105 -> on_tombstone_reset(105) */
+    assert(aaHashOnReset(h1, 105, 2) == 1);
+
+    assert(aaHashLen(h1, 200) == 1 && !aaHashExists(h1, f0, 2, 200) && aaHashExists(h1, f1, 2, 200));
+    assert(aaHashLen(h2, 200) == 1 && !aaHashExists(h2, f0, 2, 200) && aaHashExists(h2, f1, 2, 200));
+
+    /* 4. Regression: HSETEX KEEPTTL preserves field TTL in dict locally + remotely,
+     * and TTL promote with val_hlc < f->val_hlc still applies newer ttl_hlc. */
+    aaHash *kh1 = aaHashCreate();
+    aaHash *kh2 = aaHashCreate();
+    const char *kf = "kf", *kv1 = "v1", *kv2 = "v2", *kv3 = "v3";
+    size_t kfl = 2, kvl = 2;
+    crdtBuf kd1, kd2, kd3, kp1;
+    assert(aaHashLocalSet(kh1, &kf, &kfl, &kv1, &kvl, 1, 5000, 1000, 200, 1, &kd1, &cr) == 1);
+    assert(aaHashMergeDelta(kh2, (const char *)kd1.data, kd1.len, 200, 1, 0, 0) >= 0);
+    crdtBufFree(&kd1);
+    assert(aaHashFieldTTL(kh1, kf, kfl, 1000, 1) > 0);
+    assert(aaHashFieldTTL(kh2, kf, kfl, 1000, 1) > 0);
+
+    /* HSETEX KEEPTTL (expire_at_ms == -2) */
+    assert(aaHashLocalSet(kh1, &kf, &kfl, &kv2, &kvl, 1, -2, 1100, 220, 1, &kd2, &cr) == 1);
+    assert(aaHashMergeDelta(kh2, (const char *)kd2.data, kd2.len, 220, 1, 0, 0) >= 0);
+    crdtBufFree(&kd2);
+    assert(aaHashGet(kh1, kf, kfl, 1100, &got, &gl) && strcmp(got, "v2") == 0);
+    crdt_free(got);
+    assert(aaHashGet(kh2, kf, kfl, 1100, &got, &gl) && strcmp(got, "v2") == 0);
+    crdt_free(got);
+    assert(aaHashFieldTTL(kh1, kf, kfl, 1100, 1) == 3900);
+    assert(aaHashFieldTTL(kh2, kf, kfl, 1100, 1) == 3900);
+
+    /* Concurrent higher-HLC HSET v3 on kh2 vs HPERSIST on kh1 (ttl_hlc=240 > val_hlc=230) */
+    assert(aaHashLocalSet(kh2, &kf, &kfl, &kv3, &kvl, 1, 5000, 1200, 230, 2, &kd3, &cr) == 1);
+    assert(aaHashLocalExpire(kh1, &kf, &kfl, 1, -1, 0, 1200, 240, 1, &exp_res, &kp1) == 1);
+    assert(aaHashMergeDelta(kh1, (const char *)kd3.data, kd3.len, 230, 2, 0, 0) >= 0);
+    assert(aaHashMergeDelta(kh2, (const char *)kp1.data, kp1.len, 240, 1, 0, 0) >= 0);
+    crdtBufFree(&kd3);
+    crdtBufFree(&kp1);
+    assert(aaHashGet(kh1, kf, kfl, 6000, &got, &gl) && strcmp(got, "v3") == 0);
+    crdt_free(got);
+    assert(aaHashGet(kh2, kf, kfl, 6000, &got, &gl) && strcmp(got, "v3") == 0);
+    crdt_free(got);
+    assert(aaHashFieldTTL(kh1, kf, kfl, 6000, 1) == -1);
+    assert(aaHashFieldTTL(kh2, kf, kfl, 6000, 1) == -1);
+    aaHashFree(kh1);
+    aaHashFree(kh2);
+
+    aaHashFree(h1);
+    aaHashFree(h2);
+    printf("[PASS] test_hash_listpack_ttl_and_clash (listpack/clash/keepttl subset)\n");
 }
 
 static void test_v2_codecs_overflow_lineage_and_tiebreaks(void) {
@@ -647,9 +713,69 @@ static void test_v2_codecs_overflow_lineage_and_tiebreaks(void) {
 
 static void test_remediation_regressions(void) {
     const char *err = NULL;
-    int cr = 0;
     char outv[128];
     size_t outl = 0;
+    /* 1. 3-region vector GC anti-resurrection on OR-Set (hash + intset) and Hash */
+    testVecGcState gs = {0};
+    gs.horizon[1] = 200; /* A saw A=200 */
+    gs.horizon[2] = 200; /* B saw B=200 */
+    gs.horizon[3] = 50;  /* C lagging at 50 -> global_floor = 50 */
+    gs.global_floor = 50;
+
+    /* OR-Set hash path: A deletes "k" at (hlc=150, orig=1) while C lags at 50 */
+    aaORSet *os = orSetCreate();
+    const char *k = "alpha";
+    size_t kl = 5;
+    crdtBuf d_add, d_rem;
+    assert(orSetLocalAdd(os, &k, &kl, 1, 100, 1, 1, 0x11ULL, &d_add) == 1);
+    assert(orSetLocalRem(os, &k, &kl, 1, 150, 1, 1, 0x11ULL, &d_rem) == 1);
+    crdtBufFree(&d_add);
+    crdtBufFree(&d_rem);
+    assert(orSetGcTombstones(os, NULL, NULL) == 0);
+    gs.force_zero = 1;
+    assert(orSetGcTombstones(os, testVecGcQuery, &gs) == 0);
+    gs.force_zero = 0;
+    assert(orSetGcTombstones(os, testVecGcQuery, &gs) == 0);
+    assert(orSetHasPendingTombstones(os) == 1);
+    /* deployment_id == 0 tombstone must never be GC'd (fail-closed) */
+    os->u.ht->buckets[crdtHashBytes(k, kl) & (os->u.ht->num_buckets - 1)]->tombs[0].del_deployment = 0;
+    gs.horizon[3] = 300;
+    gs.global_floor = 200;
+    assert(orSetGcTombstones(os, testVecGcQuery, &gs) == 0);
+    assert(orSetHasPendingTombstones(os) == 1);
+    /* Restore origin=1: now C caught up past 150, tombstone safely purged */
+    os->u.ht->buckets[crdtHashBytes(k, kl) & (os->u.ht->num_buckets - 1)]->tombs[0].del_deployment = 1;
+    assert(orSetGcTombstones(os, testVecGcQuery, &gs) == 1);
+    assert(orSetHasPendingTombstones(os) == 0);
+    orSetFree(os);
+
+    /* Hash path: A deletes field "f" at (hlc=150, orig=1) while C lags at 50 */
+    aaHash *gh = aaHashCreate();
+    const char *gf = "f", *gv = "v";
+    size_t gfl = 1, gvl = 1;
+    int cr = 0;
+    assert(aaHashLocalSet(gh, &gf, &gfl, &gv, &gvl, 1, -1, 1000, 100, 1, NULL, &cr) == 1);
+    assert(aaHashLocalDel(gh, &gf, &gfl, 1, 1001, 150, 1, NULL) == 1);
+    gs.horizon[3] = 50;
+    gs.global_floor = 50;
+    assert(aaHashGcTombstones(gh, NULL, NULL) == 0);
+    assert(aaHashGcTombstones(gh, testVecGcQuery, &gs) == 0);
+    assert(gh->u.dict->total_entries == 1);
+    /* Simulate zero origin -> fail-closed */
+    aaHashField *tf = NULL;
+    for (size_t i = 0; i < gh->u.dict->num_buckets; i++) {
+        if (gh->u.dict->buckets[i]) { tf = gh->u.dict->buckets[i]; break; }
+    }
+    assert(tf != NULL);
+    tf->tomb_deployment = 0;
+    gs.horizon[3] = 200;
+    gs.global_floor = 200;
+    assert(aaHashGcTombstones(gh, testVecGcQuery, &gs) == 0);
+    tf->tomb_deployment = 1;
+    assert(aaHashGcTombstones(gh, testVecGcQuery, &gs) == 1);
+    assert(gh->u.dict->total_entries == 0);
+    aaHashFree(gh);
+
     /* 2. HINCRBYFLOAT nan atomic rollback (missing field, tombstoned field with TTL meta, existing HF_STR) */
     aaHash *rh = aaHashCreate();
     assert(aaHashLocalIncrByFloat(rh, "phantom", 7, "nan", 3, 1000, 100, 1, 1, 0xaaULL,
@@ -695,7 +821,7 @@ static void test_remediation_regressions(void) {
     (void)er;
     aaHashFree(rh);
 
-    printf("[PASS] test_remediation_regressions (HINCRBYFLOAT nan subset)\n");
+    printf("[PASS] test_remediation_regressions (GC+nan subset)\n");
 }
 
 typedef struct testArchiveFrameRec {
@@ -770,7 +896,10 @@ static void testArchFreeFrames(testArchiveGcCtx *ac) {
     ac->nframes = 0;
     ac->capframes = 0;
 }
-
+static uint64_t testArchDeploymentQuery(const void *ctx, uint16_t deployment_id) {
+    (void)deployment_id;
+    return ((const testArchiveGcCtx *)ctx)->global_floor;
+}
 
 static void format_i128_dec(crdt_i128 val, char *buf, size_t sz) {
     int neg = val < 0;
@@ -792,6 +921,7 @@ static void format_i128_dec(crdt_i128 val, char *buf, size_t sz) {
 static void test_archived_base_compaction_and_tiebreak(void) {
     const char *err = NULL;
     char ba[128], bb[128], expected[128];
+
     /* 1. 1,000-cycle integer PN-Counter compaction (> 2^64 exact sum, 998 retired -> 2 active, 0 folded). */
     aaPNCounter *a = pnCounterCreate();
     aaPNCounter *b = pnCounterCreate();
@@ -985,6 +1115,94 @@ static void test_archived_base_compaction_and_tiebreak(void) {
         assert(pnCounterGcArchive(fov, &ovops) == 0);
         assert(ovc.fold_incomplete_calls == 1 && pnCounterSlotCount(fov) == 1);
         pnCounterFree(fov);
+    }
+
+    /* 3. 1,000-cycle HF_PN Hash field compaction + tombstone/HF_STR safety. */
+    {
+        aaHash *ha = aaHashCreate();
+        aaHash *hb = aaHashCreate();
+        const char *hf = "metric", *sf = "label", *sv = "keep";
+        size_t hfl = 6, sfl = 5, svl = 4;
+        int cr = 0;
+        assert(aaHashLocalSet(ha, &sf, &sfl, &sv, &svl, 1, -1, 1000, 10, 1, NULL, &cr) == 1);
+        assert(aaHashLocalSet(hb, &sf, &sfl, &sv, &svl, 1, -1, 1000, 10, 1, NULL, &cr) == 1);
+        int64_t hsum = 0;
+        for (uint32_t i = 0; i < 1000; i++) {
+            uint16_t rid = (uint16_t)(1 + (i % 8));
+            uint64_t epoch = (uint64_t)(i + 1);
+            uint64_t tag = 0x300000ULL + i;
+            uint64_t hlc = 3000ULL + i;
+            int64_t delta = (i % 3 == 0) ? -2 : 5;
+            hsum += delta;
+            aaHash *tmp = aaHashCreate();
+            crdtBuf hd;
+            char ov[64]; size_t ol = 0;
+            assert(aaHashLocalIncrBy(tmp, hf, hfl, delta, 1000, hlc, rid, epoch, tag, &hd, ov, sizeof(ov), &ol, &err));
+            assert(aaHashMergeDelta(ha, (const char *)hd.data, hd.len, hlc, rid, epoch, tag) >= 0);
+            assert(aaHashMergeDelta(hb, (const char *)hd.data, hd.len, hlc, rid, epoch, tag) >= 0);
+            crdtBufFree(&hd);
+            aaHashFree(tmp);
+        }
+        ac = (testArchiveGcCtx){
+            .global_floor = 6000,
+            .next_hlc = 7000,
+            .is_canonical = 1,
+            .retire_cutoff_epoch = 998,
+            .retired_hlc_val = 5000,
+            .check_exact_78 = 0,
+        };
+        assert(aaHashGcWithArchive(ha, testArchDeploymentQuery, &ops) == 998);
+        assert(ac.nframes == 998);
+        uint64_t hmax_hlc = 0;
+        for (size_t i = 0; i < ac.nframes; i++) {
+            if (ac.frames[i].fold_hlc > hmax_hlc) hmax_hlc = ac.frames[i].fold_hlc;
+            assert(ac.frames[i].data[0] == 0x13U); /* HASH_DELTA_PN_DELTA | V2 */
+            assert(aaHashMergeDelta(hb, (const char *)ac.frames[i].data, ac.frames[i].len,
+                                    ac.frames[i].fold_hlc, 1, 0, 0) == 1);
+        }
+        /* Deliver a wrapped Hash OP_ARCHIVE to an empty Hash & to an HF_STR field -> no resurrection/clobber. */
+        aaHash *hempty = aaHashCreate();
+        assert(aaHashMergeDelta(hempty, (const char *)ac.frames[0].data, ac.frames[0].len,
+                                ac.frames[0].fold_hlc, 1, 0, 0) == 0);
+        assert(aaHashLen(hempty, 2000) == 0);
+        aaHashFree(hempty);
+        aaHash *hstr = aaHashCreate();
+        const char *stv = "strval"; size_t stvl = 6;
+        assert(aaHashLocalSet(hstr, &hf, &hfl, &stv, &stvl, 1, -1, 1000, 50, 1, NULL, &cr) == 1);
+        assert(aaHashMergeDelta(hstr, (const char *)ac.frames[0].data, ac.frames[0].len,
+                                ac.frames[0].fold_hlc, 1, 0, 0) == 0);
+        char *got = NULL; size_t gl = 0;
+        assert(aaHashGet(hstr, hf, hfl, 2000, &got, &gl) && strcmp(got, "strval") == 0);
+        crdt_free(got);
+        aaHashFree(hstr);
+
+        ac.global_floor = hmax_hlc + 1;
+        assert(aaHashGcWithArchive(ha, testArchDeploymentQuery, &ops) == 998);
+        assert(aaHashGcWithArchive(hb, testArchDeploymentQuery, &ops) == 998);
+        /* Verify field val_hlc was NOT bumped to fold_hlc (~7000..7997). */
+        aaHashField *mfa = NULL, *mfb = NULL;
+        for (size_t i = 0; i < ha->u.dict->num_buckets; i++) {
+            for (aaHashField *p = ha->u.dict->buckets[i]; p; p = p->next) {
+                if (p->field_len == hfl && memcmp(p->field, hf, hfl) == 0) mfa = p;
+            }
+        }
+        for (size_t i = 0; i < hb->u.dict->num_buckets; i++) {
+            for (aaHashField *p = hb->u.dict->buckets[i]; p; p = p->next) {
+                if (p->field_len == hfl && memcmp(p->field, hf, hfl) == 0) mfb = p;
+            }
+        }
+        assert(mfa && mfb && mfa->kind == HF_PN && mfb->kind == HF_PN);
+        assert(mfa->val_hlc == 3999 && mfb->val_hlc == 3999);
+        assert(pnCounterSlotCount(mfa->pn) == 2 && pnCounterFoldedCount(mfa->pn) == 0);
+        assert(pnCounterSlotCount(mfb->pn) == 2 && pnCounterFoldedCount(mfb->pn) == 0);
+        snprintf(expected, sizeof(expected), "%lld", (long long)hsum);
+        assert(aaHashGet(ha, hf, hfl, 2000, &got, &gl) && strcmp(got, expected) == 0);
+        crdt_free(got);
+        assert(aaHashGet(hb, hf, hfl, 2000, &got, &gl) && strcmp(got, expected) == 0);
+        crdt_free(got);
+        testArchFreeFrames(&ac);
+        aaHashFree(ha);
+        aaHashFree(hb);
     }
 
     /* 4. Concurrent skewed A/C folds (fold_hlc 100 vs 90) + crossing OP_ARCHIVE race (100 vs 110). */
@@ -1228,6 +1446,60 @@ static void test_archived_base_compaction_and_tiebreak(void) {
         pnCounterFree(tc);
     }
 
+    /* 8. Tie-break rank invariants + pnCounterMergeObject empty/base + purged+folded (no double count). */
+    assert(AA_TIE_RANK_FLUSH == 4 && AA_TIE_RANK_TOMBSTONE == 3 &&
+           AA_TIE_RANK_CRDT == 2 && AA_TIE_RANK_LIVE_STR == 1);
+    assert(CRDT_TYPE_HASH > CRDT_TYPE_ORSET && CRDT_TYPE_ORSET > CRDT_TYPE_PNCOUNTER);
+    {
+        aaPNCounter *src = pnCounterCreate();
+        crdtBuf f1, f2;
+        assert(pnCounterEncodeArchiveDelta(0, 0, 1, 1, 0x1ULL, 10, 0, 20, 30, 0, &f1));
+        assert(pnCounterEncodeArchiveDelta(0, 0, 2, 2, 0x2ULL, 25, 0, 21, 50, 0, &f2));
+        assert(pnCounterMergeDelta(src, (const char *)f1.data, f1.len, 30, 1, 0, 0) == 1);
+        testArchiveGcCtx g = {.global_floor = 40};
+        aaPNCounterGcOps go = {.query_global_floor = testArchGlobalFloor, .ctx = &g};
+        assert(pnCounterGcArchive(src, &go) == 1);
+        assert(pnCounterMergeDelta(src, (const char *)f2.data, f2.len, 50, 2, 0, 0) == 1);
+        assert(src->archived_base == 35 && pnCounterFoldedCount(src) == 1);
+
+        /* Merge into empty dst -> 35 (no double count of f2=25). */
+        aaPNCounter *d_empty = pnCounterCreate();
+        assert(pnCounterMergeObject(d_empty, src) == 1);
+        pnCounterFormatValue(d_empty, ba, sizeof(ba));
+        assert(strcmp(ba, "35") == 0 && pnCounterFoldedCount(d_empty) == 1);
+        pnCounterFree(d_empty);
+
+        /* Merge into non-empty dst holding base=10 + slot W2=25 -> 45 (no double count of f2=25). */
+        aaPNCounter *d_base = pnCounterCreate();
+        assert(pnCounterInitFromString(d_base, "10", 2, 5, 1, 0));
+        assert(pnCounterInitFromString(src, "10", 2, 5, 1, 0));
+        aaPNCounter *w2 = pnCounterCreate();
+        crdtBuf dw2;
+        assert(pnCounterApplyInt(w2, 25, 21, 2, 2, 0x2ULL, &dw2, &err));
+        assert(pnCounterMergeDelta(d_base, (const char *)dw2.data, dw2.len, 21, 2, 2, 0x2ULL) == 1);
+        crdtBufFree(&dw2);
+        pnCounterFree(w2);
+        assert(pnCounterMergeObject(d_base, src) == 1);
+        pnCounterFormatValue(d_base, ba, sizeof(ba));
+        assert(strcmp(ba, "45") == 0 && pnCounterSlotCount(d_base) == 0 && pnCounterFoldedCount(d_base) == 1);
+
+        /* Strict < on Hash tombstone GC. */
+        aaHash *ht = aaHashCreate();
+        const char *hf = "t", *hv = "v"; size_t hfl = 1, hvl = 1; int cr = 0;
+        assert(aaHashLocalSet(ht, &hf, &hfl, &hv, &hvl, 1, -1, 100, 10, 1, NULL, &cr) == 1);
+        assert(aaHashLocalDel(ht, &hf, &hfl, 1, 101, 50, 1, NULL) == 1);
+        g.global_floor = 50;
+        assert(aaHashGcTombstones(ht, testArchDeploymentQuery, &g) == 0);
+        g.global_floor = 51;
+        assert(aaHashGcTombstones(ht, testArchDeploymentQuery, &g) == 1);
+        aaHashFree(ht);
+
+        crdtBufFree(&f1);
+        crdtBufFree(&f2);
+        pnCounterFree(d_base);
+        pnCounterFree(src);
+    }
+
     /* 9. base_hlc floor guard in pnMergeArchiveDelta & pnCounterMergeDelta (reset_hlc == 0). */
     {
         aaPNCounter *bc = pnCounterCreate();
@@ -1306,12 +1578,52 @@ static void test_archived_base_compaction_and_tiebreak(void) {
         pnCounterFree(ov);
     }
 
-    printf("[PASS] test_archived_base_compaction_and_tiebreak (PN subset)\n");
+    printf("[PASS] test_archived_base_compaction_and_tiebreak\n");
 }
+
+
+static void build_hash_pn_frame(crdtBuf *out,
+                                uint8_t raw_op,
+                                uint64_t reset_hlc,
+                                uint16_t reset_orig,
+                                const char *fld,
+                                size_t flen,
+                                const char *pbuf,
+                                size_t plen) {
+    crdtBufInit(out);
+    crdtBufPutU8(out, raw_op);
+    crdtBufPutU64(out, reset_hlc);
+    crdtBufPutU16(out, reset_orig);
+    crdtBufPutLenBytes(out, fld, flen);
+    crdtBufPutLenBytes(out, pbuf, plen);
+}
+
 
 static void test_crdt_edge_regressions(void) {
     const char *err = NULL;
     char buf[128];
+    char *got = NULL;
+    size_t gl = 0;
+    /* 2. Hash-wrapped OP_ARCHIVE on compact listpack Hash leaves it un-upgraded and un-reset. */
+    {
+        aaHash *hlp = aaHashCreate();
+        const char *fld = "a", *val = "1";
+        size_t flen = 1, vlen = 1;
+        int cr = 0;
+        assert(aaHashLocalSet(hlp, &fld, &flen, &val, &vlen, 1, -1, 1000, 100, 1, NULL, &cr) == 1);
+        assert(!hlp->is_dict);
+        crdtBuf af, hf;
+        assert(pnCounterEncodeArchiveDelta(500, 1, 1, 1, 0xaaULL, 5, 0, 120, 600, 0, &af));
+        build_hash_pn_frame(&hf, 0x13U, 500, 1, fld, flen, (const char *)af.data, af.len);
+        assert(aaHashMergeDelta(hlp, (const char *)hf.data, hf.len, 600, 1, 0, 0) == 0);
+        assert(!hlp->is_dict && hlp->reset_hlc == 0);
+        assert(aaHashGet(hlp, fld, flen, 1000, &got, &gl) && strcmp(got, "1") == 0);
+        crdt_free(got);
+        crdtBufFree(&af);
+        crdtBufFree(&hf);
+        aaHashFree(hlp);
+    }
+
     /* 3. OP_ARCHIVE is_float mismatches (missing-slot and existing-slot). */
     {
         crdt_u128 scale = (crdt_u128)PN_FP_SCALE;
@@ -1545,7 +1857,7 @@ static void test_crdt_edge_regressions(void) {
         pnCounterFree(eq_a); pnCounterFree(eq_b);
     }
 
-    printf("[PASS] test_crdt_edge_regressions (PN subset)\n");
+    printf("[PASS] test_crdt_edge_regressions (PN+Hash archive subset)\n");
 }
 
 typedef struct testTargetedWriterCtx {
@@ -1605,10 +1917,10 @@ static int testTargetedEmitDelta(const void *ctx,
     return testArchEmitDelta(&((testTargetedWriterCtx *)ctx)->base, delta, delta_len, fold_hlc);
 }
 
-
 static void test_epoch_bump_self_owned_archive_and_deployment_mask(void) {
     const char *err = NULL;
     char ba[128], bb[128];
+
     /* 1. Non-failover writer_epoch bump (10 -> 11, same replid_tag) coexists,
      *    merges out-of-order and idempotently, and archives only epoch 10
      *    without double-counting or resurrecting the retired slot. */
@@ -1721,6 +2033,144 @@ static void test_epoch_bump_self_owned_archive_and_deployment_mask(void) {
         pnCounterFree(b);
     }
 
+    /* 2. is_canonical_for_writer folds strictly self_owned slot when is_canonical == 0,
+     *    leaving non-owned retired and active slots untouched (PN-Counter + Hash HF_PN),
+     *    and overrides is_canonical_folder when non-NULL; NULL falls back cleanly.
+     *    Also exercises writer_epoch == 0 (fresh cluster configEpoch == 0) folding. */
+    {
+        const uint64_t self_tag = 0x1111111111111111ULL;
+        const uint64_t other_tag = 0x2222222222222222ULL;
+        aaPNCounter *c = pnCounterCreate();
+        assert(pnCounterApplyInt(c, 17, 2000, 1, 0, self_tag, NULL, &err));
+        assert(pnCounterApplyInt(c, 23, 2001, 2, 20, other_tag, NULL, &err));
+        assert(pnCounterApplyInt(c, 5, 2010, 1, 1, self_tag, NULL, &err));
+        assert(pnCounterSlotCount(c) == 3);
+
+        testTargetedWriterCtx tc = {
+            .base = {
+                .global_floor = 0,
+                .next_hlc = 3000,
+                .is_canonical = 0,
+                .retired_hlc_val = 2005,
+                .check_exact_78 = 1,
+            },
+            .owned_deployment = 1,
+            .owned_epoch = 0,
+            .owned_tag = self_tag,
+            .other_retired_deployment = 2,
+            .other_retired_epoch = 20,
+            .other_retired_tag = other_tag,
+        };
+        aaPNCounterGcOps ops = {
+            .query_global_floor = testTargetedGlobalFloor,
+            .query_writer_retired = testTargetedWriterRetired,
+            .is_canonical_folder = testTargetedIsCanonical,
+            .is_canonical_for_writer = testTargetedIsCanonicalForWriter,
+            .alloc_fold_hlc = testTargetedAllocFoldHlc,
+            .emit_archive_delta = testTargetedEmitDelta,
+            .mark_fold_incomplete = testTargetedMarkFoldIncomplete,
+            .ctx = &tc,
+        };
+        assert(pnCounterGcArchive(c, &ops) == 1);
+        assert(tc.canonical_for_writer_calls == 3);
+        assert(tc.base.nframes == 1);
+        assert(c->has_archived == 1 && c->archived_base == 17);
+        assert(pnCounterSlotCount(c) == 2 && pnCounterFoldedCount(c) == 1);
+        pnCounterFormatValue(c, ba, sizeof(ba));
+        assert(strcmp(ba, "45") == 0);
+
+        /* Confirm other retired slot (2, 20, other_tag) and active slot (1, 1, self_tag) stayed intact. */
+        int saw_other = 0, saw_active = 0;
+        for (uint16_t i = 0; i < c->num_slots; i++) {
+            if (c->slots[i].deployment_id == 2 && c->slots[i].writer_epoch == 20 &&
+                c->slots[i].replid_tag == other_tag) saw_other = 1;
+            if (c->slots[i].deployment_id == 1 && c->slots[i].writer_epoch == 1 &&
+                c->slots[i].replid_tag == self_tag) saw_active = 1;
+        }
+        assert(saw_other && saw_active);
+
+        /* Precedence: non-NULL is_canonical_for_writer blocks non-owned slot even when is_canonical == 1. */
+        tc.base.is_canonical = 1;
+        assert(pnCounterGcArchive(c, &ops) == 0);
+        assert(pnCounterSlotCount(c) == 2 && tc.base.nframes == 1);
+
+        /* Legacy fallback: NULL is_canonical_for_writer uses is_canonical_folder == 1. */
+        ops.is_canonical_for_writer = NULL;
+        assert(pnCounterGcArchive(c, &ops) == 1);
+        assert(tc.base.nframes == 2 && c->archived_base == 40);
+        assert(pnCounterSlotCount(c) == 1 && pnCounterFoldedCount(c) == 2);
+        pnCounterFormatValue(c, ba, sizeof(ba));
+        assert(strcmp(ba, "45") == 0);
+
+        testArchFreeFrames(&tc.base);
+        pnCounterFree(c);
+
+        /* Hash HF_PN forwarding path (exercises hashWrapIsCanonicalForWriter). */
+        aaHash *ha = aaHashCreate();
+        aaHash *hb = aaHashCreate();
+        const char *fld = "hits";
+        size_t flen = 4;
+        char ov[64]; size_t ol = 0;
+        crdtBuf d1, d2, d3;
+        assert(aaHashLocalIncrBy(ha, fld, flen, 17, 1000, 2000, 1, 0, self_tag, &d1, ov, sizeof(ov), &ol, &err));
+        assert(aaHashLocalIncrBy(ha, fld, flen, 23, 1000, 2001, 2, 20, other_tag, &d2, ov, sizeof(ov), &ol, &err));
+        assert(aaHashLocalIncrBy(ha, fld, flen, 5, 1000, 2010, 1, 1, self_tag, &d3, ov, sizeof(ov), &ol, &err));
+        assert(aaHashMergeDelta(hb, (const char *)d1.data, d1.len, 2000, 1, 0, self_tag) == 1);
+        assert(aaHashMergeDelta(hb, (const char *)d2.data, d2.len, 2001, 2, 20, other_tag) == 1);
+        assert(aaHashMergeDelta(hb, (const char *)d3.data, d3.len, 2010, 1, 1, self_tag) == 1);
+        crdtBufFree(&d1); crdtBufFree(&d2); crdtBufFree(&d3);
+
+        testTargetedWriterCtx htc = {
+            .base = {
+                .global_floor = 0,
+                .next_hlc = 4000,
+                .is_canonical = 0,
+                .retired_hlc_val = 2005,
+                .check_exact_78 = 0,
+            },
+            .owned_deployment = 1,
+            .owned_epoch = 0,
+            .owned_tag = self_tag,
+            .other_retired_deployment = 2,
+            .other_retired_epoch = 20,
+            .other_retired_tag = other_tag,
+        };
+        aaPNCounterGcOps hops = {
+            .query_global_floor = testTargetedGlobalFloor,
+            .query_writer_retired = testTargetedWriterRetired,
+            .is_canonical_folder = testTargetedIsCanonical,
+            .is_canonical_for_writer = testTargetedIsCanonicalForWriter,
+            .alloc_fold_hlc = testTargetedAllocFoldHlc,
+            .emit_archive_delta = testTargetedEmitDelta,
+            .mark_fold_incomplete = testTargetedMarkFoldIncomplete,
+            .ctx = &htc,
+        };
+        assert(aaHashGcWithArchive(ha, NULL, &hops) == 1);
+        assert(htc.base.nframes == 1 && htc.canonical_for_writer_calls == 3);
+        assert(aaHashMergeDelta(hb, (const char *)htc.base.frames[0].data,
+                                htc.base.frames[0].len, htc.base.frames[0].fold_hlc, 1, 0, 0) == 1);
+
+        char *ga = NULL, *gb = NULL; size_t gla = 0, glb = 0;
+        assert(aaHashGet(ha, fld, flen, 1000, &ga, &gla) && strcmp(ga, "45") == 0);
+        assert(aaHashGet(hb, fld, flen, 1000, &gb, &glb) && strcmp(gb, "45") == 0);
+        crdt_free(ga); crdt_free(gb);
+
+        /* Inspect the underlying HF_PN field directly to verify only self_owned slot folded. */
+        aaHashField *hf = NULL;
+        for (size_t i = 0; i < ha->u.dict->num_buckets; i++) {
+            for (aaHashField *p = ha->u.dict->buckets[i]; p; p = p->next) {
+                if (p->field_len == flen && memcmp(p->field, fld, flen) == 0) hf = p;
+            }
+        }
+        assert(hf && hf->kind == HF_PN);
+        assert(hf->pn->has_archived == 1 && hf->pn->archived_base == 17);
+        assert(pnCounterSlotCount(hf->pn) == 2 && pnCounterFoldedCount(hf->pn) == 1);
+
+        testArchFreeFrames(&htc.base);
+        aaHashFree(ha);
+        aaHashFree(hb);
+    }
+
     /* 3. AA_DEPLOYMENT_MASK_BIT / AA_DEPLOYMENT_HAS_MASK_BIT / AA_SEEN_MASK_MAX_DEPLOYMENT boundary checks. */
     {
         assert(VALKEY_AA_CONTRACT_VERSION == 4);
@@ -1824,7 +2274,7 @@ static void test_epoch_bump_self_owned_archive_and_deployment_mask(void) {
         pnCounterFree(b);
     }
 
-    printf("[PASS] test_epoch_bump_self_owned_archive_and_deployment_mask (PN+mask subset)\n");
+    printf("[PASS] test_epoch_bump_self_owned_archive_and_deployment_mask\n");
 }
 
 static void test_pn_classify_delta_and_no_forward_reset(void) {
@@ -1893,6 +2343,112 @@ static void test_pn_classify_delta_and_no_forward_reset(void) {
     printf("[PASS] test_pn_classify_delta_and_no_forward_reset\n");
 }
 
+static void test_hash_classify_delta(void) {
+    assert(hashClassifyDelta(NULL, 0) == -1);
+    assert(hashClassifyDelta("", 0) == -1);
+
+    /* Build valid 78 B inner OP_ARCHIVE and wrap in v1 (0x03) and v2 (0x13). */
+    crdtBuf af;
+    assert(pnCounterEncodeArchiveDelta(10, 1, 2, 3, 0xaaULL, 7, 1, 50, 90, 0, &af));
+    assert(af.len == PN_DELTA_ARCHIVE_BYTES);
+
+    crdtBuf w1, w2, bad;
+    crdtBufInit(&w1);
+    crdtBufPutU8(&w1, 0x03U);
+    crdtBufPutU64(&w1, 0);
+    crdtBufPutLenBytes(&w1, "cnt", 3);
+    crdtBufPutLenBytes(&w1, (const char *)af.data, af.len);
+    assert(hashClassifyDelta((const char *)w1.data, w1.len) == 1);
+
+    crdtBufInit(&w2);
+    crdtBufPutU8(&w2, 0x13U);
+    crdtBufPutU64(&w2, 50);
+    crdtBufPutU16(&w2, 1);
+    crdtBufPutLenBytes(&w2, "cnt", 3);
+    crdtBufPutLenBytes(&w2, (const char *)af.data, af.len);
+    assert(hashClassifyDelta((const char *)w2.data, w2.len) == 1);
+
+    /* BAD-03: trailing byte after inner OP_ARCHIVE rejected. */
+    crdtBufInit(&bad);
+    crdtBufPutBytes(&bad, w2.data, w2.len);
+    crdtBufPutU8(&bad, 0);
+    assert(hashClassifyDelta((const char *)bad.data, bad.len) == -1);
+    crdtBufFree(&bad);
+
+    /* BAD-03: N1 outer delta_reset==0 with delta_reset_orig!=0 rejected. */
+    crdtBufInit(&bad);
+    crdtBufPutU8(&bad, 0x13U);
+    crdtBufPutU64(&bad, 0);
+    crdtBufPutU16(&bad, 9);
+    crdtBufPutLenBytes(&bad, "cnt", 3);
+    crdtBufPutLenBytes(&bad, (const char *)af.data, af.len);
+    assert(hashClassifyDelta((const char *)bad.data, bad.len) == -1);
+    crdtBufFree(&bad);
+
+    /* BAD-03: invalid outer flags 0x23, truncated 77 B inner, is_float=2, ULEB128 overflow. */
+    crdtBufInit(&bad);
+    crdtBufPutBytes(&bad, w2.data, w2.len);
+    bad.data[0] = 0x23U;
+    assert(hashClassifyDelta((const char *)bad.data, bad.len) == -1);
+    crdtBufFree(&bad);
+
+    crdtBufInit(&bad);
+    crdtBufPutU8(&bad, 0x13U);
+    crdtBufPutU64(&bad, 0);
+    crdtBufPutU16(&bad, 0);
+    crdtBufPutLenBytes(&bad, "cnt", 3);
+    crdtBufPutLenBytes(&bad, (const char *)af.data, af.len - 1);
+    assert(hashClassifyDelta((const char *)bad.data, bad.len) == -1);
+    crdtBufFree(&bad);
+
+    uint8_t af_bad[78];
+    memcpy(af_bad, af.data, 78);
+    af_bad[77] = 2;
+    crdtBufInit(&bad);
+    crdtBufPutU8(&bad, 0x13U);
+    crdtBufPutU64(&bad, 0);
+    crdtBufPutU16(&bad, 0);
+    crdtBufPutLenBytes(&bad, "cnt", 3);
+    crdtBufPutLenBytes(&bad, (const char *)af_bad, 78);
+    assert(hashClassifyDelta((const char *)bad.data, bad.len) == -1);
+    crdtBufFree(&bad);
+
+    /* BAD-03: nested 0x13 inside 0x13 rejected. */
+    crdtBufInit(&bad);
+    crdtBufPutU8(&bad, 0x13U);
+    crdtBufPutU64(&bad, 0);
+    crdtBufPutU16(&bad, 0);
+    crdtBufPutLenBytes(&bad, "cnt", 3);
+    crdtBufPutLenBytes(&bad, (const char *)w2.data, w2.len);
+    assert(hashClassifyDelta((const char *)bad.data, bad.len) == -1);
+    crdtBufFree(&bad);
+
+    /* BAD-03: ULEB128 overflow in field length rejected. */
+    crdtBufInit(&bad);
+    crdtBufPutU8(&bad, 0x13U);
+    crdtBufPutU64(&bad, 0);
+    crdtBufPutU16(&bad, 0);
+    for (int i = 0; i < 11; i++) crdtBufPutU8(&bad, 0xFFU);
+    assert(hashClassifyDelta((const char *)bad.data, bad.len) == -1);
+    crdtBufFree(&bad);
+
+    /* Ordinary HSET delta classifies MUTATION (0). */
+    crdtBufInit(&bad);
+    crdtBufPutU8(&bad, 0x11U);
+    crdtBufPutU64(&bad, 0);
+    crdtBufPutU16(&bad, 0);
+    crdtBufPutULEB128(&bad, 1);
+    crdtBufPutLenBytes(&bad, "f", 1);
+    crdtBufPutLenBytes(&bad, "v", 1);
+    assert(hashClassifyDelta((const char *)bad.data, bad.len) == 0);
+    crdtBufFree(&bad);
+
+    crdtBufFree(&w1);
+    crdtBufFree(&w2);
+    crdtBufFree(&af);
+    printf("[PASS] test_hash_classify_delta\n");
+}
+
 int main(void) {
 
     test_pncounter_reset_and_float();
@@ -1912,6 +2468,8 @@ int main(void) {
     test_epoch_bump_self_owned_archive_and_deployment_mask();
 
     test_pn_classify_delta_and_no_forward_reset();
+
+    test_hash_classify_delta();
 
     printf("ALL CRDT UNIT TEST SUBSETS PASSED\n");
     return 0;
