@@ -229,4 +229,55 @@ void aaBacklogAppend(const aaShardId *shard_uuid, uint16_t deployment_id, const 
 void aaBacklogCopyBytes(const aaOriginBacklog *b, uint64_t off, char *dst, size_t len);
 int aaWriteAllFd(int fd, const char *buf, size_t len);
 
+/* Bounded out-of-order FIFO dedup entry keyed by (origin_replid, origin_offset, is_split_reconciled) */
+typedef struct aaDedupEntry {
+    uint64_t replid_hash;
+    uint64_t offset;
+    uint8_t is_split_reconciled;
+} aaDedupEntry;
+
+/* Contiguous-prefix replication vector entry per known shard stream */
+typedef struct aaOriginOffset {
+    aaShardId shard_id;
+    uint16_t deployment_id;
+    char origin_replid[AA_REPLID_SIZE + 1];
+    uint64_t epoch;
+    uint64_t offset;                  /* Contiguous applied/received offset */
+    uint64_t durable_offset;          /* Confirmed fsynced offset */
+    uint64_t last_applied_hlc;
+    uint64_t last_durable_hlc;
+    uint64_t last_contig_hlc;         /* Highest HLC applied at contiguous offset prefix */
+    uint64_t last_contig_durable_hlc; /* Highest HLC durable at contiguous durable_offset prefix */
+    aaDedupEntry *seen_entries;       /* Lazily allocated FIFO ring buffer (len = seen_cap) */
+    uint32_t *seen_idx;               /* Open-addressed index into seen_entries; UINT32_MAX = empty */
+    size_t seen_cap;                  /* Allocated ring capacity (0 or 1..AA_DEDUP_MAX_ENTRIES_LIMIT) */
+    size_t seen_idx_cap;              /* Power of 2 >= 2 * seen_cap (0 when unallocated) */
+    size_t seen_head;                 /* Index of oldest live entry in seen_entries (0 when empty) */
+    size_t seen_count;                /* Number of live entries (0 <= seen_count <= seen_cap) */
+} aaOriginOffset;
+
+aaOriginOffset *aaFindVRepl(const aaShardId *shard_uuid);
+aaOriginOffset *aaFindVReplByDeployment(uint16_t deployment_id);
+aaOriginOffset *aaGetOrCreateVRepl(const aaShardId *shard_uuid, uint16_t deployment_id);
+void aaDropStreamState(const aaShardId *shard_uuid);
+int aaDedupContains(const aaOriginOffset *v, const char *replid, uint64_t offset, uint8_t is_split);
+int aaDedupInsert(aaOriginOffset *v, const char *replid, uint64_t offset, uint8_t is_split);
+void aaDedupReset(aaOriginOffset *v);
+void aaResizeAllDedupTables(void);
+int aaIsCoveredByContigOffset(const aaOriginOffset *v,
+                              const char *replid,
+                              uint64_t epoch,
+                              uint64_t offset,
+                              uint8_t is_split,
+                              int is_orphan);
+void aaAdvanceVReplEx(const aaShardId *shard_uuid,
+                      uint16_t deployment_id,
+                      const char *origin_replid,
+                      uint64_t epoch,
+                      uint64_t hdr_origin_offset,
+                      uint64_t canon_len,
+                      uint64_t hlc,
+                      int advance_offset);
+void aaSetVReplDurable(const aaShardId *shard_uuid, uint16_t deployment_id, uint64_t durable_offset);
+
 #endif /* VALKEY_AA_H */
