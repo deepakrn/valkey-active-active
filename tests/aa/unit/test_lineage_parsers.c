@@ -76,9 +76,12 @@ static void test_csv_parsers(void) {
     assert(aaParseRetiredStreamsCsv(good_rs, strlen(good_rs), &rs, &cnt) == C_OK && cnt == 1);
     assert(rs[0].deployment_id == 3 && rs[0].retired_hlc == 98765ULL);
     zfree(rs);
-    const char *bad_rs_reg0 = "550e8400-e29b-41d4-a716-446655440000@0@1";
+    /* NEW-M3-1: dep=0 is permitted strictly on retired streams; 65535 remains invalid. */
+    const char *good_rs_reg0 = "550e8400-e29b-41d4-a716-446655440000@0@1";
     const char *bad_rs_reg65535 = "550e8400-e29b-41d4-a716-446655440000@65535@1";
-    assert(aaParseRetiredStreamsCsv(bad_rs_reg0, strlen(bad_rs_reg0), &rs, &cnt) == C_ERR);
+    assert(aaParseRetiredStreamsCsv(good_rs_reg0, strlen(good_rs_reg0), &rs, &cnt) == C_OK && cnt == 1);
+    assert(rs[0].deployment_id == 0 && rs[0].retired_hlc == 1ULL);
+    zfree(rs);
     assert(aaParseRetiredStreamsCsv(bad_rs_reg65535, strlen(bad_rs_reg65535), &rs, &cnt) == C_ERR);
 
     tmpRetiredWriterRec *rw = NULL;

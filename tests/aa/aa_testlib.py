@@ -79,6 +79,7 @@ AA_OP_CRDT_STATE = 0x05
 AA_OP_DB_EPOCH = 0x06
 AA_OP_ORIGIN_LINEAGE = 0x07
 AA_OP_STREAM_RETIRE = 0x08
+AA_OP_MULTI = 0x09
 
 AA_FLAG_KEEPTTL = 1 << 0
 AA_FLAG_HAS_PREV_HLC = 1 << 1
@@ -950,6 +951,251 @@ class WirePeerServer:
         self._thread.join(timeout=2.0)
 
     def __enter__(self) -> "WirePeerServer":
+        return self.start()
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
+
+
+class MockAAPeerServer:
+    """Loopback AA peer server that accepts Valkey's outbound AA PEER ADD link.
+
+    Because the target `ValkeyNode` dials out to this endpoint, the server-side
+    socket inside Valkey is a genuine authorized inbound pull link
+    (`icr_peer=1`, `aa_outbound_peer=0`, `c->aa->peer_link != NULL`, `reply_off=1`),
+    allowing tests to inject raw/edge-case `AAFRAME`s without any production backdoor.
+    """
+
+    def __init__(
+        self,
+        peer_shard_id: str,
+        *,
+        peer_deployment_id: int = 2,
+        peer_replid: Optional[str] = None,
+        epoch: int = 0,
+        auth_pass: Optional[str] = None,
+        ssl_ctx: Optional[ssl.SSLContext] = None,
+    ):
+        self.peer_shard_id = peer_shard_id
+        self.peer_deployment_id = peer_deployment_id
+        self.peer_replid = peer_replid or (f"{peer_deployment_id:040x}")
+        self.epoch = epoch
+        self.auth_pass = auth_pass
+        self.ssl_ctx = ssl_ctx
+        self._lock = threading.Lock()
+        self._conn_cond = threading.Condition(self._lock)
+        self._conn: Optional[socket.socket] = None
+        self._buf = bytearray()
+        self._conn_seq = 0
+        self._stop_ev = threading.Event()
+        self._conn_done: Optional[threading.Event] = None
+        self.received_auth: list[list[bytes]] = []
+        self._server = WirePeerServer(self._handle)
+        self.port = self._server.port
+
+    @property
+    def connections(self) -> int:
+        with self._lock:
+            return self._conn_seq
+
+    def _handle(self, raw_conn: socket.socket, _idx: int) -> None:
+        conn: socket.socket = raw_conn
+        done_ev = threading.Event()
+        try:
+            if self.ssl_ctx is not None:
+                conn = self.ssl_ctx.wrap_socket(raw_conn, server_side=True)
+            conn.settimeout(5.0)
+            buf = bytearray()
+            while not self._stop_ev.is_set():
+                argv = read_resp_command_from_sock(conn, buf)
+                if not argv:
+                    return
+                op = argv[0].decode("utf-8", errors="replace").upper()
+                if op == "PING":
+                    conn.sendall(b"+PONG\r\n")
+                elif op == "AUTH":
+                    with self._lock:
+                        self.received_auth.append(argv)
+                    if self.auth_pass is None or argv[-1] == (
+                        self.auth_pass if isinstance(self.auth_pass, bytes) else self.auth_pass.encode("utf-8")
+                    ):
+                        conn.sendall(b"+OK\r\n")
+                    else:
+                        conn.sendall(b"-WRONGPASS invalid password\r\n")
+                        return
+                elif op == "REPLCONF":
+                    if len(argv) >= 2 and argv[1].lower() == b"aa-caps":
+                        conn.sendall(b"+OK 3\r\n")
+                    else:
+                        conn.sendall(b"+OK\r\n")
+                elif op in ("PSYNC_AA", "FULLSYNC_AA"):
+                    conn.sendall(
+                        f"+CONTINUE_AA {self.peer_shard_id} {self.peer_replid} {self.epoch} 1 "
+                        f"{self.peer_shard_id}:{self.peer_replid}:{self.epoch}:0\r\n".encode("ascii")
+                    )
+                    with self._conn_cond:
+                        if self._conn_done is not None:
+                            self._conn_done.set()
+                        self._conn = conn
+                        self._buf = buf
+                        self._conn_done = done_ev
+                        self._conn_seq += 1
+                        self._conn_cond.notify_all()
+                    # Keep socket open until test closes it or server shuts down.
+                    while not self._stop_ev.is_set() and not done_ev.is_set():
+                        done_ev.wait(timeout=0.1)
+                    return
+                else:
+                    conn.sendall(b"+OK\r\n")
+        except (OSError, ConnectionError, ssl.SSLError, ProtocolError):
+            return
+        finally:
+            done_ev.set()
+            with self._conn_cond:
+                if self._conn is conn:
+                    self._conn = None
+                    self._conn_done = None
+                self._conn_cond.notify_all()
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def start(self) -> "MockAAPeerServer":
+        self._server.start()
+        return self
+
+    def wait_connected(self, min_conns: int = 1, timeout: float = 6.0) -> int:
+        deadline = time.monotonic() + timeout
+        with self._conn_cond:
+            while self._conn_seq < min_conns or self._conn is None:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise AssertionError(
+                        f"Timed out waiting for MockAAPeerServer connection >= {min_conns} (got {self._conn_seq})"
+                    )
+                self._conn_cond.wait(timeout=rem)
+            return self._conn_seq
+
+    def attach(self, node: "ValkeyNode", *, auth_user: Optional[str] = None, auth_pass: Optional[str] = None, timeout: float = 6.0) -> int:
+        args: list[Any] = ["AA", "PEER", "ADD", "127.0.0.1", str(self.port), self.peer_shard_id]
+        if auth_pass is not None:
+            args.extend(["AUTH", auth_user or "default", auth_pass])
+        with node.client(timeout=timeout) as c:
+            assert c.cmd(*args) == "OK"
+            seq = self.wait_connected(min_conns=1, timeout=timeout)
+            wait_until(
+                lambda: any(self.peer_shard_id in line and "state=9 " in line for line in c.cmd_str("AA", "PEER", "LIST")),
+                timeout=timeout,
+                desc=f"MockAAPeerServer {self.peer_shard_id} ONLINE",
+            )
+            return seq
+
+    def send_raw(self, data: bytes) -> None:
+        with self._lock:
+            if self._conn is None:
+                raise ConnectionError("MockAAPeerServer has no active connection")
+            self._conn.sendall(data)
+
+    def send_frame(self, *args: Any) -> None:
+        self.send_raw(encode_resp(*args))
+
+    def read_reply(self, timeout: float = 2.0) -> Any:
+        with self._lock:
+            conn = self._conn
+            buf = self._buf
+        if conn is None:
+            raise ConnectionError("MockAAPeerServer has no active connection")
+        conn.settimeout(timeout)
+
+        def read_line() -> bytes:
+            while True:
+                idx = buf.find(b"\r\n")
+                if idx != -1:
+                    line = bytes(buf[:idx])
+                    del buf[: idx + 2]
+                    return line
+                chunk = conn.recv(4096)
+                if not chunk:
+                    raise ConnectionError("EOF from Valkey peer link")
+                buf.extend(chunk)
+
+        def read_exact(n: int) -> bytes:
+            while len(buf) < n:
+                chunk = conn.recv(max(4096, n - len(buf)))
+                if not chunk:
+                    raise ConnectionError("EOF from Valkey peer link")
+                buf.extend(chunk)
+            out = bytes(buf[:n])
+            del buf[:n]
+            return out
+
+        def read_item() -> Any:
+            line = read_line()
+            p, body = line[:1], line[1:]
+            if p == b"+":
+                return body.decode("utf-8", errors="replace")
+            if p == b"-":
+                raise RespError(body.decode("utf-8", errors="replace"))
+            if p == b":":
+                return int(body)
+            if p == b"$":
+                ln = int(body)
+                if ln < 0:
+                    return None
+                val = read_exact(ln)
+                read_exact(2)
+                return val
+            if p == b"*":
+                cnt = int(body)
+                if cnt < 0:
+                    return None
+                return [read_item() for _ in range(cnt)]
+            return line.decode("utf-8", errors="replace")
+
+        return read_item()
+
+    def wait_closed(self, timeout: float = 3.0) -> None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with self._lock:
+                conn = self._conn
+            if conn is None:
+                return
+            try:
+                conn.settimeout(0.1)
+                data = conn.recv(4096)
+                if not data:
+                    return
+                # Drain any unsolicited REPLCONF aa-ack bytes emitted before close.
+                with self._lock:
+                    self._buf.extend(data)
+            except socket.timeout:
+                pass
+            except OSError:
+                return
+            time.sleep(0.05)
+        raise AssertionError(f"Timed out waiting for MockAAPeerServer link close after {timeout:.1f}s")
+
+    def close_conn(self) -> None:
+        with self._conn_cond:
+            if self._conn_done is not None:
+                self._conn_done.set()
+            conn = self._conn
+            self._conn = None
+            self._conn_done = None
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def close(self) -> None:
+        self._stop_ev.set()
+        self.close_conn()
+        self._server.close()
+
+    def __enter__(self) -> "MockAAPeerServer":
         return self.start()
 
     def __exit__(self, *_: Any) -> None:
