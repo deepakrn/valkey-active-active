@@ -26,11 +26,15 @@ void lazyfreeFreeDatabase(void *args[]) {
     kvstore *da1 = args[0];
     kvstore *da2 = args[1];
     kvstore *da3 = args[2];
+    kvstore *da4 = args[3];
+    kvstore *da5 = args[4];
 
     size_t numkeys = kvstoreSize(da1);
     kvstoreRelease(da1);
     kvstoreRelease(da2);
     kvstoreRelease(da3);
+    if (da4) kvstoreRelease(da4);
+    if (da5) kvstoreRelease(da5);
     atomic_fetch_sub_explicit(&lazyfree_objects, numkeys, memory_order_relaxed);
     atomic_fetch_add_explicit(&lazyfreed_objects, numkeys, memory_order_relaxed);
 }
@@ -218,11 +222,17 @@ void emptyDbAsync(serverDb *db) {
         flags |= KVSTORE_FREE_EMPTY_HASHTABLES;
     }
     kvstore *oldkeys = db->keys, *oldexpires = db->expires, *oldkeyswithexpires = db->keys_with_volatile_items;
+    kvstore *oldtombstones = db->tombstones, *oldttlmeta = db->ttl_meta;
     db->keys = kvstoreCreate(&kvstoreKeysHashtableType, slot_count_bits, flags);
     db->expires = kvstoreCreate(&kvstoreExpiresHashtableType, slot_count_bits, flags);
     db->keys_with_volatile_items = kvstoreCreate(&kvstoreExpiresHashtableType, slot_count_bits, flags);
+    db->tombstones = server.aa_enabled ? kvstoreCreate(&aaTombstoneKVStoreType, slot_count_bits, flags) : NULL;
+    db->ttl_meta = server.aa_enabled ? kvstoreCreate(&aaTtlMetaKVStoreType, slot_count_bits, flags) : NULL;
+    if (db->aa_slot_flush_meta) {
+        memset(db->aa_slot_flush_meta, 0, sizeof(aaSlotFlushMeta) * CLUSTER_SLOTS);
+    }
     atomic_fetch_add_explicit(&lazyfree_objects, kvstoreSize(oldkeys), memory_order_relaxed);
-    bioCreateLazyFreeJob(lazyfreeFreeDatabase, 3, oldkeys, oldexpires, oldkeyswithexpires);
+    bioCreateLazyFreeJob(lazyfreeFreeDatabase, 5, oldkeys, oldexpires, oldkeyswithexpires, oldtombstones, oldttlmeta);
 }
 
 /* Free the key tracking table.
