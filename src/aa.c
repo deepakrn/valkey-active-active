@@ -28,6 +28,8 @@ static void aaSendFullSyncRdb(client *c, const uint8_t *slot_filter_bmp, const c
 static void aaTriggerReverseForkPull(const aaShardId *peer_uuid, uint16_t peer_deployment_id);
 static int aaMakeTempPath(const char *prefix, char *out, size_t out_len);
 static uint64_t aaBumpPendingSyncGen(aaKnownPeer *kp);
+static int aaIsHex40(const char *s, size_t len);
+static int aaIsAllZeroHex40(const char *s);
 
 static pid_t *orphan_fullsync_pids = NULL;
 static size_t orphan_fullsync_count = 0;
@@ -264,9 +266,64 @@ void aaMarkPeerForceFullsyncDirty(void) {
 
 int aaOnConfigEpochBump(uint64_t old_epoch, uint64_t new_epoch) {
     if (!server.aa_enabled || old_epoch >= new_epoch) return C_OK;
+    int prev_emitted = server.aa_emitted_at_epoch;
+    uint64_t prev_last_emitted = server.aa_last_emitted_epoch;
+    aaOriginBacklog *self_b = aaFindOriginBacklog(&server.aa_shard_id);
+    uint64_t prev_b_epoch = self_b ? self_b->failover_epoch : 0;
+    aaOriginOffset *self_v = aaFindVRepl(&server.aa_shard_id);
+    uint64_t prev_v_epoch = self_v ? self_v->epoch : 0;
+
+    int staged_rw = 0, rw_existed = 0;
+    uint16_t rw_reg = (uint16_t)server.aa_deployment_id;
+    uint64_t rw_tag = 0, rw_prev_hlc = 0, rw_prev_sweep_gen = 0;
+    uint8_t rw_prev_self_owned = 0;
+
+    if (server.aa_emitted_at_epoch && server.aa_last_emitted_epoch == old_epoch &&
+        aaIsHex40(server.replid, strlen(server.replid)) && !aaIsAllZeroHex40(server.replid)) {
+        rw_tag = aaReplidTag64(server.replid);
+        if (rw_reg > 0 && rw_tag != 0) {
+            aaRetiredWriter *ex = aaFindRetiredWriter(rw_reg, old_epoch, rw_tag);
+            if (ex) {
+                rw_existed = 1;
+                rw_prev_hlc = ex->retired_hlc;
+                rw_prev_sweep_gen = ex->sweep_gen;
+                rw_prev_self_owned = ex->self_owned;
+            }
+            if (aaRegisterRetiredWriter(rw_reg, old_epoch, rw_tag, server.aa_clock.last_hlc, AA_RW_CAP_PROMOTION, 1) == C_OK) {
+                staged_rw = 1;
+            } else {
+                serverLog(LL_WARNING,
+                          "AA: Retired writer registry full during configEpoch bump %llu->%llu; refusing bump",
+                          (unsigned long long)old_epoch, (unsigned long long)new_epoch);
+                return C_ERR;
+            }
+        }
+    }
+
     server.aa_emitted_at_epoch = 0;
+    if (self_b) self_b->failover_epoch = new_epoch;
+    if (self_v) self_v->epoch = new_epoch;
+
     if (aaLineageConfSaveAtomic() != C_OK) {
-        serverLog(LL_WARNING, "AA: Failed persisting aa-lineage.conf on configEpoch bump.");
+        if (staged_rw) {
+            if (rw_existed) {
+                aaRetiredWriter *ex = aaFindRetiredWriter(rw_reg, old_epoch, rw_tag);
+                if (ex) {
+                    ex->retired_hlc = rw_prev_hlc;
+                    ex->sweep_gen = rw_prev_sweep_gen;
+                    ex->self_owned = rw_prev_self_owned;
+                }
+            } else {
+                aaDeleteRetiredWriter(rw_reg, old_epoch, rw_tag);
+            }
+        }
+        server.aa_emitted_at_epoch = prev_emitted;
+        server.aa_last_emitted_epoch = prev_last_emitted;
+        if (self_b) self_b->failover_epoch = prev_b_epoch;
+        if (self_v) self_v->epoch = prev_v_epoch;
+        serverLog(LL_WARNING,
+                  "AA: Failed persisting aa-lineage.conf on configEpoch bump %llu->%llu; rolled back lineage state",
+                  (unsigned long long)old_epoch, (unsigned long long)new_epoch);
         return C_ERR;
     }
     return C_OK;
@@ -630,6 +687,9 @@ void aaInitServer(void) {
     server.aa_zombie_fenced = 0;
     server.aa_zombie_write_fenced = 0;
     server.aa_duplicate_shard_id_total = 0;
+    server.aa_crdt_gc_sweep_gen = 0;
+    server.aa_streams_retired_gc_total = 0;
+    server.aa_crdt_archived_slots_total = 0;
     server.aa_same_deployment_tie_total = 0;
     server.aa_pfcount_suppressed_total = 0;
     server.aa_unsafe_fallback_total = 0;
@@ -5586,6 +5646,27 @@ static void aaTombstoneGcCycle(void) {
     }
     server.aa_gc_drain_in_progress = hit_batch_cap;
     if (global_floor > server.aa_gc_floor_hlc) server.aa_gc_floor_hlc = global_floor;
+
+    /* 5. Drain retired shard streams once global_floor_hlc strictly passes retired_hlc. */
+    int retired_gc_any = 0;
+    if (server.aa_known_peers) {
+        listRewind(server.aa_known_peers, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            aaKnownPeer *kp = ln->value;
+            if (!kp->retired || kp->retired_hlc == 0) continue;
+            if (global_floor <= kp->retired_hlc) continue;
+            aaShardId ruuid = kp->shard_id;
+            listDelNode(server.aa_known_peers, ln);
+            aaFreeKnownPeer(kp);
+            aaDropStreamState(&ruuid);
+            server.aa_streams_retired_gc_total++;
+            retired_gc_any = 1;
+        }
+    }
+    if (retired_gc_any && aaLineageConfSaveAtomic() != C_OK) {
+        serverLog(LL_WARNING, "AA: Failed to persist retired-stream GC removal to aa-lineage.conf");
+    }
+
 }
 
 void aaCron(void) {
@@ -5674,6 +5755,43 @@ sds aaFormatVRepl2String(int durable_only) {
     return aaFormatVRepl2StringForFlush(0);
 }
 
+typedef struct aaRetireWriterCand {
+    uint16_t deployment_id;
+    uint64_t epoch;
+    uint64_t replid_tag;
+} aaRetireWriterCand;
+
+typedef struct aaRetireExistingBackup {
+    aaRetiredWriter *rw;
+    uint64_t prev_hlc;
+    uint64_t prev_sweep_gen;
+} aaRetireExistingBackup;
+
+static void aaCollectRetireCand(aaRetireWriterCand **cands,
+                                size_t *cnt,
+                                size_t *cap,
+                                uint16_t deployment_id,
+                                uint64_t epoch,
+                                uint64_t replid_tag) {
+    if (deployment_id == 0 || replid_tag == 0) return;
+    for (size_t i = 0; i < *cnt; i++) {
+        if ((*cands)[i].deployment_id == deployment_id &&
+            (*cands)[i].epoch == epoch &&
+            (*cands)[i].replid_tag == replid_tag) {
+            return;
+        }
+    }
+    if (*cnt == *cap) {
+        size_t ncap = (*cap == 0) ? 16 : (*cap * 2);
+        *cands = zrealloc(*cands, ncap * sizeof(**cands));
+        *cap = ncap;
+    }
+    (*cands)[*cnt].deployment_id = deployment_id;
+    (*cands)[*cnt].epoch = epoch;
+    (*cands)[*cnt].replid_tag = replid_tag;
+    (*cnt)++;
+}
+
 void aaCommand(client *c) {
     if (c->argc >= 2 && aaStrEq(c->argv[1], "info")) {
         size_t tombs = 0, ttl_metas = 0;
@@ -5692,6 +5810,10 @@ void aaCommand(client *c) {
                 if (kp->retired) retired_cnt++;
             }
         }
+        size_t rw_count = server.aa_retired_writers ? hashtableSize(server.aa_retired_writers) : 0;
+        size_t rw_cap = aaGetRetiredWriterSoftCap();
+        size_t rw_hard = AA_MAX_RETIRED_WRITERS_HARD;
+        unsigned long long rw_util_pct = rw_cap ? (unsigned long long)((rw_count * 100ULL) / rw_cap) : 0ULL;
         char self_uuid_str[AA_SHARD_ID_STR_MAX + 1];
         aaShardIdToStr(&server.aa_shard_id, self_uuid_str);
         sds vr = aaFormatVReplString(0);
@@ -5734,6 +5856,12 @@ void aaCommand(client *c) {
                                 "same_deployment_tie_total:%llu\r\n"
                                 "same_region_tie_total:%llu\r\n"
                                 "streams_retired_count:%zu\r\n"
+                                "streams_retired_gc_total:%llu\r\n"
+                                "retired_writers_count:%zu\r\n"
+                                "retired_writers_cap:%zu\r\n"
+                                "retired_writers_hard_cap:%zu\r\n"
+                                "retired_writers_utilization_pct:%llu\r\n"
+                                "crdt_archived_slots_total:%llu\r\n"
                                 "frames_sent_total:%llu\r\n"
                                 "frames_recv_total:%llu\r\n"
                                 "aa_slot_filtered_total:%llu\r\n"
@@ -5791,6 +5919,12 @@ void aaCommand(client *c) {
                                 (unsigned long long)server.aa_same_deployment_tie_total,
                                 (unsigned long long)server.aa_same_deployment_tie_total,
                                 retired_cnt,
+                                (unsigned long long)server.aa_streams_retired_gc_total,
+                                rw_count,
+                                rw_cap,
+                                rw_hard,
+                                rw_util_pct,
+                                (unsigned long long)server.aa_crdt_archived_slots_total,
                                 (unsigned long long)server.aa_frames_sent_total,
                                 (unsigned long long)server.aa_frames_recv_total,
                                 (unsigned long long)server.aa_slot_filtered_total,
@@ -6038,6 +6172,226 @@ void aaCommand(client *c) {
         }
     }
 
+    if (c->argc >= 3 && aaStrEq(c->argv[1], "stream")) {
+        if (aaStrEq(c->argv[2], "list") && c->argc == 3) {
+            size_t cnt = server.aa_known_peers ? listLength(server.aa_known_peers) : 0;
+            addReplyArrayLen(c, cnt);
+            if (server.aa_known_peers) {
+                listIter li;
+                listNode *ln;
+                listRewind(server.aa_known_peers, &li);
+                while ((ln = listNext(&li)) != NULL) {
+                    aaKnownPeer *kp = ln->value;
+                    char ustr[AA_SHARD_ID_STR_MAX + 1];
+                    aaShardIdToStr(&kp->shard_id, ustr);
+                    sds s = sdscatprintf(sdsempty(),
+                                         "shard_id=%s deployment=%u active=%d fenced=%d retired=%d retired_hlc=%llu acked_hlc=%llu",
+                                         ustr,
+                                         (unsigned)kp->deployment_id,
+                                         kp->active_in_quorum,
+                                         kp->reintegration_fenced,
+                                         kp->retired,
+                                         (unsigned long long)kp->retired_hlc,
+                                         (unsigned long long)kp->last_acked_hlc);
+                    addReplyBulkSds(c, s);
+                }
+            }
+            return;
+        }
+        if (aaStrEq(c->argv[2], "retire") && c->argc == 4) {
+            aaShardId uuid;
+            sds us = objectGetVal(c->argv[3]);
+            if (aaShardIdFromStr(us, sdslen(us), &uuid) != C_OK || !aaShardIdIsValid(&uuid)) {
+                addReplyError(c, "invalid shard_id");
+                return;
+            }
+            if (aaShardIdEq(&uuid, &server.aa_shard_id)) {
+                addReplyError(c, "cannot retire self shard_id");
+                return;
+            }
+            aaKnownPeer *kp = aaFindKnownPeer(&uuid);
+            if (!kp) {
+                addReplyError(c, "unknown shard_id");
+                return;
+            }
+            if (kp->retired) {
+                addReply(c, shared.ok);
+                return;
+            }
+            if (server.aa_peer_links) {
+                listIter li;
+                listNode *ln;
+                listRewind(server.aa_peer_links, &li);
+                while ((ln = listNext(&li)) != NULL) {
+                    aaPeerLink *link = ln->value;
+                    if (link->has_peer_uuid && aaShardIdEq(&link->peer_shard_id, &uuid) &&
+                        (link->conn != NULL || link->icr_client != NULL || link->state != AA_PEER_STATE_NONE)) {
+                        addReplyError(c, "peer link is still active; run AA PEER DEL first");
+                        return;
+                    }
+                }
+            }
+            if (server.aa_outbound_peers) {
+                listIter li;
+                listNode *ln;
+                listRewind(server.aa_outbound_peers, &li);
+                while ((ln = listNext(&li)) != NULL) {
+                    client *cl = ln->value;
+                    if (cl && cl->aa && cl->aa->has_peer_uuid && aaShardIdEq(&cl->aa->peer_shard_id, &uuid)) {
+                        addReplyError(c, "outbound peer stream is still active; disconnect peer first");
+                        return;
+                    }
+                }
+            }
+
+            int stalled = 0;
+            uint64_t new_retired_hlc = aaNextLocalHlc(&stalled);
+            if (stalled) {
+                addReplyError(c, "HLC borrow exhausted");
+                return;
+            }
+            if (kp->last_acked_hlc > new_retired_hlc) new_retired_hlc = kp->last_acked_hlc;
+            aaOriginOffset *v = aaFindVRepl(&uuid);
+            if (v && v->last_applied_hlc > new_retired_hlc) new_retired_hlc = v->last_applied_hlc;
+
+            /* Collect deduplicated (deployment_id, epoch, replid_tag) candidates before single atomic persist. */
+            aaRetireWriterCand *cands = NULL;
+            size_t cand_cnt = 0, cand_cap = 0;
+            uint16_t reg = kp->deployment_id;
+            if (v && v->origin_replid[0]) {
+                uint16_t vr = reg ? reg : v->deployment_id;
+                aaCollectRetireCand(&cands, &cand_cnt, &cand_cap,
+                                    vr, v->epoch, aaReplidTag64(v->origin_replid));
+            }
+            aaOriginBacklog *b = aaFindOriginBacklog(&uuid);
+            if (b) {
+                uint16_t br = reg ? reg : b->deployment_id;
+                if (b->active_replid[0]) {
+                    aaCollectRetireCand(&cands, &cand_cnt, &cand_cap,
+                                        br, b->failover_epoch, aaReplidTag64(b->active_replid));
+                }
+                for (int hi = 0; hi < b->hist_count && hi < AA_LINEAGE_HISTORY_CAP; hi++) {
+                    int hidx = (b->hist_head + hi) % AA_LINEAGE_HISTORY_CAP;
+                    const aaLineageHistEntry *h = &b->history[hidx];
+                    if (h->replid[0]) {
+                        aaCollectRetireCand(&cands, &cand_cnt, &cand_cap,
+                                            br, h->failover_epoch, aaReplidTag64(h->replid));
+                    }
+                }
+            }
+            if (kp->last_ack_replid[0]) {
+                aaCollectRetireCand(&cands, &cand_cnt, &cand_cap,
+                                    reg, kp->last_ack_epoch, aaReplidTag64(kp->last_ack_replid));
+            }
+
+            size_t new_needed = 0;
+            size_t existing_cnt = 0;
+            for (size_t i = 0; i < cand_cnt; i++) {
+                if (aaFindRetiredWriter(cands[i].deployment_id, cands[i].epoch, cands[i].replid_tag)) {
+                    existing_cnt++;
+                } else {
+                    new_needed++;
+                }
+            }
+            size_t cur_len = server.aa_retired_writers ? hashtableSize(server.aa_retired_writers) : 0;
+            size_t soft_cap = aaGetRetiredWriterSoftCap();
+            if (cur_len + new_needed > soft_cap) {
+                zfree(cands);
+                serverLog(LL_WARNING, "AA: Retired writer registry full (%zu + %zu > %zu); refusing AA STREAM RETIRE",
+                          cur_len, new_needed, soft_cap);
+                addReplyError(c, "retired writer registry full");
+                return;
+            }
+
+            aaRetireWriterCand *staged_keys = new_needed ? zmalloc(new_needed * sizeof(*staged_keys)) : NULL;
+            size_t staged_cnt = 0;
+            aaRetireExistingBackup *backups = existing_cnt ? zmalloc(existing_cnt * sizeof(*backups)) : NULL;
+            size_t backup_cnt = 0;
+            int stage_ok = 1;
+            for (size_t i = 0; i < cand_cnt; i++) {
+                aaRetiredWriter *ex = aaFindRetiredWriter(cands[i].deployment_id, cands[i].epoch, cands[i].replid_tag);
+                if (ex) {
+                    backups[backup_cnt].rw = ex;
+                    backups[backup_cnt].prev_hlc = ex->retired_hlc;
+                    backups[backup_cnt].prev_sweep_gen = ex->sweep_gen;
+                    backup_cnt++;
+                    if (new_retired_hlc > ex->retired_hlc) ex->retired_hlc = new_retired_hlc;
+                    ex->sweep_gen = 0;
+                } else {
+                    if (aaRegisterRetiredWriter(cands[i].deployment_id, cands[i].epoch,
+                                                cands[i].replid_tag, new_retired_hlc, AA_RW_CAP_SOFT, 0) != C_OK) {
+                        stage_ok = 0;
+                        break;
+                    }
+                    staged_keys[staged_cnt++] = cands[i];
+                }
+            }
+            if (!stage_ok) {
+                for (size_t i = 0; i < staged_cnt; i++) {
+                    aaDeleteRetiredWriter(staged_keys[i].deployment_id, staged_keys[i].epoch, staged_keys[i].replid_tag);
+                }
+                for (size_t i = 0; i < backup_cnt; i++) {
+                    backups[i].rw->retired_hlc = backups[i].prev_hlc;
+                    backups[i].rw->sweep_gen = backups[i].prev_sweep_gen;
+                }
+                zfree(staged_keys);
+                zfree(backups);
+                zfree(cands);
+                addReplyError(c, "retired writer registry full");
+                return;
+            }
+
+            int prev_active = kp->active_in_quorum;
+            int prev_fenced = kp->reintegration_fenced;
+            int prev_force_ff = kp->force_fullsync_persisted;
+            int prev_retired = kp->retired;
+            uint64_t prev_retired_hlc = kp->retired_hlc;
+            long long prev_eject = server.aa_last_eject_mstime;
+            kp->active_in_quorum = 0;
+            kp->reintegration_fenced = 0;
+            kp->force_fullsync_persisted = 0;
+            kp->retired = 1;
+            kp->retired_hlc = new_retired_hlc;
+            server.aa_last_eject_mstime = mstime();
+            if (aaLineageConfSaveAtomic() != C_OK) {
+                kp->active_in_quorum = prev_active;
+                kp->reintegration_fenced = prev_fenced;
+                kp->force_fullsync_persisted = prev_force_ff;
+                kp->retired = prev_retired;
+                kp->retired_hlc = prev_retired_hlc;
+                server.aa_last_eject_mstime = prev_eject;
+                for (size_t i = 0; i < staged_cnt; i++) {
+                    aaDeleteRetiredWriter(staged_keys[i].deployment_id, staged_keys[i].epoch, staged_keys[i].replid_tag);
+                }
+                for (size_t i = 0; i < backup_cnt; i++) {
+                    backups[i].rw->retired_hlc = backups[i].prev_hlc;
+                    backups[i].rw->sweep_gen = backups[i].prev_sweep_gen;
+                }
+                zfree(staged_keys);
+                zfree(backups);
+                zfree(cands);
+                addReplyError(c, "failed to persist stream retirement to aa-lineage.conf");
+                return;
+            }
+            zfree(staged_keys);
+            zfree(backups);
+            zfree(cands);
+            if (server.aa_peer_links) {
+                listIter li;
+                listNode *ln;
+                listRewind(server.aa_peer_links, &li);
+                while ((ln = listNext(&li)) != NULL) {
+                    aaPeerLink *link = ln->value;
+                    if (link->has_peer_uuid && aaShardIdEq(&link->peer_shard_id, &uuid)) {
+                        link->retired = 1;
+                    }
+                }
+            }
+            addReply(c, shared.ok);
+            return;
+        }
+    }
+
     if (c->argc >= 3 && aaStrEq(c->argv[1], "eject") && c->argc == 3) {
         aaShardId uuid;
         sds us = objectGetVal(c->argv[2]);
@@ -6218,11 +6572,16 @@ void psyncAACommand(client *c) {
         addReplyError(c, "cannot sync with self shard_id");
         return;
     }
+    if (aaIsShardIdRetired(&peer_uuid)) {
+        static const char retired_msg[] = "-AARETIRED stream retired\r\n";
+        aaWritePeerProto(c, retired_msg, sizeof(retired_msg) - 1);
+        c->flag.close_after_reply = 1;
+        return;
+    }
     if (count_idx >= c->argc) {
         addReplyErrorObject(c, shared.syntaxerr);
         return;
     }
-
     aaKnownPeer *kp = aaGetOrCreateKnownPeer(&peer_uuid, aas->peer_deployment_id, 1);
 
 
@@ -6846,6 +7205,41 @@ void aaframeCommand(client *c) {
     }
 
     db = createDatabaseIfNeeded(hdr.dbid);
+
+    /* Reject late CRDT deltas from retired streams/writers without stalling the
+     * relaying peer's cursor (is_pn_archive exemption lands with CRDT hooks). */
+    if (!is_aof_replay && !is_slot_migration && !is_local_ha_repl) {
+        int is_split_hdr = (hdr.flags & AA_FLAG_SPLIT_RECONCILED) != 0;
+        aaRetiredWriter *rw = NULL;
+        int writer_closed = 0;
+        if (hdr.op_type == AA_OP_CRDT_DELTA && !is_split_hdr) {
+            rw = aaFindRetiredWriter(hdr.deployment_id, hdr.failover_epoch, aaReplidTag64(replid_str));
+            if (rw != NULL && rw->retired_hlc > 0 && aaComputeGlobalCausalFloor() > rw->retired_hlc) {
+                writer_closed = 1;
+            }
+        }
+        if (aaIsShardIdRetired(&hdr_sid) || writer_closed) {
+            server.aa_lww_remote_lost_total++;
+            lost_frame = 1;
+            goto relay_and_aof;
+        }
+        if (rw != NULL && !writer_closed && hdr.hlc > rw->retired_hlc) {
+            uint64_t prev_rw_hlc = rw->retired_hlc;
+            uint64_t prev_rw_gen = rw->sweep_gen;
+            rw->retired_hlc = hdr.hlc;
+            rw->sweep_gen = 0;
+            if (aaLineageConfSaveAtomic() != C_OK) {
+                rw->retired_hlc = prev_rw_hlc;
+                rw->sweep_gen = prev_rw_gen;
+                serverLog(LL_WARNING,
+                          "AA: Failed persisting extended retired_hlc for deployment=%u epoch=%llu; dropping frame",
+                          (unsigned)hdr.deployment_id, (unsigned long long)hdr.failover_epoch);
+                server.aa_lww_remote_lost_total++;
+                lost_frame = 1;
+                goto relay_and_aof;
+            }
+        }
+    }
     robj *raw_key = sub_argv[1];
     key_dec = sdsEncodedObject(raw_key) ? NULL : getDecodedObject(raw_key);
     robj *key = key_dec ? key_dec : raw_key;
