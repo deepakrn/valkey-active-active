@@ -2941,6 +2941,16 @@ static int isValidAofUseRdbPreamble(int val, const char **err) {
     return 1;
 }
 
+static int isValidAaFencedRejoinPolicy(int val, const char **err) {
+    if (val == AA_REJOIN_MERGE_POST_GC && server.aa_enabled &&
+        aa_hooks.has_capability &&
+        aa_hooks.has_capability(VALKEYMODULE_AACRDT_CAP_REQUIRES_DESTRUCTIVE_REJOIN)) {
+        if (err) *err = "merge-post-gc rejoin policy is unsupported with loaded CRDT capabilities";
+        return 0;
+    }
+    return 1;
+}
+
 static int isValidAaDebugSimFenced(int val, const char **err) {
     if (!val && server.aa_zombie_fenced) {
         if (err) *err = "Cannot clear aa-debug-sim-fenced while zombie-fenced; use AA RESET-LINEAGE FORCE";
@@ -3779,7 +3789,7 @@ standardConfig static_configs[] = {
     createIntConfig("hotkeys-window-seconds", NULL, MODIFIABLE_CONFIG, 1, 300, server.hotkeys_window_seconds, 1, INTEGER_CONFIG, NULL, hotkeysWindowCallback),
     createIntConfig("aa-fullsync-load-max-keys", NULL, MODIFIABLE_CONFIG, 1, 1000000, server.aa_fullsync_load_max_keys, AA_FULLSYNC_LOAD_MAX_KEYS_DEFAULT, INTEGER_CONFIG, NULL, NULL),
     createIntConfig("aa-max-concurrent-fullsyncs", NULL, MODIFIABLE_CONFIG, 1, 1024, server.aa_max_concurrent_fullsyncs, AA_MAX_CONCURRENT_FULLSYNCS_DEFAULT, INTEGER_CONFIG, NULL, NULL),
-    createEnumConfig("aa-fenced-rejoin-policy", NULL, MODIFIABLE_CONFIG, aa_fenced_rejoin_policy_enum, server.aa_fenced_rejoin_policy, AA_REJOIN_DESTRUCTIVE, NULL, NULL),
+    createEnumConfig("aa-fenced-rejoin-policy", NULL, MODIFIABLE_CONFIG, aa_fenced_rejoin_policy_enum, server.aa_fenced_rejoin_policy, AA_REJOIN_DESTRUCTIVE, isValidAaFencedRejoinPolicy, NULL),
     createLongLongConfig("aa-peer-eject-timeout-ms", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.aa_peer_eject_timeout_ms, AA_PEER_EJECT_TIMEOUT_MS_DEFAULT, INTEGER_CONFIG, NULL, NULL),
     createLongLongConfig("aa-eject-cooldown-ms", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.aa_eject_cooldown_ms, AA_EJECT_COOLDOWN_MS_DEFAULT, INTEGER_CONFIG, NULL, NULL),
     createLongLongConfig("aa-emergency-eject-min-silence-ms", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.aa_emergency_eject_min_silence_ms, AA_EMERGENCY_EJECT_MIN_SILENCE_MS_DEFAULT, INTEGER_CONFIG, NULL, NULL),

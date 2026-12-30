@@ -16402,6 +16402,178 @@ uint8_t aaCrdtCheckNonAaModuleRead(client *c) {
     return (e && e->methods.crdt_type_id == c->cmd->aa_crdt_read_id) ? e->methods.crdt_type_id : 0;
 }
 
+typedef struct aaCrdtGcScanCtx {
+    const aaGcHorizon *core_hz;
+    int dbid;
+} aaCrdtGcScanCtx;
+
+typedef struct aaCrdtGcKeyCtx {
+    const aaGcHorizon *core_hz;
+    int dbid;
+    const char *key;
+    size_t key_len;
+    uint8_t key_incomplete_counted;
+} aaCrdtGcKeyCtx;
+
+static uint64_t aaVmGcQueryDeployment(const void *ctx, uint16_t deployment_id) {
+    const aaCrdtGcKeyCtx *kc = (const aaCrdtGcKeyCtx *)ctx;
+    return (kc && kc->core_hz && kc->core_hz->query_deployment)
+               ? kc->core_hz->query_deployment(kc->core_hz->ctx, deployment_id)
+               : 0;
+}
+
+static uint64_t aaVmGcQueryGlobalFloor(const void *ctx) {
+    const aaCrdtGcKeyCtx *kc = (const aaCrdtGcKeyCtx *)ctx;
+    if (!kc || !kc->core_hz) return 0;
+    if (kc->core_hz->query_global_floor) return kc->core_hz->query_global_floor(kc->core_hz->ctx);
+    return kc->core_hz->global_floor_hlc;
+}
+
+static uint64_t aaVmGcQueryWriterRetired(const void *ctx,
+                                         uint16_t deployment_id,
+                                         uint64_t writer_epoch,
+                                         uint64_t replid_tag) {
+    const aaCrdtGcKeyCtx *kc = (const aaCrdtGcKeyCtx *)ctx;
+    return (kc && kc->core_hz && kc->core_hz->query_writer_retired)
+               ? kc->core_hz->query_writer_retired(kc->core_hz->ctx, deployment_id, writer_epoch, replid_tag)
+               : 0;
+}
+
+static int aaVmGcAllocFoldHlc(const void *ctx, uint64_t *out_fold_hlc) {
+    const aaCrdtGcKeyCtx *kc = (const aaCrdtGcKeyCtx *)ctx;
+    return (kc && kc->core_hz && kc->core_hz->alloc_fold_hlc)
+               ? kc->core_hz->alloc_fold_hlc(kc->core_hz->ctx, out_fold_hlc)
+               : C_ERR;
+}
+
+static int aaVmGcEmitArchiveDelta(const void *ctx,
+                                  int dbid,
+                                  const char *key,
+                                  size_t key_len,
+                                  uint8_t crdt_type_id,
+                                  const char *delta,
+                                  size_t delta_len,
+                                  uint64_t fold_hlc) {
+    const aaCrdtGcKeyCtx *kc = (const aaCrdtGcKeyCtx *)ctx;
+    if (!kc || !kc->core_hz || !kc->core_hz->emit_archive_delta) return C_ERR;
+    int eff_dbid = key ? dbid : kc->dbid;
+    const char *eff_key = key ? key : kc->key;
+    size_t eff_klen = key ? key_len : kc->key_len;
+    if (!eff_key) return C_ERR;
+    return kc->core_hz->emit_archive_delta(kc->core_hz->ctx, eff_dbid, eff_key, eff_klen,
+                                             crdt_type_id, delta, delta_len, fold_hlc);
+}
+
+static int aaVmGcIsCanonicalFolder(const void *ctx) {
+    const aaCrdtGcKeyCtx *kc = (const aaCrdtGcKeyCtx *)ctx;
+    return (kc && kc->core_hz && kc->core_hz->is_canonical_folder)
+               ? kc->core_hz->is_canonical_folder(kc->core_hz->ctx)
+               : 0;
+}
+
+static int aaVmGcIsCanonicalForWriter(const void *ctx,
+                                      uint16_t deployment_id,
+                                      uint64_t writer_epoch,
+                                      uint64_t replid_tag) {
+    const aaCrdtGcKeyCtx *kc = (const aaCrdtGcKeyCtx *)ctx;
+    return (kc && kc->core_hz && kc->core_hz->is_canonical_for_writer)
+               ? kc->core_hz->is_canonical_for_writer(kc->core_hz->ctx, deployment_id, writer_epoch, replid_tag)
+               : 0;
+}
+
+static void aaVmGcMarkWriterFoldIncomplete(const void *ctx,
+                                           uint16_t deployment_id,
+                                           uint64_t writer_epoch,
+                                           uint64_t replid_tag) {
+    aaCrdtGcKeyCtx *kc = (aaCrdtGcKeyCtx *)ctx;
+    if (!kc) return;
+    if (!kc->key_incomplete_counted) {
+        kc->key_incomplete_counted = 1;
+        aaGcNoteFoldIncompleteKey();
+    }
+    if (kc->core_hz && kc->core_hz->mark_writer_fold_incomplete) {
+        kc->core_hz->mark_writer_fold_incomplete(kc->core_hz->ctx,
+                                                 deployment_id,
+                                                 writer_epoch,
+                                                 replid_tag);
+    } else if (kc->core_hz && kc->core_hz->mark_fold_incomplete) {
+        kc->core_hz->mark_fold_incomplete();
+    }
+}
+
+static void aaCrdtGcScanCb(void *privdata, void *elem, int didx) {
+    UNUSED(didx);
+    const aaCrdtGcScanCtx *sc = (const aaCrdtGcScanCtx *)privdata;
+    robj *o = (robj *)elem;
+    aaCrdtEntry *e = aaCrdtFindByObj(o);
+    if (!e || !e->methods.gc_tombstones) return;
+    sds ksds = objectGetKey(o);
+    aaCrdtGcKeyCtx kc = {
+        .core_hz = sc->core_hz,
+        .dbid = sc->dbid,
+        .key = ksds,
+        .key_len = ksds ? sdslen(ksds) : 0,
+        .key_incomplete_counted = 0,
+    };
+    ValkeyModuleAAGcHorizon vm_horizon = {
+        .version = 2,
+        .query_deployment = aaVmGcQueryDeployment,
+        .query_global_floor = aaVmGcQueryGlobalFloor,
+        .query_writer_retired = aaVmGcQueryWriterRetired,
+        .alloc_fold_hlc = aaVmGcAllocFoldHlc,
+        .emit_archive_delta = aaVmGcEmitArchiveDelta,
+        .is_canonical_folder = aaVmGcIsCanonicalFolder,
+        .is_canonical_for_writer = aaVmGcIsCanonicalForWriter,
+        .mark_fold_incomplete = sc->core_hz->mark_fold_incomplete,
+        .ctx = &kc,
+        .mark_writer_fold_incomplete = aaVmGcMarkWriterFoldIncomplete,
+    };
+    moduleValue *mv = objectGetVal(o);
+    e->methods.gc_tombstones(mv->value, &vm_horizon);
+}
+
+/* Returns 1 iff a full scan wrap across all logical DBs completed on this tick.
+ * Callers advance aa_crdt_gc_sweep_gen only on full-sweep completion so retired
+ * writer records cannot be pruned before higher DBs or large kvstore chunks are visited. */
+int aaCrdtCronGc(const aaGcHorizon *horizon) {
+    if (aa_crdt_count == 0 || !horizon || !horizon->query_deployment ||
+        horizon->global_floor_hlc == 0 || server.dbnum <= 0) {
+        return 0;
+    }
+    static int gc_db = 0;
+    static unsigned long long gc_cursor = 0;
+    int completed_full_sweep = 0;
+    if (gc_db < 0 || gc_db >= server.dbnum) {
+        gc_db = 0;
+        gc_cursor = 0;
+    }
+    for (int tries = 0; tries < server.dbnum; tries++) {
+        serverDb *db = server.db[gc_db];
+        if (db && db->keys && kvstoreSize(db->keys) > 0) {
+            aaCrdtGcScanCtx sc = {
+                .core_hz = horizon,
+                .dbid = db->id,
+            };
+            gc_cursor = kvstoreScan(db->keys, gc_cursor, -1, -1, aaCrdtGcScanCb, NULL, &sc);
+            if (gc_cursor == 0) {
+                gc_db++;
+                if (gc_db >= server.dbnum) {
+                    gc_db = 0;
+                    completed_full_sweep = 1;
+                }
+            }
+            break;
+        }
+        gc_cursor = 0;
+        gc_db++;
+        if (gc_db >= server.dbnum) {
+            gc_db = 0;
+            completed_full_sweep = 1;
+            break;
+        }
+    }
+    return completed_full_sweep;
+}
 
 typedef struct aaModuleTypeLiveCtx {
     ValkeyModule *module;

@@ -2738,6 +2738,7 @@ struct valkeyServer {
     uint64_t aa_frames_sent_total;
     uint64_t aa_overflow_drop_total;
     uint64_t aa_crdt_gc_sweep_gen;
+    uint64_t aa_crdt_fold_incomplete_keys;
     uint64_t aa_streams_retired_gc_total;
     uint64_t aa_crdt_archived_slots_total;
     uint64_t aa_fork_detected_total;
