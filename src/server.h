@@ -2715,6 +2715,7 @@ struct valkeyServer {
     int aa_unsafe_nx_predicates;
     int aa_allow_insecure_plaintext;
     uint64_t aa_frames_recv_total;
+    uint64_t aa_slot_filtered_total;
     uint64_t aa_frames_sent_total;
     uint64_t aa_overflow_drop_total;
     uint64_t aa_partial_mset_del_stall_total;
@@ -2740,6 +2741,12 @@ struct valkeyServer {
     unsigned long long aa_dedup_max_entries;
     unsigned long long aa_max_retired_writers;
     uint64_t aa_dedup_evictions_total;
+    uint64_t aa_backlog_budget_exhausted_total;
+    uint64_t aa_hold_cap_reject_total;
+    uint64_t aa_hold_cap_overshoot_total;
+    uint64_t aa_fullsync_stalled_total;
+    uint64_t aa_crdt_apply_fail_total;
+    uint64_t aa_fullsync_backlog_evicted_total;
     uint64_t aa_global_hlc_flush;
     uint16_t aa_global_flush_deployment;
     aaLineageHistEntry aa_lineage_history[AA_LINEAGE_HISTORY_CAP];
@@ -2747,7 +2754,6 @@ struct valkeyServer {
     int aa_lineage_hist_count;
     list *aa_origin_backlogs;
     size_t aa_backlog_total_bytes;
-    uint64_t aa_backlog_budget_exhausted_total;
     list *aa_v_repl;
     list *aa_known_peers;
     hashtable *aa_retired_writers;
