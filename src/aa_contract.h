@@ -99,6 +99,10 @@ AA_STATIC_ASSERT(AA_LINEAGE_RDB_RETIRED_WRITER_BYTES == 2 + 8 + 8 + 8 + 1, "reti
 #define AA_MAX_RETIRED_WRITERS_DEFAULT    65536U  /* Default aa-max-retired-writers soft cap */
 #define AA_RETIRED_WRITERS_PROMO_HEADROOM 1024U   /* Reserved headroom for self_owned promotions */
 #define AA_MAX_RETIRED_WRITERS_HARD       262144U /* Hard cap (RDB v4: 6.75 MiB, conf: <=16.75 MiB) */
+#define AA_ACK_VER_V2                     2U
+#define AA_MAX_ACK_HOPS                   16U
+#define AA_MAX_ACK_FWD_EMIT               4096U /* Covers full N <= 64 mesh (64 * 63 = 4,032) */
+#define AA_MAX_ACK_OBS_DEPS_EMIT          4096U /* O(N) observer -> deployment_id map */
 #define AA_EMBED_THRESHOLD_DEFAULT 128U
 
 #define AA_EPOCH_MODE_STANDALONE 1

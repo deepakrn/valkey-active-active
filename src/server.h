@@ -2784,6 +2784,7 @@ struct valkeyServer {
     uint64_t aa_aof_batch_seq_next;
     uint64_t aa_aof_batch_seq_committed;
     int aa_aof_lineage_dirty;
+    int aa_fwd_local_overflow;
     int aa_post_sync_aof_rewrite_pending;
     int aa_rewrite_promote_ready;
     uint64_t aa_post_sync_merge_gen;
