@@ -428,10 +428,15 @@ void aaInitServer(void) {
     server.aa_emitted_at_epoch = 0;
     server.aa_origin_backlogs = listCreate();
     server.aa_backlog_total_bytes = 0;
-    server.aa_backlog_budget_exhausted_total = 0;
     server.aa_backlog_oversize_reset_total = 0;
     if (server.aa_dedup_max_entries == 0) server.aa_dedup_max_entries = AA_DEDUP_MAX_ENTRIES_DEFAULT;
     server.aa_dedup_evictions_total = 0;
+    server.aa_backlog_budget_exhausted_total = 0;
+    server.aa_hold_cap_reject_total = 0;
+    server.aa_hold_cap_overshoot_total = 0;
+    server.aa_fullsync_stalled_total = 0;
+    server.aa_crdt_apply_fail_total = 0;
+    server.aa_fullsync_backlog_evicted_total = 0;
     server.aa_v_repl = listCreate();
     server.aa_known_peers = listCreate();
     server.aa_retired_writers = hashtableCreate(&aaRetiredWriterHashType);
@@ -448,6 +453,7 @@ void aaInitServer(void) {
     server.aa_pfcount_suppressed_total = 0;
     server.aa_unsafe_fallback_total = 0;
     server.aa_frames_recv_total = 0;
+    server.aa_slot_filtered_total = 0;
     server.aa_frames_sent_total = 0;
     server.aa_overflow_drop_total = 0;
     server.aa_fork_detected_total = 0;
@@ -4145,11 +4151,18 @@ void aaCommand(client *c) {
                                 "streams_retired_count:%zu\r\n"
                                 "frames_sent_total:%llu\r\n"
                                 "frames_recv_total:%llu\r\n"
+                                "aa_slot_filtered_total:%llu\r\n"
                                 "fork_detected_total:%llu\r\n"
                                 "aa_peer_auth_failures_total:%llu\r\n"
                                 "aa_peer_tls_failures_total:%llu\r\n"
                                 "aa_backlog_oversize_reset_total:%llu\r\n"
                                 "aa_router_reroutes_total:%llu\r\n"
+                                "aa_backlog_budget_exhausted_total:%llu\r\n"
+                                "aa_hold_cap_reject_total:%llu\r\n"
+                                "aa_hold_cap_overshoot_total:%llu\r\n"
+                                "aa_fullsync_stalled_total:%llu\r\n"
+                                "aa_crdt_apply_fail_total:%llu\r\n"
+                                "aa_fullsync_backlog_evicted_total:%llu\r\n"
                                 "unsafe_fallback_total:%llu\r\n"
                                 "pfcount_suppressed_total:%llu\r\n"
                                 "type_clash_total:%llu\r\n"
@@ -4185,11 +4198,18 @@ void aaCommand(client *c) {
                                 retired_cnt,
                                 (unsigned long long)server.aa_frames_sent_total,
                                 (unsigned long long)server.aa_frames_recv_total,
+                                (unsigned long long)server.aa_slot_filtered_total,
                                 (unsigned long long)server.aa_fork_detected_total,
                                 (unsigned long long)server.aa_peer_auth_failures_total,
                                 (unsigned long long)server.aa_peer_tls_failures_total,
                                 (unsigned long long)server.aa_backlog_oversize_reset_total,
                                 (unsigned long long)server.aa_router_reroutes_total,
+                                (unsigned long long)server.aa_backlog_budget_exhausted_total,
+                                (unsigned long long)server.aa_hold_cap_reject_total,
+                                (unsigned long long)server.aa_hold_cap_overshoot_total,
+                                (unsigned long long)server.aa_fullsync_stalled_total,
+                                (unsigned long long)server.aa_crdt_apply_fail_total,
+                                (unsigned long long)server.aa_fullsync_backlog_evicted_total,
                                 (unsigned long long)server.aa_unsafe_fallback_total,
                                 (unsigned long long)server.aa_pfcount_suppressed_total,
                                 (unsigned long long)server.aa_type_clash_total,

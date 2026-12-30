@@ -7184,6 +7184,113 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
         info = genValkeyInfoStringACLStats(info);
     }
 
+    /* Replication AA */
+    if (all_sections || (dictFind(section_dict, "replication_aa") != NULL)) {
+        if (sections++) info = sdscat(info, "\r\n");
+        size_t tombs = 0, ttl_metas = 0, retired_streams = 0;
+        serverDb *db;
+        forEachCreatedDb(db) {
+            if (db->tombstones) tombs += kvstoreSize(db->tombstones);
+            if (db->ttl_meta) ttl_metas += kvstoreSize(db->ttl_meta);
+        }
+        if (server.aa_known_peers) {
+            listIter rli;
+            listNode *rln;
+            listRewind(server.aa_known_peers, &rli);
+            while ((rln = listNext(&rli)) != NULL) {
+                aaKnownPeer *kp = rln->value;
+                if (kp->retired) retired_streams++;
+            }
+        }
+        char self_id_str[AA_SHARD_ID_STR_MAX + 1];
+        aaShardIdToStr(&server.aa_shard_id, self_id_str);
+        const char *id_kind_str = server.aa_shard_id.kind == AA_SHARD_ID_CLUSTER_HEX40 ? "cluster_hex40" :
+                                  (server.aa_shard_id.kind == AA_SHARD_ID_UUID4 ? "uuid4" : "none");
+        const char *epoch_src_str = server.cluster_enabled ? "cluster_config_epoch" : "standalone_failover_epoch";
+        info = sdscatprintf(info,
+                            "# Replication_AA\r\n"
+                            "aa_enabled:%d\r\n"
+                            "aa_proto_version:%d\r\n"
+                            "aa_deployment_id:%d\r\n"
+                            "aa_region_id:%d\r\n"
+                            "aa_shard_id:%s\r\n"
+                            "aa_shard_id_kind:%s\r\n"
+                            "aa_epoch_source:%s\r\n"
+                            "aa_origin_replid:%s\r\n"
+                            "aa_failover_epoch:%llu\r\n"
+                            "aa_topology_fenced:%d\r\n"
+                            "aa_duplicate_shard_id_total:%llu\r\n"
+                            "aa_overflow_drop_total:%llu\r\n"
+                            "last_hlc:%llu\r\n"
+                            "local_borrowed_ms:%lld\r\n"
+                            "borrow_stalls_total:%llu\r\n"
+                            "skew_rejections_total:%llu\r\n"
+                            "tombstone_count:%zu\r\n"
+                            "tombstone_mem_bytes:%zu\r\n"
+                            "ttl_meta_count:%zu\r\n"
+                            "applied_hlc_watermark:%llu\r\n"
+                            "durable_hlc_watermark:%llu\r\n"
+                            "aa_backlog_total_bytes:%zu\r\n"
+                            "frames_sent_total:%llu\r\n"
+                            "frames_recv_total:%llu\r\n"
+                            "aa_slot_filtered_total:%llu\r\n"
+                            "fork_detected_total:%llu\r\n"
+                            "aa_peer_auth_failures_total:%llu\r\n"
+                            "aa_peer_tls_failures_total:%llu\r\n"
+                            "aa_backlog_oversize_reset_total:%llu\r\n"
+                            "aa_router_reroutes_total:%llu\r\n"
+                            "aa_backlog_budget_exhausted_total:%llu\r\n"
+                            "aa_hold_cap_reject_total:%llu\r\n"
+                            "aa_hold_cap_overshoot_total:%llu\r\n"
+                            "aa_fullsync_stalled_total:%llu\r\n"
+                            "aa_crdt_apply_fail_total:%llu\r\n"
+                            "aa_fullsync_backlog_evicted_total:%llu\r\n"
+                            "type_clash_total:%llu\r\n"
+                            "same_deployment_tie_total:%llu\r\n"
+                            "same_region_tie_total:%llu\r\n"
+                            "streams_retired_count:%zu\r\n",
+                            server.aa_enabled,
+                            server.aa_proto_version,
+                            server.aa_deployment_id,
+                            server.aa_deployment_id,
+                            self_id_str,
+                            id_kind_str,
+                            epoch_src_str,
+                            server.replid,
+                            (unsigned long long)aaCurrentEpoch(),
+                            server.aa_topology_fenced,
+                            (unsigned long long)server.aa_duplicate_shard_id_total,
+                            (unsigned long long)server.aa_overflow_drop_total,
+                            (unsigned long long)server.aa_clock.last_hlc,
+                            (long long)server.aa_clock.local_borrowed_ms,
+                            (unsigned long long)server.aa_clock.borrow_stalls_total,
+                            (unsigned long long)server.aa_clock.skew_rejections_total,
+                            tombs,
+                            atomic_load_explicit(&server.aa_tombstone_mem, memory_order_relaxed),
+                            ttl_metas,
+                            (unsigned long long)server.aa_applied_hlc_watermark,
+                            (unsigned long long)server.aa_durable_hlc_watermark,
+                            server.aa_backlog_total_bytes,
+                            (unsigned long long)server.aa_frames_sent_total,
+                            (unsigned long long)server.aa_frames_recv_total,
+                            (unsigned long long)server.aa_slot_filtered_total,
+                            (unsigned long long)server.aa_fork_detected_total,
+                            (unsigned long long)server.aa_peer_auth_failures_total,
+                            (unsigned long long)server.aa_peer_tls_failures_total,
+                            (unsigned long long)server.aa_backlog_oversize_reset_total,
+                            (unsigned long long)server.aa_router_reroutes_total,
+                            (unsigned long long)server.aa_backlog_budget_exhausted_total,
+                            (unsigned long long)server.aa_hold_cap_reject_total,
+                            (unsigned long long)server.aa_hold_cap_overshoot_total,
+                            (unsigned long long)server.aa_fullsync_stalled_total,
+                            (unsigned long long)server.aa_crdt_apply_fail_total,
+                            (unsigned long long)server.aa_fullsync_backlog_evicted_total,
+                            (unsigned long long)server.aa_type_clash_total,
+                            (unsigned long long)server.aa_same_deployment_tie_total,
+                            (unsigned long long)server.aa_same_deployment_tie_total,
+                            retired_streams);
+    }
+
     /* Replication */
     if (all_sections || (dictFind(section_dict, "replication") != NULL)) {
         if (sections++) info = sdscat(info, "\r\n");
