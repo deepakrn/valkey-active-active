@@ -44,6 +44,7 @@ AA_STATIC_ASSERT(sizeof(aaShardId) == AA_SHARD_ID_WIRE_BYTES, "aaShardId must be
 #define RDB_OPCODE_AA_TOMBSTONE 240
 #define RDB_OPCODE_AA_KEY_META 241       /* Frozen ver=1 layout in this release */
 #define AA_MAX_KEY_META_LEN 4096U
+#define AA_AOF_HDR_MAX_BYTES 65536U
 #define AA_MAX_RDB_VECTOR_ENTRIES 65536U
 #define AA_MAX_RDB_LINEAGE_SKIP_LEN (64ULL * 1024ULL * 1024ULL)
 
