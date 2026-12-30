@@ -2652,8 +2652,9 @@ void aaSlotBitmapGetSelfWithMigrations(uint8_t out_bmp[AA_SLOT_BITMAP_BYTES]) {
     if (server.cluster_enabled) {
         for (int s = 0; s < CLUSTER_SLOTS; s++) {
             if (clusterIsSlotImporting(s) ||
+                getImportingSlotSource(s) != NULL ||
                 clusterIsSlotExporting(s) ||
-                getImportingSlotSource(s) != NULL) {
+                clusterIsSlotPendingAaExportDrain(s)) {
                 out_bmp[s >> 3] |= (uint8_t)(1U << (s & 7));
             }
         }
