@@ -52,12 +52,19 @@ AA_MAX_DEPLOYMENT_OVERFLOW = 64
 AA_EPOCH_MODE_STANDALONE = 1
 AA_EPOCH_MODE_CLUSTER = 2
 
-AA_LINEAGE_RDB_VER = 3
-AA_LINEAGE_RDB_HDR_BYTES = 138
+AA_LINEAGE_RDB_VER_V3 = 3
+AA_LINEAGE_RDB_VER = 4
+AA_LINEAGE_RDB_V3_HDR_BYTES = 138
+AA_LINEAGE_RDB_V4_HDR_BYTES = 148
+AA_LINEAGE_RDB_HDR_BYTES = AA_LINEAGE_RDB_V4_HDR_BYTES
 AA_LINEAGE_RDB_HIST_BYTES = 64
 AA_LINEAGE_RDB_PEER_BYTES = 50
-AA_LINEAGE_RDB_VREPL_BYTES = 87
+AA_LINEAGE_RDB_V3_VREPL_BYTES = 87
+AA_LINEAGE_RDB_V4_VREPL_BYTES = 103
+AA_LINEAGE_RDB_VREPL_BYTES = AA_LINEAGE_RDB_V4_VREPL_BYTES
 AA_LINEAGE_RDB_RETIRED_WRITER_BYTES = 27
+AA_ACK_VER_V2 = 2
+AA_MAX_ACK_HOPS = 16
 
 AA_TIE_RANK_LIVE_STR = 1
 AA_TIE_RANK_CRDT = 2
@@ -1346,8 +1353,43 @@ def parse_aof_aaframe_v4(buf: bytes) -> list[tuple[dict[str, Any], list[bytes]]]
     return frames
 
 
+def replid_tag64(replid: str | None) -> int:
+    """FNV-1a 64-bit replid tag matching core aaReplidTag64()."""
+    if not replid or replid == "-" or all(ch == "0" for ch in replid[:AA_REPLID_SIZE]):
+        return 0
+    h = 0xCBF29CE484222325
+    for ch in replid[:AA_REPLID_SIZE].encode("ascii"):
+        h ^= ch
+        h = (h * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
+def fmt_ack_v2_entry(shard_id: str, epoch: int, replid_or_tag: str | int, offset: int, hlc: int) -> str:
+    tag = replid_tag64(replid_or_tag) if isinstance(replid_or_tag, str) else int(replid_or_tag)
+    return f"{shard_id}:{epoch}:{tag:016x}={offset}@{hlc}"
+
+
+def encode_aa_ack_v2(
+    sender_sid: str,
+    acked_hlc: int,
+    v_repl_str: str,
+    replid: str,
+    epoch: int,
+    sync_gen: int | None = None,
+    fwd: str | None = None,
+) -> bytes:
+    args = ["REPLCONF", "aa-ack", sender_sid, str(acked_hlc), v_repl_str,
+            "replid", replid, "epoch", str(epoch)]
+    if sync_gen is not None:
+        args.extend(["sync-gen", str(sync_gen)])
+    args.extend(["ack-ver", str(AA_ACK_VER_V2)])
+    if fwd is not None:
+        args.extend(["fwd", fwd])
+    return encode_resp(*args)
+
+
 def parse_rdb_opcode_236_v3(rdb_bytes: bytes) -> dict[str, Any]:
-    """Parse opcode 236 (v3) from a VALKEY082 RDB byte buffer."""
+    """Parse opcode 236 (v3 or v4) from a VALKEY082 RDB byte buffer."""
     if len(rdb_bytes) < 9 or rdb_bytes[:9] != b"VALKEY082":
         raise ValueError(f"Expected VALKEY082 RDB, got {rdb_bytes[:9]!r}")
     pos = 9
@@ -1362,8 +1404,10 @@ def parse_rdb_opcode_236_v3(rdb_bytes: bytes) -> dict[str, Any]:
             raise ValueError(f"Expected opcode 236 before {op}")
         start = pos
         ver = rdb_bytes[pos]
-        if ver != AA_LINEAGE_RDB_VER:
+        if ver not in (AA_LINEAGE_RDB_VER_V3, AA_LINEAGE_RDB_VER):
             raise ValueError(f"Unsupported opcode 236 version {ver}")
+        hdr_len = AA_LINEAGE_RDB_V3_HDR_BYTES if ver == AA_LINEAGE_RDB_VER_V3 else AA_LINEAGE_RDB_V4_HDR_BYTES
+        vrepl_len = AA_LINEAGE_RDB_V3_VREPL_BYTES if ver == AA_LINEAGE_RDB_VER_V3 else AA_LINEAGE_RDB_V4_VREPL_BYTES
         src_deployment_id = struct.unpack_from("<H", rdb_bytes, pos + 1)[0]
         src_kind = rdb_bytes[pos + 3]
         src_raw = rdb_bytes[pos + 4 : pos + 24]
@@ -1372,8 +1416,12 @@ def parse_rdb_opcode_236_v3(rdb_bytes: bytes) -> dict[str, Any]:
         r1 = rdb_bytes[pos + 41 : pos + 81].decode("ascii", errors="replace")
         r2 = rdb_bytes[pos + 81 : pos + 121].decode("ascii", errors="replace")
         second_off, gc_floor = struct.unpack_from("<QQ", rdb_bytes, pos + 121)
-        hist_cnt = rdb_bytes[pos + AA_LINEAGE_RDB_HDR_BYTES - 1]
-        pos += AA_LINEAGE_RDB_HDR_BYTES
+        if ver == AA_LINEAGE_RDB_VER:
+            global_hlc_flush, global_flush_deployment = struct.unpack_from("<QH", rdb_bytes, pos + 137)
+        else:
+            global_hlc_flush, global_flush_deployment = 0, 0
+        hist_cnt = rdb_bytes[pos + hdr_len - 1]
+        pos += hdr_len
         pos += hist_cnt * AA_LINEAGE_RDB_HIST_BYTES
         peer_cnt_off = pos
         peer_cnt = struct.unpack_from("<I", rdb_bytes, pos)[0]
@@ -1384,7 +1432,7 @@ def parse_rdb_opcode_236_v3(rdb_bytes: bytes) -> dict[str, Any]:
         vrepl_cnt = struct.unpack_from("<I", rdb_bytes, pos)[0]
         pos += 4
         vrepls_off = pos
-        pos += vrepl_cnt * AA_LINEAGE_RDB_VREPL_BYTES
+        pos += vrepl_cnt * vrepl_len
         rw_cnt_off = pos
         rw_cnt = struct.unpack_from("<I", rdb_bytes, pos)[0]
         pos += 4
@@ -1411,6 +1459,9 @@ def parse_rdb_opcode_236_v3(rdb_bytes: bytes) -> dict[str, Any]:
             "origin_replid2": r2,
             "second_replid_offset": second_off,
             "gc_floor_hlc": gc_floor,
+            "global_hlc_flush": global_hlc_flush,
+            "global_flush_deployment": global_flush_deployment,
+            "vrepl_bytes": vrepl_len,
             "hist_cnt": hist_cnt,
             "peer_cnt": peer_cnt,
             "peer_cnt_off": peer_cnt_off,
