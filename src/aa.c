@@ -412,6 +412,7 @@ void aaInitServer(void) {
     server.aa_frames_recv_total = 0;
     server.aa_frames_sent_total = 0;
     server.aa_overflow_drop_total = 0;
+    server.aa_fork_detected_total = 0;
     server.aa_lww_remote_won_total = 0;
     server.aa_lww_remote_lost_total = 0;
     server.aa_type_clash_total = 0;
@@ -2966,6 +2967,397 @@ int aaEmitSlotFlushEpoch(serverDb *db, int slot, uint64_t hlc, uint16_t deployme
     decrRefCount(cmd_obj);
     decrRefCount(slot_obj);
     return res;
+}
+
+static int aaParseU64(const char *s, size_t len, uint64_t *out) {
+    if (!s || len == 0 || !out) return C_ERR;
+    uint64_t v = 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char ch = (unsigned char)s[i];
+        if (ch < '0' || ch > '9') return C_ERR;
+        uint64_t d = (uint64_t)(ch - '0');
+        if (v > (UINT64_MAX - d) / 10ULL) return C_ERR;
+        v = v * 10ULL + d;
+    }
+    *out = v;
+    return C_OK;
+}
+
+static int aaParseOriginTripleArg(const char *s,
+                                  aaShardId *out_uuid,
+                                  char out_replid[AA_REPLID_SIZE + 1],
+                                  uint64_t *out_epoch,
+                                  uint64_t *out_off) {
+    if (!s) return C_ERR;
+    const char *c1 = strchr(s, ':');
+    if (!c1) return C_ERR;
+    if (aaShardIdFromStr(s, (size_t)(c1 - s), out_uuid) != C_OK || !aaShardIdIsValid(out_uuid)) {
+        return C_ERR;
+    }
+    const char *c2 = strchr(c1 + 1, ':');
+    if (!c2) return C_ERR;
+    const char *c3 = strchr(c2 + 1, ':');
+    if (!c3) return C_ERR;
+    if (!aaIsHex40(c1 + 1, (size_t)(c2 - (c1 + 1)))) return C_ERR;
+    uint64_t ep = 0, off = 0;
+    if (aaParseU64(c2 + 1, (size_t)(c3 - (c2 + 1)), &ep) != C_OK) return C_ERR;
+    if (aaParseU64(c3 + 1, strlen(c3 + 1), &off) != C_OK) return C_ERR;
+    memcpy(out_replid, c1 + 1, AA_REPLID_SIZE);
+    out_replid[AA_REPLID_SIZE] = '\0';
+    *out_epoch = ep;
+    *out_off = off;
+    return C_OK;
+}
+
+static int aaReplayBacklogFromOffset(const aaOriginBacklog *b,
+                                     client *c,
+                                     uint64_t from_off,
+                                     uint64_t cap_off,
+                                     int is_self,
+                                     uint16_t peer_reg) {
+    if (!b || !c || b->bound_count == 0 || from_off >= cap_off || cap_off > b->end_offset) return C_OK;
+    uint64_t frame_start = b->start_offset;
+    for (size_t i = 0; i < b->bound_count; i++) {
+        size_t slot_idx = (b->bound_head + i) % b->bound_cap;
+        uint64_t frame_end = b->bounds[slot_idx];
+        if (frame_end <= frame_start || frame_end > b->end_offset) break;
+        if (frame_end > from_off && frame_end <= cap_off) {
+            size_t flen = (size_t)(frame_end - frame_start);
+            sds raw = sdsnewlen(NULL, flen);
+            aaBacklogCopyBytes(b, frame_start, raw, flen);
+            int rc = aaReplayFrameWithOverflow(b, slot_idx, raw, flen, c, is_self, peer_reg);
+            sdsfree(raw);
+            if (rc != C_OK) return C_ERR;
+        }
+        frame_start = frame_end;
+    }
+    return C_OK;
+}
+
+void psyncAACommand(client *c) {
+    if (!server.aa_enabled) {
+        addReplyError(c, "Active-Active is not enabled");
+        return;
+    }
+    if (!aaIsInboundTlsAllowed(c)) {
+        addReplyError(c, "TLS required for Active-Active peer commands");
+        return;
+    }
+    if (!iAmPrimary()) {
+        addReplyError(c, "PSYNC_AA is only allowed on primary");
+        return;
+    }
+    aaCheckClusterTopology();
+    if (aaIsTopologyFenced()) {
+        static const char topo_msg[] = "-DUPLICATE_SHARD_ID intra-deployment multi-primary\r\n";
+        aaWritePeerProto(c, topo_msg, sizeof(topo_msg) - 1);
+        c->flag.close_after_reply = 1;
+        return;
+    }
+    if (!c->aa || !c->aa->has_peer_uuid || c->aa->peer_deployment_id == 0) {
+        addReplyError(c, "REPLCONF aa-peer and deployment-id (or region-id) required before PSYNC_AA");
+        return;
+    }
+    if (c->argc < 3) {
+        addReplyErrorObject(c, shared.syntaxerr);
+        return;
+    }
+    aaShardId peer_uuid;
+    sds arg1 = objectGetVal(c->argv[1]);
+    if (aaShardIdFromStr(arg1, sdslen(arg1), &peer_uuid) != C_OK || !aaShardIdIsValid(&peer_uuid)) {
+        addReplyError(c, "invalid peer shard_id");
+        return;
+    }
+    aaClientState *aas = c->aa;
+    if (!aaShardIdEq(&peer_uuid, &aas->peer_shard_id)) {
+        addReplyError(c, "peer shard_id mismatch with REPLCONF");
+        return;
+    }
+
+    int count_idx = 2;
+    uint64_t peer_epoch = 0;
+    if (c->argc >= 5 && aaIsHex40(objectGetVal(c->argv[2]), sdslen(objectGetVal(c->argv[2]))) &&
+        aaParseU64(objectGetVal(c->argv[3]), sdslen(objectGetVal(c->argv[3])), &peer_epoch) == C_OK) {
+        aaCopyReplid(aas->peer_replid, objectGetVal(c->argv[2]));
+        aas->peer_epoch = peer_epoch;
+        count_idx = 4;
+    }
+    if (aaShardIdEq(&peer_uuid, &server.aa_shard_id)) {
+        if (aas->peer_deployment_id != (uint16_t)server.aa_deployment_id) {
+            server.aa_duplicate_shard_id_total++;
+            char pstr[AA_SHARD_ID_STR_MAX + 1];
+            aaShardIdToStr(&peer_uuid, pstr);
+            serverLog(LL_WARNING, "AA: Rejecting sync due to cross-deployment duplicate shard_id=%s deployment=%u",
+                      pstr, (unsigned)aas->peer_deployment_id);
+            static const char dup_msg[] = "-DUPLICATE_SHARD_ID cross-deployment shard_id collision\r\n";
+            aaWritePeerProto(c, dup_msg, sizeof(dup_msg) - 1);
+            c->flag.close_after_reply = 1;
+            return;
+        }
+        addReplyError(c, "cannot sync with self shard_id");
+        return;
+    }
+    if (count_idx >= c->argc) {
+        addReplyErrorObject(c, shared.syntaxerr);
+        return;
+    }
+
+    if (!strcasecmp(objectGetVal(c->argv[count_idx]), "?")) {
+        static const char fs_req[] = "-AAFULLSYNC_REQUIRED full sync unavailable in this build\r\n";
+        aaWritePeerProto(c, fs_req, sizeof(fs_req) - 1);
+        return;
+    }
+
+    long long n_pairs = 0;
+    if (getLongLongFromObject(c->argv[count_idx], &n_pairs) != C_OK || n_pairs < 0 ||
+        c->argc < count_idx + 1 + n_pairs) {
+        static const char fs_req[] = "-AAFULLSYNC_REQUIRED full sync unavailable in this build\r\n";
+        aaWritePeerProto(c, fs_req, sizeof(fs_req) - 1);
+        return;
+    }
+
+    aaOriginBacklog *self_b = aaFindOriginBacklog(&server.aa_shard_id);
+    uint64_t req_self_off = 0;
+    uint64_t req_self_epoch = 0;
+    char req_self_replid[AA_REPLID_SIZE + 1] = {0};
+    int found_self = 0;
+    int need_fullsync = 0;
+
+    typedef struct aaPsyncOriginReq {
+        aaShardId shard_id;
+        uint64_t req_off;
+    } aaPsyncOriginReq;
+    aaPsyncOriginReq req_origins_stack[64];
+    aaPsyncOriginReq *req_origins = req_origins_stack;
+    size_t req_origin_cnt = 0, req_origin_cap = 64;
+
+    for (int i = 0; i < n_pairs; i++) {
+        aaShardId u;
+        uint64_t ep = 0, off = 0;
+        char r[AA_REPLID_SIZE + 1];
+        if (aaParseOriginTripleArg(objectGetVal(c->argv[count_idx + 1 + i]), &u, r, &ep, &off) != C_OK) {
+            need_fullsync = 1;
+            break;
+        }
+        if (aaShardIdEq(&u, &server.aa_shard_id)) {
+            if (found_self) {
+                need_fullsync = 1;
+                break;
+            }
+            req_self_off = off;
+            req_self_epoch = ep;
+            memcpy(req_self_replid, r, sizeof(r));
+            found_self = 1;
+        } else {
+            int dup_origin = 0;
+            for (size_t ri = 0; ri < req_origin_cnt; ri++) {
+                if (aaShardIdEq(&req_origins[ri].shard_id, &u)) {
+                    dup_origin = 1;
+                    break;
+                }
+            }
+            if (dup_origin) {
+                need_fullsync = 1;
+                break;
+            }
+            if (req_origin_cnt >= req_origin_cap) {
+                size_t ncap = req_origin_cap * 2;
+                aaPsyncOriginReq *nreqs = zmalloc(ncap * sizeof(*nreqs));
+                memcpy(nreqs, req_origins, req_origin_cnt * sizeof(*nreqs));
+                if (req_origins != req_origins_stack) zfree(req_origins);
+                req_origins = nreqs;
+                req_origin_cap = ncap;
+            }
+            req_origins[req_origin_cnt].shard_id = u;
+            req_origins[req_origin_cnt].req_off = off;
+            req_origin_cnt++;
+            aaOriginBacklog *ob = aaFindOriginBacklog(&u);
+            if (ob != NULL) {
+                if (off > ob->end_offset || off < ob->start_offset || !aaBacklogHasBoundary(ob, off)) {
+                    need_fullsync = 1;
+                } else if (r[0] && !aaBacklogMatchesLineage(ob, r, ep, off)) {
+                    need_fullsync = 1;
+                    server.aa_fork_detected_total++;
+                }
+            } else {
+                /* Without an in-memory replay backlog (e.g. after restart), fail
+                 * closed against persisted aa_v_repl instead of silently continuing. */
+                aaOriginOffset *fv = aaFindVRepl(&u);
+                int r_nonzero = (r[0] != '\0' && !aaIsAllZeroHex40(r));
+                int fv_nonzero = (fv && fv->origin_replid[0] != '\0' && !aaIsAllZeroHex40(fv->origin_replid));
+                if (off == 0) {
+                    if (fv != NULL) {
+                        int r_mismatch = (r_nonzero && fv_nonzero && strcmp(r, fv->origin_replid) != 0);
+                        if (fv->offset > 0 || fv->epoch != ep || r_mismatch) {
+                            need_fullsync = 1;
+                            if (fv->epoch == ep && r_mismatch) {
+                                server.aa_fork_detected_total++;
+                            }
+                        }
+                    }
+                } else {
+                    if (fv == NULL) {
+                        need_fullsync = 1;
+                    } else if (fv->epoch != ep ||
+                               (r_nonzero && fv_nonzero && strcmp(r, fv->origin_replid) != 0) ||
+                               (r_nonzero != fv_nonzero)) {
+                        need_fullsync = 1;
+                        if (fv->epoch == ep && r_nonzero && fv_nonzero && strcmp(r, fv->origin_replid) != 0) {
+                            server.aa_fork_detected_total++;
+                        }
+                    } else if (fv->offset != off) {
+                        need_fullsync = 1;
+                    }
+                }
+            }
+        }
+    }
+
+    if (!need_fullsync && server.aa_v_repl) {
+        /* Reject +CONTINUE_AA when the peer omits a non-self, non-peer, non-retired
+         * origin whose replay backlog is absent or starts after offset 0. */
+        listIter vli;
+        listNode *vln;
+        listRewind(server.aa_v_repl, &vli);
+        while ((vln = listNext(&vli)) != NULL) {
+            aaOriginOffset *fv = vln->value;
+            if (!fv || !aaShardIdIsValid(&fv->shard_id) || fv->offset == 0) continue;
+            if (aaShardIdEq(&fv->shard_id, &server.aa_shard_id) ||
+                aaShardIdEq(&fv->shard_id, &peer_uuid)) {
+                continue;
+            }
+            aaOriginBacklog *ob = aaFindOriginBacklog(&fv->shard_id);
+            if (ob != NULL && ob->start_offset == 0) continue;
+            int seen = 0;
+            for (size_t si = 0; si < req_origin_cnt; si++) {
+                if (aaShardIdEq(&req_origins[si].shard_id, &fv->shard_id)) { seen = 1; break; }
+            }
+            if (!seen) {
+                need_fullsync = 1;
+                break;
+            }
+        }
+    }
+    if (!need_fullsync && server.aa_origin_backlogs) {
+        listIter bli;
+        listNode *bln;
+        listRewind(server.aa_origin_backlogs, &bli);
+        while ((bln = listNext(&bli)) != NULL) {
+            aaOriginBacklog *ob = bln->value;
+            if (!ob || ob->start_offset == 0) continue;
+            if (aaShardIdEq(&ob->shard_id, &server.aa_shard_id) ||
+                aaShardIdEq(&ob->shard_id, &peer_uuid)) {
+                continue;
+            }
+            int seen = 0;
+            for (size_t si = 0; si < req_origin_cnt; si++) {
+                if (aaShardIdEq(&req_origins[si].shard_id, &ob->shard_id)) { seen = 1; break; }
+            }
+            if (!seen) {
+                need_fullsync = 1;
+                break;
+            }
+        }
+    }
+
+    if (self_b != NULL) {
+        if (!found_self || !aaBacklogHasBoundary(self_b, req_self_off)) {
+            need_fullsync = 1;
+        } else if (req_self_replid[0] &&
+                   !aaBacklogMatchesLineage(self_b, req_self_replid, req_self_epoch, req_self_off)) {
+            need_fullsync = 1;
+            server.aa_fork_detected_total++;
+        }
+    } else if (found_self && req_self_off > 0) {
+        need_fullsync = 1;
+    }
+
+    if (need_fullsync) {
+        if (req_origins != req_origins_stack) zfree(req_origins);
+        static const char fs_req[] = "-AAFULLSYNC_REQUIRED full sync unavailable in this build\r\n";
+        aaWritePeerProto(c, fs_req, sizeof(fs_req) - 1);
+        return;
+    }
+
+    c->flag.icr_peer = 1;
+    c->flag.aa_outbound_peer = 1;
+    c->flag.reply_off = 1;
+    char self_uuid_str[AA_SHARD_ID_STR_MAX + 1];
+    aaShardIdToStr(&server.aa_shard_id, self_uuid_str);
+    sds reply = sdscatprintf(sdsempty(), "+CONTINUE_AA %s %s %llu 1 %s:%s:%llu:%llu\r\n",
+                             self_uuid_str,
+                             server.replid,
+                             (unsigned long long)aaCurrentEpoch(),
+                             self_uuid_str,
+                             server.replid,
+                             (unsigned long long)aaCurrentEpoch(),
+                             (unsigned long long)req_self_off);
+    aaWritePeerProto(c, reply, sdslen(reply));
+    sdsfree(reply);
+
+    /* Cap replay at durable_offset when fsync-gated. */
+    if (self_b != NULL) {
+        uint64_t replay_cap = self_b->end_offset;
+        if (aaIsFsyncGated()) {
+            aaOriginOffset *sv = aaFindVRepl(&server.aa_shard_id);
+            replay_cap = sv ? sv->durable_offset : 0;
+            if (replay_cap > self_b->end_offset) replay_cap = self_b->end_offset;
+        }
+        if (replay_cap > req_self_off) {
+            if (aaReplayBacklogFromOffset(self_b, c, req_self_off, replay_cap, 1, aas->peer_deployment_id) != C_OK) {
+                if (req_origins != req_origins_stack) zfree(req_origins);
+                return;
+            }
+        }
+    }
+
+    if (server.aa_origin_backlogs) {
+        listIter li;
+        listNode *ln;
+        listRewind(server.aa_origin_backlogs, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            aaOriginBacklog *b = ln->value;
+            if (aaShardIdEq(&b->shard_id, &server.aa_shard_id)) continue;
+            if (aaShardIdEq(&b->shard_id, &peer_uuid) &&
+                (!aas->peer_replid[0] || !strcmp(b->active_replid, aas->peer_replid))) {
+                continue;
+            }
+            uint64_t replay_cap = b->end_offset;
+            if (aaIsFsyncGated()) {
+                aaOriginOffset *fv = aaFindVRepl(&b->shard_id);
+                if (!fv || fv->epoch != b->failover_epoch ||
+                    strcmp(fv->origin_replid, b->active_replid) != 0) {
+                    replay_cap = 0;
+                } else if (fv->durable_offset < replay_cap) {
+                    replay_cap = fv->durable_offset;
+                }
+            }
+            int in_req = 0;
+            uint64_t req_off = 0;
+            for (size_t ri = 0; ri < req_origin_cnt; ri++) {
+                if (aaShardIdEq(&req_origins[ri].shard_id, &b->shard_id)) {
+                    in_req = 1;
+                    req_off = req_origins[ri].req_off;
+                    break;
+                }
+            }
+            int rrc;
+            if (in_req) {
+                rrc = aaReplayBacklogFromOffset(b, c, req_off, replay_cap, 0, aas->peer_deployment_id);
+            } else {
+                rrc = aaBacklogReplayOtherUnseen(b, c, aas->peer_deployment_id, replay_cap);
+            }
+            if (rrc != C_OK) {
+                if (req_origins != req_origins_stack) zfree(req_origins);
+                return;
+            }
+        }
+    }
+    if (req_origins != req_origins_stack) zfree(req_origins);
+
+    if (listSearchKey(server.aa_outbound_peers, c) == NULL) {
+        listAddNodeTail(server.aa_outbound_peers, c);
+    }
 }
 
 void aaframeCommand(client *c) {
