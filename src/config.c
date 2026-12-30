@@ -3746,10 +3746,13 @@ standardConfig static_configs[] = {
     createLongLongConfig("cluster-manual-failover-timeout", NULL, MODIFIABLE_CONFIG, 1, INT_MAX, server.cluster_mf_timeout, 5000, INTEGER_CONFIG, NULL, NULL),
     createLongLongConfig("aa-max-hlc-borrow-ms", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.aa_max_hlc_borrow_ms, AA_MAX_BORROW_MS_DEFAULT, INTEGER_CONFIG, NULL, NULL),
     createLongLongConfig("aa-max-clock-skew-ms", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.aa_max_clock_skew_ms, AA_MAX_SKEW_MS_DEFAULT, INTEGER_CONFIG, NULL, NULL),
+    createLongLongConfig("aa-expire-grace-ms", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.aa_expire_grace_ms, 10000, INTEGER_CONFIG, NULL, NULL),
 
     /* Unsigned Long Long configs */
     createULongLongConfig("maxmemory", NULL, MODIFIABLE_CONFIG, 0, ULLONG_MAX, server.maxmemory, 0, MEMORY_CONFIG, NULL, updateMaxmemory),
     createULongLongConfig("cluster-link-sendbuf-limit", NULL, MODIFIABLE_CONFIG, 0, ULLONG_MAX, server.cluster_link_msg_queue_limit_bytes, 0, MEMORY_CONFIG, NULL, NULL),
+    createULongLongConfig("aa-max-tombstone-bytes", NULL, MODIFIABLE_CONFIG, 0, ULLONG_MAX, server.aa_max_tombstone_bytes, 268435456ULL, MEMORY_CONFIG, NULL, NULL),
+    createULongLongConfig("aa-ttl-inline-value-bytes", NULL, MODIFIABLE_CONFIG, 0, ULLONG_MAX, server.aa_ttl_inline_value_bytes, AA_TTL_INLINE_VALUE_BYTES_DEFAULT, MEMORY_CONFIG, NULL, NULL),
 
     /* Size_t configs */
     createSizeTConfig("hash-max-listpack-entries", "hash-max-ziplist-entries", MODIFIABLE_CONFIG, 0, LONG_MAX, server.hash_max_listpack_entries, 512, INTEGER_CONFIG, NULL, NULL),

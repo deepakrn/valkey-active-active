@@ -4,10 +4,33 @@
 #include "aa_contract.h"
 #include "hlc.h"
 #include "sds.h"
+#include "kvstore.h"
 
 struct client;
+struct serverDb;
 struct serverObject;
 typedef struct serverObject robj;
+
+/* Embedded-key tombstone in db->tombstones (12 B header + inline sds key) */
+typedef struct aaTombstone {
+    uint64_t delete_hlc;
+    uint16_t deployment_id;
+    uint8_t flags;
+    uint8_t key_hdr_size;
+    char key_data[];
+} aaTombstone;
+
+/* Sparse standalone-TTL metadata in db->ttl_meta (12 B header + inline sds key) */
+typedef struct aaTtlMeta {
+    uint64_t ttl_hlc;
+    uint16_t deployment_id;
+    uint8_t persisted;
+    uint8_t key_hdr_size;
+    char key_data[];
+} aaTtlMeta;
+
+extern hashtableType aaTombstoneKVStoreType;
+extern hashtableType aaTtlMetaKVStoreType;
 
 /* Heap-allocated per-client Active-Active state (NULL when AA disabled/inactive) */
 typedef struct aaClientState {
@@ -30,6 +53,10 @@ int aaShardIdFromStr(const char *s, size_t len, aaShardId *out);
 
 /* Server lifecycle, identity, epoch, and startup validation */
 void aaInitServer(void);
+void aaFreeServerState(void);
+void aaInitDb(struct serverDb *db);
+void aaFreeDb(struct serverDb *db);
+void aaResetDbState(struct serverDb *db, int clear_kvstores, int async);
 void aaCheckPreClusterStartupConfig(void);
 void aaCheckStartupConfig(void);
 uint64_t aaCurrentEpoch(void);
@@ -56,6 +83,17 @@ void aaStampKeyMeta(robj *o, uint64_t hlc, uint16_t deployment_id, uint16_t flag
 uint64_t aaNextLocalHlc(int *out_stalled);
 int aaAdvanceLocalHlcPast(uint64_t max_hlc);
 int aaHlcBorrowExhausted(void);
+int aaGetSlotFlushMeta(struct serverDb *db, int slot, aaSlotFlushMeta *out);
+int aaSetSlotFlushMeta(struct serverDb *db, int slot, uint64_t hlc, uint16_t deployment_id, uint64_t epoch);
+void aaMaxFlushMetaForKey(struct serverDb *db, sds key, uint64_t *out_hlc, uint16_t *out_deployment);
+
+/* Tombstone & TTL-meta APIs */
+void aaTombstoneRecord(struct serverDb *db, const char *key, size_t key_len, uint64_t delete_hlc, uint16_t deployment_id, uint8_t flags);
+int aaTombstoneFind(struct serverDb *db, const char *key, size_t key_len, uint64_t *out_hlc, uint16_t *out_deployment_id, uint8_t *out_flags);
+void aaTombstoneRemove(struct serverDb *db, const char *key, size_t key_len);
+void aaTtlMetaSet(struct serverDb *db, const char *key, size_t key_len, uint64_t ttl_hlc, uint16_t deployment_id, uint8_t persisted);
+int aaTtlMetaFind(struct serverDb *db, const char *key, size_t key_len, uint64_t *out_ttl_hlc, uint16_t *out_deployment_id, uint8_t *out_persisted);
+void aaTtlMetaDelete(struct serverDb *db, const char *key, size_t key_len);
 
 /* Same-deployment equal-(hlc, deployment_id) tie-break helpers */
 void aaObjBytesForTie(robj *o, char sbuf[LONG_STR_SIZE], const char **out_ptr, size_t *out_len);
