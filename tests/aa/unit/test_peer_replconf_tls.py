@@ -107,10 +107,13 @@ def main():
     bin_path = sys.argv[1]
 
     with tempfile.TemporaryDirectory() as td:
-        # 1. Disabled mode rejects REPLCONF aa-* and exposes aa-peer obuf class.
+        # 1. Disabled mode rejects REPLCONF aa-* (including deployment-id/region-id) and exposes aa-peer obuf class.
         def check_disabled(s, _port):
             t, msg = cmd(s, "REPLCONF", "aa-proto", "4")
             assert t == "-" and "not enabled" in msg, (t, msg)
+            for opt in ("deployment-id", "region-id"):
+                t, msg = cmd(s, "REPLCONF", opt, "2")
+                assert t == "-" and "not enabled" in msg, (opt, t, msg)
             t, vals = cmd(s, "CONFIG", "GET", "client-output-buffer-limit")
             assert t == "*" and vals[1][0] == "$", (t, vals)
             obuf = vals[1][1].decode()
@@ -128,6 +131,7 @@ def main():
             for args in (
                 ("REPLCONF", "aa-proto", "4"),
                 ("REPLCONF", "aa-peer", PEER_UUID),
+                ("REPLCONF", "deployment-id", "2"),
                 ("REPLCONF", "region-id", "2"),
                 ("REPLCONF", "replid", REPLID),
                 ("REPLCONF", "epoch", "1"),
@@ -147,15 +151,20 @@ def main():
             check_tls_default,
         )
 
-        # 3. Handshake validation & duplicate self shard_id collision under loopback plaintext opt-in.
+        # 3. Handshake validation, dual-spelling conflicts, framing, and duplicate shard_id collision.
         def check_handshake(s, port):
             assert cmd(s, "REPLCONF", "aa-proto", "4", "aa-peer", PEER_UUID,
-                       "region-id", "2", "replid", REPLID, "epoch", "3",
+                       "deployment-id", "2", "region-id", "2", "replid", REPLID, "epoch", "3",
                        "aa-slots", "0-100,200") == ("+", "OK")
             # Invalid values fail closed.
             for args in (
                 ("REPLCONF", "aa-proto", "3"),
                 ("REPLCONF", "aa-peer", "not-a-uuid"),
+                ("REPLCONF", "deployment-id", "0"),
+                ("REPLCONF", "deployment-id", "65535"),
+                ("REPLCONF", "deployment-id", "-1"),
+                ("REPLCONF", "deployment-id", ""),
+                ("REPLCONF", "deployment-id", "abc"),
                 ("REPLCONF", "region-id", "0"),
                 ("REPLCONF", "region-id", "65535"),
                 ("REPLCONF", "replid", "BAD"),
@@ -167,13 +176,48 @@ def main():
                 t, _ = cmd(s, *args)
                 assert t == "-", (args, t)
 
-            # Cross-region collision with self shard_id returns -DUPLICATE_SHARD_ID.
-            s2 = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+            # Same-command and split-command conflicts (cross-alias & repeated identical option).
+            for seq in (
+                [("REPLCONF", "deployment-id", "2", "region-id", "3")],
+                [("REPLCONF", "region-id", "3", "deployment-id", "2")],
+                [("REPLCONF", "deployment-id", "2", "deployment-id", "3")],
+                [("REPLCONF", "region-id", "2", "region-id", "3")],
+                [("REPLCONF", "deployment-id", "2"), ("REPLCONF", "region-id", "3")],
+                [("REPLCONF", "region-id", "2"), ("REPLCONF", "deployment-id", "3")],
+                [("REPLCONF", "deployment-id", "2"), ("REPLCONF", "deployment-id", "3")],
+                [("REPLCONF", "region-id", "2"), ("REPLCONF", "region-id", "3")],
+            ):
+                sc = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+                try:
+                    if len(seq) == 2:
+                        assert cmd(sc, *seq[0]) == ("+", "OK"), seq
+                    t, msg = cmd(sc, *seq[-1])
+                    assert t == "-" and "conflicting" in msg.lower(), (seq, t, msg)
+                finally:
+                    sc.close()
+
+            # Bad length framing ($9 for "deployment-id") must fail closed.
+            sf = socket.create_connection(("127.0.0.1", port), timeout=2.0)
             try:
-                t, msg = cmd(s2, "REPLCONF", "aa-peer", SELF_UUID, "region-id", "9")
-                assert t == "-" and "DUPLICATE_SHARD_ID" in msg, (t, msg)
+                sf.sendall(b"*3\r\n$8\r\nREPLCONF\r\n$9\r\ndeployment-id\r\n$1\r\n2\r\n")
+                t, _ = read_resp(sf)
+                assert t == "-", f"expected error on bad length framing, got {t}"
             finally:
-                s2.close()
+                sf.close()
+
+            # Cross-deployment collision with self shard_id returns -DUPLICATE_SHARD_ID in both option orders.
+            for args in (
+                ("REPLCONF", "aa-peer", SELF_UUID, "deployment-id", "9"),
+                ("REPLCONF", "deployment-id", "9", "aa-peer", SELF_UUID),
+                ("REPLCONF", "aa-peer", SELF_UUID, "region-id", "9"),
+                ("REPLCONF", "region-id", "9", "aa-peer", SELF_UUID),
+            ):
+                s2 = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+                try:
+                    t, msg = cmd(s2, *args)
+                    assert t == "-" and "DUPLICATE_SHARD_ID" in msg, (args, t, msg)
+                finally:
+                    s2.close()
             print("  PASS replconf_handshake_and_duplicate_reject")
 
         with_server(
