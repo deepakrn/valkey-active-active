@@ -4305,6 +4305,7 @@ void call(client *c, int flags) {
     uint8_t aa_crdt_id = 0;
     aaCmdGateAction aa_act = AA_GATE_PASS_LOCAL_NO_AA;
     if (server.aa_enabled && !c->flag.icr_peer && !c->flag.primary && c->id != CLIENT_ID_AOF && !c->slot_migration_job) {
+        int aa_zombie_block = aaIsFencedCommandBlocked(c);
         int aa_topo_cluster_block = 0;
         if (aaIsTopologyFenced() && c->cmd->proc == clusterCommand && c->argc >= 2) {
             const char *sub = objectGetVal(c->argv[1]);
@@ -4319,15 +4320,22 @@ void call(client *c, int flags) {
         }
         int aa_topo_block = aaIsTopologyFenced() &&
                             (aa_topo_cluster_block ||
-                             (c->cmd->proc != clusterCommand &&
+                             (c->cmd->proc != clusterCommand && c->cmd->proc != aaCommand &&
                               c->cmd->proc != configSetCommand && c->cmd->proc != configRewriteCommand &&
                               (c->cmd->proc == execCommand || c->cmd->proc == evalCommand ||
                                c->cmd->proc == evalShaCommand || c->cmd->proc == fcallCommand ||
                                (c->cmd->flags & (CMD_WRITE | CMD_MAY_REPLICATE)))));
-        if (aa_topo_block) {
+        if (aa_zombie_block || aa_topo_block) {
             if (!c->flag.reply_off) {
-                static const char dup_err[] = "-DUPLICATE_SHARD_ID intra-deployment multi-primary\r\n";
-                addReplyProto(c, dup_err, sizeof(dup_err) - 1);
+                if (aaIsNodeFenced() && aa_zombie_block) {
+                    sds zerr = sdscatprintf(sdsempty(), "-AAFENCED_ZOMBIE %d %llu\r\n",
+                                            server.aa_deployment_id, (unsigned long long)aaCurrentEpoch());
+                    addReplyProto(c, zerr, sdslen(zerr));
+                    sdsfree(zerr);
+                } else {
+                    static const char dup_err[] = "-DUPLICATE_SHARD_ID intra-deployment multi-primary\r\n";
+                    addReplyProto(c, dup_err, sizeof(dup_err) - 1);
+                }
             }
             c->duration = 0;
             c->cmd->rejected_calls++;
@@ -4932,6 +4940,15 @@ int processCommand(client *c) {
 
     const int obey_client = mustObeyClient(c);
 
+    /* Fenced primary disconnects/pauses ICR_PEER and ASM import links via freeClientAsync
+     * (never emits -ERR onto c->flag.reply_off streams). */
+    if (server.aa_enabled && aaIsNodeFenced() &&
+        (c->flag.icr_peer || c->slot_migration_job != NULL)) {
+        server.aa_fenced_drops_total++;
+        freeClientAsync(c);
+        return C_ERR;
+    }
+
     if (c->flag.multi && c->cmd->flags & CMD_NO_MULTI) {
         sds nomulti_err =
             sdscatprintf(sdsempty(), "Command '%s' not allowed inside a transaction", c->cmd->fullname);
@@ -5212,9 +5229,10 @@ int processCommand(client *c) {
         return C_OK;
     }
 
-    /* If the server is paused, block the client until the pause has ended. Replicas and slot
-     * export clients are never paused to allow failover/slot migration to succeed. */
-    if (!c->flag.replica && (!c->slot_migration_job || isImportSlotMigrationJob(c->slot_migration_job)) &&
+    /* If the server is paused, block the client until the pause has ended. Replicas,
+     * primaries, and slot migration clients are never paused so failover and migration succeed. */
+    if (!c->flag.replica && !c->flag.primary &&
+        (!c->slot_migration_job || isImportSlotMigrationJob(c->slot_migration_job)) &&
         ((isPausedActions(PAUSE_ACTION_CLIENT_ALL)) || ((isPausedActions(PAUSE_ACTION_CLIENT_WRITE)) && is_may_replicate_command))) {
         blockPostponeClient(c);
         return C_OK;
@@ -5222,37 +5240,55 @@ int processCommand(client *c) {
 
     if (throttle_throttleClientIfNeeded(c)) return C_OK;
 
-    /* Reject topology-fenced writes and HLC borrow exhaustion at command / EXEC entry. */
+    /* Reject fenced EXEC, EVAL, EVALSHA, FCALL, mutating commands, and
+     * state-changing CLUSTER subcommands before queueing or executing (no CMD_ADMIN bypass). */
+    int aa_fenced_cluster_block = 0;
     int aa_topo_cluster_block = 0;
-    if (server.aa_enabled && aaIsTopologyFenced() && c->cmd->proc == clusterCommand && c->argc >= 2) {
+    if (server.aa_enabled && (aaIsNodeFenced() || aaIsTopologyFenced()) &&
+        c->cmd->proc == clusterCommand && c->argc >= 2) {
         const char *sub = objectGetVal(c->argv[1]);
-        if (!strcasecmp(sub, "flushslot") ||
-            !strcasecmp(sub, "failover") ||
-            !strcasecmp(sub, "bumpepoch") ||
-            !strcasecmp(sub, "set-config-epoch") ||
-            !strcasecmp(sub, "setslot") ||
-            (!strcasecmp(sub, "syncslots") && c->argc >= 3 && !strcasecmp(objectGetVal(c->argv[2]), "establish"))) {
+        int is_topo_sub = !strcasecmp(sub, "flushslot") ||
+                          !strcasecmp(sub, "failover") ||
+                          !strcasecmp(sub, "bumpepoch") ||
+                          !strcasecmp(sub, "set-config-epoch") ||
+                          !strcasecmp(sub, "setslot") ||
+                          (!strcasecmp(sub, "syncslots") && c->argc >= 3 &&
+                           !strcasecmp(objectGetVal(c->argv[2]), "establish"));
+        if (aaIsNodeFenced() &&
+            (is_topo_sub || !strcasecmp(sub, "reset") || !strcasecmp(sub, "replicate"))) {
+            aa_fenced_cluster_block = 1;
+        }
+        if (aaIsTopologyFenced() && is_topo_sub) {
             aa_topo_cluster_block = 1;
         }
     }
+    int aa_zombie_block = server.aa_enabled && aaIsNodeFenced() &&
+                          (aa_fenced_cluster_block || aaIsFencedCommandBlocked(c));
     int aa_topo_block = server.aa_enabled && aaIsTopologyFenced() &&
-                        !c->flag.icr_peer && !c->flag.primary && c->id != CLIENT_ID_AOF && !c->slot_migration_job &&
+                        !c->flag.icr_peer && !c->flag.primary &&
+                        c->id != CLIENT_ID_AOF && !c->slot_migration_job &&
                         (aa_topo_cluster_block ||
-                         (c->cmd->proc != clusterCommand &&
+                         (c->cmd->proc != clusterCommand && c->cmd->proc != aaCommand &&
                           c->cmd->proc != configSetCommand && c->cmd->proc != configRewriteCommand &&
                           (is_exec || is_write_command || is_may_replicate_command ||
                            c->cmd->proc == evalCommand || c->cmd->proc == evalShaCommand ||
                            c->cmd->proc == fcallCommand)));
-    if (aa_topo_block) {
+    if (aa_zombie_block || aa_topo_block) {
         if (is_exec) discardTransaction(c);
-        static const char dup_err[] = "-DUPLICATE_SHARD_ID intra-deployment multi-primary\r\n";
-        addReplyProto(c, dup_err, sizeof(dup_err) - 1);
-        c->duration = 0;
+        if (aa_zombie_block) {
+            sds zerr = sdscatprintf(sdsempty(), "-AAFENCED_ZOMBIE %d %llu\r\n",
+                                    server.aa_deployment_id, (unsigned long long)aaCurrentEpoch());
+            addReplyProto(c, zerr, sdslen(zerr));
+            sdsfree(zerr);
+        } else {
+            static const char dup_err[] = "-DUPLICATE_SHARD_ID intra-deployment multi-primary\r\n";
+            addReplyProto(c, dup_err, sizeof(dup_err) - 1);
+        }
         c->cmd->rejected_calls++;
+        c->duration = 0;
         return C_OK;
     }
-    /* Enforce durable outbound hold cap and HLC borrow budget atomically at EXEC / write entry.
-     * Exempt replication/control commands (AAFRAME uses hlcReceive, not hlcTickLocal). */
+
     if (server.aa_enabled && !c->flag.icr_peer && !c->flag.primary && !c->slot_migration_job &&
         c->id != CLIENT_ID_AOF &&
         c->cmd->proc != aaframeCommand && c->cmd->proc != psyncAACommand &&
@@ -7271,6 +7307,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                             "aa_second_replid_offset:%llu\r\n"
                             "aa_failover_epoch:%llu\r\n"
                             "aa_prev_failover_epoch:%llu\r\n"
+                            "aa_zombie_write_fenced:%d\r\n"
                             "aa_topology_fenced:%d\r\n"
                             "aa_duplicate_shard_id_total:%llu\r\n"
                             "aa_overflow_drop_total:%llu\r\n"
@@ -7288,6 +7325,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                             "frames_sent_total:%llu\r\n"
                             "frames_recv_total:%llu\r\n"
                             "aa_slot_filtered_total:%llu\r\n"
+                            "fenced_drops_total:%llu\r\n"
                             "fork_detected_total:%llu\r\n"
                             "aa_peer_auth_failures_total:%llu\r\n"
                             "aa_peer_tls_failures_total:%llu\r\n"
@@ -7310,6 +7348,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                             (unsigned long long)server.aa_second_replid_offset,
                             (unsigned long long)aaCurrentEpoch(),
                             (unsigned long long)server.aa_prev_failover_epoch,
+                            server.aa_zombie_write_fenced,
                             server.aa_topology_fenced,
                             (unsigned long long)server.aa_duplicate_shard_id_total,
                             (unsigned long long)server.aa_overflow_drop_total,
@@ -7327,6 +7366,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                             (unsigned long long)server.aa_frames_sent_total,
                             (unsigned long long)server.aa_frames_recv_total,
                             (unsigned long long)server.aa_slot_filtered_total,
+                            (unsigned long long)server.aa_fenced_drops_total,
                             (unsigned long long)server.aa_fork_detected_total,
                             (unsigned long long)server.aa_peer_auth_failures_total,
                             (unsigned long long)server.aa_peer_tls_failures_total,

@@ -2941,6 +2941,20 @@ static int isValidAofUseRdbPreamble(int val, const char **err) {
     return 1;
 }
 
+static int isValidAaDebugSimFenced(int val, const char **err) {
+    if (!val && server.aa_zombie_fenced) {
+        if (err) *err = "Cannot clear aa-debug-sim-fenced while zombie-fenced; use AA RESET-LINEAGE FORCE";
+        return 0;
+    }
+    return 1;
+}
+
+static int updateAaDebugSimFenced(const char **err) {
+    UNUSED(err);
+    if (server.aa_debug_sim_fenced) aaCheckFencedClients();
+    return 1;
+}
+
 static int updateAaSimFsyncHold(const char **err) {
     UNUSED(err);
     if (!server.aa_sim_fsync_hold) {
@@ -3635,6 +3649,7 @@ standardConfig static_configs[] = {
     createBoolConfig("aa-allow-v1-compat", NULL, MODIFIABLE_CONFIG, server.aa_allow_v1_compat, 0, isValidAaAllowV1Compat, NULL),
     createBoolConfig("aa-lww-fallback-on-collections", NULL, MODIFIABLE_CONFIG, server.aa_lww_fallback_on_collections, 0, NULL, NULL),
     createBoolConfig("aa-unsafe-nx-predicates", NULL, MODIFIABLE_CONFIG, server.aa_unsafe_nx_predicates, 0, NULL, NULL),
+    createBoolConfig("aa-debug-sim-fenced", "aa-sim-fenced", MODIFIABLE_CONFIG | HIDDEN_CONFIG | DEBUG_CONFIG, server.aa_debug_sim_fenced, 0, isValidAaDebugSimFenced, updateAaDebugSimFenced),
     createBoolConfig("aa-allow-insecure-plaintext", NULL, IMMUTABLE_CONFIG | PROTECTED_CONFIG, server.aa_allow_insecure_plaintext, 0, NULL, NULL),
     createBoolConfig("aa-sim-fsync-hold", NULL, MODIFIABLE_CONFIG | HIDDEN_CONFIG | DEBUG_CONFIG, server.aa_sim_fsync_hold, 0, NULL, updateAaSimFsyncHold),
 

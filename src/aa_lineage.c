@@ -2232,6 +2232,7 @@ int aaRdbLoadOriginLineage(rio *rdb, int rdbflags) {
                       (unsigned long long)cur_ep);
             server.aa_zombie_fenced = 1;
             server.aa_zombie_write_fenced = 1;
+            aaCheckFencedClients();
             if (aaLineageConfSaveAtomic() == C_ERR) {
                 serverLog(LL_WARNING, "AA: Failed to persist zombie fence state from RDB 236.");
             }

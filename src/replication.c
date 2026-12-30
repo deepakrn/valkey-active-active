@@ -2002,8 +2002,10 @@ static int aaHandleReplconfDeploymentId(client *c,
         return C_ERR;
     }
     if (aas->has_peer_uuid) {
-        if (aaShardIdEq(&aas->peer_shard_id, &server.aa_shard_id) &&
-            (uint16_t)dep != (uint16_t)server.aa_deployment_id) {
+        aaKnownPeer *kp = aaFindKnownPeer(&aas->peer_shard_id);
+        if ((aaShardIdEq(&aas->peer_shard_id, &server.aa_shard_id) &&
+             (uint16_t)dep != (uint16_t)server.aa_deployment_id) ||
+            (kp && kp->deployment_id > 0 && kp->deployment_id != (uint16_t)dep)) {
             server.aa_duplicate_shard_id_total++;
             char sid_str[AA_SHARD_ID_STR_MAX + 1];
             aaShardIdToStr(&aas->peer_shard_id, sid_str);
@@ -2329,9 +2331,11 @@ void replconfCommand(client *c) {
                 return;
             }
             aaClientState *aas = aaEnsureClientState(c);
+            aaKnownPeer *kp = aaFindKnownPeer(&peer_id);
             uint16_t eff_dep = has_pending_dep ? pending_dep : aas->peer_deployment_id;
-            if (eff_dep > 0 && aaShardIdEq(&peer_id, &server.aa_shard_id) &&
-                eff_dep != (uint16_t)server.aa_deployment_id) {
+            if ((eff_dep > 0 && aaShardIdEq(&peer_id, &server.aa_shard_id) &&
+                 eff_dep != (uint16_t)server.aa_deployment_id) ||
+                (kp && kp->deployment_id > 0 && eff_dep > 0 && kp->deployment_id != eff_dep)) {
                 server.aa_duplicate_shard_id_total++;
                 char sid_str[AA_SHARD_ID_STR_MAX + 1];
                 aaShardIdToStr(&peer_id, sid_str);
@@ -2421,6 +2425,9 @@ void replconfCommand(client *c) {
     }
     if (has_pending_dep) {
         aaEnsureClientState(c)->peer_deployment_id = pending_dep;
+    }
+    if (c->flag.icr_peer && c->aa && c->aa->has_peer_uuid && c->aa->peer_deployment_id > 0) {
+        aaRegisterPeerMeta(&c->aa->peer_shard_id, c->aa->peer_deployment_id);
     }
     addReply(c, shared.ok);
 }
