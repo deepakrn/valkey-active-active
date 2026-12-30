@@ -7267,7 +7267,10 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                             "aa_shard_id_kind:%s\r\n"
                             "aa_epoch_source:%s\r\n"
                             "aa_origin_replid:%s\r\n"
+                            "aa_origin_replid2:%s\r\n"
+                            "aa_second_replid_offset:%llu\r\n"
                             "aa_failover_epoch:%llu\r\n"
+                            "aa_prev_failover_epoch:%llu\r\n"
                             "aa_topology_fenced:%d\r\n"
                             "aa_duplicate_shard_id_total:%llu\r\n"
                             "aa_overflow_drop_total:%llu\r\n"
@@ -7303,7 +7306,10 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                             id_kind_str,
                             epoch_src_str,
                             server.replid,
+                            server.aa_origin_replid2[0] ? server.aa_origin_replid2 : "-",
+                            (unsigned long long)server.aa_second_replid_offset,
                             (unsigned long long)aaCurrentEpoch(),
+                            (unsigned long long)server.aa_prev_failover_epoch,
                             server.aa_topology_fenced,
                             (unsigned long long)server.aa_duplicate_shard_id_total,
                             (unsigned long long)server.aa_overflow_drop_total,
