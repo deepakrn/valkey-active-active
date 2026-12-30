@@ -327,16 +327,22 @@ int aaOnSelfClusterShardIdChanged(const char *old_hex40, const char *new_hex40) 
     }
     if (aaShardIdEq(&server.aa_shard_id, &new_id)) return C_OK;
     aaShardId prev_id = server.aa_shard_id;
+    int prev_emitted = server.aa_emitted_at_epoch;
+    uint64_t prev_last_emitted = server.aa_last_emitted_epoch;
     server.aa_shard_id = new_id;
-    if (aaShardIdIsValid(&prev_id)) aaDropStreamState(&prev_id);
     server.aa_emitted_at_epoch = 0;
     server.aa_last_emitted_epoch = 0;
-    serverLog(LL_NOTICE, "AA: Adopted cluster shard_id change %.40s -> %.40s",
-              old_hex40 ? old_hex40 : "-", new_hex40);
     if (aaLineageConfSaveAtomic() != C_OK) {
-        serverLog(LL_WARNING, "AA: Failed persisting aa-lineage.conf on shard_id change.");
+        server.aa_shard_id = prev_id;
+        server.aa_emitted_at_epoch = prev_emitted;
+        server.aa_last_emitted_epoch = prev_last_emitted;
         return C_ERR;
     }
+    if (aaShardIdIsValid(&prev_id)) {
+        aaDropStreamState(&prev_id);
+    }
+    serverLog(LL_NOTICE, "AA: Adopted cluster shard_id change %.40s -> %.40s",
+              old_hex40 ? old_hex40 : "-", new_hex40);
     return C_OK;
 }
 
@@ -4900,7 +4906,10 @@ void aaCommand(client *c) {
                                 "aa_shard_id_kind:%s\r\n"
                                 "aa_epoch_source:%s\r\n"
                                 "aa_origin_replid:%s\r\n"
+                                "aa_origin_replid2:%s\r\n"
+                                "aa_second_replid_offset:%llu\r\n"
                                 "aa_failover_epoch:%llu\r\n"
+                                "aa_prev_failover_epoch:%llu\r\n"
                                 "aa_topology_fenced:%d\r\n"
                                 "aa_duplicate_shard_id_total:%llu\r\n"
                                 "aa_overflow_drop_total:%llu\r\n"
@@ -4948,7 +4957,10 @@ void aaCommand(client *c) {
                                 kind_str,
                                 epoch_src,
                                 server.replid,
+                                server.aa_origin_replid2[0] ? server.aa_origin_replid2 : "-",
+                                (unsigned long long)server.aa_second_replid_offset,
                                 (unsigned long long)aaCurrentEpoch(),
+                                (unsigned long long)server.aa_prev_failover_epoch,
                                 server.aa_topology_fenced,
                                 (unsigned long long)server.aa_duplicate_shard_id_total,
                                 (unsigned long long)server.aa_overflow_drop_total,
