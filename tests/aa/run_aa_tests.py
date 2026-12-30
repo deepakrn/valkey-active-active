@@ -1320,6 +1320,246 @@ def test_primary_non_suppression_and_atomic_exec() -> None:
             assert cr.cmd_str("AA", "META", "ha:k2") == p_meta2
 
 
+
+
+def parse_info_aa(c: RespClient) -> dict[str, str]:
+    raw = c.cmd_str("INFO", "replication_aa")
+    out: dict[str, str] = {}
+    for line in raw.splitlines():
+        if not line or line.startswith("#") or ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        out[k] = v
+    return out
+
+def wait_cluster_nodes(c: RespClient, count: int, timeout: float = 8.0) -> None:
+    wait_until(
+        lambda: len([ln for ln in c.cmd_str("CLUSTER", "NODES").splitlines() if ln.strip()]) == count,
+        timeout=timeout,
+        desc=f"cluster node count == {count}",
+    )
+
+def setup_cme_primary_replica(p: ValkeyNode, r: ValkeyNode, assign_slots: bool = True) -> tuple[str, str]:
+    with p.client() as cp, r.client() as cr:
+        if assign_slots:
+            cp.cmd("CLUSTER", "ADDSLOTSRANGE", "0", "16383")
+        cp.cmd("CLUSTER", "MEET", "127.0.0.1", str(r.port), str(r.bus_port))
+        wait_cluster_nodes(cp, 2)
+        wait_cluster_nodes(cr, 2)
+        p_id = cp.cmd_str("CLUSTER", "MYID")
+        r_id = cr.cmd_str("CLUSTER", "MYID")
+        wait_until(
+            lambda: p_id in cr.cmd_str("CLUSTER", "NODES") and "handshake" not in cr.cmd_str("CLUSTER", "NODES"),
+            timeout=8.0,
+            desc="replica learned primary node ID (no handshake)",
+        )
+        wait_cluster_ok(cp)
+        assert cr.cmd("CLUSTER", "REPLICATE", p_id) == "OK"
+        wait_until(
+            lambda: "master_link_status:up" in cr.cmd_str("INFO", "replication"),
+            timeout=8.0,
+            desc="CME replica link up",
+        )
+        return p_id, r_id
+
+def test_ha_uuid_inheritance_and_failover() -> None:
+    """HA standby inherits primary shard_uuid/deployment_id, refuses mismatches, and keeps UUID across promotion."""
+    with tempfile.TemporaryDirectory(prefix="valkey_aa_case_") as td:
+        with (
+            ValkeyNode(deployment_id=1, extra_args=["--repl-diskless-sync-delay", "0"]) as primary,
+            ValkeyNode(deployment_id=1) as standby,
+            ValkeyNode(deployment_id=2) as remote,
+        ):
+            p_info_0 = None
+            with primary.client() as cp:
+                cp.cmd("SET", "ha:init", "v1")
+                p_info_0 = cp.aa_info()
+            p_uuid = p_info_0["aa_shard_id"]
+            p_epoch_0 = int(p_info_0["aa_failover_epoch"])
+            p_replid_0 = p_info_0["aa_origin_replid"]
+            r_uuid = remote.fetch_shard_id()
+
+            # Cross-region HA attach must fail closed.
+            with ValkeyNode(deployment_id=2) as wrong_reg:
+                with wrong_reg.client() as cw:
+                    wrong_reg_uuid = cw.aa_info()["aa_shard_id"]
+                    assert wrong_reg_uuid != p_uuid
+                    cw.cmd("REPLICAOF", "127.0.0.1", str(primary.port))
+                    wait_until(
+                        lambda: "refusing rdb 236 load from different deployment_id=1" in wrong_reg.read_log().lower(),
+                        timeout=6.0,
+                        desc="cross-deployment HA replica attach refused",
+                    )
+                    assert parse_lineage_conf(wrong_reg.lineage_path()).get("shard_id") == wrong_reg_uuid
+
+            # Pinned-UUID mismatch HA attach must fail closed even when replica.
+            pinned_uuid = make_test_uuid(777)
+            with ValkeyNode(deployment_id=1, shard_uuid=pinned_uuid) as wrong_pin:
+                with wrong_pin.client() as cw:
+                    cw.cmd("REPLICAOF", "127.0.0.1", str(primary.port))
+                    wait_until(
+                        lambda: "contradicting pinned aa-shard-uuid=" in wrong_pin.read_log().lower(),
+                        timeout=6.0,
+                        desc="pinned-UUID mismatch HA replica attach refused",
+                    )
+                    assert parse_lineage_conf(wrong_pin.lineage_path()).get("shard_id") == pinned_uuid
+
+            # Unpinned standby inherits exact primary shard_uuid and deployment_id.
+            with standby.client() as cs, remote.client() as cr:
+                old_standby_uuid = cs.aa_info()["aa_shard_id"]
+                assert old_standby_uuid != p_uuid
+                cs.cmd("REPLICAOF", "127.0.0.1", str(primary.port))
+                wait_until(
+                    lambda: cs.cmd_str("GET", "ha:init") == "v1"
+                    and cs.aa_info()["aa_shard_id"] == p_uuid,
+                    timeout=8.0,
+                    desc="HA standby inherited primary shard_uuid",
+                )
+                assert cs.aa_info()["aa_deployment_id"] == "1"
+                assert cs.aa_info()["aa_region_id"] == "1"
+                assert old_standby_uuid not in cs.aa_info().get("v_repl2", "")
+
+                # Promote standby: keeps exact shard_uuid, bumps failover_epoch, rotates origin_replid.
+                assert cr.cmd("AA", "PEER", "ADD", "127.0.0.1", standby.port, p_uuid) == "OK"
+                cs.cmd("REPLICAOF", "NO", "ONE")
+                wait_until(
+                    lambda: int(cs.aa_info()["aa_failover_epoch"]) > p_epoch_0
+                    and cs.aa_info()["aa_origin_replid"] != p_replid_0,
+                    timeout=5.0,
+                    desc="promoted standby bumped epoch and rotated replid",
+                )
+                promoted_info = cs.aa_info()
+                assert promoted_info["aa_shard_id"] == p_uuid, "failover changed shard_uuid!"
+                assert promoted_info["aa_deployment_id"] == "1"
+                assert promoted_info["aa_region_id"] == "1"
+                # Remote peer syncs / continues seamlessly over shard_uuid after promotion.
+                assert cs.cmd("SET", "ha:after", "promoted") == "OK"
+                wait_until(lambda: cr.cmd_str("GET", "ha:after") == "promoted", timeout=8.0, desc="remote converged after failover")
+                # Also verify direct +CONTINUE_AA resume using preserved shard_uuid + new epoch/replid.
+                p_vr2 = parse_v_repl2(cs.aa_info().get("v_repl2", ""))
+                s_off = p_vr2[p_uuid][3]
+                new_r = promoted_info["aa_origin_replid"]
+                new_e = promoted_info["aa_failover_epoch"]
+                with standby.client() as c_res:
+                    replconf_aa_handshake(c_res, r_uuid, 2)
+                    c_res.send_raw(encode_resp("PSYNC_AA", r_uuid, "b" * 40, "0", "1", f"{p_uuid}:{new_r}:{new_e}:{s_off}"))
+                    rep = c_res.read_line().decode("utf-8", errors="replace")
+                    assert rep.startswith(f"+CONTINUE_AA {p_uuid} {new_r} {new_e} 1 "), f"expected +CONTINUE_AA post-failover, got {rep!r}"
+
+def test_cme_native_shard_id_and_epoch_reuse() -> None:
+    """INFO aa and AA INFO match CLUSTER MYSHARDID, epoch_mode cluster forbids failover_epoch, replica uses nodeEpoch."""
+    with (
+        ValkeyNode(deployment_id=1, cluster_enabled=True, extra_args=["--repl-diskless-sync-delay", "0"]) as p,
+        ValkeyNode(deployment_id=1, cluster_enabled=True) as r,
+    ):
+        setup_cme_primary_replica(p, r)
+        with p.client() as cp, r.client() as cr:
+            my_sid = cp.cmd_str("CLUSTER", "MYSHARDID")
+            assert is_valid_cluster_shard_id(my_sid), f"invalid cluster shard_id: {my_sid!r}"
+            aa_p = cp.aa_info()
+            info_p = parse_info_aa(cp)
+            for d in (aa_p, info_p):
+                assert d["aa_shard_id"] == my_sid
+                assert d["aa_shard_id_kind"] == "cluster_hex40"
+                assert d["aa_epoch_source"] == "cluster_config_epoch"
+                assert d["aa_proto_version"] == "4"
+                assert d["aa_topology_fenced"] == "0"
+                assert d["aa_duplicate_shard_id_total"] == "0"
+                assert d["aa_overflow_drop_total"] == "0"
+            lin_p = parse_lineage_conf_v3(p.lineage_path())
+            assert lin_p["epoch_mode"] == "cluster"
+            assert lin_p["shard_id"] == my_sid
+            assert "failover_epoch" not in lin_p and "prev_failover_epoch" not in lin_p
+
+            # Bump primary configEpoch -> replica has myself->configEpoch == 0 yet aa_failover_epoch follows primary!
+            cp.cmd("CLUSTER", "BUMPEPOCH")
+            wait_until(
+                lambda: int(cr.aa_info()["aa_failover_epoch"]) >= 1
+                and int(parse_info_aa(cr)["aa_failover_epoch"]) == int(cp.aa_info()["aa_failover_epoch"]),
+                timeout=8.0,
+                desc="CME replica reports primary configEpoch via nodeEpoch(myself)",
+            )
+            p_ep = int(cp.aa_info()["aa_failover_epoch"])
+            assert p_ep >= 1
+            assert cr.aa_info()["aa_shard_id"] == my_sid
+            assert parse_info_aa(cr)["aa_shard_id"] == my_sid
+            assert int(cr.aa_info()["aa_failover_epoch"]) == p_ep
+            assert int(parse_info_aa(cr)["aa_failover_epoch"]) == p_ep
+
+def test_cme_failover_force_and_takeover_epoch_history() -> None:
+    """FORCE and TAKEOVER capture exact pre-bump prev_epoch, no double-bump, no self-fence, primary rejects failover."""
+    # Subtest A: CLUSTER FAILOVER FORCE
+    with (
+        ValkeyNode(deployment_id=1, cluster_enabled=True, extra_args=["--repl-diskless-sync-delay", "0", "--cluster-node-timeout", "2000"]) as p1,
+        ValkeyNode(deployment_id=1, cluster_enabled=True, extra_args=["--cluster-node-timeout", "2000"]) as r1,
+    ):
+        with p1.client() as cp_init:
+            cp_init.cmd("CLUSTER", "SET-CONFIG-EPOCH", "2")
+        setup_cme_primary_replica(p1, r1)
+        with p1.client() as cp, r1.client() as cr:
+            pre_ep = int(cp.aa_info()["aa_failover_epoch"])
+            pre_replid = cp.aa_info()["aa_origin_replid"]
+            sid = cp.aa_info()["aa_shard_id"]
+            assert pre_ep >= 2
+            wait_until(lambda: int(cr.aa_info()["aa_failover_epoch"]) == pre_ep, timeout=6.0, desc="replica synced epoch")
+            assert cp.cmd("SET", make_key_for_slot("fo", 10), "before") == "OK"
+            # Verify failing CLUSTER FAILOVER on a primary doesn't leak takeover_pending.
+            expect_resp_error(lambda: cp.cmd("CLUSTER", "FAILOVER", "FORCE"), desc="failover on primary rejected")
+
+            assert cr.cmd("CLUSTER", "FAILOVER", "FORCE") == "OK"
+            wait_until(
+                lambda: "master" in [ln for ln in cr.cmd_str("CLUSTER", "NODES").splitlines() if "myself" in ln][0],
+                timeout=8.0,
+                desc="r1 promoted via FORCE",
+            )
+            info_r = cr.aa_info()
+            assert info_r["aa_topology_fenced"] == "0", f"FORCE self-fenced: {info_r}"
+            assert info_r["aa_shard_id"] == sid
+            assert info_r["aa_origin_replid"] != pre_replid
+            assert int(info_r["aa_failover_epoch"]) == pre_ep + 1, (
+                f"FORCE double-bumped epoch: {pre_ep} -> {info_r['aa_failover_epoch']}"
+            )
+            assert int(info_r["aa_prev_failover_epoch"]) == pre_ep, (
+                f"FORCE wrong prev_epoch: expected {pre_ep}, got {info_r['aa_prev_failover_epoch']}"
+            )
+            assert cr.cmd("SET", make_key_for_slot("fo", 11), "after") == "OK"
+
+    # Subtest B: CLUSTER FAILOVER TAKEOVER after primary dies + abort check
+    with (
+        ValkeyNode(deployment_id=1, cluster_enabled=True, extra_args=["--repl-diskless-sync-delay", "0", "--cluster-node-timeout", "1500"]) as p2,
+        ValkeyNode(deployment_id=1, cluster_enabled=True, extra_args=["--cluster-node-timeout", "1500"]) as r2,
+    ):
+        setup_cme_primary_replica(p2, r2)
+        with p2.client() as cp, r2.client() as cr:
+            cp.cmd("CLUSTER", "BUMPEPOCH")
+            pre_ep = int(cp.aa_info()["aa_failover_epoch"])
+            pre_replid = cp.aa_info()["aa_origin_replid"]
+            sid = cp.aa_info()["aa_shard_id"]
+            wait_until(lambda: int(cr.aa_info()["aa_failover_epoch"]) == pre_ep, timeout=6.0, desc="r2 epoch synced")
+            assert p2.proc is not None
+            os.kill(p2.proc.pid, signal.SIGSTOP)
+            try:
+                assert cr.cmd("CLUSTER", "FAILOVER", "TAKEOVER") == "OK"
+                wait_until(
+                    lambda: "master" in [ln for ln in cr.cmd_str("CLUSTER", "NODES").splitlines() if "myself" in ln][0],
+                    timeout=8.0,
+                    desc="r2 promoted via TAKEOVER",
+                )
+                info_r = cr.aa_info()
+                assert info_r["aa_topology_fenced"] == "0", f"TAKEOVER self-fenced against PFAIL old_primary: {info_r}"
+                assert info_r["aa_shard_id"] == sid
+                assert info_r["aa_origin_replid"] != pre_replid
+                assert int(info_r["aa_failover_epoch"]) == pre_ep + 1, (
+                    f"TAKEOVER double-bumped epoch: {pre_ep} -> {info_r['aa_failover_epoch']}"
+                )
+                assert int(info_r["aa_prev_failover_epoch"]) == pre_ep, (
+                    f"TAKEOVER wrong prev_epoch: expected {pre_ep}, got {info_r['aa_prev_failover_epoch']}"
+                )
+                assert cr.cmd("SET", make_key_for_slot("to", 12), "ok") == "OK"
+            finally:
+                os.kill(p2.proc.pid, signal.SIGCONT)
+
+
 TESTS: List[Tuple[str, Callable[[], None]]] = [
     ("mesh-hop-v1", test_mesh_v2_hop_overflow_and_v1_gate),
     ("hlc-borrow-dedup", test_hlc_borrow_exhaustion_and_dedup_key),
@@ -1337,7 +1577,10 @@ TESTS: List[Tuple[str, Callable[[], None]]] = [
     ("filtered-slot-nonwipe", test_filtered_slot_fullsync_non_wipe),
     ("fullsync-caps-dos", test_fullsync_concurrency_cap_and_rlen_dos_cap),
     ("uuid-lifecycle", test_uuid_lifecycle_and_v1_lineage_refusal),
+    ("ha-uuid-inheritance-failover", test_ha_uuid_inheritance_and_failover),
     ("inline-ttl-del-convergence", test_inline_ttl_del_convergence),
+    ("cme-native-shard-id-epoch", test_cme_native_shard_id_and_epoch_reuse),
+    ("cme-failover-force-takeover", test_cme_failover_force_and_takeover_epoch_history),
 ]
 
 

@@ -3711,6 +3711,7 @@ int rdbLoadRioWithLoadingCtx(rio *rdb,
         (rdb->flags & RIO_FLAG_SKIP_RDB_CHECKSUM) ||
         !(server.rdb_checksum || (rdb->flags & RIO_FLAG_AOF_INTEGRITY)) ||
         server.skip_checksum_validation;
+    aaRdbDiscardPendingStandbyAdopt();
     aaRdbDiscardPendingGlobalFlush();
     aaRdbDiscardPendingPostSyncPromote();
     rdbStreamReaderInitResult init_rc =
@@ -3763,6 +3764,17 @@ int rdbLoadRioWithLoadingCtx(rio *rdb,
     }
 
     rdbFreeStreamReader(rdb, &stream_reader);
+    if (retval == RDB_OK && aaRdbHasPendingStandbyAdopt()) {
+        /* Commit deferred standby UUID adoption only after EOF, CRC64, and
+         * compressed-stream integrity checks all succeed. */
+        if ((rdbflags & RDBFLAGS_REPLICATION) && !iAmPrimary()) {
+            if (aaRdbCommitPendingStandbyAdopt() != C_OK) retval = RDB_FAILED;
+        } else {
+            aaRdbDiscardPendingStandbyAdopt();
+        }
+    } else if (retval != RDB_OK) {
+        aaRdbDiscardPendingStandbyAdopt();
+    }
     if (retval == RDB_OK) {
         /* Standalone global_hlc_flush commits after EOF/CRC64 on all load modes
          * (restart, primary, AOF preamble, and replication). */
@@ -5388,9 +5400,10 @@ eoferr:
     /* fall through */
 
 cleanup:
-    /* Single exit: free the inline-command fake client (if one was created) and
-     * return the result code set by the path that jumped here. */
+    /* Single exit: discard any unverified deferred standby UUID adoption on
+     * error, free the inline-command fake client (if created), and return ret. */
     if (ret != RDB_OK) {
+        aaRdbDiscardPendingStandbyAdopt();
         aaRdbDiscardPendingGlobalFlush();
         aaRdbDiscardPendingPostSyncPromote();
     }
@@ -5430,6 +5443,7 @@ int rdbLoad(char *filename, rdbSaveInfo *rsi, int rdbflags) {
 
     retval = rdbLoadRio(&rdb, rdbflags, rsi, filename);
     if (retval != RDB_OK) {
+        aaRdbDiscardPendingStandbyAdopt();
         aaRdbDiscardPendingGlobalFlush();
         aaRdbDiscardPendingPostSyncPromote();
     }

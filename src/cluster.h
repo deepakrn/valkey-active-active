@@ -163,6 +163,7 @@ int clusterAddSlot(clusterNode *n, int slot);
 int clusterBumpConfigEpochWithoutConsensus(void);
 uint64_t clusterGetMyShardEpoch(void);
 int clusterSaveConfigSync(void);
+int clusterSetMyShardIdFromSync(const char *shard_id);
 int clusterShardHasDuplicatePrimary(const char *shard_id,
                                     int include_failed_empty,
                                     int apply_failover_grace,
