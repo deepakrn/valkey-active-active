@@ -996,20 +996,8 @@ def read_resp_command_from_sock(sock: socket.socket, buf: bytearray) -> list[byt
     return args
 
 
-def verify_binaries_exist(
-    *,
-    require_check_rdb: bool = True,
-    require_check_aof: bool = True,
-    require_crdt_module: bool = True,
-) -> None:
-    required = [VALKEY_SERVER]
-    if require_check_rdb:
-        required.append(VALKEY_CHECK_RDB)
-    if require_check_aof:
-        required.append(VALKEY_CHECK_AOF)
-    if require_crdt_module:
-        required.append(CRDT_MODULE)
-    for p in required:
+def verify_binaries_exist() -> None:
+    for p in (VALKEY_SERVER, VALKEY_CHECK_RDB, VALKEY_CHECK_AOF, CRDT_MODULE):
         if not p.exists():
             raise FileNotFoundError(f"Required build artifact missing: {p}")
 
@@ -1030,6 +1018,11 @@ def open_authenticated_aa_peer(
     Note: after PSYNC_AA succeeds, the server promotes `icr_peer=1` and sets
     `reply_off=1`, so subsequent `REPLCONF aa-ack` commands receive no `+OK`.
     """
+    eff_dep = (
+        peer_deployment_id
+        if peer_deployment_id is not None
+        else (peer_region_id if peer_region_id is not None else 2)
+    )
     with node.client(timeout=timeout) as info_c:
         info = info_c.aa_info()
     target_sid = info["aa_shard_id"]
@@ -1037,11 +1030,6 @@ def open_authenticated_aa_peer(
     target_epoch = info["aa_failover_epoch"]
     vr2 = parse_v_repl2(info.get("v_repl2", ""))
     self_off = vr2[target_sid][3] if target_sid in vr2 else 0
-    eff_dep = (
-        peer_deployment_id
-        if peer_deployment_id is not None
-        else (peer_region_id if peer_region_id is not None else 2)
-    )
     peer_replid = replid if replid is not None else f"{eff_dep:040x}"
     c = node.client(timeout=timeout)
     try:
