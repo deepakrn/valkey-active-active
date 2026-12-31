@@ -1529,7 +1529,8 @@ void checkChildrenDone(void) {
             }
             resetChildState();
         } else {
-            if (!scriptingEngineDebuggerRemoveChild(pid)) {
+            if (!aaTryReapFullSyncChild(pid, exitcode, bysignal) &&
+                !scriptingEngineDebuggerRemoveChild(pid)) {
                 serverLog(LL_WARNING, "Warning, detected child with unmatched pid: %ld", (long)pid);
             }
         }
@@ -2013,6 +2014,7 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
 
     /* Release keys from bgIteration before processing unblocked clients. */
     bgIteration_beforeSleep();
+    if (server.aa_enabled) aaFlushAllFullSyncTailSpools();
     /* Handle blocked clients.
      * must be done before flushAppendOnlyFile, in case of appendfsync=always,
      * since the unblocked clients may write data. */
@@ -5764,6 +5766,8 @@ int finishShutdown(void) {
         killSlotMigrationChild();
     }
 
+    aaAbortActiveFullSyncSenders();
+
     /* Create a new RDB file before exiting. */
     if ((server.saveparamslen > 0 && !nosave) || save) {
         serverLog(LL_NOTICE, "Saving the final RDB snapshot before exiting.");
@@ -7283,7 +7287,11 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 "aof_last_cow_size:%zu\r\n", server.stat_aof_cow_bytes,
                 "module_fork_in_progress:%d\r\n", server.child_type == CHILD_TYPE_MODULE,
                 "module_fork_last_cow_size:%zu\r\n", server.stat_module_cow_bytes,
-                "slot_migration_fork_in_progress:%d\r\n", server.child_type == CHILD_TYPE_SLOT_MIGRATION));
+                "slot_migration_fork_in_progress:%d\r\n", server.child_type == CHILD_TYPE_SLOT_MIGRATION,
+                "aa_fullsync_in_progress:%d\r\n", aaHasActiveFullSyncChild(),
+                "aa_fullsync_active_count:%d\r\n", server.aa_active_fullsyncs,
+                "aa_fullsync_last_cow_size:%zu\r\n", server.aa_fullsync_last_cow_size,
+                "aa_fullsync_current_cow_peak:%zu\r\n", server.aa_fullsync_current_cow_peak));
 
         if (server.aof_enabled) {
             info = sdscatprintf(
@@ -8832,6 +8840,7 @@ __attribute__((weak)) int main(int argc, char **argv) {
             serverLog(LL_WARNING, "AA: Failed to load or reconcile aa-lineage.conf on startup; aborting");
             exit(1);
         }
+        if (server.aa_enabled) aaCleanupTempFiles();
         aofOpenIfNeededOnServerStart();
         aofDelHistoryFiles();
         if (server.cluster_enabled) {

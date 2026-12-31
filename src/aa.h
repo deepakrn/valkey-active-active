@@ -34,6 +34,8 @@ extern hashtableType aaTombstoneKVStoreType;
 extern hashtableType aaTtlMetaKVStoreType;
 
 /* Heap-allocated per-client Active-Active state (NULL when AA disabled/inactive) */
+struct aaFullSyncSender;
+
 typedef struct aaMultiSubOp {
     uint8_t sub_op_type;
     uint8_t sub_crdt_type_id;
@@ -62,6 +64,7 @@ typedef struct aaClientState {
     uint64_t peer_remote_caps;
     uint64_t peer_negotiated_caps;
     int peer_has_caps;
+    struct aaFullSyncSender *fullsync_sender;
     uint8_t *del_exists_bmp;
     size_t del_exists_count;
     sds *optin_keys;
@@ -115,6 +118,8 @@ aaCmdGateAction aaCommandGate(struct client *c, bool is_multi_queue, uint8_t *ou
 void aaBeforeCommandCall(struct client *c);
 void aaAfterCommandCall(struct client *c, long long dirty_delta, int propagate_flags);
 void aaPropagateLocalOnly(struct serverDb *db, robj **argv, int argc);
+#define AA_TAIL_SPOOL_FLUSH_THRESHOLD 65536U
+#define AA_TAIL_SPOOL_BUF_MAX 4194304U
 #define AA_PEER_HANDSHAKE_TIMEOUT_MS 10000
 
 void aaSdsFreeSecure(sds s);
@@ -596,6 +601,52 @@ sds aaFormatVRepl2String(int durable_only);
 sds aaFormatVRepl2StringForFlush(int promote_durable);
 void aaApplyAofLineageHeader(const char *vrepl, size_t vrepl_len, const char *vrepl2, size_t vrepl2_len);
 void aaOnDurableCommit(uint64_t committed_seq, int partial_err);
+
+typedef struct aaFullSyncForkOrigin {
+    aaShardId shard_id;
+    uint16_t deployment_id;
+    uint64_t end_offset;
+    uint64_t failover_epoch;
+    char active_replid[AA_REPLID_SIZE + 1];
+} aaFullSyncForkOrigin;
+
+typedef struct aaFullSyncSender {
+    struct client *peer;
+    pid_t child_pid;
+    int status_pipe_read_fd;
+    uint8_t status_buf[9];
+    size_t status_read;
+    int tmp_fd;
+    sds tmpfile;
+    uint64_t rdb_size;
+    uint64_t rdb_sent;
+    uint64_t sync_gen;
+    uint64_t self_end_offset;
+    aaShardId peer_shard_id;
+    uint16_t peer_deployment_id;
+    uint8_t slot_filter_bmp[AA_SLOT_BITMAP_BYTES];
+    int has_slot_filter;
+    aaFullSyncForkOrigin *fork_origins;
+    size_t fork_origin_count;
+    int header_sent;
+    sds header_buf;
+    size_t header_sent_bytes;
+    int aborted;
+    long long last_progress_mstime;
+    int tail_fd;
+    sds tail_tmpfile;
+    sds tail_buf;
+    uint64_t tail_bytes;
+    int tail_failed;
+} aaFullSyncSender;
+
+int aaHasActiveFullSyncChild(void);
+int aaFlushFullSyncTailSpool(aaFullSyncSender *s);
+void aaFlushAllFullSyncTailSpools(void);
+void aaCleanupTempFiles(void);
+void aaAbortActiveFullSyncSenders(void);
+int aaTryReapFullSyncChild(pid_t pid, int exitcode, int bysignal);
+void aaFullSyncPipeReadyHandler(aeEventLoop *el, int fd, void *privdata, int mask);
 void aaCommand(client *c);
 void psyncAACommand(client *c);
 

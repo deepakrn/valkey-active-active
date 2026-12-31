@@ -1555,7 +1555,7 @@ werr:
     return -1;
 }
 
-ssize_t rdbSaveDb(rio *rdb, int dbid, int rdbflags, int rdbver, long *key_counter) {
+ssize_t rdbSaveDb(rio *rdb, int dbid, int rdbflags, int rdbver, long *key_counter, const uint8_t *slot_filter_bmp) {
     ssize_t written = 0;
     ssize_t res;
     kvstoreIterator *kvs_it = NULL;
@@ -1589,8 +1589,10 @@ ssize_t rdbSaveDb(rio *rdb, int dbid, int rdbflags, int rdbver, long *key_counte
     written += res;
 
     /* Write the RESIZE DB opcode and slot-info hints. */
-    if ((res = rdbSaveDbSizeHints(rdb, db, 1)) < 0) goto werr;
-    written += res;
+    if (!slot_filter_bmp) {
+        if ((res = rdbSaveDbSizeHints(rdb, db, 1)) < 0) goto werr;
+        written += res;
+    }
 
     kvs_it = kvstoreIteratorInit(db->keys, HASHTABLE_ITER_SAFE | HASHTABLE_ITER_PREFETCH_VALUES | HASHTABLE_ITER_INCLUDE_IMPORTING);
     /* Iterate this DB writing every entry */
@@ -1598,6 +1600,10 @@ ssize_t rdbSaveDb(rio *rdb, int dbid, int rdbflags, int rdbver, long *key_counte
     while (kvstoreIteratorNext(kvs_it, &next)) {
         robj *o = next;
         sds keystr = objectGetKey(o);
+        if (slot_filter_bmp && server.cluster_enabled) {
+            int slot = (int)keyHashSlot(keystr, (int)sdslen(keystr));
+            if (!aaSlotBitmapTest(slot_filter_bmp, slot)) continue;
+        }
         robj key;
         long long expire;
         size_t rdb_bytes_before_key = rdb->processed_bytes;
@@ -1626,7 +1632,7 @@ ssize_t rdbSaveDb(rio *rdb, int dbid, int rdbflags, int rdbver, long *key_counte
     }
     kvstoreIteratorRelease(kvs_it);
     if (server.aa_enabled && rdbver >= RDB_VERSION_AA) {
-        ssize_t extra_written = aaRdbSaveDbExtras(rdb, db, rdbver, NULL);
+        ssize_t extra_written = aaRdbSaveDbExtras(rdb, db, rdbver, slot_filter_bmp);
         if (extra_written < 0) return -1;
         written += extra_written;
     }
@@ -1645,7 +1651,7 @@ werr:
  * When the function returns C_ERR and if 'error' is not NULL, the
  * integer pointed by 'error' is set to the value of errno just after the I/O
  * error. */
-static int rdbSaveRioInternal(int req, int rdbver, rio *rdb, int *error, int rdbflags, rdbSaveInfo *rsi) {
+static int rdbSaveRioInternal(int req, int rdbver, rio *rdb, int *error, int rdbflags, rdbSaveInfo *rsi, const uint8_t *slot_filter_bmp) {
     long key_counter = 0;
 
     if (rdbWriteHeader(rdb, req, rdbver, rdbflags, rsi) == C_ERR) goto werr;
@@ -1654,14 +1660,14 @@ static int rdbSaveRioInternal(int req, int rdbver, rio *rdb, int *error, int rdb
     if (!(req & REPLICA_REQ_RDB_EXCLUDE_DATA)) {
         /* Emit Active-Active origin lineage preamble (opcode 236) before any SELECTDB. */
         if (server.aa_enabled && rdbver >= RDB_VERSION_AA) {
-            if (aaRdbSaveOriginLineage(rdb, NULL) == C_ERR) goto werr;
+            if (aaRdbSaveOriginLineage(rdb, slot_filter_bmp) == C_ERR) goto werr;
         }
         /* RDB slot import info is encoded in a required opcode since exposing
          * importing slots is a consistency problem. */
         if (clusterRDBSaveSlotImports(rdb, rdbver) == C_ERR) goto werr;
         serverDb *db;
         forEachCreatedDb(db) {
-            if (rdbSaveDb(rdb, db->id, rdbflags, rdbver, &key_counter) == -1) goto werr;
+            if (rdbSaveDb(rdb, db->id, rdbflags, rdbver, &key_counter, slot_filter_bmp) == -1) goto werr;
         }
     }
 
@@ -1761,6 +1767,10 @@ static void rdbCompressionFree(rio *rdb, streamWriter *writer) {
  * rdbchecksum is disabled; the codec checksum is written only when rdbchecksum
  * is enabled. */
 int rdbSaveRio(compressionAlgo compression_algo, int req, int rdbver, rio *rdb, int *error, int rdbflags, rdbSaveInfo *rsi) {
+    return rdbSaveRioWithSlotFilter(compression_algo, req, rdbver, rdb, error, rdbflags, rsi, NULL);
+}
+
+int rdbSaveRioWithSlotFilter(compressionAlgo compression_algo, int req, int rdbver, rio *rdb, int *error, int rdbflags, rdbSaveInfo *rsi, const uint8_t *slot_filter_bmp) {
     streamWriter compression_writer;
     bool use_streaming_compression = compression_algo != ALGO_NONE && compression_algo != ALGO_LZF;
 
@@ -1779,7 +1789,7 @@ int rdbSaveRio(compressionAlgo compression_algo, int req, int rdbver, rio *rdb, 
         rdb->cksum = 0;
     }
 
-    int retval = rdbSaveRioInternal(req, rdbver, rdb, error, rdbflags, rsi);
+    int retval = rdbSaveRioInternal(req, rdbver, rdb, error, rdbflags, rsi, slot_filter_bmp);
     if (retval == C_OK && use_streaming_compression && streamWriterFinish(&compression_writer) == C_ERR) {
         rdb->flags |= RIO_FLAG_WRITE_ERROR;
         if (error) *error = EIO;
