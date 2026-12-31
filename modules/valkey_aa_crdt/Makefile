@@ -4,8 +4,9 @@ SAN_FLAGS ?= -fsanitize=address,undefined -fno-omit-frame-pointer -g -O1
 
 TEST_BINS = crdt_common_test
 TEST_BINS += crdt_pncounter_test
+TEST_BINS += crdt_unit_test
 
-.PHONY: test-common test-pncounter clean
+.PHONY: test-common test-pncounter test-unit clean
 
 crdt_common_test: crdt_common_test.c crdt_common.h ../../src/aa_contract.h
 	$(CC) -std=gnu11 -Wall -Wextra -Wstrict-prototypes -Werror $(SAN_FLAGS) \
@@ -20,6 +21,13 @@ crdt_pncounter_test: crdt_pncounter_test.c crdt_pncounter.c crdt_pncounter.h crd
 
 test-pncounter: crdt_pncounter_test
 	ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./crdt_pncounter_test
+
+crdt_unit_test: crdt_unit_test.c crdt_pncounter.c crdt_common.h ../../src/aa_contract.h
+	$(CC) -std=gnu11 -Wall -Wextra -Wstrict-prototypes -Werror $(SAN_FLAGS) \
+		crdt_unit_test.c crdt_pncounter.c -o $@ -lm
+
+test-unit: crdt_unit_test
+	ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./crdt_unit_test
 
 clean:
 	rm -f *.xo *.so $(TEST_BINS)

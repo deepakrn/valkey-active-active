@@ -100,6 +100,7 @@ typedef struct aaPNCounterGcOps {
 } aaPNCounterGcOps;
 
 aaPNCounter *pnCounterCreate(void);
+aaPNCounter *pnCounterClone(const aaPNCounter *src);
 void pnCounterFree(aaPNCounter *c);
 size_t pnCounterMemUsage(const aaPNCounter *c);
 size_t pnCounterSlotCount(const aaPNCounter *c);
@@ -141,6 +142,13 @@ int pnCounterApplyFloatStr(aaPNCounter *c,
                            uint64_t replid_tag,
                            crdtBuf *out_delta,
                            const char **err_msg);
+
+/* Encode/decode full state (for OP_CRDT_STATE and RDB save/load). Always writes v3; decodes v1, v2 & v3. */
+int pnCounterEncodeState(const aaPNCounter *c, crdtBuf *out);
+aaPNCounter *pnCounterDecodeState(const char *buf, size_t len);
+
+/* Causal reset epoch (DEL@200 vs INCR@250 / SET@105 vs INCR@110). Returns 1 if anything changed. */
+int pnCounterOnReset(aaPNCounter *c, uint64_t reset_hlc, uint16_t reset_deployment);
 
 /* Returns 1 if counter has zero surviving slots/base/archived state (still logically "0" if existing key). */
 int pnCounterIsEmptyAfterReset(const aaPNCounter *c);
