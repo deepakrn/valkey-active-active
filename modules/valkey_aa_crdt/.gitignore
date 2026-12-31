@@ -3,4 +3,5 @@
 crdt_common_test
 crdt_pncounter_test
 crdt_orset_test
+crdt_hash_test
 crdt_unit_test
