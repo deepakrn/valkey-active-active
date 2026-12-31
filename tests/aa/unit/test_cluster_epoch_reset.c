@@ -14,7 +14,9 @@
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include "server.h"
 
 #ifndef C_OK
@@ -38,6 +40,13 @@ static void test_config_epoch_bump_and_reset(void) {
     server.cluster = NULL;
     server.logfile = (char *)"";
     server.verbosity = LL_NOTHING;
+    server.aa_deployment_id = 1;
+    server.aa_origin_backlogs = listCreate();
+    char tmpdir[] = "/tmp/aa_epoch_reset_XXXXXX";
+    assert(mkdtemp(tmpdir) != NULL);
+    char lineage_path[128];
+    snprintf(lineage_path, sizeof(lineage_path), "%s/aa-lineage.conf", tmpdir);
+    server.aa_lineage_filename = lineage_path;
 
     /* Non-increasing epoch bump leaves aa_emitted_at_epoch intact. */
     server.aa_emitted_at_epoch = 1;
@@ -82,6 +91,11 @@ static void test_config_epoch_bump_and_reset(void) {
     assert(server.aa_emitted_at_epoch == 1);
     assert(aaOnClusterReset(1) == C_OK);
     assert(server.aa_emitted_at_epoch == 1);
+
+    unlink(lineage_path);
+    rmdir(tmpdir);
+    server.aa_lineage_filename = NULL;
+    aaFreeServerState();
 }
 
 int main(void) {
