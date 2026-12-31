@@ -13561,7 +13561,9 @@ void aaframeCommand(client *c) {
             }
             aaStampKeyMeta(restore_newval, eff_val_hlc, hdr.deployment_id, meta_flags);
             signalModifiedKey(NULL, db, key);
-            notifyKeyspaceEvent(NOTIFY_GENERIC, "restore", key, db->id);
+            if (!is_aof_replay) {
+                notifyKeyspaceEvent(NOTIFY_GENERIC, "restore", key, db->id);
+            }
             if (!is_aof_replay && !is_local_ha_repl) aaPropagateLocalOnly(db, sub_argv, sub_argc);
             server.aa_lww_remote_won_total++;
         }
@@ -13754,11 +13756,18 @@ static void aaPurgeSupersededInSlot(serverDb *db,
             robj *o = entry;
             aaKeyMeta *km = aaGetKeyMeta(o);
             if (!km || aaHlcCompare(km->hlc, km->deployment_id, flush_hlc, flush_reg) <= 0) {
+                sds ksds = objectGetKey(o);
+                sds key_dup = notify ? sdsdup(ksds) : NULL;
                 robj kobj;
-                initStaticStringObject(kobj, objectGetKey(o));
+                initStaticStringObject(kobj, ksds);
                 signalModifiedKey(NULL, db, &kobj);
                 dbSyncDelete(db, &kobj);
-                if (notify) notifyKeyspaceEvent(NOTIFY_GENERIC, "del", &kobj, db->id);
+                if (key_dup) {
+                    robj nkobj;
+                    initStaticStringObject(nkobj, key_dup);
+                    notifyKeyspaceEvent(NOTIFY_GENERIC, "del", &nkobj, db->id);
+                    sdsfree(key_dup);
+                }
             }
         }
         kvstoreReleaseHashtableIterator(it);
@@ -13815,11 +13824,17 @@ void aaPurgeSupersededInSlots(serverDb *db,
         }
         aaKeyMeta *km = aaGetKeyMeta(o);
         if (!km || aaHlcCompare(km->hlc, km->deployment_id, flush_hlc, flush_reg) <= 0) {
+            sds key_dup = notify ? sdsdup(ksds) : NULL;
             robj kobj;
             initStaticStringObject(kobj, ksds);
             signalModifiedKey(NULL, db, &kobj);
             dbSyncDelete(db, &kobj);
-            if (notify) notifyKeyspaceEvent(NOTIFY_GENERIC, "del", &kobj, db->id);
+            if (key_dup) {
+                robj nkobj;
+                initStaticStringObject(nkobj, key_dup);
+                notifyKeyspaceEvent(NOTIFY_GENERIC, "del", &nkobj, db->id);
+                sdsfree(key_dup);
+            }
         }
     }
     kvstoreIteratorRelease(it);
@@ -14589,7 +14604,11 @@ int aaMergeRdbEntry(serverDb *db,
         aaTtlMetaDelete(db, key, key_len);
     }
     signalModifiedKey(NULL, db, &keyobj);
-    notifyKeyspaceEvent(NOTIFY_STRING, "set", &keyobj, db->id);
+    if (val->type == OBJ_STRING) {
+        notifyKeyspaceEvent(NOTIFY_STRING, "set", &keyobj, db->id);
+    } else {
+        notifyKeyspaceEvent(NOTIFY_GENERIC, "restore", &keyobj, db->id);
+    }
     if (expiretime != -1) {
         notifyKeyspaceEvent(NOTIFY_GENERIC, "expire", &keyobj, db->id);
     }

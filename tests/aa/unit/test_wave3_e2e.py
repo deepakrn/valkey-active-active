@@ -41,6 +41,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from aa_testlib import (  # noqa: E402
     AA_OP_CRDT_DELTA,
+    AA_OP_DB_EPOCH,
     AA_OP_LWW_BLIND,
     MockAAPeerServer,
     RespClient,
@@ -698,17 +699,36 @@ def test_new_s10_keyspace_events_and_watch_with_aof() -> None:
                 after_dup = len([e for e in events if e[0] == "__keyspace@0__:dup_s"])
             assert after_dup == before_dup
 
-            # WATCH invalidation on remote FLUSHDB (survivor not aborted).
+            # WATCH invalidation on remote FLUSHDB (higher-HLC survivor not aborted).
+            u_surv = make_test_uuid(10)
+            u_flush = make_test_uuid(11)
+            now_ms = int(time.time() * 1000)
+            hdr_surv = pack_aaframe_hdr_v4(
+                AA_OP_LWW_BLIND, 10, 0, 0, hlc_pack(now_ms + 2000, 1), u_surv, 0, 1, 1, b"f" * 40
+            )
+            hdr_flush = pack_aaframe_hdr_v4(
+                AA_OP_DB_EPOCH, 11, 0, 0, hlc_pack(now_ms + 1000, 1), u_flush, 0, 1, 1, b"1" * 40
+            )
             with a.client() as ca, b.client() as cb_w, b.client() as cb_s:
                 ca.cmd("SET", "wk_stale", "old")
                 _wait_key(b, "wk_stale", "old")
+                with MockAAPeerServer(u_surv, peer_deployment_id=10, peer_replid="f" * 40) as inj_s:
+                    inj_s.attach(b)
+                    inj_s.send_frame("AAFRAME", hdr_surv, "SET", "wk_surv", "keep")
+                    _wait_key(b, "wk_surv", "keep")
                 cb_w.cmd("WATCH", "wk_stale")
-                cb_s.cmd("SET", "wk_surv", "keep")
-                ca.cmd("FLUSHDB")
-                wait_until(lambda: ("__keyspace@0__:wk_stale", "del") in events, timeout=10.0)
+                cb_s.cmd("WATCH", "wk_surv")
+                with MockAAPeerServer(u_flush, peer_deployment_id=11, peer_replid="1" * 40) as inj_f:
+                    inj_f.attach(b)
+                    inj_f.send_frame("AAFRAME", hdr_flush, "FLUSHDB")
+                    wait_until(lambda: ("__keyspace@0__:wk_stale", "del") in events, timeout=10.0)
                 cb_w.cmd("MULTI")
                 cb_w.cmd("SET", "wk_stale", "new")
                 assert cb_w.cmd("EXEC") is None
+                cb_s.cmd("MULTI")
+                cb_s.cmd("SET", "wk_surv", "keep2")
+                assert cb_s.cmd("EXEC") == ["OK"]
+                assert cb_s.cmd("GET", "wk_surv") == b"keep2"
 
             # WATCH invalidation on remote FLUSHALL.
             with a.client() as ca, b.client() as cb_w:

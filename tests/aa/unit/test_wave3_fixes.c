@@ -19,6 +19,7 @@
 #include <string.h>
 
 #include "server.h"
+#include "cluster.h"
 #include "aa.h"
 #include "hlc.h"
 
@@ -352,11 +353,99 @@ static void test_b14_hold_cap_max_one_unpause(void) {
     printf("  PASS b14_hold_cap_max_one_unpause\n");
 }
 
+static void add_key_with_hlc(serverDb *db, const char *k, const char *v, uint64_t hlc, uint16_t dep) {
+    robj *key = createStringObject(k, strlen(k));
+    robj *val = createStringObject(v, strlen(v));
+    dbAdd(db, key, &val);
+    robj *stored = dbFind(db, objectGetVal(key));
+    assert(stored != NULL);
+    aaStampKeyMeta(stored, hlc, dep, 0);
+    decrRefCount(key);
+}
+
+static void test_s10_purge_notify_no_uaf(void) {
+    init_env();
+    int prev_notify = server.notify_keyspace_events;
+    int prev_cluster = server.cluster_enabled;
+    extern hashtableType kvstoreChannelHashtableType;
+    extern dictType objToHashtableDictType;
+    extern hashtableType clientHashtableType;
+    if (!server.pubsub_channels) {
+        server.pubsub_channels = kvstoreCreate(&kvstoreChannelHashtableType, 0, KVSTORE_ALLOCATE_HASHTABLES_ON_DEMAND);
+    }
+    if (!server.pubsub_patterns) {
+        server.pubsub_patterns = dictCreate(&objToHashtableDictType);
+    }
+    if (!server.pubsubshard_channels) {
+        server.pubsubshard_channels = kvstoreCreate(&kvstoreChannelHashtableType, 0, KVSTORE_ALLOCATE_HASHTABLES_ON_DEMAND);
+    }
+    /* Register a dummy pattern so serverPubsubSubscriptionCount() > 0 and
+     * notifyKeyspaceEvent() actually reads the key SDS post-dbSyncDelete(). */
+    robj *dummy_pat = createStringObject("__keyspace@*__:purge_*", 22);
+    hashtable *dummy_clients = hashtableCreate(&clientHashtableType);
+    assert(dictAdd(server.pubsub_patterns, dummy_pat, dummy_clients) == DICT_OK);
+    server.notify_keyspace_events = NOTIFY_KEYSPACE | NOTIFY_KEYEVENT | NOTIFY_GENERIC;
+    server.cluster_enabled = 0;
+
+    /* Non-cluster path (aaPurgeSupersededInSlots). */
+    add_key_with_hlc(server.db[0], "purge_old", "v1", 100, 1);
+    add_key_with_hlc(server.db[0], "purge_keep", "v2", 300, 1);
+    aaPurgeSupersededInSlots(server.db[0], NULL, 200, 1, 1);
+    sds k_old = sdsnew("purge_old");
+    assert(dbFind(server.db[0], k_old) == NULL);
+    sdsfree(k_old);
+    sds k_keep = sdsnew("purge_keep");
+    assert(dbFind(server.db[0], k_keep) != NULL);
+    sdsfree(k_keep);
+
+    /* Cluster slot-bitmap path (aaPurgeSupersededInSlot). */
+    sds k_slot = sdsnew("slot_old");
+    unsigned int slot = keyHashSlot(k_slot, (int)sdslen(k_slot));
+    uint8_t slot_bmp[AA_SLOT_BITMAP_BYTES];
+    memset(slot_bmp, 0, sizeof(slot_bmp));
+    slot_bmp[slot >> 3] |= (uint8_t)(1U << (slot & 7));
+
+    server.cluster_enabled = 1;
+    serverDb *cdb = createDatabase(1);
+    add_key_with_hlc(cdb, "slot_old", "sv1", 100, 1);
+    add_key_with_hlc(cdb, "slot_keep", "sv2", 300, 1);
+    aaPurgeSupersededInSlots(cdb, slot_bmp, 200, 1, 1);
+    assert(dbFind(cdb, k_slot) == NULL);
+    sdsfree(k_slot);
+    sds k_skeep = sdsnew("slot_keep");
+    assert(dbFind(cdb, k_skeep) != NULL);
+    sdsfree(k_skeep);
+
+    /* Clean up cluster test DB and pubsub fixtures. */
+    aaFreeDb(cdb);
+    kvstoreRelease(cdb->keys);
+    kvstoreRelease(cdb->expires);
+    kvstoreRelease(cdb->keys_with_volatile_items);
+    dictRelease(cdb->blocking_keys);
+    dictRelease(cdb->blocking_keys_unblock_on_nokey);
+    dictRelease(cdb->ready_keys);
+    dictRelease(cdb->watched_keys);
+    if (cdb->uncommitted_keys) hashtableRelease(cdb->uncommitted_keys);
+    zfree(cdb);
+
+    dictRelease(server.pubsub_patterns);
+    server.pubsub_patterns = NULL;
+    kvstoreRelease(server.pubsub_channels);
+    server.pubsub_channels = NULL;
+    kvstoreRelease(server.pubsubshard_channels);
+    server.pubsubshard_channels = NULL;
+
+    server.cluster_enabled = prev_cluster;
+    server.notify_keyspace_events = prev_notify;
+    printf("  PASS s10_purge_notify_no_uaf\n");
+}
+
 int main(void) {
     test_s4_hlc_can_reserve_boundary_matrix();
     test_s3b_collect_mutated_keys_and_cleanup();
     test_b10_expired_key_tie_break();
     test_b14_hold_cap_max_one_unpause();
+    test_s10_purge_notify_no_uaf();
     aaFreeServerState();
     if (server.db && server.db[0]) {
         serverDb *db = server.db[0];
@@ -374,6 +463,6 @@ int main(void) {
         server.db = NULL;
         server.dbnum = 0;
     }
-    printf("PASS test_wave3_fixes (4/4 cases)\n");
+    printf("PASS test_wave3_fixes (5/5 cases)\n");
     return 0;
 }
