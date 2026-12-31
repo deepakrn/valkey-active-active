@@ -344,8 +344,25 @@ static void test_b4_replconf_aa_probe_handler(void) {
     replconfCommand(c);
     assert(c->bufpos >= 10 && strncmp(c->buf, "-AARETIRED", 10) == 0);
 
-    /* reply_off == 1 uses aaWritePeerProto (no crash, skips addReply path safely). */
+    /* Cross-deployment shard_id collision returns -DUPLICATE_SHARD_ID + close_after_reply. */
     kp->retired = 0;
+    kp->last_quorum_probe_mstime = 111;
+    unsigned long long prev_dups = server.aa_duplicate_shard_id_total;
+    robj *bad_dep = createStringObject("3", 1);
+    robj *orig_dep = argv[3];
+    argv[3] = bad_dep;
+    c->bufpos = 0;
+    c->flag.close_after_reply = 0;
+    replconfCommand(c);
+    assert(c->bufpos >= 19 && strncmp(c->buf, "-DUPLICATE_SHARD_ID", 19) == 0);
+    assert(c->flag.close_after_reply == 1);
+    assert(server.aa_duplicate_shard_id_total == prev_dups + 1);
+    assert(kp->last_quorum_probe_mstime == 111);
+    argv[3] = orig_dep;
+    decrRefCount(bad_dep);
+    c->flag.close_after_reply = 0;
+
+    /* reply_off == 1 uses aaWritePeerProto (no crash, skips addReply path safely). */
     c->flag.reply_off = 1;
     replconfCommand(c);
 
@@ -466,13 +483,38 @@ static void test_b7_and_m3_1_peer_del_and_dep0(void) {
     assert(kp->active_in_quorum == 1 && kp->reintegration_fenced == 0);
     assert(listLength(server.aa_peer_links) == 1);
 
-    /* Save succeeds -> fenced & link removed. */
+    /* Save succeeds -> fenced, link removed, pending_sync_gen cleared, in-flight FULLSYNC_AA aborted. */
+    kp->pending_sync_gen = 42;
+    client *fs_peer = make_fake_client();
+    aaFullSyncSender *fs = zcalloc(sizeof(*fs));
+    fs->peer = fs_peer;
+    fs->peer_shard_id = sid;
+    fs->child_pid = -1;
+    fs->tmp_fd = -1;
+    fs->tail_fd = -1;
+    fs->status_pipe_read_fd = -1;
+    fs->sync_gen = 42;
+    if (!fs_peer->aa) fs_peer->aa = zcalloc(sizeof(*fs_peer->aa));
+    fs_peer->aa->fullsync_sender = fs;
+    listAddNodeTail(server.aa_fullsync_senders, fs);
+    server.aa_active_fullsyncs = 1;
+
     char tmp_path[128];
     snprintf(tmp_path, sizeof(tmp_path), "/tmp/test_w2_b7_%d.conf", (int)getpid());
     reset_tmp_lineage_path(tmp_path);
     aaCommand(c);
     assert(kp->active_in_quorum == 0 && kp->reintegration_fenced == 1);
+    assert(kp->pending_sync_gen == 0);
     assert(listLength(server.aa_peer_links) == 0);
+    assert(listLength(server.aa_fullsync_senders) == 0);
+    assert(server.aa_active_fullsyncs == 0);
+    assert(fs_peer->flag.close_asap == 1);
+    assert(fs_peer->aa->fullsync_sender == NULL);
+    listNode *cln = listSearchKey(server.clients_to_close, fs_peer);
+    if (cln) listDelNode(server.clients_to_close, cln);
+    zfree(fs_peer->aa);
+    fs_peer->aa = NULL;
+    free_fake_client(fs_peer);
     unlink(tmp_path);
 
     for (int i = 0; i < 6; i++) decrRefCount(add_argv[i]);
@@ -590,11 +632,32 @@ static void test_b9_tail_spool_and_cleanup(void) {
     printf("[PASS] test_b9_tail_spool_and_cleanup\n");
 }
 
+static void test_b4_wait_probe_timeout_non_fenced(void) {
+    init_env();
+    server.aa_self_fenced_quorum_loss = 0;
+    aaPeerLink *link = zcalloc(sizeof(*link));
+    link->host = sdsnew("127.0.0.1");
+    link->port = 19998;
+    link->rdb_fd = -1;
+    link->state = AA_PEER_STATE_WAIT_PROBE;
+    link->probe_inflight = 1;
+    link->last_probe_sent = mstime() - AA_PEER_HANDSHAKE_TIMEOUT_MS - 1000;
+    listAddNodeTail(server.aa_peer_links, link);
+
+    extern void aaCron(void);
+    aaCron();
+    assert(link->state == AA_PEER_STATE_NONE);
+    assert(link->probe_inflight == 0);
+    assert(link->last_error != NULL && strcmp(link->last_error, "probe-timeout") == 0);
+    printf("[PASS] test_b4_wait_probe_timeout_non_fenced\n");
+}
+
 int main(void) {
     test_b3_aof_drain_monotonic();
     test_b4_quorum_heal_and_hysteresis();
     test_b4_reset_lineage_rollback_and_clear();
     test_b4_replconf_aa_probe_handler();
+    test_b4_wait_probe_timeout_non_fenced();
     test_b5_backlog_resize_and_waterfill();
     test_b7_and_m3_1_peer_del_and_dep0();
     test_b9_tail_spool_and_cleanup();

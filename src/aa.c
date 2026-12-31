@@ -6676,6 +6676,28 @@ static void aaPeerSyncHandler(connection *conn) {
                 aaPeerLinkResetConn(link);
                 return;
             }
+            aaKnownPeer *existing_kp = aaFindKnownPeer(&puuid);
+            if ((existing_kp && existing_kp->retired) || aaIsShardIdRetired(&puuid)) {
+                link->retired = 1;
+                link->next_connect_mstime = 0;
+                aaSetLinkError(link, existing_kp, "stream-retired");
+                serverLog(LL_WARNING, "AA: Peer %s:%d reported retired shard_id on aa-probe; stopping reconnects",
+                          link->host, link->port);
+                sdsfree(line);
+                aaPeerLinkResetConn(link);
+                return;
+            }
+            if (existing_kp && existing_kp->deployment_id != 0 && existing_kp->deployment_id != (uint16_t)pdep) {
+                server.aa_duplicate_shard_id_total++;
+                long long bo = aaNextJitteredBackoff(&link->auth_backoff_ms);
+                link->next_connect_mstime = mstime() + bo;
+                aaSetLinkError(link, existing_kp, "duplicate-shard-id");
+                serverLog(LL_WARNING, "AA: Rejecting aa-probe from %s:%d due to cross-deployment duplicate shard_id",
+                          link->host, link->port);
+                sdsfree(line);
+                aaPeerLinkResetConn(link);
+                return;
+            }
             mstime_t now = mstime();
             if (hlcReceive(&server.aa_clock, phlc, now, server.aa_max_clock_skew_ms, NULL) != C_OK) {
                 static mstime_t last_probe_skew_warn = 0;
@@ -6697,7 +6719,7 @@ static void aaPeerSyncHandler(connection *conn) {
             link->has_peer_uuid = 1;
             link->peer_deployment_id = (uint16_t)pdep;
             aaKnownPeer *kp = aaGetOrCreateKnownPeerEx(&link->peer_shard_id, link->peer_deployment_id, 0, AA_KP_CAP_HARD);
-            if (kp && !kp->retired) {
+            if (kp && !kp->retired && kp->deployment_id == (uint16_t)pdep) {
                 kp->last_quorum_probe_mstime = now;
             }
             link->has_hlc_probed = 1;
@@ -9729,9 +9751,21 @@ void aaCron(void) {
                                          ? link->next_connect_mstime
                                          : (link->last_connect_try + 500);
                 if (now >= ready_at) aaConnectPeerLink(link);
-            } else if (!link->retired && link->state == AA_PEER_STATE_WAIT_PROBE &&
-                       !link->probe_inflight && link->conn) {
-                (void)aaSendPeerPsyncOrFullsync(link, link->conn);
+            } else if (!link->retired && link->state == AA_PEER_STATE_WAIT_PROBE) {
+                if (link->probe_inflight) {
+                    if (link->last_probe_sent > 0 &&
+                        (now - link->last_probe_sent) > AA_PEER_HANDSHAKE_TIMEOUT_MS) {
+                        long long bo = aaNextJitteredBackoff(&link->auth_backoff_ms);
+                        link->next_connect_mstime = now + bo;
+                        aaSetLinkError(link, aaFindKnownPeerForLink(link), "probe-timeout");
+                        serverLog(LL_WARNING,
+                                  "AA: Peer %s:%d aa-probe timed out after %lld ms",
+                                  link->host, link->port, (long long)(now - link->last_probe_sent));
+                        aaPeerLinkResetConn(link);
+                    }
+                } else if (link->conn) {
+                    (void)aaSendPeerPsyncOrFullsync(link, link->conn);
+                }
             } else if (!link->retired &&
                        link->state >= AA_PEER_STATE_CONNECTING &&
                        link->state <= AA_PEER_STATE_WAIT_PSYNC) {
@@ -10632,6 +10666,28 @@ void aaCommand(client *c) {
                 }
             }
             if (snap_cnt > 0) {
+                for (size_t i = 0; i < snap_cnt; i++) {
+                    snaps[i].kp->pending_sync_gen = 0;
+                }
+                /* Abort in-flight FULLSYNC_AA senders for newly fenced peers so they
+                 * cannot finish streaming and enter aa_outbound_peers post-fence. */
+                if (server.aa_fullsync_senders) {
+                    listIter fsli;
+                    listNode *fsln;
+                    listRewind(server.aa_fullsync_senders, &fsli);
+                    while ((fsln = listNext(&fsli)) != NULL) {
+                        aaFullSyncSender *s = fsln->value;
+                        if (!s || s->aborted) continue;
+                        for (size_t i = 0; i < snap_cnt; i++) {
+                            if (aaShardIdEq(&s->peer_shard_id, &snaps[i].kp->shard_id)) {
+                                client *peer = s->peer;
+                                aaFullSyncSenderDestroy(s, AA_FS_KILL_ASYNC);
+                                if (peer && !peer->flag.close_asap) freeClientAsync(peer);
+                                break;
+                            }
+                        }
+                    }
+                }
                 /* Disconnect stale pre-fence outbound push streams for newly fenced peers
                  * so they reconnect and complete FULLSYNC_AA + matching sync-gen ack. */
                 if (server.aa_outbound_peers) {
@@ -14592,6 +14648,7 @@ static void aaFullSyncSendChunkHandler(connection *conn) {
     /* Snapshot fully transmitted; detach write handler before backlog catch-up & online promotion. */
     connSetWriteHandler(conn, NULL);
     aaKnownPeer *kp = aaShardIdIsValid(&s->peer_shard_id) ? aaFindKnownPeer(&s->peer_shard_id) : NULL;
+    uint64_t fs_sync_gen = s->sync_gen;
     uint16_t peer_reg = kp && kp->deployment_id ? kp->deployment_id : (peer->aa ? peer->aa->peer_deployment_id : 0);
     int replay_ok = aaReplayFromForkSnapshot(s, peer, kp, peer_reg);
     char peer_uuid_str[AA_SHARD_ID_STR_MAX + 1];
@@ -14609,9 +14666,9 @@ static void aaFullSyncSendChunkHandler(connection *conn) {
         }
         return;
     }
-    if (kp && kp->retired) {
-        serverLog(LL_WARNING, "AA: Peer shard_id=%s retired during FULLSYNC_AA; closing outbound stream",
-                  peer_uuid_str);
+    if (kp && (kp->retired || (kp->reintegration_fenced && fs_sync_gen == 0))) {
+        serverLog(LL_WARNING, "AA: Peer shard_id=%s %s during FULLSYNC_AA; closing outbound stream",
+                  peer_uuid_str, kp->retired ? "retired" : "fenced");
         freeClientAsync(peer);
         return;
     }

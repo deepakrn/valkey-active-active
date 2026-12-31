@@ -2236,6 +2236,19 @@ void replconfCommand(client *c) {
             else addReplyProto(c, ret_msg, sizeof(ret_msg) - 1);
             return;
         }
+        if (pkp && pkp->deployment_id != 0 && pkp->deployment_id != (uint16_t)probe_dep) {
+            server.aa_duplicate_shard_id_total++;
+            char sid_str[AA_SHARD_ID_STR_MAX + 1];
+            aaShardIdToStr(&probe_sid, sid_str);
+            serverLog(LL_WARNING,
+                      "AA: Rejecting REPLCONF aa-probe due to cross-deployment duplicate shard_id=%s deployment=%lld",
+                      sid_str, probe_dep);
+            static const char dup_msg[] = "-DUPLICATE_SHARD_ID cross-deployment shard_id collision\r\n";
+            if (c->flag.reply_off) aaWritePeerProto(c, dup_msg, sizeof(dup_msg) - 1);
+            else addReplyProto(c, dup_msg, sizeof(dup_msg) - 1);
+            c->flag.close_after_reply = 1;
+            return;
+        }
         if (pkp && pkp->deployment_id == (uint16_t)probe_dep) {
             /* Update inbound probe timestamp only after principal + identity match. */
             pkp->last_quorum_probe_mstime = mstime();

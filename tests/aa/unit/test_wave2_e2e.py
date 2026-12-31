@@ -835,6 +835,173 @@ def test_new_s15_pitr_restore_mode_a_b_and_escapes() -> None:
     print("[PASS] test_new_s15_pitr_restore_mode_a_b_and_escapes")
 
 
+def test_review_rework_wait_probe_client_guards() -> None:
+    """FM-W2-1 client side: WAIT_PROBE rejects cross-deployment collision & retired shard_id before hlcReceive."""
+    def start_probe_mock(reply_sid: str, reply_dep: int, reply_hlc: int) -> tuple[socket.socket, int, threading.Event, threading.Event]:
+        hit = threading.Event()
+        stop = threading.Event()
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(4)
+        port = srv.getsockname()[1]
+
+        def read_cmd(cli: socket.socket, rbuf: bytearray) -> list[bytes] | None:
+            def need(n: int) -> bool:
+                while len(rbuf) < n:
+                    ch = cli.recv(4096)
+                    if not ch:
+                        return False
+                    rbuf.extend(ch)
+                return True
+
+            def eol(p: int) -> int | None:
+                while True:
+                    idx = rbuf.find(b"\r\n", p)
+                    if idx != -1:
+                        return idx
+                    ch = cli.recv(4096)
+                    if not ch:
+                        return None
+                    rbuf.extend(ch)
+
+            if not need(1):
+                return None
+            if rbuf[0:1] != b"*":
+                e = eol(0)
+                if e is None:
+                    return None
+                out = [bytes(rbuf[:e])]
+                del rbuf[:e + 2]
+                return out
+            e0 = eol(0)
+            if e0 is None:
+                return None
+            argc = int(rbuf[1:e0])
+            pos = e0 + 2
+            args: list[bytes] = []
+            for _ in range(argc):
+                if not need(pos + 1) or rbuf[pos:pos + 1] != b"$":
+                    return None
+                le = eol(pos)
+                if le is None:
+                    return None
+                bl = int(rbuf[pos + 1:le])
+                pos = le + 2
+                if not need(pos + bl + 2):
+                    return None
+                args.append(bytes(rbuf[pos:pos + bl]))
+                pos += bl + 2
+            del rbuf[:pos]
+            return args
+
+        def serve() -> None:
+            srv.settimeout(0.2)
+            while not stop.is_set():
+                try:
+                    cli, _ = srv.accept()
+                except OSError:
+                    continue
+                try:
+                    rbuf = bytearray()
+                    while not stop.is_set():
+                        cmd = read_cmd(cli, rbuf)
+                        if not cmd:
+                            break
+                        op = cmd[0].upper()
+                        if op == b"PING":
+                            cli.sendall(b"+PONG\r\n")
+                        elif op == b"REPLCONF" and len(cmd) >= 2 and cmd[1].lower() == b"aa-probe":
+                            hit.set()
+                            cli.sendall(f"+OK {reply_sid} {reply_dep} 1 {reply_hlc}\r\n".encode())
+                            break
+                        elif op == b"REPLCONF":
+                            cli.sendall(b"+OK\r\n")
+                        else:
+                            cli.sendall(b"-ERR unexpected\r\n")
+                            break
+                except OSError:
+                    pass
+                finally:
+                    cli.close()
+
+        threading.Thread(target=serve, daemon=True).start()
+        return srv, port, hit, stop
+
+    with tempfile.TemporaryDirectory(prefix="w2_probe_guard_") as td:
+        da, db = Path(td) / "a", Path(td) / "b"
+        a = ValkeyNode(data_dir=da, deployment_id=1).start()
+        b = ValkeyNode(data_dir=db, deployment_id=2).start()
+        retired_uuid = make_test_uuid(99)
+        try:
+            connect_mesh([a, b])
+            b_uuid = _info_aa(b)["aa_shard_id"]
+            with a.client() as ca, b.client() as cb:
+                ca.cmd("SET", "seed", "1")
+                _wait_key(b, "seed", "1")
+                cb.cmd("SET", "seed_b", "2")
+                _wait_key(a, "seed_b", "2")
+                wait_until(
+                    lambda: "deployment=2" in str(ca.cmd("AA", "PEER", "LIST")),
+                    timeout=5.0,
+                    desc="A records B deployment=2 in known peers",
+                )
+                # Fence B so RDB 236 restores B's known-peer entry (deployment=2) on cold boot.
+                ca.cmd("AA", "PEER", "DEL", "127.0.0.1", b.port)
+                ca.cmd("AA", "PEER", "ADD", "127.0.0.1", alloc_free_port(), retired_uuid)
+                ca.cmd("AA", "STREAM", "RETIRE", retired_uuid)
+                ca.cmd("BGSAVE")
+            wait_until(lambda: _info_sec(a, "persistence").get("rdb_bgsave_in_progress") == "0", timeout=5.0)
+        finally:
+            a.stop()
+            b.stop()
+
+        # Case 1: cross-deployment shard_id collision on fresh link (peer_deployment_id == 0).
+        fut_hlc = hlc_pack(int(time.time() * 1000) + 4000, 1)
+        srv1, port1, hit1, stop1 = start_probe_mock(b_uuid, 3, fut_hlc)
+        a_col = ValkeyNode(
+            data_dir=da, port=a.port, deployment_id=1,
+            extra_args=["--aa-restore-rotate-lineage", "yes", "--aa-cluster-peers", f"127.0.0.1:{port1}"],
+        ).start()
+        try:
+            assert hit1.wait(timeout=10.0), "mock 1 did not receive REPLCONF aa-probe"
+            wait_until(lambda: int(_info_aa(a_col).get("aa_duplicate_shard_id_total", "0")) >= 1, timeout=5.0)
+            info1 = _info_aa(a_col)
+            assert info1.get("aa_restore_awaiting_hlc_sync") == "1"
+            assert int(info1.get("last_hlc", "0")) < fut_hlc
+            with a_col.client() as ca:
+                assert "last_error=duplicate-shard-id" in str(ca.cmd("AA", "PEER", "LIST"))
+        finally:
+            stop1.set()
+            srv1.close()
+            a_col.stop()
+
+        # Case 2: retired shard_id on fresh link (peer_deployment_id == 0) stops reconnects & skips hlcReceive.
+        fut_hlc2 = hlc_pack(int(time.time() * 1000) + 4000, 2)
+        srv2, port2, hit2, stop2 = start_probe_mock(retired_uuid, 2, fut_hlc2)
+        a_ret = ValkeyNode(
+            data_dir=da, port=a.port, deployment_id=1,
+            extra_args=["--aa-restore-rotate-lineage", "yes", "--aa-cluster-peers", f"127.0.0.1:{port2}"],
+        ).start()
+        try:
+            assert hit2.wait(timeout=10.0), "mock 2 did not receive REPLCONF aa-probe"
+
+            def retired_seen() -> bool:
+                with a_ret.client() as ca:
+                    txt = str(ca.cmd("AA", "PEER", "LIST"))
+                    return "retired=1" in txt and "last_error=stream-retired" in txt
+
+            wait_until(retired_seen, timeout=5.0, desc="WAIT_PROBE retired shard_id rejected")
+            info2 = _info_aa(a_ret)
+            assert info2.get("aa_restore_awaiting_hlc_sync") == "1"
+            assert int(info2.get("last_hlc", "0")) < fut_hlc2
+        finally:
+            stop2.set()
+            srv2.close()
+            a_ret.stop()
+    print("[PASS] test_review_rework_wait_probe_client_guards")
+
+
 if __name__ == "__main__":
     test_new_b3_appendfsync_and_stop_drain()
     test_new_b4_quorum_probe_heal_and_typo_uuid()
@@ -844,4 +1011,5 @@ if __name__ == "__main__":
     test_new_b9_multifork_cow_and_sigkill_cleanup()
     test_new_s7_bad_dbid_relay_and_aof_abort()
     test_new_s15_pitr_restore_mode_a_b_and_escapes()
+    test_review_rework_wait_probe_client_guards()
     print("ALL WAVE 2 PYTHON E2E TESTS PASSED")

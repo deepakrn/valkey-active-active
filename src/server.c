@@ -9168,10 +9168,7 @@ __attribute__((weak)) int main(int argc, char **argv) {
             int64_t now_ms = mstime();
             uint64_t floor_hlc = (now_ms > 0) ? ((uint64_t)now_ms << 16) : 0;
             if (floor_hlc > server.aa_clock.last_hlc) {
-                uint64_t max_hlc = (server.aa_max_clock_skew_ms >= 0)
-                                       ? (((uint64_t)now_ms + (uint64_t)server.aa_max_clock_skew_ms) << 16)
-                                       : floor_hlc;
-                server.aa_clock.last_hlc = (floor_hlc <= max_hlc) ? floor_hlc : max_hlc;
+                server.aa_clock.last_hlc = floor_hlc;
             }
             if (has_non_retired_peer) {
                 server.aa_restore_awaiting_hlc_sync = 1;
