@@ -894,13 +894,13 @@ int redis_check_rdb(char *rdbfilename, FILE *fp) {
                     goto err;
                 }
                 uint16_t preg = vcrGetLE16(pb + AA_SHARD_ID_WIRE_BYTES);
-                if (preg == 0 || preg > 65534) {
-                    rdbCheckError("Invalid AA lineage peer deployment_id %u", (unsigned)preg);
-                    goto err;
-                }
                 size_t flg_off = AA_SHARD_ID_WIRE_BYTES + 2 + 8;
                 if (pb[flg_off] > 1 || pb[flg_off + 1] > 1 || pb[flg_off + 2] > 1) {
                     rdbCheckError("Invalid AA lineage peer boolean flags at index %u", (unsigned)i);
+                    goto err;
+                }
+                if (preg > 65534 || (preg == 0 && pb[flg_off + 2] != 1)) {
+                    rdbCheckError("Invalid AA lineage peer deployment_id %u", (unsigned)preg);
                     goto err;
                 }
             }

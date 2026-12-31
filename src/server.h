@@ -2777,6 +2777,9 @@ struct valkeyServer {
     int aa_self_fence_on_quorum_loss;
     int aa_self_fenced_quorum_loss;
     long long aa_quorum_loss_since_mstime;
+    long long aa_quorum_heal_since_mstime;
+    int aa_restore_rotate_lineage;
+    int aa_restore_awaiting_hlc_sync;
     int aa_gc_drain_in_progress;
     long long aa_last_eject_mstime;
     uint64_t aa_slot_fence_seq;
@@ -2785,6 +2788,8 @@ struct valkeyServer {
     struct aaIncrRdbLoadState *aa_incr_load;
     uint64_t aa_fenced_drops_total;
     int aa_active_fullsyncs;
+    size_t aa_fullsync_last_cow_size;
+    size_t aa_fullsync_current_cow_peak;
     list *aa_fullsync_senders;
     int aa_sim_fsync_hold;
     unsigned long long aa_dedup_max_entries;
@@ -2800,6 +2805,7 @@ struct valkeyServer {
     uint64_t aa_fullsync_backlog_evicted_total;
     uint64_t aa_known_peers_cap_reject_total;
     uint64_t aa_acked_origins_cap_reject_total;
+    uint64_t aa_dropped_bad_dbid_total;
     int aa_lineage_save_dirty;
     uint64_t aa_global_hlc_flush;
     uint16_t aa_global_flush_deployment;
@@ -3832,6 +3838,7 @@ void aofRemoveTempFile(pid_t childpid, int from_signal);
 int rewriteAppendOnlyFileBackground(void);
 int loadAppendOnlyFiles(aofManifest *am);
 void stopAppendOnly(void);
+void aofMarkAaBatchesDrained(uint64_t seq);
 int startAppendOnly(void);
 int restartAOFWithSyncRdb(void);
 void backgroundRewriteDoneHandler(int exitcode, int bysignal);

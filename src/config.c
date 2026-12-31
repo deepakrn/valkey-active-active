@@ -2776,6 +2776,12 @@ static int updateAaDedupMaxEntries(const char **err) {
     return 1;
 }
 
+static int updateAaBacklogLimits(const char **err) {
+    UNUSED(err);
+    aaApplyBacklogLimits();
+    return 1;
+}
+
 static int updateMaxmemory(const char **err) {
     UNUSED(err);
     if (server.maxmemory) {
@@ -2918,6 +2924,10 @@ int updateAppendFsync(const char **err) {
          * between updates to `fsynced_reploff_pending` done in the main thread and those done on the
          * worker thread. */
         bioDrainWorker(BIO_AOF_FSYNC);
+    } else if (server.aa_enabled && server.aof_state != AOF_OFF && !server.aa_sim_fsync_hold) {
+        /* Drain held outbound batches FIFO when leaving fsync-gated mode. */
+        aofMarkAaBatchesDrained(server.aa_aof_batch_seq_next);
+        aaOnDurableCommit(server.aa_aof_batch_seq_next, 0);
     }
     /* Reply-blocking requires bio-aof-offload-enabled, appendfsync always and
      * AOF on, so toggling appendfsync may enable or disable it. */
@@ -3697,6 +3707,7 @@ standardConfig static_configs[] = {
     createBoolConfig("aa-unsafe-nx-predicates", NULL, MODIFIABLE_CONFIG, server.aa_unsafe_nx_predicates, 0, NULL, NULL),
     createBoolConfig("aa-debug-sim-fenced", "aa-sim-fenced", MODIFIABLE_CONFIG | HIDDEN_CONFIG | DEBUG_CONFIG, server.aa_debug_sim_fenced, 0, isValidAaDebugSimFenced, updateAaDebugSimFenced),
     createBoolConfig("aa-allow-insecure-plaintext", NULL, IMMUTABLE_CONFIG | PROTECTED_CONFIG, server.aa_allow_insecure_plaintext, 0, NULL, NULL),
+    createBoolConfig("aa-restore-rotate-lineage", NULL, IMMUTABLE_CONFIG | PROTECTED_CONFIG, server.aa_restore_rotate_lineage, 0, NULL, NULL),
     createBoolConfig("aa-sim-fsync-hold", NULL, MODIFIABLE_CONFIG | HIDDEN_CONFIG | DEBUG_CONFIG, server.aa_sim_fsync_hold, 0, NULL, updateAaSimFsyncHold),
 
     /* String Configs */
@@ -3878,8 +3889,8 @@ standardConfig static_configs[] = {
     createULongLongConfig("maxmemory", NULL, MODIFIABLE_CONFIG, 0, ULLONG_MAX, server.maxmemory, 0, MEMORY_CONFIG, NULL, updateMaxmemory),
     createULongLongConfig("cluster-link-sendbuf-limit", NULL, MODIFIABLE_CONFIG, 0, ULLONG_MAX, server.cluster_link_msg_queue_limit_bytes, 0, MEMORY_CONFIG, NULL, NULL),
     createULongLongConfig("aa-max-tombstone-bytes", NULL, MODIFIABLE_CONFIG, 0, ULLONG_MAX, server.aa_max_tombstone_bytes, 268435456ULL, MEMORY_CONFIG, NULL, NULL),
-    createULongLongConfig("aa-origin-backlog-size", NULL, MODIFIABLE_CONFIG, 1024, ULLONG_MAX, server.aa_origin_backlog_size, AA_ORIGIN_BACKLOG_SIZE_DEFAULT, MEMORY_CONFIG, NULL, NULL),
-    createULongLongConfig("aa-max-total-backlog-bytes", NULL, MODIFIABLE_CONFIG, 1024, ULLONG_MAX, server.aa_max_total_backlog_bytes, AA_MAX_TOTAL_BACKLOG_BYTES_DEFAULT, MEMORY_CONFIG, NULL, NULL),
+    createULongLongConfig("aa-origin-backlog-size", NULL, MODIFIABLE_CONFIG, 1024, ULLONG_MAX, server.aa_origin_backlog_size, AA_ORIGIN_BACKLOG_SIZE_DEFAULT, MEMORY_CONFIG, NULL, updateAaBacklogLimits),
+    createULongLongConfig("aa-max-total-backlog-bytes", NULL, MODIFIABLE_CONFIG, 1024, ULLONG_MAX, server.aa_max_total_backlog_bytes, AA_MAX_TOTAL_BACKLOG_BYTES_DEFAULT, MEMORY_CONFIG, NULL, updateAaBacklogLimits),
     createULongLongConfig("aa-max-fullsync-rdb-bytes", NULL, MODIFIABLE_CONFIG, 1, ULLONG_MAX, server.aa_max_fullsync_rdb_bytes, AA_MAX_FULLSYNC_RDB_BYTES_DEFAULT, MEMORY_CONFIG, NULL, NULL),
     createULongLongConfig("aa-max-outbound-hold-bytes", NULL, MODIFIABLE_CONFIG, 0, ULLONG_MAX, server.aa_max_outbound_hold_bytes, AA_MAX_OUTBOUND_HOLD_BYTES_DEFAULT, MEMORY_CONFIG, NULL, NULL),
     createULongLongConfig("aa-dedup-max-entries", NULL, MODIFIABLE_CONFIG, 1024, AA_DEDUP_MAX_ENTRIES_LIMIT, server.aa_dedup_max_entries, AA_DEDUP_MAX_ENTRIES_DEFAULT, INTEGER_CONFIG, NULL, updateAaDedupMaxEntries),

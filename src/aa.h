@@ -107,6 +107,7 @@ typedef struct aaGcHorizon {
 } aaGcHorizon;
 void aaGcNoteFoldIncompleteKey(void);
 
+int aaIsHardFenced(void);
 int aaIsNodeFenced(void);
 void aaMarkPeerForceFullsyncDirty(void);
 int aaIsTopologyFenced(void);
@@ -130,6 +131,10 @@ void aaAfterCommandCall(struct client *c, long long dirty_delta, int propagate_f
 void aaPropagateLocalOnly(struct serverDb *db, robj **argv, int argc);
 #define AA_PULL_PAUSE_HOLD_CAP (1U << 0)
 #define AA_PULL_PAUSE_OOM (1U << 1)
+#define AA_PULL_PAUSE_FENCED (1U << 2)
+#define AA_QUORUM_HEAL_STABLE_MS 2000
+#define AA_TAIL_SPOOL_FLUSH_THRESHOLD 65536U
+#define AA_TAIL_SPOOL_BUF_MAX 4194304U
 #define AA_PEER_HANDSHAKE_TIMEOUT_MS 10000
 
 void aaSdsFreeSecure(sds s);
@@ -279,6 +284,8 @@ aaOriginBacklog *aaFindOriginBacklog(const aaShardId *shard_uuid);
 aaOriginBacklog *aaGetOrCreateOriginBacklog(const aaShardId *shard_uuid, uint16_t deployment_id);
 int aaBacklogMatchesLineage(const aaOriginBacklog *b, const char *replid, uint64_t epoch, uint64_t off);
 int aaBacklogHasBoundary(const aaOriginBacklog *b, uint64_t off);
+void aaResizeBacklogRing(aaOriginBacklog *b, size_t target_cap);
+void aaApplyBacklogLimits(void);
 void aaBacklogAppendSetEx(const aaShardId *shard_uuid,
                           uint16_t deployment_id,
                           const char *data,
@@ -480,6 +487,7 @@ typedef struct aaKnownPeer {
     uint64_t last_acked_hlc;
     long long last_ack_mstime;
     long long last_direct_ack_recv_mstime; /* Updated strictly in aaRecordPeerAck(), never handshake */
+    long long last_quorum_probe_mstime;    /* Updated strictly on verified REPLCONF aa-probe */
     int active_in_quorum;
     int reintegration_fenced;
     int retired;
@@ -516,7 +524,9 @@ typedef enum aaPeerConnState {
     AA_PEER_STATE_RECV_RDB,
     AA_PEER_STATE_WAIT_LOAD_SLOT,
     AA_PEER_STATE_LOADING_RDB,
-    AA_PEER_STATE_ONLINE
+    AA_PEER_STATE_ONLINE,
+    /* Append new state at end so AA_PEER_STATE_ONLINE stays 9 across CLI/tests. */
+    AA_PEER_STATE_WAIT_PROBE
 } aaPeerConnState;
 
 typedef struct aaPeerLink {
@@ -536,6 +546,10 @@ typedef struct aaPeerLink {
     sds rdb_tmpfile;
     int force_fullsync;
     int has_synced_once;
+    int has_hlc_probed;
+    int probe_inflight;
+    long long last_probe_sent;
+    long long last_probe_recv;
     long long last_connect_try;
     long long next_connect_mstime;
     long long auth_backoff_ms;
@@ -682,8 +696,9 @@ typedef struct aaFullSyncSender {
     struct client *peer;
     pid_t child_pid;
     int status_pipe_read_fd;
-    uint8_t status_buf[9];
+    uint8_t status_buf[17];
     size_t status_read;
+    size_t cow_bytes;
     int tmp_fd;
     sds tmpfile;
     uint64_t rdb_size;
@@ -703,10 +718,17 @@ typedef struct aaFullSyncSender {
     long long last_progress_mstime;
     int tail_fd;
     sds tail_tmpfile;
+    sds tail_buf;
     uint64_t tail_bytes;
     int tail_failed;
 } aaFullSyncSender;
 
+int aaHasActiveFullSyncChild(void);
+int aaFlushFullSyncTailSpool(aaFullSyncSender *s);
+void aaFlushAllFullSyncTailSpools(void);
+void aaCleanupTempFiles(void);
+void aaMaybeClearRestoreAwaitingHlcSync(void);
+int aaOnNonSyncReloadLineageRotate(const char *reason);
 void aaAbortActiveFullSyncSenders(void);
 int aaTryReapFullSyncChild(pid_t pid, int exitcode, int bysignal);
 void fullsyncAACommand(struct client *c);

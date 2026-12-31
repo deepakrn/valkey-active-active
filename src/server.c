@@ -2014,6 +2014,7 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
 
     /* Release keys from bgIteration before processing unblocked clients. */
     bgIteration_beforeSleep();
+    if (server.aa_enabled) aaFlushAllFullSyncTailSpools();
     /* Handle blocked clients.
      * must be done before flushAppendOnlyFile, in case of appendfsync=always,
      * since the unblocked clients may write data. */
@@ -4972,9 +4973,15 @@ int processCommand(client *c) {
     const int obey_client = mustObeyClient(c);
 
     /* Fenced primary disconnects/pauses ICR_PEER and ASM import links via freeClientAsync
-     * (never emits -ERR onto c->flag.reply_off streams). */
+     * (never emits -ERR onto c->flag.reply_off streams). During recoverable quorum
+     * self-fence, keep icr_peer control commands (REPLCONF/PING/QUIT) alive so probes heal. */
     if (server.aa_enabled && aaIsNodeFenced() &&
-        (c->flag.icr_peer || c->slot_migration_job != NULL)) {
+        (c->slot_migration_job != NULL ||
+         (c->flag.icr_peer &&
+          (aaIsHardFenced() ||
+           (c->cmd->proc != replconfCommand &&
+            c->cmd->proc != pingCommand &&
+            c->cmd->proc != quitCommand))))) {
         server.aa_fenced_drops_total++;
         freeClientAsync(c);
         return C_ERR;
@@ -5316,6 +5323,23 @@ int processCommand(client *c) {
             static const char dup_err[] = "-DUPLICATE_SHARD_ID intra-deployment multi-primary\r\n";
             addReplyProto(c, dup_err, sizeof(dup_err) - 1);
         }
+        c->cmd->rejected_calls++;
+        c->duration = 0;
+        return C_OK;
+    }
+
+    if (server.aa_enabled && server.aa_restore_awaiting_hlc_sync &&
+        !c->flag.icr_peer && !c->flag.primary && !c->slot_migration_job &&
+        c->id != CLIENT_ID_AOF &&
+        c->cmd->proc != aaCommand && c->cmd->proc != clusterCommand &&
+        c->cmd->proc != configSetCommand && c->cmd->proc != configRewriteCommand &&
+        c->cmd->proc != replconfCommand &&
+        (is_exec || is_write_command || is_may_replicate_command ||
+         c->cmd->proc == evalCommand || c->cmd->proc == evalShaCommand ||
+         c->cmd->proc == fcallCommand)) {
+        if (is_exec) discardTransaction(c);
+        static const char hlc_err[] = "-TRYAGAIN AA restore awaiting initial peer HLC sync\r\n";
+        addReplyProto(c, hlc_err, sizeof(hlc_err) - 1);
         c->cmd->rejected_calls++;
         c->duration = 0;
         return C_OK;
@@ -7354,7 +7378,11 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 "aof_last_cow_size:%zu\r\n", server.stat_aof_cow_bytes,
                 "module_fork_in_progress:%d\r\n", server.child_type == CHILD_TYPE_MODULE,
                 "module_fork_last_cow_size:%zu\r\n", server.stat_module_cow_bytes,
-                "slot_migration_fork_in_progress:%d\r\n", server.child_type == CHILD_TYPE_SLOT_MIGRATION));
+                "slot_migration_fork_in_progress:%d\r\n", server.child_type == CHILD_TYPE_SLOT_MIGRATION,
+                "aa_fullsync_in_progress:%d\r\n", aaHasActiveFullSyncChild(),
+                "aa_fullsync_active_count:%d\r\n", server.aa_active_fullsyncs,
+                "aa_fullsync_last_cow_size:%zu\r\n", server.aa_fullsync_last_cow_size,
+                "aa_fullsync_current_cow_peak:%zu\r\n", server.aa_fullsync_current_cow_peak));
 
         if (server.aof_enabled) {
             info = sdscatprintf(
@@ -7589,6 +7617,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                             "aa_fullsync_backlog_evicted_total:%llu\r\n"
                             "aa_known_peers_cap_reject_total:%llu\r\n"
                             "aa_acked_origins_cap_reject_total:%llu\r\n"
+                            "aa_dropped_bad_dbid_total:%llu\r\n"
                             "type_clash_total:%llu\r\n"
                             "same_deployment_tie_total:%llu\r\n"
                             "same_region_tie_total:%llu\r\n"
@@ -7657,6 +7686,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                             (unsigned long long)server.aa_fullsync_backlog_evicted_total,
                             (unsigned long long)server.aa_known_peers_cap_reject_total,
                             (unsigned long long)server.aa_acked_origins_cap_reject_total,
+                            (unsigned long long)server.aa_dropped_bad_dbid_total,
                             (unsigned long long)server.aa_type_clash_total,
                             (unsigned long long)server.aa_same_deployment_tie_total,
                             (unsigned long long)server.aa_same_deployment_tie_total,
@@ -9092,6 +9122,64 @@ __attribute__((weak)) int main(int argc, char **argv) {
             serverLog(LL_WARNING, "AA: Failed to load or reconcile aa-lineage.conf on startup; aborting");
             exit(1);
         }
+        if (server.aa_enabled && server.aa_restore_rotate_lineage) {
+            serverLog(LL_WARNING,
+                      "AA: aa-restore-rotate-lineage is enabled; rotating local lineage for PITR restore. "
+                      "Remove aa-restore-rotate-lineage after boot completes.");
+            if (server.aa_known_peers) {
+                listIter kpi;
+                listNode *kln;
+                listRewind(server.aa_known_peers, &kpi);
+                while ((kln = listNext(&kpi)) != NULL) {
+                    aaKnownPeer *kp = kln->value;
+                    if (!kp->retired) kp->force_fullsync_persisted = 1;
+                }
+            }
+            if (aaOnNonSyncReloadLineageRotate("pitr-restore") != C_OK) {
+                serverLog(LL_WARNING, "AA: Failed to persist PITR restore lineage rotation; aborting");
+                exit(1);
+            }
+            int has_non_retired_peer = 0;
+            if (server.aa_peer_links) {
+                listIter pli;
+                listNode *pln;
+                listRewind(server.aa_peer_links, &pli);
+                while ((pln = listNext(&pli)) != NULL) {
+                    aaPeerLink *link = pln->value;
+                    if (!link->retired) {
+                        link->force_fullsync = 1;
+                        link->has_hlc_probed = 0;
+                        has_non_retired_peer = 1;
+                    }
+                }
+            }
+            if (server.aa_known_peers) {
+                listIter kpi;
+                listNode *kln;
+                listRewind(server.aa_known_peers, &kpi);
+                while ((kln = listNext(&kpi)) != NULL) {
+                    aaKnownPeer *kp = kln->value;
+                    if (!kp->retired) {
+                        has_non_retired_peer = 1;
+                        break;
+                    }
+                }
+            }
+            int64_t now_ms = mstime();
+            uint64_t floor_hlc = (now_ms > 0) ? ((uint64_t)now_ms << 16) : 0;
+            if (floor_hlc > server.aa_clock.last_hlc) {
+                uint64_t max_hlc = (server.aa_max_clock_skew_ms >= 0)
+                                       ? (((uint64_t)now_ms + (uint64_t)server.aa_max_clock_skew_ms) << 16)
+                                       : floor_hlc;
+                server.aa_clock.last_hlc = (floor_hlc <= max_hlc) ? floor_hlc : max_hlc;
+            }
+            if (has_non_retired_peer) {
+                server.aa_restore_awaiting_hlc_sync = 1;
+                serverLog(LL_WARNING,
+                          "AA: Holding local writes (-TRYAGAIN) until non-retired peers complete initial HLC sync");
+            }
+        }
+        if (server.aa_enabled) aaCleanupTempFiles();
         aofOpenIfNeededOnServerStart();
         aofDelHistoryFiles();
         if (server.cluster_enabled) {

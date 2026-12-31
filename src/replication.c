@@ -2183,6 +2183,76 @@ void replconfCommand(client *c) {
         return;
     }
 
+    /* Non-forking, read-only, authenticated control probe shared by NEW-B4
+     * (quorum-loss auto-heal) and NEW-S15 (cold-boot PITR HLC import). */
+    if (c->argc >= 2 && !strcasecmp(objectGetVal(c->argv[1]), "aa-probe")) {
+        if (!server.aa_enabled) {
+            if (!c->flag.reply_off) addReplyError(c, "Active-Active is not enabled");
+            return;
+        }
+        if (aaCheckInboundPeerPrincipal(c, "REPLCONF aa-probe") != C_OK) {
+            return;
+        }
+        if (aaIsHardFenced()) {
+            sds zerr = sdscatprintf(sdsempty(), "-AAFENCED_ZOMBIE %d %llu\r\n",
+                                    server.aa_deployment_id, (unsigned long long)aaCurrentEpoch());
+            if (c->flag.reply_off) aaWritePeerProto(c, zerr, sdslen(zerr));
+            else addReplyProto(c, zerr, sdslen(zerr));
+            sdsfree(zerr);
+            return;
+        }
+        aaCheckClusterTopology();
+        if (aaIsTopologyFenced()) {
+            static const char topo_msg[] = "-DUPLICATE_SHARD_ID intra-deployment multi-primary\r\n";
+            if (c->flag.reply_off) aaWritePeerProto(c, topo_msg, sizeof(topo_msg) - 1);
+            else addReplyProto(c, topo_msg, sizeof(topo_msg) - 1);
+            return;
+        }
+        if (c->argc != 4) {
+            if (!c->flag.reply_off) addReplyErrorObject(c, shared.syntaxerr);
+            return;
+        }
+        aaShardId probe_sid;
+        sds sid_sds = objectGetVal(c->argv[2]);
+        long long probe_dep = 0;
+        if (aaShardIdFromStr(sid_sds, sdslen(sid_sds), &probe_sid) != C_OK ||
+            !aaShardIdIsValid(&probe_sid) ||
+            getLongLongFromObject(c->argv[3], &probe_dep) != C_OK ||
+            probe_dep < 1 || probe_dep > 65534) {
+            if (!c->flag.reply_off) addReplyError(c, "invalid aa-probe shard_id or deployment_id");
+            return;
+        }
+        if (aaShardIdEq(&probe_sid, &server.aa_shard_id)) {
+            server.aa_duplicate_shard_id_total++;
+            static const char dup_msg[] = "-DUPLICATE_SHARD_ID self shard_id\r\n";
+            if (c->flag.reply_off) aaWritePeerProto(c, dup_msg, sizeof(dup_msg) - 1);
+            else addReplyProto(c, dup_msg, sizeof(dup_msg) - 1);
+            return;
+        }
+        aaKnownPeer *pkp = aaFindKnownPeer(&probe_sid);
+        if ((pkp && pkp->retired) || aaIsShardIdRetired(&probe_sid)) {
+            static const char ret_msg[] = "-AARETIRED stream retired\r\n";
+            if (c->flag.reply_off) aaWritePeerProto(c, ret_msg, sizeof(ret_msg) - 1);
+            else addReplyProto(c, ret_msg, sizeof(ret_msg) - 1);
+            return;
+        }
+        if (pkp && pkp->deployment_id == (uint16_t)probe_dep) {
+            /* Update inbound probe timestamp only after principal + identity match. */
+            pkp->last_quorum_probe_mstime = mstime();
+        }
+        char self_sid_str[AA_SHARD_ID_STR_MAX + 1];
+        aaShardIdToStr(&server.aa_shard_id, self_sid_str);
+        sds ok = sdscatprintf(sdsempty(), "+OK %s %d %llu %llu\r\n",
+                              self_sid_str,
+                              server.aa_deployment_id,
+                              (unsigned long long)aaCurrentEpoch(),
+                              (unsigned long long)server.aa_clock.last_hlc);
+        if (c->flag.reply_off) aaWritePeerProto(c, ok, sdslen(ok));
+        else addReplyProto(c, ok, sdslen(ok));
+        sdsfree(ok);
+        return;
+    }
+
     if ((c->argc % 2) == 0) {
         /* Number of arguments must be odd to make sure that every
          * option has a corresponding value. */

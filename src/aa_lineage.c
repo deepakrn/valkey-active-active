@@ -200,7 +200,7 @@ int aaParseRetiredStreamsCsv(const char *s, size_t len, tmpRetiredStreamRec **ou
         uint16_t reg = 0;
         uint64_t rhlc = 0;
         if (aaShardIdFromStr(tok, idlen, &id) != C_OK || !aaShardIdIsValid(&id) ||
-            !aaParseStrictU16(rest1, reglen, &reg) || reg == 0 || reg > 65534 ||
+            !aaParseStrictU16(rest1, reglen, &reg) || reg > 65534 ||
             !aaParseStrictU64(hlcs, hlclen, &rhlc)) {
             zfree(arr);
             return C_ERR;
@@ -518,7 +518,7 @@ static sds aaFormatRetiredStreamsList(void) {
         listRewind(server.aa_known_peers, &li);
         while ((ln = listNext(&li)) != NULL) {
             aaKnownPeer *p = ln->value;
-            if (!p->retired || p->pending_gc || !aaShardIdIsValid(&p->shard_id) || p->deployment_id == 0) continue;
+            if (!p->retired || p->pending_gc || !aaShardIdIsValid(&p->shard_id)) continue;
             char ids[AA_SHARD_ID_STR_MAX + 1];
             aaShardIdToStr(&p->shard_id, ids);
             if (!first) out = sdscatlen(out, ",", 1);
@@ -1836,7 +1836,8 @@ int aaRdbSaveOriginLineage(rio *rdb, const uint8_t *slot_filter_bmp) {
         listRewind(server.aa_known_peers, &cli);
         while ((cln = listNext(&cli)) != NULL) {
             aaKnownPeer *p = cln->value;
-            if (!aaShardIdIsValid(&p->shard_id) || p->deployment_id == 0 || p->deployment_id > 65534) continue;
+            if (!aaShardIdIsValid(&p->shard_id) || p->deployment_id > 65534 ||
+                (p->deployment_id == 0 && !p->retired)) continue;
             peer_cnt++;
         }
     }
@@ -1850,7 +1851,8 @@ int aaRdbSaveOriginLineage(rio *rdb, const uint8_t *slot_filter_bmp) {
         listRewind(server.aa_known_peers, &li);
         while ((ln = listNext(&li)) != NULL) {
             aaKnownPeer *p = ln->value;
-            if (!aaShardIdIsValid(&p->shard_id) || p->deployment_id == 0 || p->deployment_id > 65534) continue;
+            if (!aaShardIdIsValid(&p->shard_id) || p->deployment_id > 65534 ||
+                (p->deployment_id == 0 && !p->retired)) continue;
             unsigned char pb[AA_LINEAGE_RDB_PEER_BYTES];
             size_t poff = 0;
             aaPutShardId(pb + poff, &p->shard_id); poff += AA_SHARD_ID_WIRE_BYTES;
@@ -2047,10 +2049,11 @@ int aaRdbLoadOriginLineageEx(rio *rdb, int rdbflags, int *out_has_filter, uint8_
             peers[i].sync_gen = aaGetLE64(pb + poff); poff += 8;
             peers[i].retired_hlc = aaGetLE64(pb + poff); poff += 8;
             if (!aaShardIdIsValid(&peers[i].shard_id) ||
-                peers[i].deployment_id == 0 || peers[i].deployment_id > 65534 ||
+                peers[i].deployment_id > 65534 ||
                 peers[i].active_in_quorum > 1 ||
                 peers[i].reintegration_fenced > 1 ||
-                peers[i].retired > 1) {
+                peers[i].retired > 1 ||
+                (peers[i].deployment_id == 0 && !peers[i].retired)) {
                 zfree(peers);
                 return C_ERR;
             }

@@ -71,6 +71,14 @@ static uint64_t aof_bio_pending_batch_seq = 0;
 static uint64_t aof_last_written_batch_seq = 0;
 static uint64_t aof_pending_sync_batch_seq = 0;
 
+/* Monotonically advance all three AOF batch sequence watermarks when draining
+ * AA outbound holds outside appendfsync=always (e.g. everysec/no/stopAppendOnly). */
+void aofMarkAaBatchesDrained(uint64_t seq) {
+    if (seq > aof_bio_pending_batch_seq) aof_bio_pending_batch_seq = seq;
+    if (seq > aof_last_written_batch_seq) aof_last_written_batch_seq = seq;
+    if (seq > aof_pending_sync_batch_seq) aof_pending_sync_batch_seq = seq;
+}
+
 /* Build an AA_OP_ORIGIN_LINEAGE (0x07) frame for AOF durability and tail reconciliation. */
 static sds aaBuildOriginLineageFrame(int promote_durable) {
     if (!server.aa_enabled) return NULL;
@@ -1379,6 +1387,10 @@ void stopAppendOnly(void) {
     server.aof_fd = -1;
     server.aof_selected_db = -1;
     server.aof_state = AOF_OFF;
+    if (server.aa_enabled && !server.aa_sim_fsync_hold) {
+        aofMarkAaBatchesDrained(server.aa_aof_batch_seq_next);
+        aaOnDurableCommit(server.aa_aof_batch_seq_next, 0);
+    }
     if (server.aof_rewrite_scheduled) {
         server.aof_rewrite_scheduled = 0;
         serverLog(LL_NOTICE, "AOF was disabled but there is a scheduled AOF background, cancel it.");
@@ -2194,8 +2206,8 @@ void flushAppendOnlyFile(int force) {
 
 try_fsync:
     /* Don't fsync if no-appendfsync-on-rewrite is set to yes and there are
-     * children doing I/O in the background. */
-    if (server.aof_no_fsync_on_rewrite && hasActiveChildProcess()) return;
+     * children doing I/O in the background (including FULLSYNC_AA senders). */
+    if (server.aof_no_fsync_on_rewrite && (hasActiveChildProcess() || aaHasActiveFullSyncChild())) return;
 
     /* Perform the fsync if needed. */
     if (server.aof_fsync == AOF_FSYNC_ALWAYS) {
