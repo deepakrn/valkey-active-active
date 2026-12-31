@@ -2739,7 +2739,6 @@ struct valkeyServer {
     uint64_t aa_slot_filtered_total;
     uint64_t aa_frames_sent_total;
     uint64_t aa_overflow_drop_total;
-    uint64_t aa_partial_mset_del_stall_total;
     uint64_t aa_fork_detected_total;
     uint64_t aa_peer_auth_failures_total;
     uint64_t aa_peer_tls_failures_total;
@@ -2754,6 +2753,8 @@ struct valkeyServer {
     unsigned long long aa_max_acked_origins;
     uint64_t aa_known_peers_cap_reject_total;
     uint64_t aa_acked_origins_cap_reject_total;
+    uint64_t aa_dropped_bad_dbid_total;
+    uint64_t aa_partial_mset_del_stall_total;
     _Atomic size_t aa_tombstone_mem;
     _Atomic size_t aa_ttl_meta_mem;
     unsigned long long aa_ttl_inline_value_bytes;

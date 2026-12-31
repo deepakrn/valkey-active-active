@@ -367,6 +367,12 @@ void execCommand(client *c) {
     orig_argc = c->argc;
     orig_cmd = c->cmd;
     c->mstate->transaction_db_id = c->db->id;
+    int aa_multi_batch = 0;
+    if (server.aa_enabled && c->id != CLIENT_ID_AOF && !c->flag.icr_peer &&
+        !c->flag.primary && !c->slot_migration_job && aaCanEmitMultiBatch(c)) {
+        aaMultiBeginClientBatch(c);
+        aa_multi_batch = 1;
+    }
     addReplyArrayLen(c, c->mstate->count);
     for (j = 0; j < c->mstate->count; j++) {
         c->argc = c->mstate->commands[j].argc;
@@ -423,6 +429,9 @@ void execCommand(client *c) {
     c->argv_len = orig_argv_len;
     c->argc = orig_argc;
     c->cmd = c->realcmd = orig_cmd;
+    if (aa_multi_batch) {
+        aaMultiFlushClientBatch(c);
+    }
     discardTransaction(c);
 
     server.in_exec = 0;

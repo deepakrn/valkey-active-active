@@ -144,7 +144,14 @@ int aaHlcBorrowExhausted(void);
 int aaCollectMutatedKeys(struct serverCommand *cmd, robj **argv, int argc, sds **out_keys, size_t *out_count);
 uint64_t aaEstimateCommandHlcTicks(struct client *c);
 int aaCanReserveCommandHlc(struct client *c, int is_exec);
+int aaCanEmitMultiBatch(struct client *c);
+void aaMultiBeginClientBatch(struct client *c);
+int aaMultiEnsureBatchHlc(aaClientState *aas, uint64_t *out_hlc);
+void aaMultiBatchAppendCrdt(struct client *c, uint8_t op_type, uint8_t crdt_type_id, robj *key, robj *delta_frame);
+void aaMultiFlushClientBatch(struct client *c);
 void aaMultiFreeClientBatch(struct client *c);
+int aaMultiEncode(const aaMultiSubOp *ops, size_t count, sds *out_payload);
+int aaMultiDecodeAndValidate(const char *data, size_t len, aaMultiSubOp **out_ops, size_t *out_count);
 void aaMultiFreeSubOps(aaMultiSubOp *ops, size_t count);
 long long aaGetTlsCertExpirySeconds(void);
 int aaGetSlotFlushMeta(struct serverDb *db, int slot, aaSlotFlushMeta *out);
@@ -640,6 +647,7 @@ typedef struct aaFullSyncSender {
     sds tail_buf;
     uint64_t tail_bytes;
     int tail_failed;
+    int has_multi_frame;
 } aaFullSyncSender;
 
 int aaHasActiveFullSyncChild(void);
