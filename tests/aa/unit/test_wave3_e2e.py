@@ -899,7 +899,10 @@ def test_new_b14_hold_cap_tryagain_and_quarantine_dump() -> None:
                 if cmd == "PING":
                     conn.sendall(b"+PONG\r\n")
                 elif cmd == "REPLCONF":
-                    conn.sendall(b"+OK\r\n")
+                    if len(argv) >= 2 and argv[1].lower() == b"aa-caps":
+                        conn.sendall(b"+OK 3\r\n")
+                    else:
+                        conn.sendall(b"+OK\r\n")
                 elif cmd == "PSYNC_AA":
                     try_times.append(time.monotonic())
                     if len(try_times) == 1:
@@ -974,7 +977,10 @@ def test_new_b14_hold_cap_tryagain_and_quarantine_dump() -> None:
                     if cmd == "PING":
                         conn.sendall(b"+PONG\r\n")
                     elif cmd == "REPLCONF":
-                        conn.sendall(b"+OK\r\n")
+                        if len(argv) >= 2 and argv[1].lower() == b"aa-caps":
+                            conn.sendall(b"+OK 3\r\n")
+                        else:
+                            conn.sendall(b"+OK\r\n")
                     elif cmd == "PSYNC_AA":
                         if idx == 1 or b"?" in argv:
                             conn.sendall(f"{hdr_line}\r\n${len(rdb_bytes)}\r\n".encode("ascii") + rdb_bytes)

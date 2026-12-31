@@ -15865,6 +15865,13 @@ typedef struct aaCrdtEntry {
 static aaCrdtEntry aa_crdt_registry[AA_CRDT_MAX_TYPES];
 static int aa_crdt_count = 0;
 
+static int aaCrdtHasExplicitClassify(uint8_t crdt_type_id) {
+    if (crdt_type_id == 0 || !aa_crdt_registry[crdt_type_id].active) {
+        return 0;
+    }
+    return aa_crdt_registry[crdt_type_id].methods.classify_delta != NULL ? 1 : 0;
+}
+
 static int aaCrdtOnClassifyDelta(uint8_t crdt_type_id, const char *payload, size_t payload_len) {
     if (crdt_type_id == 0 || crdt_type_id >= AA_CRDT_MAX_TYPES || !aa_crdt_registry[crdt_type_id].active) {
         return AA_DELTA_CLASS_UNKNOWN_TYPE;
@@ -15937,12 +15944,22 @@ int aaCrdtExecuteCommand(client *c, uint8_t crdt_type_id) {
     if (!e->methods.intercept_cmd) return AA_INTERCEPT_PASSTHROUGH;
 
     int is_write = (c->cmd->aa_crdt_write_id == crdt_type_id);
+    int in_multi_batch = (is_write && c->aa && c->aa->multi_batch_active);
     int stalled = 0;
-    uint64_t hlc = is_write ? aaNextLocalHlc(&stalled) : 0;
-    if (is_write && stalled) {
-        server.aa_clock.borrow_stalls_total++;
-        addReplyError(c, "-TRYAGAIN HLC borrow budget exhausted");
-        return AA_INTERCEPT_HANDLED_NO_SYNC;
+    uint64_t hlc = 0;
+    if (in_multi_batch) {
+        if (aaMultiEnsureBatchHlc(c->aa, &hlc) != C_OK) {
+            server.aa_clock.borrow_stalls_total++;
+            addReplyError(c, "-TRYAGAIN HLC borrow budget exhausted");
+            return AA_INTERCEPT_HANDLED_NO_SYNC;
+        }
+    } else if (is_write) {
+        hlc = aaNextLocalHlc(&stalled);
+        if (stalled) {
+            server.aa_clock.borrow_stalls_total++;
+            addReplyError(c, "-TRYAGAIN HLC borrow budget exhausted");
+            return AA_INTERCEPT_HANDLED_NO_SYNC;
+        }
     }
 
     ValkeyModuleCtx ctx;
@@ -15976,10 +15993,14 @@ int aaCrdtExecuteCommand(client *c, uint8_t crdt_type_id) {
 
     if ((rc == AA_INTERCEPT_EMIT_DELTA || rc == AA_INTERCEPT_EMIT_STATE) && delta_frame != NULL) {
         uint8_t op = (rc == AA_INTERCEPT_EMIT_STATE) ? AA_OP_CRDT_STATE : AA_OP_CRDT_DELTA;
-        uint16_t flags = (uint16_t)AA_FRAME_SET_CRDT_TYPE(0, crdt_type_id);
-        robj *sub[2] = {c->argv[1], (robj *)delta_frame};
-        aaEmitFrame(op, (uint16_t)c->db->id, flags, hlc, (uint16_t)server.aa_deployment_id,
-                    &server.aa_shard_id, 0, 0, 0, sub, 2);
+        if (in_multi_batch && c->aa && c->aa->multi_batch_active) {
+            aaMultiBatchAppendCrdt(c, op, crdt_type_id, c->argv[1], (robj *)delta_frame);
+        } else {
+            uint16_t flags = (uint16_t)AA_FRAME_SET_CRDT_TYPE(0, crdt_type_id);
+            robj *sub[2] = {c->argv[1], (robj *)delta_frame};
+            aaEmitFrame(op, (uint16_t)c->db->id, flags, hlc, (uint16_t)server.aa_deployment_id,
+                        &server.aa_shard_id, 0, 0, 0, sub, 2);
+        }
     }
     if (delta_frame != NULL) decrRefCount((robj *)delta_frame);
     return rc;
@@ -16657,6 +16678,7 @@ static void aaCrdtUnregisterForModule(ValkeyModule *mod) {
         aa_hooks.on_remote_apply = NULL;
         aa_hooks.on_fullsync_merge = NULL;
         aa_hooks.on_tombstone_apply = NULL;
+        aa_hooks.has_explicit_classify = NULL;
     }
 }
 
@@ -16729,6 +16751,7 @@ int VM_RegisterAACRDTType(ValkeyModuleCtx *ctx,
     aa_hooks.on_remote_apply = aaCrdtOnRemoteApply;
     aa_hooks.on_fullsync_merge = aaCrdtOnFullsyncMerge;
     aa_hooks.on_tombstone_apply = aaCrdtOnTombstoneApply;
+    aa_hooks.has_explicit_classify = aaCrdtHasExplicitClassify;
     return VALKEYMODULE_OK;
 }
 

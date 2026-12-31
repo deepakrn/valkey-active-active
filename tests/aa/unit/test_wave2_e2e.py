@@ -164,7 +164,10 @@ def _send_inbound_aaframe(target: ValkeyNode, peer_uuid: str, peer_dep: int, hdr
                 if op == b"PING":
                     cli.sendall(b"+PONG\r\n")
                 elif op == b"REPLCONF":
-                    cli.sendall(b"+OK\r\n")
+                    if len(cmd) >= 2 and cmd[1].lower() == b"aa-caps":
+                        cli.sendall(b"+OK 3\r\n")
+                    else:
+                        cli.sendall(b"+OK\r\n")
                 elif op in (b"PSYNC_AA", b"FULLSYNC_AA"):
                     cli.sendall(f"+CONTINUE_AA {peer_uuid} {peer_replid} 1 1 {peer_uuid}:{peer_replid}:1:0\r\n".encode())
                     cli.sendall(encode_resp("AAFRAME", hdr, *subcmd))
@@ -916,7 +919,10 @@ def test_review_rework_wait_probe_client_guards() -> None:
                             cli.sendall(f"+OK {reply_sid} {reply_dep} 1 {reply_hlc}\r\n".encode())
                             break
                         elif op == b"REPLCONF":
-                            cli.sendall(b"+OK\r\n")
+                            if len(cmd) >= 2 and cmd[1].lower() == b"aa-caps":
+                                cli.sendall(b"+OK 3\r\n")
+                            else:
+                                cli.sendall(b"+OK\r\n")
                         else:
                             cli.sendall(b"-ERR unexpected\r\n")
                             break

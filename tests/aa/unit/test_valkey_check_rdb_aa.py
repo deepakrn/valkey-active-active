@@ -418,7 +418,10 @@ def main() -> int:
                             if op == b"PING":
                                 conn.sendall(b"+PONG\r\n")
                             elif op == b"REPLCONF":
-                                conn.sendall(b"+OK\r\n")
+                                if len(args) >= 2 and args[1].lower() == b"aa-caps":
+                                    conn.sendall(b"+OK 3\r\n")
+                                else:
+                                    conn.sendall(b"+OK\r\n")
                             elif op in (b"PSYNC_AA", b"FULLSYNC_AA"):
                                 hdr = (
                                     f"+FULLRESYNC_AA {fake_sid} {fake_repl} 1 0 SYNC 1 "

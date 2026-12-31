@@ -137,7 +137,10 @@ def case_icr_peer_apply_fail_and_no_pipeline_leak() -> None:
                 if op == "PING":
                     conn.sendall(b"+PONG\r\n")
                 elif op == "REPLCONF":
-                    conn.sendall(b"+OK\r\n")
+                    if len(argv) >= 2 and argv[1].lower() == b"aa-caps":
+                        conn.sendall(b"+OK 3\r\n")
+                    else:
+                        conn.sendall(b"+OK\r\n")
                 elif op in ("PSYNC_AA", "FULLSYNC_AA"):
                     with conns_lock:
                         conns += 1
@@ -404,7 +407,10 @@ def case_preverify_crc_and_merge_rw_persist() -> None:
                     if op == "PING":
                         conn.sendall(b"+PONG\r\n")
                     elif op == "REPLCONF":
-                        conn.sendall(b"+OK\r\n")
+                        if len(argv) >= 2 and argv[1].lower() == b"aa-caps":
+                            conn.sendall(b"+OK 3\r\n")
+                        else:
+                            conn.sendall(b"+OK\r\n")
                     elif op in ("PSYNC_AA", "FULLSYNC_AA"):
                         hdr = (
                             f"+FULLRESYNC_AA {fake_sid} {'8' * 40} 1 10 SYNC 1 "

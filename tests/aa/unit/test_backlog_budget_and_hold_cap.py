@@ -88,7 +88,10 @@ def case_hold_cap_ttl_multi_and_icr_peer() -> None:
                 if op == "PING":
                     conn.sendall(b"+PONG\r\n")
                 elif op == "REPLCONF":
-                    conn.sendall(b"+OK\r\n")
+                    if len(argv) >= 2 and argv[1].lower() == b"aa-caps":
+                        conn.sendall(b"+OK 3\r\n")
+                    else:
+                        conn.sendall(b"+OK\r\n")
                 elif op in ("PSYNC_AA", "FULLSYNC_AA"):
                     connect_times.append(time.monotonic())
                     conn.sendall(

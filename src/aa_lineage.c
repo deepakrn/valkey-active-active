@@ -558,6 +558,7 @@ static sds aaFormatRetiredWritersList(void) {
 }
 
 int aaLineageConfSaveAtomic(void) {
+    long long fsync_start_us = ustime();
     sds path = aaLineageConfPath();
     sds dir = aaDirnameFromPath(path);
     char rand_hex[17];
@@ -702,6 +703,7 @@ cleanup:
     sdsfree(tmp);
     sdsfree(dir);
     sdsfree(path);
+    latencyAddSampleIfNeeded("aa_lineage_fsync", ustime() - fsync_start_us);
     return rc;
 }
 
@@ -1950,7 +1952,9 @@ int aaRdbLoadOriginLineageEx(rio *rdb, int rdbflags, int *out_has_filter, uint8_
     size_t off = 0;
     uint8_t ver = hdr[off++];
     if (ver != AA_LINEAGE_RDB_VER_V3 && ver != AA_LINEAGE_RDB_VER) {
-        serverLog(LL_WARNING, "AA: Unsupported RDB_OPCODE_AA_ORIGIN_LINEAGE version %u", (unsigned)ver);
+        serverLog(LL_WARNING,
+                  "AA: Unsupported RDB_OPCODE_AA_ORIGIN_LINEAGE version %u (supported: v%u read-only, v%u read/write; upgrade node before loading)",
+                  (unsigned)ver, (unsigned)AA_LINEAGE_RDB_VER_V3, (unsigned)AA_LINEAGE_RDB_VER);
         return C_ERR;
     }
     size_t hdr_len = (ver == AA_LINEAGE_RDB_VER_V3)

@@ -37,6 +37,20 @@ extern hashtableType aaTtlMetaKVStoreType;
 struct aaFullSyncSender;
 struct rdbIncrLoadState;
 
+typedef struct aaMultiSubOp {
+    uint8_t sub_op_type;
+    uint8_t sub_crdt_type_id;
+    uint16_t sub_flags;
+    uint64_t sub_val_hlc;
+    uint16_t sub_argc;
+    robj **sub_argv;
+    int is_maintenance;
+    int is_restore;
+    long long restore_rttl;
+    robj *restore_newval;
+    int is_keepttl;
+} aaMultiSubOp;
+
 typedef struct aaClientState {
     aaShardId peer_shard_id;
     uint16_t peer_deployment_id;
@@ -48,6 +62,9 @@ typedef struct aaClientState {
     uint8_t peer_slots[AA_SLOT_BITMAP_BYTES];
     int peer_has_slots;
     uint64_t peer_proto_ver;
+    uint64_t peer_remote_caps;
+    uint64_t peer_negotiated_caps;
+    int peer_has_caps;
     struct aaFullSyncSender *fullsync_sender;
     uint8_t *del_exists_bmp;
     size_t del_exists_count;
@@ -56,6 +73,11 @@ typedef struct aaClientState {
     size_t optin_count;
     int optin_has_snapshot;
     struct serverCommand *pre_call_cmd;
+    aaMultiSubOp *multi_batch;
+    size_t multi_batch_count;
+    size_t multi_batch_cap;
+    uint64_t multi_batch_hlc;
+    int multi_batch_active;
 } aaClientState;
 
 /* Global hooks table (defined in aa.c; CRDT modules bind callbacks here) */
@@ -166,6 +188,18 @@ int aaHlcBorrowExhausted(void);
 int aaCollectMutatedKeys(struct serverCommand *cmd, robj **argv, int argc, sds **out_keys, size_t *out_count);
 uint64_t aaEstimateCommandHlcTicks(struct client *c);
 int aaCanReserveCommandHlc(struct client *c, int is_exec);
+int aaCanEmitMultiBatch(struct client *c);
+void aaMultiBeginClientBatch(struct client *c);
+int aaMultiEnsureBatchHlc(aaClientState *aas, uint64_t *out_hlc);
+void aaMultiBatchAppendCrdt(struct client *c, uint8_t op_type, uint8_t crdt_type_id, robj *key, robj *delta_frame);
+void aaMultiFlushClientBatch(struct client *c);
+void aaMultiFreeClientBatch(struct client *c);
+int aaMultiEncode(const aaMultiSubOp *ops, size_t count, sds *out_payload);
+int aaMultiDecodeAndValidate(const char *data, size_t len, aaMultiSubOp **out_ops, size_t *out_count);
+void aaMultiFreeSubOps(aaMultiSubOp *ops, size_t count);
+long long aaGetTlsCertExpirySeconds(void);
+size_t aaGetPausedIcrPeerCount(void);
+size_t aaComputeMetadataMemTotalBytes(void);
 int aaGetSlotFlushMeta(struct serverDb *db, int slot, aaSlotFlushMeta *out);
 int aaSetSlotFlushMeta(struct serverDb *db, int slot, uint64_t hlc, uint16_t deployment_id, uint64_t epoch);
 void aaClearSlotTtlMeta(int slot);
@@ -277,6 +311,7 @@ typedef struct aaOriginBacklog {
     size_t cap;
     uint64_t start_offset;
     uint64_t end_offset;
+    uint64_t multi_high_end_offset;
     uint64_t latest_hlc;
     uint64_t *bounds;
     uint16_t **bound_overflow;   /* Lazily allocated on first >=65-deployment frame (0 B for <=64 deployments) */
@@ -517,6 +552,7 @@ typedef struct aaKnownPeer {
     long long last_fwd_mstime;      /* Last time an active direct sender reported this peer in fwd */
     long long last_progress_mstime; /* Updated strictly on forward progress or caught-up state */
     int pending_gc;                 /* Step 5 save-first flag before deleting retired stream */
+    uint64_t frame_bytes_sent_total;
     hashtable *fwd_acks;            /* Lazily allocated on ack-ver 2 fwd; key = aaFwdPairKey */
     hashtable *obs_deps;            /* Lazily allocated on ack-ver 2 obs-deps; key = aaShardId */
 } aaKnownPeer;
@@ -534,7 +570,8 @@ typedef enum aaPeerConnState {
     AA_PEER_STATE_LOADING_RDB,
     AA_PEER_STATE_ONLINE,
     /* Append new state at end so AA_PEER_STATE_ONLINE stays 9 across CLI/tests. */
-    AA_PEER_STATE_WAIT_PROBE
+    AA_PEER_STATE_WAIT_PROBE,
+    AA_PEER_STATE_WAIT_CAPS
 } aaPeerConnState;
 
 typedef struct aaPeerLink {
@@ -588,6 +625,16 @@ typedef struct aaPeerLink {
     /* Non-blocking handshake send buffer */
     sds send_buf;
     size_t send_off;
+    /* Negotiated capabilities (cleared on disconnect/reset) */
+    uint64_t remote_caps;
+    uint64_t negotiated_caps;
+    int has_caps_negotiated;
+    /* Lifetime observability counters (persist across reconnects) */
+    long long last_frame_recv_mstime;
+    uint64_t ctrl_bytes_sent_total;
+    uint64_t bytes_recv_total;
+    uint64_t reconnect_count;
+    int has_connected_once;
     /* Stashed +FULLRESYNC_AA start vector committed post-EOF */
     aaShardId *pending_sync_ids;
     uint16_t *pending_sync_deployments;
@@ -729,6 +776,7 @@ typedef struct aaFullSyncSender {
     sds tail_buf;
     uint64_t tail_bytes;
     int tail_failed;
+    int has_multi_frame;
 } aaFullSyncSender;
 
 int aaHasActiveFullSyncChild(void);

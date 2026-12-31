@@ -239,7 +239,10 @@ def test_initial_psync_aa_resume_and_cold_question() -> None:
                         if op == b"PING":
                             conn.sendall(b"+PONG\r\n")
                         elif op == b"REPLCONF":
-                            conn.sendall(b"+OK\r\n")
+                            if len(args) >= 2 and args[1].lower() == b"aa-caps":
+                                conn.sendall(b"+OK 3\r\n")
+                            else:
+                                conn.sendall(b"+OK\r\n")
                         elif op == b"PSYNC_AA":
                             seen_cold.append(args[4])
                             break

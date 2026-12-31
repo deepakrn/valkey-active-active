@@ -213,7 +213,10 @@ def test_corrupt_crc64_fullsync_discards_vrepl() -> None:
                             if cmd == b"PING":
                                 conn.sendall(b"+PONG\r\n")
                             elif cmd == b"REPLCONF":
-                                conn.sendall(b"+OK\r\n")
+                                if len(args) >= 2 and args[1].lower() == b"aa-caps":
+                                    conn.sendall(b"+OK 3\r\n")
+                                else:
+                                    conn.sendall(b"+OK\r\n")
                             elif cmd in (b"PSYNC_AA", b"FULLSYNC_AA"):
                                 conn.sendall(f"+FULLRESYNC_AA {srv_replid} {srv_ep} {srv_off}\r\n".encode())
                                 conn.sendall(f"${len(bad_rdb)}\r\n".encode() + bad_rdb)

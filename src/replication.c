@@ -2183,6 +2183,51 @@ void replconfCommand(client *c) {
         return;
     }
 
+    /* Standalone inline capability negotiation sent before PSYNC_AA/FULLSYNC_AA
+     * (cannot share aaSendPeerReplconf() because legacy v4 peers reject unknown
+     * option pairs at the REPLCONF pair-loop check below). */
+    if (c->argc >= 2 && !strcasecmp(objectGetVal(c->argv[1]), "aa-caps")) {
+        if (!server.aa_enabled) {
+            if (!c->flag.reply_off) addReplyError(c, "Active-Active is not enabled");
+            return;
+        }
+        if (aaCheckInboundPeerPrincipal(c, "REPLCONF aa-caps") != C_OK) {
+            return;
+        }
+        if (getClientType(c) == CLIENT_TYPE_REPLICA || c->flag.aa_outbound_peer || c->flag.icr_peer) {
+            if (!c->flag.reply_off) {
+                addReplyError(c, "REPLCONF aa-caps is not allowed after handshake");
+            }
+            return;
+        }
+        if (c->argc != 3) {
+            if (!c->flag.reply_off) addReplyErrorObject(c, shared.syntaxerr);
+            return;
+        }
+        sds hex = objectGetVal(c->argv[2]);
+        uint64_t remote_caps = 0;
+        if (!aaParseStrictHexU64(hex, sdslen(hex), &remote_caps)) {
+            if (!c->flag.reply_off) addReplyError(c, "invalid aa-caps bitmask");
+            return;
+        }
+        if ((remote_caps & AA_CAP_REQUIRED_MASK) != AA_CAP_REQUIRED_MASK) {
+            static const char req_msg[] = "-ERR missing required AA capability\r\n";
+            if (c->flag.reply_off) aaWritePeerProto(c, req_msg, sizeof(req_msg) - 1);
+            else addReplyProto(c, req_msg, sizeof(req_msg) - 1);
+            c->flag.close_after_reply = 1;
+            return;
+        }
+        aaClientState *aas = aaEnsureClientState(c);
+        aas->peer_remote_caps = remote_caps;
+        aas->peer_negotiated_caps = remote_caps & AA_CAP_LOCAL_MASK;
+        aas->peer_has_caps = 1;
+        sds ok = sdscatprintf(sdsempty(), "+OK %llx\r\n", (unsigned long long)AA_CAP_LOCAL_MASK);
+        if (c->flag.reply_off) aaWritePeerProto(c, ok, sdslen(ok));
+        else addReplyProto(c, ok, sdslen(ok));
+        sdsfree(ok);
+        return;
+    }
+
     /* Non-forking, read-only, authenticated control probe shared by NEW-B4
      * (quorum-loss auto-heal) and NEW-S15 (cold-boot PITR HLC import). */
     if (c->argc >= 2 && !strcasecmp(objectGetVal(c->argv[1]), "aa-probe")) {

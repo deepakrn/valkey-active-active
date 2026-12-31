@@ -691,7 +691,10 @@ def test_rdb_merge_rejects_missing_keymeta() -> None:
             if cmd == "PING":
                 conn.sendall(b"+PONG\r\n")
             elif cmd == "REPLCONF":
-                conn.sendall(b"+OK\r\n")
+                if len(argv) >= 2 and argv[1].lower() == b"aa-caps":
+                    conn.sendall(b"+OK 3\r\n")
+                else:
+                    conn.sendall(b"+OK\r\n")
             elif cmd == "PSYNC_AA":
                 hdr = f"+FULLRESYNC_AA {u1} {'a' * 40} 0 0 SYNC 1 {u1}:{'a' * 40}:0:0\r\n${len(plain_rdb)}\r\n"
                 conn.sendall(hdr.encode("ascii") + plain_rdb)
@@ -749,7 +752,10 @@ def test_filtered_slot_fullsync_non_wipe() -> None:
                     if cmd == "PING":
                         conn.sendall(b"+PONG\r\n")
                     elif cmd == "REPLCONF":
-                        conn.sendall(b"+OK\r\n")
+                        if len(argv) >= 2 and argv[1].lower() == b"aa-caps":
+                            conn.sendall(b"+OK 3\r\n")
+                        else:
+                            conn.sendall(b"+OK\r\n")
                     elif cmd == "PSYNC_AA":
                         conn.sendall(f"{hdr}\r\n${len(rdb_bytes)}\r\n".encode("ascii") + rdb_bytes)
                         return
@@ -795,7 +801,10 @@ def test_filtered_slot_fullsync_non_wipe() -> None:
                         if cmd == "PING":
                             conn.sendall(b"+PONG\r\n")
                         elif cmd == "REPLCONF":
-                            conn.sendall(b"+OK\r\n")
+                            if len(argv) >= 2 and argv[1].lower() == b"aa-caps":
+                                conn.sendall(b"+OK 3\r\n")
+                            else:
+                                conn.sendall(b"+OK\r\n")
                         elif cmd == "PSYNC_AA":
                             if idx == 1:
                                 conn.sendall(f"{hdr3}\r\n${len(rdb3)}\r\n".encode("ascii") + rdb3)
@@ -887,7 +896,10 @@ def test_fullsync_concurrency_cap_and_rlen_dos_cap() -> None:
                 if cmd == "PING":
                     conn.sendall(b"+PONG\r\n")
                 elif cmd == "REPLCONF":
-                    conn.sendall(b"+OK\r\n")
+                    if len(argv) >= 2 and argv[1].lower() == b"aa-caps":
+                        conn.sendall(b"+OK 3\r\n")
+                    else:
+                        conn.sendall(b"+OK\r\n")
                 elif cmd == "PSYNC_AA":
                     hdr = f"+FULLRESYNC_AA {u1_dos} {'a' * 40} 0 0 SYNC 1 {u1_dos}:{'a' * 40}:0:0\r\n${blen}\r\n"
                     conn.sendall(hdr.encode("ascii"))
@@ -946,7 +958,10 @@ def test_fullsync_fault_recovery_and_cleanup() -> None:
                 if cmd == "PING":
                     conn.sendall(b"+PONG\r\n")
                 elif cmd == "REPLCONF":
-                    conn.sendall(b"+OK\r\n")
+                    if len(argv) >= 2 and argv[1].lower() == b"aa-caps":
+                        conn.sendall(b"+OK 3\r\n")
+                    else:
+                        conn.sendall(b"+OK\r\n")
                 elif cmd == "PSYNC_AA":
                     attempts.append(idx)
                     if idx == 1:
@@ -1916,7 +1931,10 @@ def test_persisted_force_fullsync_across_restart() -> None:
                         if cmd == "PING":
                             conn.sendall(b"+PONG\r\n")
                         elif cmd == "REPLCONF":
-                            conn.sendall(b"+OK\r\n")
+                            if len(argv) >= 2 and argv[1].lower() == b"aa-caps":
+                                conn.sendall(b"+OK 3\r\n")
+                            else:
+                                conn.sendall(b"+OK\r\n")
                         elif cmd == "PSYNC_AA":
                             if idx == 1:
                                 hdr, rdb = fetch_fullsync_rdb(n1, u2, 2)
@@ -1962,7 +1980,10 @@ def test_persisted_force_fullsync_across_restart() -> None:
                         if cmd == "PING":
                             conn.sendall(b"+PONG\r\n")
                         elif cmd == "REPLCONF":
-                            conn.sendall(b"+OK\r\n")
+                            if len(argv) >= 2 and argv[1].lower() == b"aa-caps":
+                                conn.sendall(b"+OK 3\r\n")
+                            else:
+                                conn.sendall(b"+OK\r\n")
                         elif cmd == "PSYNC_AA":
                             hdr, rdb = fetch_fullsync_rdb(n1, u2, 2)
                             conn.sendall(f"{hdr}\r\n${len(rdb)}\r\n".encode("ascii") + rdb)
@@ -2285,7 +2306,10 @@ def test_rejoin_quarantine_dump_and_self_fence_quorum_loss() -> None:
                     if cmd == "PING":
                         conn.sendall(b"+PONG\r\n")
                     elif cmd == "REPLCONF":
-                        conn.sendall(b"+OK\r\n")
+                        if len(argv) >= 2 and argv[1].lower() == b"aa-caps":
+                            conn.sendall(b"+OK 3\r\n")
+                        else:
+                            conn.sendall(b"+OK\r\n")
                     elif cmd == "PSYNC_AA":
                         if idx == 1:
                             conn.sendall(f"{hdr}\r\n${len(rdb_bytes)}\r\n".encode("ascii") + rdb_bytes)
@@ -2352,7 +2376,10 @@ def test_rejoin_quarantine_dump_and_self_fence_quorum_loss() -> None:
                     if cmd == "PING":
                         conn.sendall(b"+PONG\r\n")
                     elif cmd == "REPLCONF":
-                        conn.sendall(b"+OK\r\n")
+                        if len(argv) >= 2 and argv[1].lower() == b"aa-caps":
+                            conn.sendall(b"+OK 3\r\n")
+                        else:
+                            conn.sendall(b"+OK\r\n")
                     elif cmd == "PSYNC_AA":
                         if idx == 1:
                             conn.sendall(f"{hdr_empty}\r\n${len(rdb_empty)}\r\n".encode("ascii") + rdb_empty)
@@ -2712,7 +2739,10 @@ def test_cross_deployment_duplicate_shard_id_no_zombie_fence() -> None:
                     if cmd == "PING":
                         conn.sendall(b"+PONG\r\n")
                     elif cmd == "REPLCONF":
-                        conn.sendall(b"+OK\r\n")
+                        if len(argv) >= 2 and argv[1].lower() == b"aa-caps":
+                            conn.sendall(b"+OK 3\r\n")
+                        else:
+                            conn.sendall(b"+OK\r\n")
                     elif cmd == "PSYNC_AA":
                         conn.sendall(hdr_s.encode("ascii") + payload)
                         return
@@ -3100,7 +3130,10 @@ def test_slot_filtered_fullsync_preserves_known_peers() -> None:
                     if cmd == "PING":
                         conn.sendall(b"+PONG\r\n")
                     elif cmd == "REPLCONF":
-                        conn.sendall(b"+OK\r\n")
+                        if len(argv) >= 2 and argv[1].lower() == b"aa-caps":
+                            conn.sendall(b"+OK 3\r\n")
+                        else:
+                            conn.sendall(b"+OK\r\n")
                     elif cmd == "PSYNC_AA":
                         conn.sendall(f"{hdr}\r\n${len(rdb_bytes)}\r\n".encode("ascii") + rdb_bytes)
                         return
@@ -3140,7 +3173,10 @@ def test_rdb_merge_preserves_local_durable_offset() -> None:
                     if cmd == "PING":
                         conn.sendall(b"+PONG\r\n")
                     elif cmd == "REPLCONF":
-                        conn.sendall(b"+OK\r\n")
+                        if len(argv) >= 2 and argv[1].lower() == b"aa-caps":
+                            conn.sendall(b"+OK 3\r\n")
+                        else:
+                            conn.sendall(b"+OK\r\n")
                     elif cmd == "PSYNC_AA":
                         conn.sendall(f"{hdr}\r\n${len(rdb_bytes)}\r\n".encode("ascii") + rdb_bytes)
                         return
@@ -4369,7 +4405,10 @@ def test_sticky_zombie_fence_and_crdt_borrow_gate() -> None:
                 if cmd == "PING":
                     conn.sendall(b"+PONG\r\n")
                 elif cmd == "REPLCONF":
-                    conn.sendall(b"+OK\r\n")
+                    if len(argv) >= 2 and argv[1].lower() == b"aa-caps":
+                        conn.sendall(b"+OK 3\r\n")
+                    else:
+                        conn.sendall(b"+OK\r\n")
                 elif cmd == "PSYNC_AA":
                     conn.sendall(f"{hdr_hi_wire}\r\n${len(rdb_hi)}\r\n".encode("ascii") + rdb_hi)
                     return
@@ -6318,7 +6357,10 @@ def test_v3_contract_edge_regressions() -> None:
                 times.append(time.monotonic())
                 conn.sendall(b"+PONG\r\n")
             elif cmd == "REPLCONF":
-                conn.sendall(b"+OK\r\n")
+                if len(argv) >= 2 and argv[1].lower() == b"aa-caps":
+                    conn.sendall(b"+OK 3\r\n")
+                else:
+                    conn.sendall(b"+OK\r\n")
             elif cmd == "PSYNC_AA":
                 conn.sendall(b"-AAOVERFLOW_CAP path exceeds 64 deployments >=65\r\n")
                 return
@@ -8258,7 +8300,10 @@ def test_slot_filter_edge_cases_and_fullsync() -> None:
             if op == b"PING":
                 conn.sendall(b"+PONG\r\n")
             elif op == b"REPLCONF":
-                conn.sendall(b"+OK\r\n")
+                if len(argv) >= 2 and argv[1].lower() == b"aa-caps":
+                    conn.sendall(b"+OK 3\r\n")
+                else:
+                    conn.sendall(b"+OK\r\n")
             elif op in (b"PSYNC_AA", b"FULLSYNC_AA"):
                 conn.sendall(f"+FULLRESYNC_AA {fs_sid} {fs_rid} 0 1 {fs_sid}:{fs_rid}:0:0\r\n${len(fs_rdb)}\r\n".encode() + fs_rdb)
                 base_hlc = hlc_pack(int(time.time() * 1000) + 100, 1)

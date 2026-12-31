@@ -2806,6 +2806,7 @@ struct valkeyServer {
     uint64_t aa_known_peers_cap_reject_total;
     uint64_t aa_acked_origins_cap_reject_total;
     uint64_t aa_dropped_bad_dbid_total;
+    uint64_t aa_partial_mset_del_stall_total;
     int aa_lineage_save_dirty;
     uint64_t aa_global_hlc_flush;
     uint16_t aa_global_flush_deployment;

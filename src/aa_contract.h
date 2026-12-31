@@ -191,8 +191,39 @@ typedef enum aaFrameOpType {
     AA_OP_CRDT_STATE = 0x05,
     AA_OP_DB_EPOCH = 0x06,
     AA_OP_ORIGIN_LINEAGE = 0x07,
-    AA_OP_STREAM_RETIRE = 0x08
+    AA_OP_STREAM_RETIRE = 0x08,
+    AA_OP_MULTI = 0x09
 } aaFrameOpType;
+
+/* AA_OP_MULTI (0x09) binary length-prefixed sub_argv[0] envelope constants ("AAM1") */
+#define AA_MULTI_MAGIC 0x314D4141U
+#define AA_MULTI_HDR_BYTES 12U
+#define AA_MULTI_SUBOP_HDR_BYTES 16U
+#define AA_MULTI_MAX_SUBOPS 4096U
+#define AA_MULTI_MAX_BYTES (16ULL * 1024ULL * 1024ULL)
+#define AA_MULTI_MAX_SUB_ARGC 16U
+
+/* Inline REPLCONF aa-caps capability bits (wire v4 preserved) */
+#define AA_CAP_BASE (1ULL << 0)
+#define AA_CAP_MULTI (1ULL << 1)
+#define AA_CAP_LOCAL_MASK (AA_CAP_BASE | AA_CAP_MULTI)
+#define AA_CAP_REQUIRED_MASK AA_CAP_BASE
+
+static inline int aaParseStrictHexU64(const char *s, size_t len, uint64_t *out) {
+    if (!s || len == 0 || len > 16) return 0;
+    uint64_t val = 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char ch = (unsigned char)s[i];
+        uint64_t nib;
+        if (ch >= '0' && ch <= '9') nib = (uint64_t)(ch - '0');
+        else if (ch >= 'a' && ch <= 'f') nib = (uint64_t)(10 + (ch - 'a'));
+        else if (ch >= 'A' && ch <= 'F') nib = (uint64_t)(10 + (ch - 'A'));
+        else return 0;
+        val = (val << 4) | nib;
+    }
+    if (out) *out = val;
+    return 1;
+}
 
 /* aaFrameHdrV4 flags: bits [7:0] are core flags, bits [15:8] carry uint8_t crdt_type_id */
 #define AA_FLAG_KEEPTTL (1U << 0)
@@ -427,6 +458,9 @@ typedef struct valkey_aa_hooks {
                               size_t key_len,
                               uint64_t delete_hlc,
                               uint16_t deployment_id);
+    /* Core-internal hook (module ABI v4 unchanged): returns 1 iff crdt_type_id
+     * is active and registered with a non-NULL methods.classify_delta callback. */
+    int (*has_explicit_classify)(uint8_t crdt_type_id);
 } valkey_aa_hooks;
 
 #ifdef __cplusplus

@@ -549,7 +549,10 @@ def test_standalone_never_sends_slots() -> None:
                     if op == b"PING":
                         conn.sendall(b"+PONG\r\n")
                     elif op == b"REPLCONF":
-                        conn.sendall(b"+OK\r\n")
+                        if len(args) >= 2 and args[1].lower() == b"aa-caps":
+                            conn.sendall(b"+OK 3\r\n")
+                        else:
+                            conn.sendall(b"+OK\r\n")
                     elif op in (b"PSYNC_AA", b"FULLSYNC_AA"):
                         break
             except (OSError, ConnectionError):

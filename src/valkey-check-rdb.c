@@ -825,7 +825,8 @@ int redis_check_rdb(char *rdbfilename, FILE *fp) {
             if (rioRead(rdb, &hdr[0], 1) == 0) goto eoferr;
             ver = hdr[0];
             if (ver != AA_LINEAGE_RDB_VER_V3 && ver != AA_LINEAGE_RDB_VER) {
-                rdbCheckError("Unsupported RDB_OPCODE_AA_ORIGIN_LINEAGE version %u", (unsigned)ver);
+                rdbCheckError("Unsupported RDB_OPCODE_AA_ORIGIN_LINEAGE version %u (supported: v%u read-only, v%u read/write; upgrade node before loading)",
+                              (unsigned)ver, (unsigned)AA_LINEAGE_RDB_VER_V3, (unsigned)AA_LINEAGE_RDB_VER);
                 goto err;
             }
             size_t hdr_len = (ver == AA_LINEAGE_RDB_VER_V3)

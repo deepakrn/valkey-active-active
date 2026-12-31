@@ -79,6 +79,7 @@ AA_OP_CRDT_STATE = 0x05
 AA_OP_DB_EPOCH = 0x06
 AA_OP_ORIGIN_LINEAGE = 0x07
 AA_OP_STREAM_RETIRE = 0x08
+AA_OP_MULTI = 0x09
 
 AA_FLAG_KEEPTTL = 1 << 0
 AA_FLAG_HAS_PREV_HLC = 1 << 1
@@ -1023,7 +1024,10 @@ class MockAAPeerServer:
                         conn.sendall(b"-WRONGPASS invalid password\r\n")
                         return
                 elif op == "REPLCONF":
-                    conn.sendall(b"+OK\r\n")
+                    if len(argv) >= 2 and argv[1].lower() == b"aa-caps":
+                        conn.sendall(b"+OK 3\r\n")
+                    else:
+                        conn.sendall(b"+OK\r\n")
                 elif op in ("PSYNC_AA", "FULLSYNC_AA"):
                     conn.sendall(
                         f"+CONTINUE_AA {self.peer_shard_id} {self.peer_replid} {self.epoch} 1 "

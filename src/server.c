@@ -7618,6 +7618,9 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                             "aa_known_peers_cap_reject_total:%llu\r\n"
                             "aa_acked_origins_cap_reject_total:%llu\r\n"
                             "aa_dropped_bad_dbid_total:%llu\r\n"
+                            "aa_partial_mset_del_stall_total:%llu\r\n"
+                            "aa_paused_icr_peer_count:%zu\r\n"
+                            "aa_tls_cert_expiry_seconds:%lld\r\n"
                             "type_clash_total:%llu\r\n"
                             "same_deployment_tie_total:%llu\r\n"
                             "same_region_tie_total:%llu\r\n"
@@ -7687,6 +7690,9 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                             (unsigned long long)server.aa_known_peers_cap_reject_total,
                             (unsigned long long)server.aa_acked_origins_cap_reject_total,
                             (unsigned long long)server.aa_dropped_bad_dbid_total,
+                            (unsigned long long)server.aa_partial_mset_del_stall_total,
+                            aaGetPausedIcrPeerCount(),
+                            aaGetTlsCertExpirySeconds(),
                             (unsigned long long)server.aa_type_clash_total,
                             (unsigned long long)server.aa_same_deployment_tie_total,
                             (unsigned long long)server.aa_same_deployment_tie_total,
