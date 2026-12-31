@@ -280,7 +280,7 @@ static void test_s12_multi_encode_decode_matrix(void) {
     printf("PASS test_s12_multi_encode_decode_matrix\n");
 }
 
-static void invoke_aaframe_multi(sds payload, uint64_t hlc, int is_icr_peer, int *out_closed, sds *out_err) {
+static void invoke_aaframe_multi_ex(sds payload, uint64_t hlc, uint16_t flags, uint64_t origin_offset, int is_icr_peer, int *out_closed, sds *out_err) {
     aaShardId src = make_sid(2);
     aaFrameHdrV4 hdr;
     memset(&hdr, 0, sizeof(hdr));
@@ -288,11 +288,12 @@ static void invoke_aaframe_multi(sds payload, uint64_t hlc, int is_icr_peer, int
     hdr.op_type = AA_OP_MULTI;
     hdr.deployment_id = 2;
     hdr.dbid = 0;
+    hdr.flags = flags;
     hdr.hlc = hlc;
     hdr.shard_id_kind = src.kind;
     memcpy(hdr.shard_id_raw, src.raw, AA_SHARD_ID_RAW_BYTES);
     memcpy(hdr.origin_replid, "2222222222222222222222222222222222222222", AA_REPLID_SIZE);
-    hdr.origin_offset = 100;
+    hdr.origin_offset = origin_offset;
     uint8_t enc_hdr[sizeof(aaFrameHdrV4)];
     aaEncodeFrameHdrV4(&hdr, enc_hdr);
 
@@ -358,6 +359,11 @@ static void invoke_aaframe_multi(sds payload, uint64_t hlc, int is_icr_peer, int
     listRelease(c.reply);
     for (int i = 0; i < 3; i++) decrRefCount(c.argv[i]);
     zfree(c.argv);
+}
+
+static void invoke_aaframe_multi(sds payload, uint64_t hlc, int is_icr_peer, int *out_closed, sds *out_err) {
+    static uint64_t next_off = 100;
+    invoke_aaframe_multi_ex(payload, hlc, 0, next_off++, is_icr_peer, out_closed, out_err);
 }
 
 static void test_s12_phase1_zero_mutation_and_phase2_fail_closed(void) {
@@ -484,6 +490,29 @@ static void test_s12_backlog_resize_and_emit_gate(void) {
     assert(b->multi_high_end_offset > 0);
     aaResizeBacklogRing(b, 0);
     assert(b->multi_high_end_offset == 0);
+
+    /* FM-W4-N1: Normal ring wrap clears multi_high_end_offset once start_offset passes it */
+    aaResizeBacklogRing(b, 512);
+    aaBacklogAppendEx(&sid, 1, f, sdslen(f), 300, b->end_offset + sdslen(f), "1111111111111111111111111111111111111111", 1, NULL, 0);
+    assert(b->multi_high_end_offset > 0);
+    aaFrameHdrV4 shdr;
+    memset(&shdr, 0, sizeof(shdr));
+    shdr.ver = AA_FRAME_HDR_VERSION_V4;
+    shdr.op_type = AA_OP_LWW_BLIND;
+    shdr.deployment_id = 1;
+    shdr.shard_id_kind = sid.kind;
+    memcpy(shdr.shard_id_raw, sid.raw, AA_SHARD_ID_RAW_BYTES);
+    memcpy(shdr.origin_replid, "1111111111111111111111111111111111111111", AA_REPLID_SIZE);
+    robj *sp = createStringObject("z", 1);
+    robj *ssub[1] = {sp};
+    sds sf = aaBuildFrameRespV4(&shdr, 0, 0, NULL, 0, ssub, 1);
+    decrRefCount(sp);
+    for (int i = 0; i < 8; i++) {
+        aaBacklogAppendEx(&sid, 1, sf, sdslen(sf), 301 + (uint64_t)i, b->end_offset + sdslen(sf),
+                          "1111111111111111111111111111111111111111", 1, NULL, 0);
+    }
+    assert(b->multi_high_end_offset == 0);
+    sdsfree(sf);
     sdsfree(f);
 
     /* Unconnected non-retired pull link gates aaCanEmitMultiBatch() to 0 */
@@ -569,10 +598,232 @@ static void test_s14_tls_expiry_and_paused_count(void) {
     printf("PASS test_s14_tls_expiry_and_paused_count\n");
 }
 
+static void add_batch_set(client *c, const char *k, const char *v) {
+    robj *ko = createStringObject(k, strlen(k));
+    robj *vo = createStringObject(v, strlen(v));
+    aaClientState *aas = c->aa;
+    if (aas->multi_batch_count >= aas->multi_batch_cap) {
+        size_t ncap = aas->multi_batch_cap ? (aas->multi_batch_cap * 2) : 8;
+        aas->multi_batch = zrealloc(aas->multi_batch, ncap * sizeof(*aas->multi_batch));
+        aas->multi_batch_cap = ncap;
+    }
+    aaMultiSubOp *dst = &aas->multi_batch[aas->multi_batch_count++];
+    memset(dst, 0, sizeof(*dst));
+    dst->sub_op_type = AA_OP_LWW_BLIND;
+    dst->sub_argc = 3;
+    dst->sub_argv = zmalloc(3 * sizeof(robj *));
+    dst->sub_argv[0] = createStringObject("SET", 3);
+    dst->sub_argv[1] = ko;
+    dst->sub_argv[2] = vo;
+}
+
+static void test_s12_flush_fallback_no_silent_drop(void) {
+    init_env();
+    memset(server.replid, '1', CONFIG_RUN_ID_SIZE);
+    server.replid[CONFIG_RUN_ID_SIZE] = '\0';
+    server.aa_origin_backlog_size = 32ULL * 1024 * 1024;
+    server.aa_max_total_backlog_bytes = 64ULL * 1024 * 1024;
+    aaShardId sid = make_sid(1);
+    aaOriginBacklog *b = aaGetOrCreateOriginBacklog(&sid, 1);
+    aaResizeBacklogRing(b, 32ULL * 1024 * 1024);
+
+    /* (a) >16 MiB post-EXEC growth causes aaMultiEncode() == C_ERR -> per-key LWW fallback */
+    size_t big_sz = 9ULL * 1024 * 1024;
+    sds big1 = sdsnewlen(NULL, big_sz);
+    sds big2 = sdsnewlen(NULL, big_sz);
+    memset(big1, 'A', big_sz);
+    memset(big2, 'B', big_sz);
+    robj *bk1 = createStringObject("big1", 4);
+    robj *bv1 = createObject(OBJ_STRING, big1);
+    dbAdd(server.db[0], bk1, &bv1);
+    decrRefCount(bk1);
+    robj *bk2 = createStringObject("big2", 4);
+    robj *bv2 = createObject(OBJ_STRING, big2);
+    dbAdd(server.db[0], bk2, &bv2);
+    decrRefCount(bk2);
+
+    client c;
+    memset(&c, 0, sizeof(c));
+    c.db = server.db[0];
+    aaMultiBeginClientBatch(&c);
+    c.aa->multi_batch_hlc = ((uint64_t)mstime() << 16) | 10ULL;
+    add_batch_set(&c, "big1", "x");
+    add_batch_set(&c, "big2", "y");
+    aaMultiFlushClientBatch(&c);
+
+    assert(b->end_offset > 18ULL * 1024 * 1024);
+    assert(b->multi_high_end_offset == 0);
+    assert(b->bound_count == 2);
+    aaFrameHdrV4 h0;
+    assert(aaExtractHdrFromRawFrame(b->buf, (size_t)b->bounds[0], NULL, &h0));
+    assert(h0.op_type == AA_OP_LWW_BLIND);
+
+    /* (b) multi_batch_overflowed = 1 triggers per-key LWW fallback even for small batch */
+    uint64_t prev_end = b->end_offset;
+    size_t prev_bounds = b->bound_count;
+    robj *ok1 = createStringObject("ov1", 3), *ov1 = createStringObject("1", 1);
+    dbAdd(server.db[0], ok1, &ov1);
+    decrRefCount(ok1);
+    robj *ok2 = createStringObject("ov2", 3), *ov2 = createStringObject("2", 1);
+    dbAdd(server.db[0], ok2, &ov2);
+    decrRefCount(ok2);
+
+    aaMultiBeginClientBatch(&c);
+    c.aa->multi_batch_hlc = ((uint64_t)mstime() << 16) | 11ULL;
+    c.aa->multi_batch_overflowed = 1;
+    add_batch_set(&c, "ov1", "1");
+    add_batch_set(&c, "ov2", "2");
+    aaMultiFlushClientBatch(&c);
+
+    assert(b->end_offset > prev_end);
+    assert(b->multi_high_end_offset == 0);
+    assert(b->bound_count == prev_bounds + 2);
+    assert(c.aa->multi_batch_overflowed == 0);
+    aaFreeClientState(&c);
+    printf("PASS test_s12_flush_fallback_no_silent_drop\n");
+}
+
+static void test_s12_closed_writer_mixed_batch(void) {
+    init_env();
+    memset(server.replid, '1', CONFIG_RUN_ID_SIZE);
+    server.replid[CONFIG_RUN_ID_SIZE] = '\0';
+    server.aa_peer_eject_timeout_ms = 0;
+    server.aa_clock.last_hlc = 500;
+    aaShardId self = make_sid(1);
+    aaShardId peer3 = make_sid(3);
+    aaOriginOffset *vself = aaGetOrCreateVRepl(&self, 1);
+    memcpy(vself->origin_replid, server.replid, AA_REPLID_SIZE + 1);
+    vself->epoch = 0;
+    vself->offset = 10;
+    vself->durable_offset = 10;
+    vself->last_applied_hlc = 500;
+    vself->last_contig_hlc = 500;
+    vself->last_contig_durable_hlc = 500;
+
+    aaOriginOffset *vp3 = aaGetOrCreateVRepl(&peer3, 3);
+    memset(vp3->origin_replid, '3', CONFIG_RUN_ID_SIZE);
+    vp3->origin_replid[CONFIG_RUN_ID_SIZE] = '\0';
+    vp3->epoch = 1;
+    vp3->offset = 10;
+    vp3->durable_offset = 10;
+    vp3->last_applied_hlc = 500;
+    vp3->last_contig_hlc = 500;
+    vp3->last_contig_durable_hlc = 500;
+
+    aaShardId sid2 = make_sid(2);
+    aaOriginOffset *vp2 = aaGetOrCreateVRepl(&sid2, 2);
+    const char *w2_replid = "2222222222222222222222222222222222222222";
+    memcpy(vp2->origin_replid, w2_replid, AA_REPLID_SIZE + 1);
+    vp2->epoch = 0;
+    vp2->offset = 10;
+    vp2->durable_offset = 10;
+    vp2->last_applied_hlc = 500;
+    vp2->last_contig_hlc = 500;
+    vp2->last_contig_durable_hlc = 500;
+
+    aaKnownPeer *kp = aaGetOrCreateKnownPeerEx(&peer3, 3, 1, 0);
+    assert(kp != NULL);
+    kp->active_in_quorum = 1;
+    kp->has_direct_ack = 1;
+    kp->last_ack_mstime = mstime();
+    kp->acked_origins = zcalloc(3 * sizeof(aaPeerOriginAck));
+    kp->acked_origin_count = 3;
+    kp->acked_origin_cap = 3;
+    kp->acked_origins[0].shard_id = self;
+    kp->acked_origins[0].deployment_id = 1;
+    kp->acked_origins[0].epoch = 0;
+    kp->acked_origins[0].replid_tag = aaReplidTag64(server.replid);
+    kp->acked_origins[0].acked_offset = 10;
+    kp->acked_origins[0].acked_hlc = 500;
+    kp->acked_origins[1].shard_id = peer3;
+    kp->acked_origins[1].deployment_id = 3;
+    kp->acked_origins[1].epoch = 1;
+    kp->acked_origins[1].replid_tag = aaReplidTag64(vp3->origin_replid);
+    kp->acked_origins[1].acked_offset = 10;
+    kp->acked_origins[1].acked_hlc = 500;
+    kp->acked_origins[2].shard_id = sid2;
+    kp->acked_origins[2].deployment_id = 2;
+    kp->acked_origins[2].epoch = 0;
+    kp->acked_origins[2].replid_tag = aaReplidTag64(w2_replid);
+    kp->acked_origins[2].acked_offset = 10;
+    kp->acked_origins[2].acked_hlc = 500;
+
+    uint64_t floor = aaComputeGlobalCausalFloor();
+    assert(floor >= 500);
+
+    assert(aaRegisterRetiredWriter(2, 0, aaReplidTag64(w2_replid), 100, 0, 0) == C_OK);
+
+    /* (a) Non-split SET + CRDT_DELTA from closed writer: SET applies, CRDT_DELTA skipped */
+    aaMultiSubOp ops[2];
+    memset(ops, 0, sizeof(ops));
+    ops[0].sub_op_type = AA_OP_LWW_BLIND;
+    ops[0].sub_argc = 3;
+    ops[0].sub_argv = zcalloc(3 * sizeof(robj *));
+    ops[0].sub_argv[0] = createStringObject("SET", 3);
+    ops[0].sub_argv[1] = createStringObject("cw:s1", 5);
+    ops[0].sub_argv[2] = createStringObject("v1", 2);
+    ops[1].sub_op_type = AA_OP_CRDT_DELTA;
+    ops[1].sub_crdt_type_id = 1;
+    ops[1].sub_argc = 2;
+    ops[1].sub_argv = zcalloc(2 * sizeof(robj *));
+    ops[1].sub_argv[0] = createStringObject("cw:c1", 5);
+    ops[1].sub_argv[1] = createStringObject("ok", 2);
+    sds p = NULL;
+    assert(aaMultiEncode(ops, 2, &p) == C_OK);
+    uint64_t prev_lost = server.aa_lww_remote_lost_total;
+    int closed = 0;
+    uint64_t hlc = ((uint64_t)mstime() << 16) | 1ULL;
+    invoke_aaframe_multi_ex(p, hlc, 0, 200, 1, &closed, NULL);
+    assert(closed == 0);
+    sds ks1 = sdsnew("cw:s1");
+    assert(dbFind(server.db[0], ks1) != NULL);
+    sdsfree(ks1);
+    assert(stub_remote_apply_calls == 0);
+    assert(server.aa_lww_remote_lost_total == prev_lost + 1);
+    sdsfree(p);
+
+    /* (b) AA_FLAG_SPLIT_RECONCILED SET + CRDT_DELTA from closed writer: BOTH apply */
+    decrRefCount(ops[0].sub_argv[1]);
+    ops[0].sub_argv[1] = createStringObject("cw:s2", 5);
+    decrRefCount(ops[1].sub_argv[0]);
+    ops[1].sub_argv[0] = createStringObject("cw:c2", 5);
+    assert(aaMultiEncode(ops, 2, &p) == C_OK);
+    invoke_aaframe_multi_ex(p, hlc + 1, AA_FLAG_SPLIT_RECONCILED, 201, 1, &closed, NULL);
+    assert(closed == 0);
+    sds ks2 = sdsnew("cw:s2");
+    assert(dbFind(server.db[0], ks2) != NULL);
+    sdsfree(ks2);
+    assert(stub_remote_apply_calls == 1);
+    sdsfree(p);
+
+    /* (c) Non-split SET + CRDT_STATE from closed writer: BOTH apply */
+    decrRefCount(ops[0].sub_argv[1]);
+    ops[0].sub_argv[1] = createStringObject("cw:s3", 5);
+    ops[1].sub_op_type = AA_OP_CRDT_STATE;
+    decrRefCount(ops[1].sub_argv[0]);
+    ops[1].sub_argv[0] = createStringObject("cw:c3", 5);
+    assert(aaMultiEncode(ops, 2, &p) == C_OK);
+    invoke_aaframe_multi_ex(p, hlc + 2, 0, 202, 1, &closed, NULL);
+    assert(closed == 0);
+    sds ks3 = sdsnew("cw:s3");
+    assert(dbFind(server.db[0], ks3) != NULL);
+    sdsfree(ks3);
+    assert(stub_remote_apply_calls == 2);
+    sdsfree(p);
+
+    for (int i = 0; i < 2; i++) {
+        for (uint16_t j = 0; j < ops[i].sub_argc; j++) decrRefCount(ops[i].sub_argv[j]);
+        zfree(ops[i].sub_argv);
+    }
+    printf("PASS test_s12_closed_writer_mixed_batch\n");
+}
+
 int main(void) {
     test_s12_multi_encode_decode_matrix();
     test_s12_phase1_zero_mutation_and_phase2_fail_closed();
     test_s12_backlog_resize_and_emit_gate();
+    test_s12_flush_fallback_no_silent_drop();
+    test_s12_closed_writer_mixed_batch();
     test_s13_caps_hex_and_downgrade();
     test_s14_tls_expiry_and_paused_count();
     aaFreeServerState();
@@ -594,6 +845,6 @@ int main(void) {
         server.db = NULL;
         server.dbnum = 0;
     }
-    printf("ALL WAVE 4 UNIT TESTS PASSED (5/5)\n");
+    printf("ALL WAVE 4 UNIT TESTS PASSED (7/7)\n");
     return 0;
 }

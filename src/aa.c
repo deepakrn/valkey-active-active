@@ -1962,12 +1962,12 @@ uint64_t aaEstimateCommandHlcTicks(client *c) {
 }
 
 int aaCanReserveCommandHlc(client *c, int is_exec) {
-    if (!server.aa_enabled || !c) return 1;
-    if (!is_exec && c->aa && c->aa->multi_batch_active && c->aa->multi_batch_hlc != 0) {
-        return 1;
-    }
     uint64_t needed = 0;
-    if (is_exec && c->mstate) {
+    if (!server.aa_enabled || !c) return 1;
+    if (!is_exec && c->aa && c->aa->multi_batch_active) {
+        if (c->aa->multi_batch_hlc != 0) return 1;
+        needed = 1;
+    } else if (is_exec && c->mstate) {
         if (aaCanEmitMultiBatch(c)) {
             needed = 1;
         } else {
@@ -2016,6 +2016,7 @@ void aaMultiFreeClientBatch(client *c) {
     aas->multi_batch_cap = 0;
     aas->multi_batch_hlc = 0;
     aas->multi_batch_active = 0;
+    aas->multi_batch_overflowed = 0;
 }
 
 void aaMultiBeginClientBatch(client *c) {
@@ -2063,7 +2064,8 @@ static void aaMultiBatchAppendRaw(client *c,
         size_t ncap = aas->multi_batch_cap ? (aas->multi_batch_cap * 2) : 8;
         if (ncap > AA_MULTI_MAX_SUBOPS) ncap = AA_MULTI_MAX_SUBOPS;
         if (aas->multi_batch_count >= ncap) {
-            serverLog(LL_WARNING, "AA: Dropping overflow sub-op beyond AA_MULTI_MAX_SUBOPS=%u", AA_MULTI_MAX_SUBOPS);
+            aas->multi_batch_overflowed = 1;
+            serverLog(LL_WARNING, "AA: Batch exceeded AA_MULTI_MAX_SUBOPS=%u; will fall back to per-key emit", AA_MULTI_MAX_SUBOPS);
             return;
         }
         aas->multi_batch = zrealloc(aas->multi_batch, ncap * sizeof(*aas->multi_batch));
@@ -2369,6 +2371,10 @@ int aaCanEmitMultiBatch(client *c) {
                 break;
             }
             est_ops++;
+            if (AA_MULTI_SUBOP_HDR_BYTES + 128 > AA_MULTI_MAX_BYTES - est_bytes) {
+                ok = 0;
+                break;
+            }
             est_bytes += AA_MULTI_SUBOP_HDR_BYTES + 128;
         } else {
             sds *keys = NULL;
@@ -2399,7 +2405,13 @@ int aaCanEmitMultiBatch(client *c) {
                     break;
                 }
                 est_ops++;
-                est_bytes += AA_MULTI_SUBOP_HDR_BYTES + 16 + sdslen(keys[ki]);
+                size_t klen = sdslen(keys[ki]);
+                if (klen > AA_MULTI_MAX_BYTES || AA_MULTI_SUBOP_HDR_BYTES + 16 > AA_MULTI_MAX_BYTES - klen ||
+                    AA_MULTI_SUBOP_HDR_BYTES + 16 + klen > AA_MULTI_MAX_BYTES - est_bytes) {
+                    ok = 0;
+                    break;
+                }
+                est_bytes += AA_MULTI_SUBOP_HDR_BYTES + 16 + klen;
             }
             if (keys) {
                 for (size_t ki = 0; ki < kcnt; ki++) sdsfree(keys[ki]);
@@ -2412,7 +2424,8 @@ int aaCanEmitMultiBatch(client *c) {
                     const char *ptr = NULL;
                     size_t al = 0;
                     aaObjBytesForTie(mc->argv[aj], sb, &ptr, &al);
-                    if (AA_MULTI_MAX_BYTES - est_bytes < al + 4) {
+                    if (al > AA_MULTI_MAX_BYTES || al > SIZE_MAX - 4 ||
+                        al + 4 > AA_MULTI_MAX_BYTES - est_bytes) {
                         ok = 0;
                         break;
                     }
@@ -2634,13 +2647,26 @@ void aaMultiFlushClientBatch(client *c) {
 
     if (fcnt > 0) {
         sds payload = NULL;
-        if (aaMultiEncode(final_ops, fcnt, &payload) == C_OK) {
+        int emit_multi = (!aas->multi_batch_overflowed && aaMultiEncode(final_ops, fcnt, &payload) == C_OK);
+        if (emit_multi) {
             robj *pobj = createObject(OBJ_STRING, payload);
             robj *sub[1] = {pobj};
             aaEmitFrame(AA_OP_MULTI, dbid, 0, hlc, reg, &server.aa_shard_id, 0, 0, 0, sub, 1);
             decrRefCount(pobj);
         } else {
-            serverLog(LL_WARNING, "AA: Failed encoding AA_OP_MULTI payload (sub_ops=%zu)", fcnt);
+            if (payload) sdsfree(payload);
+            serverLog(LL_WARNING,
+                      "AA: Falling back from AA_OP_MULTI to per-key emit (sub_ops=%zu, overflowed=%d)",
+                      fcnt, aas->multi_batch_overflowed);
+            for (size_t fi = 0; fi < fcnt; fi++) {
+                aaMultiSubOp *op = &final_ops[fi];
+                uint16_t fflags = (uint16_t)(op->sub_flags & AA_FLAG_HAS_VAL_HLC);
+                if (op->sub_op_type == AA_OP_CRDT_DELTA || op->sub_op_type == AA_OP_CRDT_STATE) {
+                    fflags = (uint16_t)AA_FRAME_SET_CRDT_TYPE(fflags, op->sub_crdt_type_id);
+                }
+                aaEmitFrame(op->sub_op_type, dbid, fflags, hlc, reg, &server.aa_shard_id,
+                            0, 0, op->sub_val_hlc, op->sub_argv, op->sub_argc);
+            }
         }
     }
     aaMultiFreeSubOps(final_ops, fcnt);
@@ -2977,6 +3003,7 @@ void aaAfterCommandCall(client *c, long long dirty_delta, int propagate_flags) {
             uint64_t hlc = 0;
             if (aaMultiEnsureBatchHlc(c->aa, &hlc) != C_OK) {
                 server.aa_clock.borrow_stalls_total++;
+                server.aa_partial_mset_del_stall_total++;
                 return;
             }
             if (c->argc == 2 && (aaStrEq(c->argv[0], "del") || aaStrEq(c->argv[0], "unlink"))) {
@@ -3040,6 +3067,7 @@ void aaAfterCommandCall(client *c, long long dirty_delta, int propagate_flags) {
             uint64_t hlc = 0;
             if (aaMultiEnsureBatchHlc(aas, &hlc) != C_OK) {
                 server.aa_clock.borrow_stalls_total++;
+                server.aa_partial_mset_del_stall_total++;
                 aaClearOptinSnapshot(aas);
                 return;
             }
@@ -3111,6 +3139,7 @@ void aaAfterCommandCall(client *c, long long dirty_delta, int propagate_flags) {
                 }
             } else {
                 server.aa_clock.borrow_stalls_total++;
+                server.aa_partial_mset_del_stall_total++;
             }
             zfree(aas->del_exists_bmp);
             aas->del_exists_bmp = NULL;
@@ -3146,6 +3175,7 @@ void aaAfterCommandCall(client *c, long long dirty_delta, int propagate_flags) {
             uint64_t hlc = 0;
             if (aaMultiEnsureBatchHlc(c->aa, &hlc) != C_OK) {
                 server.aa_clock.borrow_stalls_total++;
+                server.aa_partial_mset_del_stall_total++;
                 return;
             }
             for (int j = 1; j + 1 < c->argc; j += 2) {
@@ -3204,6 +3234,7 @@ void aaAfterCommandCall(client *c, long long dirty_delta, int propagate_flags) {
                 }
             } else {
                 server.aa_clock.borrow_stalls_total++;
+                server.aa_partial_mset_del_stall_total++;
             }
             if (sdec) decrRefCount(sdec);
             if (ddec) decrRefCount(ddec);
@@ -3246,6 +3277,7 @@ void aaAfterCommandCall(client *c, long long dirty_delta, int propagate_flags) {
             uint64_t hlc = 0;
             if (aaMultiEnsureBatchHlc(c->aa, &hlc) != C_OK) {
                 server.aa_clock.borrow_stalls_total++;
+                server.aa_partial_mset_del_stall_total++;
                 return;
             }
             robj *key = c->argv[1];
@@ -3331,6 +3363,7 @@ void aaAfterCommandCall(client *c, long long dirty_delta, int propagate_flags) {
                 uint64_t hlc = 0;
                 if (aaMultiEnsureBatchHlc(c->aa, &hlc) != C_OK) {
                     server.aa_clock.borrow_stalls_total++;
+                    server.aa_partial_mset_del_stall_total++;
                     return;
                 }
                 int is_keepttl = 0;
@@ -4783,6 +4816,9 @@ void aaBacklogAppendSetEx(const aaShardId *shard_id,
             }
         }
         b->start_offset = new_start;
+        if (b->multi_high_end_offset > 0 && new_start >= b->multi_high_end_offset) {
+            b->multi_high_end_offset = 0;
+        }
     }
     aaBacklogPushBoundarySetEx(b, b->end_offset, overflow);
     {
@@ -14777,7 +14813,7 @@ void aaframeCommand(client *c) {
         /* Phase 1: pre-validate every sub-op, cluster slot uniformity, CRDT classify,
          * and RESTORE decode strictly before any DB or lineage mutation. */
         int any_owned = 0, any_unowned = 0, multi_slot = -1, mixed_slots = 0;
-        int any_crdt_non_maint = 0;
+        int any_crdt_delta = 0, any_crdt_state = 0;
         const char *p1_err = NULL;
         for (size_t mi = 0; mi < multi_cnt; mi++) {
             aaMultiSubOp *op = &multi_ops[mi];
@@ -14799,7 +14835,7 @@ void aaframeCommand(client *c) {
                         p1_err = "AA_OP_MULTI CRDT_DELTA rejected by strict classify_delta";
                         break;
                     }
-                    any_crdt_non_maint = 1;
+                    any_crdt_delta = 1;
                 } else {
                     if (op->sub_argc != 2 &&
                         !(op->sub_argc == 4 && aaStrEq(op->sub_argv[2], "pxat"))) {
@@ -14813,7 +14849,7 @@ void aaframeCommand(client *c) {
                             break;
                         }
                     }
-                    any_crdt_non_maint = 1;
+                    any_crdt_state = 1;
                 }
             } else if (op->sub_op_type == AA_OP_TOMBSTONE) {
                 if (op->sub_argc != 2 || !aaStrEq(op->sub_argv[0], "del")) {
@@ -14919,22 +14955,26 @@ void aaframeCommand(client *c) {
         batch_slot = server.cluster_enabled ? multi_slot : -1;
         db = createDatabaseIfNeeded(hdr.dbid);
 
-        /* Single Phase-1 rw_extended persist covering all CRDT sub-ops in the batch. */
+        /* Retired-shard drops match single-op non-maintenance handling; closed-writer
+         * checks apply ONLY to AA_OP_CRDT_DELTA when !is_split_hdr, skipping only those
+         * delta sub-ops in Phase-2 so SET/DEL/TTL and AA_OP_CRDT_STATE still apply. */
+        int multi_writer_closed = 0;
         int rw_extended = 0;
         uint64_t prev_ret_hlc = 0, prev_sweep_gen = 0, saved_ret_hlc = 0;
-        if (!is_aof_replay && !is_slot_migration && !is_local_ha_repl && any_crdt_non_maint) {
+        (void)any_crdt_state;
+        if (!is_aof_replay && !is_slot_migration && !is_local_ha_repl) {
             if (aaIsShardIdRetired(&hdr_sid)) {
                 server.aa_lww_remote_lost_total++;
                 lost_frame = 1;
                 goto relay_and_aof;
             }
-            rw = aaFindRetiredWriter(hdr.deployment_id, hdr.failover_epoch, aaReplidTag64(replid_str));
-            if (rw != NULL && rw->retired_hlc > 0 && aaComputeGlobalCausalFloor() > rw->retired_hlc) {
-                server.aa_lww_remote_lost_total++;
-                lost_frame = 1;
-                goto relay_and_aof;
+            if (any_crdt_delta && !is_split_hdr) {
+                rw = aaFindRetiredWriter(hdr.deployment_id, hdr.failover_epoch, aaReplidTag64(replid_str));
+                if (rw != NULL && rw->retired_hlc > 0 && aaComputeGlobalCausalFloor() > rw->retired_hlc) {
+                    multi_writer_closed = 1;
+                }
             }
-            if (rw != NULL && hdr.hlc > rw->retired_hlc) {
+            if (rw != NULL && !multi_writer_closed && any_crdt_delta && !is_split_hdr && hdr.hlc > rw->retired_hlc) {
                 prev_ret_hlc = rw->retired_hlc;
                 prev_sweep_gen = rw->sweep_gen;
                 saved_ret_hlc = hdr.hlc;
@@ -14959,6 +14999,10 @@ void aaframeCommand(client *c) {
         /* Phase 2: apply all pre-validated sub-ops under outer (hdr.hlc, hdr.deployment_id). */
         for (size_t mi = 0; mi < multi_cnt; mi++) {
             aaMultiSubOp *op = &multi_ops[mi];
+            if (multi_writer_closed && op->sub_op_type == AA_OP_CRDT_DELTA) {
+                server.aa_lww_remote_lost_total++;
+                continue;
+            }
             uint64_t eff_vhlc = (op->sub_flags & AA_FLAG_HAS_VAL_HLC) ? op->sub_val_hlc : val_hlc;
             int arc = aaApplySingleSubOp(c, db, &hdr, op->sub_op_type, op->sub_crdt_type_id,
                                          op->sub_flags, &hdr_sid, replid_str, prev_hlc, eff_vhlc,

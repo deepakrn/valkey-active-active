@@ -5567,7 +5567,7 @@ int processCommand(client *c) {
             rejectCommandFormat(c, 1, "-ERR AA AOF durable hold cap exceeded");
             return C_OK;
         }
-        if (!aaCanReserveCommandHlc(c, is_exec)) {
+        if ((!c->flag.multi || is_exec) && !aaCanReserveCommandHlc(c, is_exec)) {
             server.aa_clock.borrow_stalls_total++;
             if (is_exec) discardTransaction(c);
             rejectCommandFormat(c, 1, "-TRYAGAIN HLC borrow budget exhausted");

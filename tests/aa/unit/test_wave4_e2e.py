@@ -499,6 +499,30 @@ def test_new_s12_hlc_borrow_1_tick_and_legacy_fallback(tmp: Path) -> None:
                 res = c.cmd("EXEC")
                 assert res == ["OK", "OK"], res
 
+            # FM-W4-2 / FM-W4C-1: first mutating sub-command is multi-key MSET with 1 tick left.
+            now_ms = int(time.time() * 1000)
+            hdr_m = pack_aaframe_hdr_v4(
+                op_type=1, deployment_id=3, dbid=0, flags=0,
+                hlc=hlc_pack(now_ms + 2200, 65533), seen_mask=0,
+                shard_id=u_rem, origin_replid="3" * 40, failover_epoch=1, origin_offset=101,
+            )
+            inj.send_frame("AAFRAME", hdr_m, "SET", "seedm", "1")
+            _wait_key(a, "seedm", "1")
+            with a.client() as c:
+                c.cmd("MULTI")
+                c.cmd("MSET", "m1", "x", "m2", "y")
+                c.cmd("SET", "m3", "z")
+                res = c.cmd("EXEC")
+                assert res == ["OK", "OK"], res
+                hlcs = set()
+                for mk in ("m1", "m2", "m3"):
+                    meta = c.cmd_str("AA", "META", mk)
+                    for tok in meta.split():
+                        if tok.startswith("hlc="):
+                            hlcs.add(tok)
+                assert len(hlcs) == 1, f"expected 1 shared HLC for MSET+SET MULTI, got {hlcs}"
+                assert c.cmd_str("GET", "m1") == "x" and c.cmd_str("GET", "m2") == "y" and c.cmd_str("GET", "m3") == "z"
+
             # Add unconnected peer lacking AA_CAP_MULTI -> falls back to N-tick reservation
             # and returns -TRYAGAIN when only 1 tick remains.
             with a.client() as c:
@@ -559,19 +583,162 @@ def test_new_s13_rdb236_diag(tmp: Path) -> None:
     print("PASS test_new_s13_rdb236_diag")
 
 
+def test_new_s13_wait_caps_timeout_and_online_cap_required(tmp: Path) -> None:
+    def start_scripted_mock(handler):
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(8)
+        srv.settimeout(0.2)
+        port = srv.getsockname()[1]
+        stop = threading.Event()
+
+        def accept_loop() -> None:
+            while not stop.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                t = threading.Thread(target=handler, args=(conn, stop), daemon=True)
+                t.start()
+
+        threading.Thread(target=accept_loop, daemon=True).start()
+        return port, stop, srv
+
+    # (a) Non-fenced WAIT_CAPS handshake timeout (AA_PEER_HANDSHAKE_TIMEOUT_MS == 10000ms)
+    def stall_caps_handler(conn: socket.socket, stop: threading.Event) -> None:
+        buf = bytearray()
+        conn.settimeout(2.0)
+        try:
+            while not stop.is_set():
+                try:
+                    argv = read_resp_command_from_sock(conn, buf)
+                except socket.timeout:
+                    continue
+                except (OSError, EOFError, ValueError):
+                    break
+                if not argv:
+                    break
+                cmd = argv[0].decode("ascii", errors="replace").upper()
+                if cmd == "PING":
+                    conn.sendall(b"+PONG\r\n")
+                elif cmd == "REPLCONF" and len(argv) >= 2 and argv[1].lower() == b"aa-caps":
+                    # Intentionally stall without replying to trigger WAIT_CAPS timeout.
+                    stop.wait(timeout=15.0)
+                    break
+                elif cmd == "REPLCONF":
+                    conn.sendall(b"+OK\r\n")
+                else:
+                    break
+        except OSError:
+            pass
+        finally:
+            conn.close()
+
+    # (b) -AA_CAP_REQUIRED received while ONLINE resets link with last_error=cap-required
+    u_to, u_on = make_test_uuid(51), make_test_uuid(52)
+    on_replid = "5" * 40
+    sent_cap_req = threading.Event()
+
+    def online_cap_req_handler(conn: socket.socket, stop: threading.Event) -> None:
+        buf = bytearray()
+        conn.settimeout(2.0)
+        try:
+            while not stop.is_set():
+                try:
+                    argv = read_resp_command_from_sock(conn, buf)
+                except socket.timeout:
+                    continue
+                except (OSError, EOFError, ValueError):
+                    break
+                if not argv:
+                    break
+                cmd = argv[0].decode("ascii", errors="replace").upper()
+                if cmd == "PING":
+                    conn.sendall(b"+PONG\r\n")
+                elif cmd == "REPLCONF" and len(argv) >= 2 and argv[1].lower() == b"aa-caps":
+                    conn.sendall(b"+OK 3\r\n")
+                elif cmd == "REPLCONF":
+                    conn.sendall(b"+OK\r\n")
+                elif cmd == "PSYNC_AA":
+                    conn.sendall(f"+CONTINUE_AA {u_on} {on_replid} 1 1 {u_on}:{on_replid}:1:0\r\n".encode("ascii"))
+                    if not sent_cap_req.is_set():
+                        time.sleep(0.3)
+                        conn.sendall(b"-AA_CAP_REQUIRED AA_CAP_MULTI\r\n")
+                        sent_cap_req.set()
+                        time.sleep(0.3)
+                    return
+                else:
+                    break
+        except OSError:
+            pass
+        finally:
+            conn.close()
+
+    p_to, s_to, srv_to = start_scripted_mock(stall_caps_handler)
+    p_on, s_on, srv_on = start_scripted_mock(online_cap_req_handler)
+    try:
+        with ValkeyNode(data_dir=tmp / "a", deployment_id=1, shard_uuid=make_test_uuid(50)) as a:
+            with a.client() as c:
+                c.cmd("AA", "PEER", "ADD", "127.0.0.1", str(p_on), u_on)
+                wait_until(
+                    lambda: any("last_error=cap-required" in ln for ln in _peer_lines(a)),
+                    timeout=8.0,
+                    desc="ONLINE -AA_CAP_REQUIRED recorded last_error=cap-required",
+                )
+                c.cmd("AA", "PEER", "ADD", "127.0.0.1", str(p_to), u_to)
+                wait_until(
+                    lambda: any("last_error=handshake-timeout" in ln for ln in _peer_lines(a)),
+                    timeout=14.0,
+                    desc="WAIT_CAPS stalled handshake timed out with last_error=handshake-timeout",
+                )
+    finally:
+        s_to.set()
+        s_on.set()
+        srv_to.close()
+        srv_on.close()
+
+    print("PASS test_new_s13_wait_caps_timeout_and_online_cap_required")
+
+
 def test_new_s14_observability_checklist_and_tls_expiry(tmp: Path) -> None:
     u1, u2 = make_test_uuid(41), make_test_uuid(42)
+    b_port = alloc_free_port()
     with ValkeyNode(data_dir=tmp / "a", deployment_id=1, shard_uuid=u1) as a, \
-         ValkeyNode(data_dir=tmp / "b", deployment_id=2, shard_uuid=u2) as b:
+         ValkeyNode(data_dir=tmp / "b", port=b_port, deployment_id=2, shard_uuid=u2) as b:
+        with a.client() as c:
+            c.cmd("CONFIG", "SET", "latency-monitor-threshold", "1")
+            c.cmd("CONFIG", "SET", "commandlog-execution-slower-than", "0")
+        with b.client() as cb:
+            cb.cmd("CONFIG", "SET", "latency-monitor-threshold", "1")
         connect_mesh([a, b])
         _wait_all_caps_online([a, b])
 
         with a.client() as c:
-            c.cmd("CONFIG", "SET", "latency-monitor-threshold", "1")
-            c.cmd("CONFIG", "SET", "commandlog-execution-slower-than", "0")
             for i in range(100):
                 c.cmd("SET", f"obs:{i}", "x" * 64)
+            # Trigger a large AA_OP_MULTI batch so aa_multi_apply / aa_lineage_fsync exceeds 1 ms.
+            c.cmd("MULTI")
+            for i in range(2500):
+                c.cmd("SET", f"lat:{i}", "v" * 256)
+            c.cmd("EXEC")
         _wait_key(b, "obs:99", "x" * 64)
+        _wait_key(b, "lat:2499", "v" * 256)
+
+        # Verify at least one aa_* latency event recorded with realistic ms magnitude (< 1000 ms).
+        aa_lat: dict[str, int] = {}
+        for node in (a, b):
+            with node.client() as nc:
+                rows = nc.cmd("LATENCY", "LATEST")
+                for row in rows or []:
+                    ev = row[0].decode("utf-8", errors="replace") if isinstance(row[0], bytes) else str(row[0])
+                    if ev.startswith("aa_"):
+                        aa_lat[ev] = int(row[2])
+        assert aa_lat, "expected at least one aa_* event in LATENCY LATEST"
+        for ev, ms in aa_lat.items():
+            assert 1 <= ms < 1000, f"unrealistic latency magnitude for {ev}: {ms}ms (expected microsecond scaling)"
 
         st = _status_aa(a)
         assert st["status"] == "ok", st
@@ -617,9 +784,19 @@ def test_new_s14_observability_checklist_and_tls_expiry(tmp: Path) -> None:
             cl = c.cmd("COMMANDLOG", "GET", "10", "SLOW")
             assert isinstance(cl, list) and len(cl) > 0
 
-        # Stop b -> status becomes degraded
-        b.stop()
+        # Stop b -> status becomes degraded; restart b -> reconnect_count >= 1
+        b.stop(cleanup_dir=False)
         wait_until(lambda: _status_aa(a)["status"] == "degraded", timeout=8.0, desc="AA STATUS degraded")
+        with ValkeyNode(data_dir=tmp / "b", port=b_port, deployment_id=2, shard_uuid=u2) as b2:
+            with b2.client() as cb2:
+                cb2.cmd("AA", "PEER", "ADD", "127.0.0.1", str(a.port), u1)
+            wait_until(
+                lambda: len(_peer_lines(a)) == 1
+                and _parse_peer_kv(_peer_lines(a)[0]).get("state") == "9"
+                and int(_parse_peer_kv(_peer_lines(a)[0]).get("reconnect_count", "0")) >= 1,
+                timeout=10.0,
+                desc="reconnect_count >= 1 after peer restart",
+            )
 
     # Verify aa_tls_cert_expiry_seconds > 0 under valid TLS
     ca_crt, srv_crt, srv_key, ssl_ctx = generate_test_tls_certs(tmp / "certs")
@@ -655,6 +832,7 @@ def main() -> int:
             test_new_s12_and_s13_caps_matrix_and_legacy_fullsync,
             test_new_s12_hlc_borrow_1_tick_and_legacy_fallback,
             test_new_s13_rdb236_diag,
+            test_new_s13_wait_caps_timeout_and_online_cap_required,
             test_new_s14_observability_checklist_and_tls_expiry,
         ]
         for idx, fn in enumerate(tests):

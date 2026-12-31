@@ -78,6 +78,7 @@ typedef struct aaClientState {
     size_t multi_batch_cap;
     uint64_t multi_batch_hlc;
     int multi_batch_active;
+    int multi_batch_overflowed;
 } aaClientState;
 
 /* Global hooks table (defined in aa.c; CRDT modules bind callbacks here) */
