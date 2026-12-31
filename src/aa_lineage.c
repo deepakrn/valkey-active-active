@@ -540,6 +540,7 @@ static sds aaFormatRetiredWritersList(void) {
         void *entry;
         while (hashtableNext(&it, &entry)) {
             aaRetiredWriter *rw = entry;
+            if (rw->pending_prune) continue;
             if (rw->deployment_id == 0 || rw->replid_tag == 0) continue;
             if (!first) out = sdscatlen(out, ",", 1);
             out = sdscatprintf(out, "%u@%llu@%016llx@%llu@%u",
