@@ -4355,7 +4355,10 @@ void call(client *c, int flags) {
             server.in_call--;
             return;
         }
-        if ((aa_act == AA_GATE_ALLOW_LWW || aa_act == AA_GATE_ALLOW_OPTIN_LWW) && !aaCanReserveCommandHlc(c, 0)) {
+        if ((aa_act == AA_GATE_ALLOW_LWW ||
+             (aa_act == AA_GATE_DELEGATE_CRDT && c->cmd->aa_crdt_write_id == aa_crdt_id) ||
+             aa_act == AA_GATE_ALLOW_OPTIN_LWW) &&
+            !aaCanReserveCommandHlc(c, 0)) {
             server.aa_clock.borrow_stalls_total++;
             if (!c->flag.reply_off) {
                 addReplyError(c, "-TRYAGAIN HLC borrow budget exhausted");
