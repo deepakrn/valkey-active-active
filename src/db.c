@@ -226,12 +226,19 @@ static void dbAddInternal(serverDb *db, robj *key, robj **valref, int update_if_
     }
 
     /* Not existing. Convert val to valkey object and insert. */
+    extern robj *objectSetKeyAndExpireWithDb(robj *o, const_sds key, long long expire, int dbid);
     robj *val = *valref;
-    val = objectSetKeyAndExpire(val, objectGetVal(key), -1);
+    val = objectSetKeyAndExpireWithDb(val, objectGetVal(key), -1, db->id);
+    if (!val) {
+        /* Fail closed like object.c for uncopyable shared non-string objects:
+         * returning void would silently drop the write while callers reply +OK. */
+        serverPanic("dbAddInternal failed to duplicate shared object for db %d", db->id);
+    }
     /* Track hash object if it has volatile fields (for active expiry).
      * For example, this is needed when a hash is moved to a new DB (e.g. MOVE). */
     dbTrackKeyWithVolatileItems(db, val);
     initObjectLRUOrLFU(val);
+    if (server.aa_enabled) debugServerAssertWithInfo(NULL, key, val->hasembkey);
     kvstoreHashtableAdd(db->keys, dict_index, val);
     signalKeyAsReady(db, key, val->type);
     notifyKeyspaceEvent(NOTIFY_NEW, "new", key, db->id);
@@ -302,8 +309,14 @@ int dbAddRDBLoad(serverDb *db, sds key, robj **valref) {
     if (!kvstoreHashtableFindPositionForInsert(db->keys, dict_index, key, &pos, NULL)) {
         return 0;
     }
+    extern robj *objectSetKeyAndExpireWithDb(robj *o, const_sds key, long long expire, int dbid);
     robj *val = *valref;
-    val = objectSetKeyAndExpire(val, key, -1);
+    val = objectSetKeyAndExpireWithDb(val, key, -1, db->id);
+    if (!val) {
+        serverLog(LL_WARNING, "dbAddRDBLoad failed to duplicate shared object for db %d", db->id);
+        return 0;
+    }
+    if (server.aa_enabled) debugServerAssertWithInfo(NULL, NULL, val->hasembkey);
     kvstoreHashtableInsertAtPosition(db->keys, dict_index, val, &pos);
     initObjectLRUOrLFU(val);
 
@@ -382,7 +395,14 @@ static void dbSetValue(serverDb *db, robj *key, robj **valref, int overwrite, vo
         /* Replace the old value at its location in the key space. */
         objectSetLRU(val, objectGetLRU(old));
         long long expire = objectGetExpire(old);
-        new = objectSetKeyAndExpire(val, objectGetVal(key), expire);
+        extern robj *objectSetKeyAndExpireWithDb(robj *o, const_sds key, long long expire, int dbid);
+        new = objectSetKeyAndExpireWithDb(val, objectGetVal(key), expire, db->id);
+        if (!new) {
+            /* Fail closed rather than silently leaving the old value in place
+             * and letting callers report success on an uncopyable shared module. */
+            serverPanic("dbSetValue failed to duplicate shared object for db %d", db->id);
+        }
+        objectCopyMetadata(new, old);
         bgIteration_updateDbEntryPtr(old, new);
         *oldref = new;
         /* Replace the old value at its location in the expire space. */
@@ -652,9 +672,13 @@ long long emptyDbStructure(serverDb **dbarray, int dbnum, int async, void(callba
     }
 
     for (int j = startdb; j <= enddb; j++) {
-        if (dbarray[j] == NULL || kvstoreSize(dbarray[j]->keys) == 0) continue;
+        if (dbarray[j] == NULL) continue;
+        size_t ksz = kvstoreSize(dbarray[j]->keys);
+        size_t tsz = dbarray[j]->tombstones ? kvstoreSize(dbarray[j]->tombstones) : 0;
+        size_t msz = dbarray[j]->ttl_meta ? kvstoreSize(dbarray[j]->ttl_meta) : 0;
+        if (ksz == 0 && tsz == 0 && msz == 0) continue;
 
-        removed += kvstoreSize(dbarray[j]->keys);
+        removed += ksz;
         if (async) {
             emptyDbAsync(dbarray[j]);
         } else {
@@ -662,6 +686,7 @@ long long emptyDbStructure(serverDb **dbarray, int dbnum, int async, void(callba
             kvstoreEmpty(dbarray[j]->expires, callback);
             kvstoreEmpty(dbarray[j]->keys_with_volatile_items, callback);
         }
+        aaResetDbState(dbarray[j], 1, async);
         /* Because all keys of database are removed, reset average ttl. */
         resetDbExpiryState(dbarray[j]);
     }
@@ -747,6 +772,7 @@ void discardTempDb(serverDb **tempDb) {
             kvstoreRelease(tempDb[i]->keys);
             kvstoreRelease(tempDb[i]->expires);
             kvstoreRelease(tempDb[i]->keys_with_volatile_items);
+            aaFreeDb(tempDb[i]);
 
             /* These are expected to be empty on temporary databases */
             serverAssert(dictSize(tempDb[i]->blocking_keys) == 0);
@@ -1498,6 +1524,13 @@ void lastsaveCommand(client *c) {
 void typeCommand(client *c) {
     robj *o;
     o = lookupKeyReadWithFlags(c->db, c->argv[1], LOOKUP_NOTOUCH);
+    if (o && o->type == OBJ_MODULE) {
+        const char *cname = aaCrdtGetTypeName(o);
+        if (cname) {
+            addReplyStatus(c, cname);
+            return;
+        }
+    }
     addReplyStatus(c, getObjectTypeName(o));
 }
 
@@ -1999,7 +2032,7 @@ int removeExpire(serverDb *db, robj *key) {
     void *popped;
     if (kvstoreHashtablePop(db->expires, dict_index, objectGetVal(key), &popped)) {
         robj *val = popped;
-        robj *newval = objectSetExpire(val, -1);
+        robj *newval = objectSetExpireWithDb(val, -1, db->id);
         serverAssert(newval == val);
         debugServerAssert(getExpire(db, key) == -1);
         return 1;
@@ -2027,7 +2060,8 @@ robj *setExpire(client *c, serverDb *db, robj *key, long long when) {
     val = *valref;
     long long old_when = objectGetExpire(val);
 
-    robj *newval = objectSetExpire(val, when);
+    robj *newval = objectSetExpireWithDb(val, when, db->id);
+    serverAssertWithInfo(c, key, newval != NULL);
     if (objectGetType(newval) == OBJ_HASH && hashTypeHasVolatileFields(newval)) {
         /* Replace the pointer in the keys_with_volatile_items table without accessing the old pointer. */
         int dict_index = getKVStoreIndexUsingCachedSlot(objectGetKey(newval));
@@ -2079,12 +2113,30 @@ long long getExpire(serverDb *db, robj *key) {
  * it themselves if necessary. */
 void deleteExpiredKeyAndPropagateWithDictIndex(serverDb *db, robj *keyobj, int dict_index) {
     mstime_t expire_latency;
+    aaKeyMeta km_copy;
+    int has_km = 0;
+    uint64_t ttl_hlc = 0;
+    uint16_t ttl_deployment_id = 0;
+    if (server.aa_enabled) {
+        robj *v = dbFind(db, objectGetVal(keyobj));
+        if (v) {
+            aaKeyMeta *km = aaGetKeyMeta(v);
+            if (km) {
+                km_copy = *km;
+                has_km = 1;
+            }
+        }
+        aaTtlMetaFind(db, objectGetVal(keyobj), sdslen(objectGetVal(keyobj)), &ttl_hlc, &ttl_deployment_id, NULL);
+    }
     latencyStartMonitor(expire_latency);
     int deleted = dbGenericDeleteWithDictIndex(db, keyobj, server.lazyfree_lazy_expire, DB_FLAG_KEY_EXPIRED, dict_index);
     serverAssertWithInfo(NULL, keyobj, deleted);
     latencyEndMonitor(expire_latency);
     latencyAddSampleIfNeeded("expire-del", expire_latency);
     latencyTraceIfNeeded(db, expire_del, expire_latency);
+    if (server.aa_enabled) {
+        aaHandleExpiredKey(db, keyobj, has_km ? &km_copy : NULL, ttl_hlc, ttl_deployment_id);
+    }
     notifyKeyspaceEvent(NOTIFY_EXPIRED, "expired", keyobj, db->id);
     signalModifiedKey(NULL, db, keyobj);
     propagateDeletion(db, keyobj, server.lazyfree_lazy_expire, dict_index);

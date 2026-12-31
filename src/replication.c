@@ -46,6 +46,8 @@
 #include "rdb_transcoder.h"
 #include "bgiteration.h"
 #include "forkless.h"
+#include "aa.h"
+#include "aa_lineage.h"
 
 #include <memory.h>
 #include <stddef.h>
@@ -469,7 +471,14 @@ int replicaRdbVersion(client *replica) {
          * replication, but we don't want to write an old RDB version to disk,
          * because it can be reused for disk-based full sync to other replicas,
          * so we force the latest RDB version. */
-        return RDB_VERSION;
+        return rdbEmitVersion();
+    }
+    /* Local HA replicas on AA-enabled primaries need RDB_VERSION_AA (82)
+     * to preserve key metadata, tombstones, and TTL-meta. Gate on explicit
+     * capa aa rather than version >= 9.2.0 so vanilla Valkey 9.2.0 replicas
+     * (which do not understand AA RDB opcodes 235-241) fall through to RDB 81. */
+    if (server.aa_enabled && (replica->repl_data->replica_capa & REPLICA_CAPA_AA)) {
+        return RDB_VERSION_AA;
     }
     /* Search the version map backwards to select the highest RDB version the
      * replica understands. */
@@ -1444,7 +1453,7 @@ int startBgsaveForReplication(int mincapa, int req, int rdbver) {
     /* A disk-based sync sends dump.rdb verbatim, so a cohort that needs anything else
      * falls back to diskless, which keeps the file on disk reusable for the cohorts
      * that can be served from it. */
-    if ((req & REPLICA_REQ_RDB_MASK) || rdbver != RDB_VERSION ||
+    if ((req & REPLICA_REQ_RDB_MASK) || rdbver != rdbEmitVersion() ||
         sync_compression_algo != rdbStreamCompressionAlgorithm()) {
         if (!(mincapa & REPLICA_CAPA_EOF)) {
             fail_msg = "Replica without EOF capability can't be served a diskless full sync";
@@ -1937,8 +1946,370 @@ void freeClientReplicationData(client *c) {
  * - set-cluster-node-id <node-id>
  * Used to inform the primary of the node-id of the replica in cluster mode.
  * */
+static int aaIsLowerHex40(const char *s, size_t len) {
+    if (!s || len != CONFIG_RUN_ID_SIZE) return 0;
+    for (size_t i = 0; i < len; i++) {
+        char ch = s[i];
+        if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))) return 0;
+    }
+    return 1;
+}
+
+static int aaParseU64Strict(const char *s, size_t len, uint64_t *out) {
+    if (!s || len == 0 || !out) return C_ERR;
+    uint64_t v = 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char ch = (unsigned char)s[i];
+        if (ch < '0' || ch > '9') return C_ERR;
+        uint64_t d = (uint64_t)(ch - '0');
+        if (v > (UINT64_MAX - d) / 10ULL) return C_ERR;
+        v = v * 10ULL + d;
+    }
+    *out = v;
+    return C_OK;
+}
+
+/* Validate and stage an inbound REPLCONF deployment-id / region-id option.
+ * Enforces enabled/TLS/post-handshake guards before parsing or conflict checks
+ * so unauthorized clients cannot probe configured IDs. */
+static int aaHandleReplconfDeploymentId(client *c,
+                                         const char *opt_name,
+                                         sds rv,
+                                         uint16_t *pending_dep,
+                                         int *has_pending_dep) {
+    if (!server.aa_enabled) {
+        addReplyError(c, "Active-Active is not enabled");
+        return C_ERR;
+    }
+    if (aaCheckInboundPeerPrincipal(c, "REPLCONF deployment-id") != C_OK) {
+        return C_ERR;
+    }
+    if (getClientType(c) == CLIENT_TYPE_REPLICA || c->flag.aa_outbound_peer || c->flag.icr_peer) {
+        addReplyErrorFormat(c, "REPLCONF %s is not allowed after handshake", opt_name);
+        return C_ERR;
+    }
+    uint64_t dep = 0;
+    if (aaParseU64Strict(rv, sdslen(rv), &dep) != C_OK || dep == 0 || dep > 65534) {
+        addReplyErrorFormat(c, "invalid %s", opt_name);
+        return C_ERR;
+    }
+    aaClientState *aas = aaEnsureClientState(c);
+    uint16_t existing = *has_pending_dep ? *pending_dep : aas->peer_deployment_id;
+    if (existing > 0 && existing != (uint16_t)dep) {
+        addReplyErrorFormat(c, "conflicting %s (%llu) and previously supplied deployment ID (%u)",
+                            opt_name, (unsigned long long)dep, (unsigned)existing);
+        return C_ERR;
+    }
+    if (aas->has_peer_uuid) {
+        aaKnownPeer *kp = aaFindKnownPeer(&aas->peer_shard_id);
+        if ((aaShardIdEq(&aas->peer_shard_id, &server.aa_shard_id) &&
+             (uint16_t)dep != (uint16_t)server.aa_deployment_id) ||
+            (kp && kp->deployment_id > 0 && kp->deployment_id != (uint16_t)dep)) {
+            server.aa_duplicate_shard_id_total++;
+            char sid_str[AA_SHARD_ID_STR_MAX + 1];
+            aaShardIdToStr(&aas->peer_shard_id, sid_str);
+            serverLog(LL_WARNING, "AA: Rejecting REPLCONF %s due to cross-deployment duplicate shard_id=%s deployment=%llu",
+                      opt_name, sid_str, (unsigned long long)dep);
+            static const char dup_err[] = "-DUPLICATE_SHARD_ID cross-deployment shard_id collision\r\n";
+            aaWritePeerProto(c, dup_err, sizeof(dup_err) - 1);
+            c->flag.close_after_reply = 1;
+            return C_ERR;
+        }
+    }
+    *pending_dep = (uint16_t)dep;
+    *has_pending_dep = 1;
+    return C_OK;
+}
+
 void replconfCommand(client *c) {
     int j;
+    uint16_t pending_dep = 0;
+    int has_pending_dep = 0;
+
+    if (c->argc >= 2 && !strcasecmp(objectGetVal(c->argv[1]), "aa-ack")) {
+        /* REPLCONF aa-ack <shard_id> <acked_hlc> <v_repl_fsync> [replid <40hex> epoch <u64>] [sync-gen <u64>] [ack-ver 2] [fwd <obs_csv>] [obs-deps <obs_dep_csv>] */
+        if (!server.aa_enabled) {
+            addReplyError(c, "Active-Active is not enabled");
+            return;
+        }
+        if (!aaIsInboundTlsAllowed(c)) {
+            addReplyError(c, "TLS required for Active-Active peer commands");
+            return;
+        }
+        if (!c->flag.icr_peer || !c->flag.aa_outbound_peer || !c->aa || !c->aa->has_peer_uuid || !aaShardIdIsValid(&c->aa->peer_shard_id)) {
+            addReplyError(c, "REPLCONF aa-ack is only allowed on authenticated AA peer links");
+            return;
+        }
+        if (c->argc < 5 || (c->argc % 2) != 1) {
+            addReplyErrorObject(c, shared.syntaxerr);
+            return;
+        }
+        aaShardId ack_id;
+        uint64_t acked = 0;
+        uint64_t ack_epoch = 0, sync_gen = 0, ack_ver = 1;
+        const char *ack_replid = NULL;
+        const char *fwd_str = NULL;
+        const char *obs_deps_str = NULL;
+        int seen_replid = 0, seen_epoch = 0, seen_sync_gen = 0, seen_ack_ver = 0, seen_fwd = 0, seen_obs_deps = 0;
+        int ok = 0;
+        sds orig_sds = objectGetVal(c->argv[2]);
+        if (aaShardIdFromStr(orig_sds, sdslen(orig_sds), &ack_id) == C_OK &&
+            aaParseStrictU64NoLeadZero(objectGetVal(c->argv[3]), sdslen(objectGetVal(c->argv[3])), &acked)) {
+            ok = 1;
+            for (int k = 5; k < c->argc; k += 2) {
+                sds opt = objectGetVal(c->argv[k]);
+                sds val = objectGetVal(c->argv[k + 1]);
+                if (!strcasecmp(opt, "replid")) {
+                    if (seen_replid || !aaIsLowerHex40(val, sdslen(val))) { ok = 0; break; }
+                    ack_replid = val;
+                    seen_replid = 1;
+                } else if (!strcasecmp(opt, "epoch")) {
+                    if (seen_epoch || !aaParseStrictU64NoLeadZero(val, sdslen(val), &ack_epoch)) { ok = 0; break; }
+                    seen_epoch = 1;
+                } else if (!strcasecmp(opt, "sync-gen")) {
+                    if (seen_sync_gen || !aaParseStrictU64NoLeadZero(val, sdslen(val), &sync_gen)) { ok = 0; break; }
+                    seen_sync_gen = 1;
+                } else if (!strcasecmp(opt, "ack-ver")) {
+                    uint64_t parsed_ver = 0;
+                    if (seen_ack_ver ||
+                        !aaParseStrictU64NoLeadZero(val, sdslen(val), &parsed_ver) ||
+                        parsed_ver != AA_ACK_VER_V2) {
+                        ok = 0;
+                        break;
+                    }
+                    ack_ver = (uint32_t)parsed_ver;
+                    seen_ack_ver = 1;
+                } else if (!strcasecmp(opt, "fwd")) {
+                    if (seen_fwd) { ok = 0; break; }
+                    fwd_str = val;
+                    seen_fwd = 1;
+                } else if (!strcasecmp(opt, "obs-deps")) {
+                    if (seen_obs_deps) { ok = 0; break; }
+                    obs_deps_str = val;
+                    seen_obs_deps = 1;
+                } else {
+                    ok = 0;
+                    break;
+                }
+            }
+            if (ok && seen_ack_ver && (!seen_replid || !seen_epoch)) ok = 0;
+            if (ok && seen_fwd && ack_ver != AA_ACK_VER_V2) ok = 0;
+            if (ok && seen_obs_deps && ack_ver != AA_ACK_VER_V2) ok = 0;
+        }
+        if (!ok || !aaShardIdEq(&ack_id, &c->aa->peer_shard_id)) {
+            addReplyError(c, "invalid aa-ack arguments");
+            return;
+        }
+        aaRecordPeerAck(&ack_id, c->aa->peer_deployment_id, acked,
+                        objectGetVal(c->argv[4]), ack_replid, ack_epoch, sync_gen,
+                        (uint32_t)ack_ver, fwd_str, obs_deps_str);
+        if (!c->flag.reply_off) addReply(c, shared.ok);
+        return;
+    }
+
+    if (c->argc >= 2 && !strcasecmp(objectGetVal(c->argv[1]), "aa-skew")) {
+        /* REPLCONF aa-skew <shard_id> <hlc> */
+        if (!server.aa_enabled) {
+            addReplyError(c, "Active-Active is not enabled");
+            return;
+        }
+        if (!aaIsInboundTlsAllowed(c)) {
+            addReplyError(c, "TLS required for Active-Active peer commands");
+            return;
+        }
+        if (!c->flag.icr_peer || !c->flag.aa_outbound_peer || !c->aa || !c->aa->has_peer_uuid || !aaShardIdIsValid(&c->aa->peer_shard_id)) {
+            addReplyError(c, "REPLCONF aa-skew is only allowed on authenticated AA peer links");
+            return;
+        }
+        if (c->argc != 4) {
+            addReplyErrorObject(c, shared.syntaxerr);
+            return;
+        }
+        aaShardId skew_id;
+        uint64_t skew_hlc = 0;
+        sds orig_sds = objectGetVal(c->argv[2]);
+        if (aaShardIdFromStr(orig_sds, sdslen(orig_sds), &skew_id) != C_OK ||
+            !aaShardIdEq(&skew_id, &c->aa->peer_shard_id) ||
+            aaParseU64Strict(objectGetVal(c->argv[3]), sdslen(objectGetVal(c->argv[3])), &skew_hlc) != C_OK) {
+            addReplyError(c, "invalid aa-skew arguments");
+            return;
+        }
+        char sid_str[AA_SHARD_ID_STR_MAX + 1];
+        aaShardIdToStr(&skew_id, sid_str);
+        server.aa_clock.skew_rejections_total++;
+        serverLog(LL_WARNING, "AA: Peer shard_id=%s deployment=%u reported clock skew rejection at hlc=%llu",
+                  sid_str, (unsigned)c->aa->peer_deployment_id, (unsigned long long)skew_hlc);
+        if (!c->flag.reply_off) addReply(c, shared.ok);
+        return;
+    }
+
+    if (c->argc >= 2 && !strcasecmp(objectGetVal(c->argv[1]), "aa-moved")) {
+        /* REPLCONF aa-moved <slot> <new_host> <new_port> <new_epoch> */
+        if (!server.aa_enabled) {
+            addReplyError(c, "Active-Active is not enabled");
+            return;
+        }
+        if (!aaIsInboundTlsAllowed(c)) {
+            addReplyError(c, "TLS required for Active-Active peer commands");
+            return;
+        }
+        if (!c->flag.icr_peer || !c->flag.aa_outbound_peer || !c->aa || !c->aa->has_peer_uuid || !aaShardIdIsValid(&c->aa->peer_shard_id)) {
+            addReplyError(c, "REPLCONF aa-moved is only allowed on authenticated AA peer links");
+            return;
+        }
+        if (c->argc != 6) {
+            addReplyErrorObject(c, shared.syntaxerr);
+            return;
+        }
+        long long slot = 0, port = 0;
+        uint64_t epoch = 0;
+        sds host = objectGetVal(c->argv[3]);
+        int host_ok = (sdslen(host) > 0 && sdslen(host) < NET_HOST_STR_LEN);
+        for (size_t hi = 0; hi < sdslen(host) && host_ok; hi++) {
+            unsigned char ch = (unsigned char)host[hi];
+            if (ch <= 0x20 || ch >= 0x7F) host_ok = 0;
+        }
+        if (getLongLongFromObject(c->argv[2], &slot) != C_OK || slot < 0 || slot >= CLUSTER_SLOTS ||
+            !host_ok ||
+            getLongLongFromObject(c->argv[4], &port) != C_OK || port < 1 || port > 65535 ||
+            aaParseU64Strict(objectGetVal(c->argv[5]), sdslen(objectGetVal(c->argv[5])), &epoch) != C_OK) {
+            addReplyError(c, "invalid aa-moved arguments");
+            return;
+        }
+        server.aa_router_reroutes_total++;
+        serverLog(LL_NOTICE, "AA: Received aa-moved slot=%lld target=%s:%lld epoch=%llu",
+                  slot, (char *)host, port, (unsigned long long)epoch);
+        if (!c->flag.reply_off) addReply(c, shared.ok);
+        return;
+    }
+
+    /* Standalone inline capability negotiation sent before PSYNC_AA/FULLSYNC_AA
+     * (cannot share aaSendPeerReplconf() because legacy v4 peers reject unknown
+     * option pairs at the REPLCONF pair-loop check below). */
+    if (c->argc >= 2 && !strcasecmp(objectGetVal(c->argv[1]), "aa-caps")) {
+        if (!server.aa_enabled) {
+            if (!c->flag.reply_off) addReplyError(c, "Active-Active is not enabled");
+            return;
+        }
+        if (aaCheckInboundPeerPrincipal(c, "REPLCONF aa-caps") != C_OK) {
+            return;
+        }
+        if (getClientType(c) == CLIENT_TYPE_REPLICA || c->flag.aa_outbound_peer || c->flag.icr_peer) {
+            if (!c->flag.reply_off) {
+                addReplyError(c, "REPLCONF aa-caps is not allowed after handshake");
+            }
+            return;
+        }
+        if (c->argc != 3) {
+            if (!c->flag.reply_off) addReplyErrorObject(c, shared.syntaxerr);
+            return;
+        }
+        sds hex = objectGetVal(c->argv[2]);
+        uint64_t remote_caps = 0;
+        if (!aaParseStrictHexU64(hex, sdslen(hex), &remote_caps)) {
+            if (!c->flag.reply_off) addReplyError(c, "invalid aa-caps bitmask");
+            return;
+        }
+        if ((remote_caps & AA_CAP_REQUIRED_MASK) != AA_CAP_REQUIRED_MASK) {
+            static const char req_msg[] = "-ERR missing required AA capability\r\n";
+            if (c->flag.reply_off) aaWritePeerProto(c, req_msg, sizeof(req_msg) - 1);
+            else addReplyProto(c, req_msg, sizeof(req_msg) - 1);
+            c->flag.close_after_reply = 1;
+            return;
+        }
+        aaClientState *aas = aaEnsureClientState(c);
+        aas->peer_remote_caps = remote_caps;
+        aas->peer_negotiated_caps = remote_caps & AA_CAP_LOCAL_MASK;
+        aas->peer_has_caps = 1;
+        sds ok = sdscatprintf(sdsempty(), "+OK %llx\r\n", (unsigned long long)AA_CAP_LOCAL_MASK);
+        if (c->flag.reply_off) aaWritePeerProto(c, ok, sdslen(ok));
+        else addReplyProto(c, ok, sdslen(ok));
+        sdsfree(ok);
+        return;
+    }
+
+    /* Non-forking, read-only, authenticated control probe shared by NEW-B4
+     * (quorum-loss auto-heal) and NEW-S15 (cold-boot PITR HLC import). */
+    if (c->argc >= 2 && !strcasecmp(objectGetVal(c->argv[1]), "aa-probe")) {
+        if (!server.aa_enabled) {
+            if (!c->flag.reply_off) addReplyError(c, "Active-Active is not enabled");
+            return;
+        }
+        if (aaCheckInboundPeerPrincipal(c, "REPLCONF aa-probe") != C_OK) {
+            return;
+        }
+        if (aaIsHardFenced()) {
+            sds zerr = sdscatprintf(sdsempty(), "-AAFENCED_ZOMBIE %d %llu\r\n",
+                                    server.aa_deployment_id, (unsigned long long)aaCurrentEpoch());
+            if (c->flag.reply_off) aaWritePeerProto(c, zerr, sdslen(zerr));
+            else addReplyProto(c, zerr, sdslen(zerr));
+            sdsfree(zerr);
+            return;
+        }
+        aaCheckClusterTopology();
+        if (aaIsTopologyFenced()) {
+            static const char topo_msg[] = "-DUPLICATE_SHARD_ID intra-deployment multi-primary\r\n";
+            if (c->flag.reply_off) aaWritePeerProto(c, topo_msg, sizeof(topo_msg) - 1);
+            else addReplyProto(c, topo_msg, sizeof(topo_msg) - 1);
+            return;
+        }
+        if (c->argc != 4) {
+            if (!c->flag.reply_off) addReplyErrorObject(c, shared.syntaxerr);
+            return;
+        }
+        aaShardId probe_sid;
+        sds sid_sds = objectGetVal(c->argv[2]);
+        long long probe_dep = 0;
+        if (aaShardIdFromStr(sid_sds, sdslen(sid_sds), &probe_sid) != C_OK ||
+            !aaShardIdIsValid(&probe_sid) ||
+            getLongLongFromObject(c->argv[3], &probe_dep) != C_OK ||
+            probe_dep < 1 || probe_dep > 65534) {
+            if (!c->flag.reply_off) addReplyError(c, "invalid aa-probe shard_id or deployment_id");
+            return;
+        }
+        if (aaShardIdEq(&probe_sid, &server.aa_shard_id)) {
+            server.aa_duplicate_shard_id_total++;
+            static const char dup_msg[] = "-DUPLICATE_SHARD_ID self shard_id\r\n";
+            if (c->flag.reply_off) aaWritePeerProto(c, dup_msg, sizeof(dup_msg) - 1);
+            else addReplyProto(c, dup_msg, sizeof(dup_msg) - 1);
+            return;
+        }
+        aaKnownPeer *pkp = aaFindKnownPeer(&probe_sid);
+        if ((pkp && pkp->retired) || aaIsShardIdRetired(&probe_sid)) {
+            static const char ret_msg[] = "-AARETIRED stream retired\r\n";
+            if (c->flag.reply_off) aaWritePeerProto(c, ret_msg, sizeof(ret_msg) - 1);
+            else addReplyProto(c, ret_msg, sizeof(ret_msg) - 1);
+            return;
+        }
+        if (pkp && pkp->deployment_id != 0 && pkp->deployment_id != (uint16_t)probe_dep) {
+            server.aa_duplicate_shard_id_total++;
+            char sid_str[AA_SHARD_ID_STR_MAX + 1];
+            aaShardIdToStr(&probe_sid, sid_str);
+            serverLog(LL_WARNING,
+                      "AA: Rejecting REPLCONF aa-probe due to cross-deployment duplicate shard_id=%s deployment=%lld",
+                      sid_str, probe_dep);
+            static const char dup_msg[] = "-DUPLICATE_SHARD_ID cross-deployment shard_id collision\r\n";
+            if (c->flag.reply_off) aaWritePeerProto(c, dup_msg, sizeof(dup_msg) - 1);
+            else addReplyProto(c, dup_msg, sizeof(dup_msg) - 1);
+            c->flag.close_after_reply = 1;
+            return;
+        }
+        if (pkp && pkp->deployment_id == (uint16_t)probe_dep) {
+            /* Update inbound probe timestamp only after principal + identity match. */
+            pkp->last_quorum_probe_mstime = mstime();
+        }
+        char self_sid_str[AA_SHARD_ID_STR_MAX + 1];
+        aaShardIdToStr(&server.aa_shard_id, self_sid_str);
+        sds ok = sdscatprintf(sdsempty(), "+OK %s %d %llu %llu\r\n",
+                              self_sid_str,
+                              server.aa_deployment_id,
+                              (unsigned long long)aaCurrentEpoch(),
+                              (unsigned long long)server.aa_clock.last_hlc);
+        if (c->flag.reply_off) aaWritePeerProto(c, ok, sdslen(ok));
+        else addReplyProto(c, ok, sdslen(ok));
+        sdsfree(ok);
+        return;
+    }
 
     if ((c->argc % 2) == 0) {
         /* Number of arguments must be odd to make sure that every
@@ -1948,6 +2319,8 @@ void replconfCommand(client *c) {
     }
 
     initClientReplicationData(c);
+    int saw_aa_peer = 0;
+    int saw_aa_slots = 0;
 
     /* Process every option-value pair. */
     for (j = 1; j < c->argc; j += 2) {
@@ -1994,6 +2367,8 @@ void replconfCommand(client *c) {
                 c->repl_data->replica_capa |= REPLICA_CAPA_ZSTD;
             else if (!strcasecmp(objectGetVal(c->argv[j + 1]), REPLICA_CAPA_INBAND_REPL_STR))
                 c->repl_data->replica_capa |= REPLICA_CAPA_INBAND_REPL;
+            else if (!strcasecmp(objectGetVal(c->argv[j + 1]), REPLICA_CAPA_AA_STR))
+                c->repl_data->replica_capa |= REPLICA_CAPA_AA;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "ack")) {
             /* REPLCONF ACK is used by replica to inform the primary the amount
              * of replication stream that it processed so far. It is an
@@ -2115,10 +2490,160 @@ void replconfCommand(client *c) {
 
             if (c->repl_data->replica_nodeid) sdsfree(c->repl_data->replica_nodeid);
             c->repl_data->replica_nodeid = sdsdup(objectGetVal(c->argv[j + 1]));
+        } else if (!strcasecmp(objectGetVal(c->argv[j]), "aa-proto")) {
+            if (!server.aa_enabled) {
+                addReplyError(c, "Active-Active is not enabled");
+                return;
+            }
+            if (aaCheckInboundPeerPrincipal(c, "REPLCONF aa-peer") != C_OK) {
+                return;
+            }
+            if (getClientType(c) == CLIENT_TYPE_REPLICA || c->flag.aa_outbound_peer || c->flag.icr_peer) {
+                addReplyErrorFormat(c, "REPLCONF %s is not allowed after handshake", (char *)objectGetVal(c->argv[j]));
+                return;
+            }
+            uint64_t proto_ver = 0;
+            if (aaParseU64Strict(objectGetVal(c->argv[j + 1]), sdslen(objectGetVal(c->argv[j + 1])), &proto_ver) != C_OK ||
+                proto_ver != AA_FRAME_HDR_VERSION_V4) {
+                addReplyError(c, "unsupported aa-proto version");
+                return;
+            }
+            aaEnsureClientState(c)->peer_proto_ver = proto_ver;
+        } else if (!strcasecmp(objectGetVal(c->argv[j]), "aa-peer")) {
+            if (!server.aa_enabled) {
+                addReplyError(c, "Active-Active is not enabled");
+                return;
+            }
+            if (aaCheckInboundPeerPrincipal(c, "REPLCONF aa-peer") != C_OK) {
+                return;
+            }
+            if (getClientType(c) == CLIENT_TYPE_REPLICA || c->flag.aa_outbound_peer || c->flag.icr_peer) {
+                addReplyErrorFormat(c, "REPLCONF %s is not allowed after handshake", (char *)objectGetVal(c->argv[j]));
+                return;
+            }
+            if (!iAmPrimary()) {
+                addReplyError(c, "REPLCONF aa-peer is only allowed on primary");
+                return;
+            }
+            aaCheckClusterTopology();
+            if (aaIsTopologyFenced()) {
+                static const char topo_err[] = "-DUPLICATE_SHARD_ID intra-deployment multi-primary\r\n";
+                aaWritePeerProto(c, topo_err, sizeof(topo_err) - 1);
+                c->flag.close_after_reply = 1;
+                return;
+            }
+            aaShardId peer_id;
+            sds uv = objectGetVal(c->argv[j + 1]);
+            if (aaShardIdFromStr(uv, sdslen(uv), &peer_id) != C_OK) {
+                addReplyError(c, "invalid aa-peer shard_id");
+                return;
+            }
+            if (aaIsShardIdRetired(&peer_id)) {
+                static const char retired_err[] = "-AARETIRED stream retired\r\n";
+                aaWritePeerProto(c, retired_err, sizeof(retired_err) - 1);
+                c->flag.close_after_reply = 1;
+                return;
+            }
+            aaClientState *aas = aaEnsureClientState(c);
+            aaKnownPeer *kp = aaFindKnownPeer(&peer_id);
+            uint16_t eff_dep = has_pending_dep ? pending_dep : aas->peer_deployment_id;
+            if ((eff_dep > 0 && aaShardIdEq(&peer_id, &server.aa_shard_id) &&
+                 eff_dep != (uint16_t)server.aa_deployment_id) ||
+                (kp && kp->deployment_id > 0 && eff_dep > 0 && kp->deployment_id != eff_dep)) {
+                server.aa_duplicate_shard_id_total++;
+                char sid_str[AA_SHARD_ID_STR_MAX + 1];
+                aaShardIdToStr(&peer_id, sid_str);
+                serverLog(LL_WARNING, "AA: Rejecting REPLCONF aa-peer due to cross-deployment duplicate shard_id=%s deployment=%u",
+                          sid_str, (unsigned)eff_dep);
+                static const char dup_err[] = "-DUPLICATE_SHARD_ID cross-deployment shard_id collision\r\n";
+                aaWritePeerProto(c, dup_err, sizeof(dup_err) - 1);
+                c->flag.close_after_reply = 1;
+                return;
+            }
+            aas->peer_shard_id = peer_id;
+            aas->has_peer_uuid = 1;
+            saw_aa_peer = 1;
+        } else if (!strcasecmp(objectGetVal(c->argv[j]), "deployment-id") ||
+                   !strcasecmp(objectGetVal(c->argv[j]), "region-id")) {
+            if (aaHandleReplconfDeploymentId(c,
+                                             (char *)objectGetVal(c->argv[j]),
+                                             objectGetVal(c->argv[j + 1]),
+                                             &pending_dep,
+                                             &has_pending_dep) != C_OK) {
+                return;
+            }
+        } else if (!strcasecmp(objectGetVal(c->argv[j]), "replid")) {
+            if (!server.aa_enabled) {
+                addReplyError(c, "Active-Active is not enabled");
+                return;
+            }
+            if (aaCheckInboundPeerPrincipal(c, "REPLCONF aa-peer") != C_OK) {
+                return;
+            }
+            if (getClientType(c) == CLIENT_TYPE_REPLICA || c->flag.aa_outbound_peer || c->flag.icr_peer) {
+                addReplyErrorFormat(c, "REPLCONF %s is not allowed after handshake", (char *)objectGetVal(c->argv[j]));
+                return;
+            }
+            sds rv = objectGetVal(c->argv[j + 1]);
+            if (!aaIsLowerHex40(rv, sdslen(rv))) {
+                addReplyError(c, "invalid replid");
+                return;
+            }
+            aaClientState *aas = aaEnsureClientState(c);
+            memcpy(aas->peer_replid, rv, CONFIG_RUN_ID_SIZE);
+            aas->peer_replid[CONFIG_RUN_ID_SIZE] = '\0';
+        } else if (!strcasecmp(objectGetVal(c->argv[j]), "epoch")) {
+            if (!server.aa_enabled) {
+                addReplyError(c, "Active-Active is not enabled");
+                return;
+            }
+            if (aaCheckInboundPeerPrincipal(c, "REPLCONF aa-peer") != C_OK) {
+                return;
+            }
+            if (getClientType(c) == CLIENT_TYPE_REPLICA || c->flag.aa_outbound_peer || c->flag.icr_peer) {
+                addReplyErrorFormat(c, "REPLCONF %s is not allowed after handshake", (char *)objectGetVal(c->argv[j]));
+                return;
+            }
+            uint64_t ep = 0;
+            sds ev = objectGetVal(c->argv[j + 1]);
+            if (aaParseU64Strict(ev, sdslen(ev), &ep) != C_OK) {
+                addReplyError(c, "invalid epoch");
+                return;
+            }
+            aaEnsureClientState(c)->peer_epoch = ep;
+        } else if (!strcasecmp(objectGetVal(c->argv[j]), "aa-slots")) {
+            if (!server.aa_enabled) {
+                addReplyError(c, "Active-Active is not enabled");
+                return;
+            }
+            if (aaCheckInboundPeerPrincipal(c, "REPLCONF aa-peer") != C_OK) {
+                return;
+            }
+            if (getClientType(c) == CLIENT_TYPE_REPLICA || c->flag.aa_outbound_peer || c->flag.icr_peer) {
+                addReplyErrorFormat(c, "REPLCONF %s is not allowed after handshake", (char *)objectGetVal(c->argv[j]));
+                return;
+            }
+            sds sv = objectGetVal(c->argv[j + 1]);
+            aaClientState *aas = aaEnsureClientState(c);
+            if (aaSlotBitmapDecodeRle(sv, sdslen(sv), aas->peer_slots) != C_OK) {
+                addReplyError(c, "invalid aa-slots bitmap");
+                return;
+            }
+            aas->peer_has_slots = 1;
+            saw_aa_slots = 1;
         } else {
             addReplyErrorFormat(c, "Unrecognized REPLCONF option: %s", (char *)objectGetVal(c->argv[j]));
             return;
         }
+    }
+    if (has_pending_dep) {
+        aaEnsureClientState(c)->peer_deployment_id = pending_dep;
+    }
+    if (saw_aa_peer && !saw_aa_slots && c->aa) {
+        c->aa->peer_has_slots = 0;
+    }
+    if (c->flag.icr_peer && c->aa && c->aa->has_peer_uuid && c->aa->peer_deployment_id > 0) {
+        aaRegisterPeerMeta(&c->aa->peer_shard_id, c->aa->peer_deployment_id);
     }
     addReply(c, shared.ok);
 }
@@ -2678,6 +3203,8 @@ void clearReplicationId2(void) {
  * so that it can serve PSYNC requests performed using the primary
  * replication ID. */
 void shiftReplicationId(void) {
+    char prev_replid[CONFIG_RUN_ID_SIZE + 1];
+    memcpy(prev_replid, server.replid, sizeof(prev_replid));
     memcpy(server.replid2, server.replid, sizeof(server.replid));
     /* We set the second replid offset to the primary offset + 1, since
      * the replica will ask for the first byte it has not yet received, so
@@ -2688,6 +3215,16 @@ void shiftReplicationId(void) {
      * byte, and is asking for the new bytes starting at offset 51. */
     server.second_replid_offset = server.primary_repl_offset + 1;
     changeReplicationId();
+    if (server.aa_enabled && !aaIsResetInProgress()) {
+        aaOriginBacklog *self_b = aaFindOriginBacklog(&server.aa_shard_id);
+        uint64_t cutover = self_b ? self_b->end_offset : 0;
+        uint64_t base_epoch = aaIsTakeoverPending() ? aaGetTakeoverPrevEpoch() : aaCurrentEpoch();
+        if (aaOnLocalPromotionPersist(base_epoch, prev_replid, cutover, server.replid) != C_OK) {
+            serverLog(LL_WARNING,
+                      "AA: Fatal: failed to persist aa-lineage.conf on local promotion; exiting to prevent split-brain");
+            exit(1);
+        }
+    }
     serverLog(LL_NOTICE, "Setting secondary replication ID to %s, valid up to offset: %lld. New replication ID is %s",
               server.replid2, server.second_replid_offset, server.replid);
 }
@@ -4637,8 +5174,8 @@ int syncWithPrimaryHandleSendHandshakeState(connection *conn) {
 
     // we can ignore primary's conditions when sending capa (is_primary_stream_verified=1)
     int send_skip_rdb_checksum_capa = replicationSupportSkipRDBChecksum(conn, useDisklessLoad(), 1);
-    char *argv[15] = {"REPLCONF", "capa", "eof", "capa", "psync2", NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
-    size_t lens[15] = {8, 4, 3, 4, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    char *argv[17] = {"REPLCONF", "capa", "eof", "capa", "psync2", NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
+    size_t lens[17] = {8, 4, 3, 4, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     int argc = 5;
     if (send_skip_rdb_checksum_capa) {
         argv[argc] = "capa";
@@ -4663,6 +5200,14 @@ int syncWithPrimaryHandleSendHandshakeState(connection *conn) {
         argc++;
         argv[argc] = "dual-channel";
         lens[argc] = strlen("dual-channel");
+        argc++;
+    }
+    if (server.aa_enabled) {
+        argv[argc] = "capa";
+        lens[argc] = strlen("capa");
+        argc++;
+        argv[argc] = REPLICA_CAPA_AA_STR;
+        lens[argc] = strlen(REPLICA_CAPA_AA_STR);
         argc++;
     }
     compressionAlgo advertised_algo = replCompressionAlgorithm();
@@ -6294,8 +6839,10 @@ void replicationCron(void) {
              *    primary that will accept our PSYNC request by second
              *    replication ID, but there will be data inconsistency
              *    because we received writes. */
-            changeReplicationId();
-            clearReplicationId2();
+            if (!server.aa_enabled) {
+                changeReplicationId();
+                clearReplicationId2();
+            }
             freeReplicationBacklog();
             serverLog(LL_NOTICE,
                       "Replication backlog freed after %d seconds "

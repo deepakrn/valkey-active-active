@@ -91,19 +91,17 @@ static unsigned char *objectEmbeddedData(const robj *o) {
 
 /* ===================== Object Metadata Management ========================= */
 
-/* Static variable to store metadata size. Set once at server initialization. */
-static size_t object_metadata_size = 0;
+/* Composable metadata slot registry: Slot 0 = aaKeyMeta (12 B), Slot 1 = BgIteration (4 B). */
+static size_t object_metadata_total_size = 0;
+static size_t object_metadata_slot_offsets[AA_META_SLOT_MAX] = {0};
+static size_t object_metadata_slot_sizes[AA_META_SLOT_MAX] = {0};
 
-/* Set the metadata size.
- * Size should not be changed once set. */
-void objectSetMetadataSize(size_t size) {
-    /* Metadata size already set - only allow setting to the same value */
-    if (object_metadata_size == size) return;
+void objectRegisterMetadataSlot(int slot_id, size_t size) {
+    serverAssert(slot_id >= 0 && slot_id < AA_META_SLOT_MAX);
+    if (size == 0) return;
+    if (object_metadata_slot_sizes[slot_id] == size) return;
 
-    /* When current size is 0 and the incoming size is not - setting for the first time */
-    serverAssert(object_metadata_size == 0);
-
-    /* Check that all databases are empty */
+    serverAssert(object_metadata_slot_sizes[slot_id] == 0);
     if (server.db != NULL) {
         for (int j = 0; j < server.dbnum; j++) {
             if (server.db[j] != NULL) {
@@ -112,39 +110,24 @@ void objectSetMetadataSize(size_t size) {
         }
     }
 
-    object_metadata_size = size;
+    object_metadata_slot_offsets[slot_id] = object_metadata_total_size;
+    object_metadata_slot_sizes[slot_id] = size;
+    object_metadata_total_size += size;
 }
 
-/* Calculate the size of metadata for an object.
- * Returns the configured metadata size if the object has an embedded key, 0 otherwise. */
+/* Legacy single-slot API preserved for unit tests and compatibility. */
+void objectSetMetadataSize(size_t size) {
+    if (object_metadata_total_size == size) return;
+    objectRegisterMetadataSlot(AA_META_SLOT_BGITER, size);
+}
+
 size_t objectGetMetadataSize(const robj *o) {
-    if (o->hasembkey) return object_metadata_size;
+    if (o->hasembkey) return object_metadata_total_size;
     return 0;
 }
 
-/* Get a void pointer to the metadata for an object.
- * Returns NULL if the object doesn't have metadata.
- * The caller must cast this to the appropriate metadata structure type.
- *
- * Memory layout visualization for objects:
- *
- * ┌─────────────────────────────────────────────────────────────────┐
- * │ robj (struct serverObject)                                      │
- * │  - type, encoding, lru, hasexpire, hasembkey, hasembval...      │
- * ├─────────────────────────────────────────────────────────────────┤
- * │ expire field (optional, if hasexpire == 1)                      │
- * │  - long long (8 bytes)                                          │
- * ├─────────────────────────────────────────────────────────────────┤
- * │ metadata (optional, if hasembkey == 1 && metadata_size > 0)     │
- * │  - (object_metadata_size)                                       │ ← objectGetMetadata returns pointer here
- * ├─────────────────────────────────────────────────────────────────┤
- * │ embedded key (if hasembkey == 1)                                │
- * ├─────────────────────────────────────────────────────────────────┤
- * │ embedded value (if hasembval == 1)                              │
- * └─────────────────────────────────────────────────────────────────┘
- */
 void *objectGetMetadata(const robj *o) {
-    if (object_metadata_size == 0 || !o->hasembkey) return NULL;
+    if (object_metadata_total_size == 0 || !o->hasembkey) return NULL;
 
     /* The memory after the struct where we embedded metadata. */
     unsigned char *data = objectEmbeddedData(o);
@@ -157,20 +140,20 @@ void *objectGetMetadata(const robj *o) {
     return (void *)data;
 }
 
-/* Copy the opaque metadata region from one object to another. Used when an
- * object is reallocated (e.g. objectSetKeyAndExpire) so that metadata attached
- * by subsystems such as background iteration (forkless save) survives the move.
- *
- * The copy happens only when both objects actually carry metadata (both have an
- * embedded key and the configured metadata size is non-zero). If the source has
- * no metadata there is nothing to preserve, and the destination keeps its
- * zero-initialized metadata. */
+void *objectGetMetadataSlot(const robj *o, int slot_id) {
+    if (slot_id < 0 || slot_id >= AA_META_SLOT_MAX) return NULL;
+    if (object_metadata_slot_sizes[slot_id] == 0) return NULL;
+    unsigned char *base = (unsigned char *)objectGetMetadata(o);
+    if (base == NULL) return NULL;
+    return (void *)(base + object_metadata_slot_offsets[slot_id]);
+}
+
 void objectCopyMetadata(robj *dst, const robj *src) {
-    if (object_metadata_size == 0) return;
+    if (object_metadata_total_size == 0) return;
     void *src_md = objectGetMetadata(src);
     void *dst_md = objectGetMetadata(dst);
     if (src_md == NULL || dst_md == NULL) return;
-    memcpy(dst_md, src_md, object_metadata_size);
+    memcpy(dst_md, src_md, object_metadata_total_size);
 }
 
 /* ===================== Creation and parsing of objects ==================== */
@@ -186,7 +169,7 @@ static robj *createUnembeddedObjectWithKeyAndExpire(int type, void *val, const_s
     size_t key_sds_len = has_embkey ? sdslen(key) : 0;
     char key_sds_type = has_embkey ? sdsReqType(key_sds_len) : 0;
     size_t key_sds_size = has_embkey ? sdsReqSize(key_sds_len, key_sds_type) : 0;
-    size_t metadata_size = has_embkey ? object_metadata_size : 0;
+    size_t metadata_size = has_embkey ? object_metadata_total_size : 0;
     size_t min_size = sizeof(robj);
     if (has_expire) {
         min_size += sizeof(long long);
@@ -285,7 +268,7 @@ static robj *createEmbeddedStringObjectWithKeyAndExpire(const char *val_ptr,
     char key_sds_type = has_embkey ? sdsReqType(key_sds_len) : 0;
     size_t key_sds_size = has_embkey ? sdsReqSize(key_sds_len, key_sds_type) : 0;
     size_t val_sds_size = sdsReqSize(val_len, SDS_TYPE_8);
-    size_t metadata_size = has_embkey ? object_metadata_size : 0;
+    size_t metadata_size = has_embkey ? object_metadata_total_size : 0;
     if (val_sds_size < sizeof(void *)) {
         val_sds_size = sizeof(void *); /* Ensure it's possible to "unembed" value later */
     }
@@ -368,11 +351,12 @@ static bool shouldEmbedStringObject(size_t val_len, const_sds key, long long exp
     if (key) {
         size_t key_len = sdslen(key);
         size += sdsReqSize(key_len, sdsReqType(key_len)) + 1; /* 1 byte for prefixed sds hdr size */
-        size += object_metadata_size;
+        size += object_metadata_total_size;
     }
     size += (expire != EXPIRY_NONE) * sizeof(long long);
     size += sdsReqSize(val_len, SDS_TYPE_8);
-    return size <= 128;
+    size_t threshold = (server.aa_embed_threshold_bytes > 0) ? (size_t)server.aa_embed_threshold_bytes : 128U;
+    return size <= threshold;
 }
 
 /* Create a string object with EMBSTR encoding if it is small; otherwise, RAW encoding */
@@ -449,7 +433,10 @@ mstime_t objectGetExpire(const robj *o) {
 /* This function may reallocate the value. The new allocation is returned and
  * the old object's reference counter is decremented and possibly freed. Use the
  * returned object instead of 'o' after calling this function. */
-robj *objectSetExpire(robj *o, long long expire) {
+robj *objectSetKeyAndExpireWithDb(robj *o, const_sds key, long long expire, int dbid);
+
+robj *objectSetExpireWithDb(robj *o, long long expire, int dbid) {
+    serverAssert(o != NULL);
     if (o->hasexpire) {
         /* Update existing expire field. */
         unsigned char *data = objectEmbeddedData(o);
@@ -458,8 +445,13 @@ robj *objectSetExpire(robj *o, long long expire) {
     } else if (expire == EXPIRY_NONE) {
         return o;
     } else {
-        return objectSetKeyAndExpire(o, objectGetKey(o), expire);
+        return objectSetKeyAndExpireWithDb(o, objectGetKey(o), expire, dbid);
     }
+}
+
+robj *objectSetExpire(robj *o, long long expire) {
+    int dbid = (server.current_client && server.current_client->db) ? server.current_client->db->id : 0;
+    return objectSetExpireWithDb(o, expire, dbid);
 }
 
 /* Caller is responsible for ensuring that robj does not have an embedded value */
@@ -493,7 +485,7 @@ void objectUnembedVal(robj *o) {
 /* This function may reallocate the value. The new allocation is returned and
  * the old object's reference counter is decremented and possibly freed. Use the
  * returned object instead of 'o' after calling this function. */
-robj *objectSetKeyAndExpire(robj *o, const_sds key, long long expire) {
+robj *objectSetKeyAndExpireWithDb(robj *o, const_sds key, long long expire, int dbid) {
     if (objectGetType(o) == OBJ_STRING && objectGetEncoding(o) == OBJ_ENCODING_EMBSTR) {
         robj *new = createStringObjectWithKeyAndExpire(objectGetVal(o), sdslen(objectGetVal(o)), key, expire);
         objectSetLRU(new, objectGetLRU(o));
@@ -515,6 +507,30 @@ robj *objectSetKeyAndExpire(robj *o, const_sds key, long long expire) {
     } else if (objectGetType(o) == OBJ_STRING && objectGetEncoding(o) == OBJ_ENCODING_RAW) {
         /* Dup the string. */
         ptr = sdsdup(o->val_ptr);
+    } else if (objectGetType(o) == OBJ_MODULE) {
+        extern void *moduleTypeCopyValue(moduleType *mt, robj *fromkey, robj *tokey, int dbid, void *value);
+        moduleValue *mv = objectGetVal(o);
+        moduleType *mt = mv ? mv->type : NULL;
+        void *newval = NULL;
+        if (mt && (mt->copy2 || mt->copy)) {
+            robj fromk, tok;
+            const_sds fkey = objectGetKey(o);
+            initStaticStringObject(fromk, (sds)(fkey ? fkey : key));
+            initStaticStringObject(tok, (sds)key);
+            newval = moduleTypeCopyValue(mt, &fromk, &tok, dbid, mv->value);
+        }
+        if (newval != NULL) {
+            moduleValue *newmv = zmalloc(sizeof(*newmv));
+            newmv->type = mt;
+            newmv->value = newval;
+            ptr = newmv;
+        } else {
+            /* Fail closed when a shared OBJ_MODULE lacks a working copy callback. */
+            serverLog(LL_WARNING,
+                      "Cannot duplicate shared OBJ_MODULE value (refcount=%d, type=%s, db=%d); failing closed",
+                      objectGetRefcount(o), mt ? mt->name : "unknown", dbid);
+            return NULL;
+        }
     } else {
         serverAssert(objectGetType(o) != OBJ_STRING);
         /* There are multiple references to this non-string object. Most types
@@ -528,6 +544,11 @@ robj *objectSetKeyAndExpire(robj *o, const_sds key, long long expire) {
     bgIteration_updateDbEntryPtr(o, new);
     decrRefCount(o);
     return new;
+}
+
+robj *objectSetKeyAndExpire(robj *o, const_sds key, long long expire) {
+    int dbid = (server.current_client && server.current_client->db) ? server.current_client->db->id : 0;
+    return objectSetKeyAndExpireWithDb(o, key, expire, dbid);
 }
 
 /* Same as CreateRawStringObject, can return NULL if allocation fails */
@@ -1569,6 +1590,9 @@ struct serverMemOverhead *getMemoryOverheadData(void) {
                          server.stat_clients_type_memory[CLIENT_TYPE_PUBSUB] +
                          server.stat_clients_type_memory[CLIENT_TYPE_NORMAL];
     mem_total += mh->clients_normal;
+
+    mh->clients_aa_peer = server.stat_clients_type_memory[CLIENT_TYPE_AA_PEER];
+    mem_total += mh->clients_aa_peer;
 
     mh->cluster_slot_import = server.stat_clients_type_memory[CLIENT_TYPE_SLOT_IMPORT];
     mh->cluster_slot_export = server.stat_clients_type_memory[CLIENT_TYPE_SLOT_EXPORT];

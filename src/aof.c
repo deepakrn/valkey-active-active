@@ -32,6 +32,7 @@
 #include "listpack.h"
 #include "sds.h"
 #include "server.h"
+#include "aa_lineage.h"
 #include "forkless.h"
 #include "ordered_index.h"
 #include "bio.h"
@@ -66,6 +67,177 @@ static int tryOffloadAofFlushToBio(void);
 /* Set when reply blocking turns on: the next flush is synchronous, see
  * aofSyncNextFlush(). */
 static int aof_sync_next_flush = 0;
+static uint64_t aof_bio_pending_batch_seq = 0;
+static uint64_t aof_last_written_batch_seq = 0;
+static uint64_t aof_pending_sync_batch_seq = 0;
+
+/* Monotonically advance all three AOF batch sequence watermarks when draining
+ * AA outbound holds outside appendfsync=always (e.g. everysec/no/stopAppendOnly). */
+void aofMarkAaBatchesDrained(uint64_t seq) {
+    if (seq > aof_bio_pending_batch_seq) aof_bio_pending_batch_seq = seq;
+    if (seq > aof_last_written_batch_seq) aof_last_written_batch_seq = seq;
+    if (seq > aof_pending_sync_batch_seq) aof_pending_sync_batch_seq = seq;
+}
+
+/* Build an AA_OP_ORIGIN_LINEAGE (0x07) frame for AOF durability and tail reconciliation. */
+static sds aaBuildOriginLineageFrame(int promote_durable) {
+    if (!server.aa_enabled) return NULL;
+    aaOriginBacklog *bl = aaFindOriginBacklog(&server.aa_shard_id);
+    uint64_t cur_ep = aaCurrentEpoch();
+    aaFrameHdrV4 hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.ver = AA_FRAME_HDR_VERSION_V4;
+    hdr.op_type = AA_OP_ORIGIN_LINEAGE;
+    hdr.deployment_id = (uint16_t)server.aa_deployment_id;
+    hdr.dbid = 0;
+    hdr.flags = 0;
+    hdr.hlc = server.aa_clock.last_hlc;
+    hdr.seen_mask = 0;
+    hdr.failover_epoch = cur_ep;
+    uint64_t self_off = 0;
+    if (bl) {
+        self_off = bl->end_offset;
+    } else {
+        aaOriginOffset *self_v = aaFindVRepl(&server.aa_shard_id);
+        if (self_v && self_v->epoch == cur_ep &&
+            aaIsValidHex40(self_v->origin_replid, strnlen(self_v->origin_replid, AA_REPLID_SIZE)) &&
+            strcmp(self_v->origin_replid, server.replid) == 0) {
+            int all_zero = 1;
+            for (size_t i = 0; i < AA_REPLID_SIZE; i++) {
+                if (self_v->origin_replid[i] != '0') { all_zero = 0; break; }
+            }
+            if (!all_zero) self_off = self_v->offset;
+        }
+    }
+    hdr.origin_offset = self_off;
+    hdr.shard_id_kind = server.aa_shard_id.kind;
+    memcpy(hdr.shard_id_raw, server.aa_shard_id.raw, AA_SHARD_ID_RAW_BYTES);
+    size_t rlen = strnlen(server.replid, AA_REPLID_SIZE);
+    if (rlen == AA_REPLID_SIZE) {
+        memcpy(hdr.origin_replid, server.replid, AA_REPLID_SIZE);
+    } else {
+        memset(hdr.origin_replid, '0', AA_REPLID_SIZE);
+    }
+
+    sds vrepl2 = aaFormatVRepl2StringForFlush(promote_durable);
+    if (!vrepl2 || sdslen(vrepl2) == 0) {
+        if (vrepl2) sdsfree(vrepl2);
+        vrepl2 = sdsnew("-");
+    }
+    char ep_buf[32];
+    int ep_len = ull2string(ep_buf, sizeof(ep_buf), (unsigned long long)cur_ep);
+    robj *cmd_obj = createStringObject("LINEAGE", 7);
+    robj *ep_obj = createStringObject(ep_buf, ep_len);
+    robj *vr_obj = createObject(OBJ_STRING, vrepl2);
+    robj *sub[3] = {cmd_obj, ep_obj, vr_obj};
+    sds frame = aaBuildFrameRespV4(&hdr, 0, 0, NULL, 0, sub, 3);
+    decrRefCount(cmd_obj);
+    decrRefCount(ep_obj);
+    decrRefCount(vr_obj);
+    return frame;
+}
+
+static int aofWriteAllFd(int fd, const char *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, buf + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return C_ERR;
+        }
+        off += (size_t)n;
+    }
+    return C_OK;
+}
+
+typedef struct aofLineageAppendUndo {
+    int applied;
+    off_t pre_size;
+    off_t prev_aof_cur_size;
+    off_t prev_aof_last_incr_size;
+    off_t prev_aof_last_incr_fsync_offset;
+    uint64_t prev_aof_running_checksum;
+} aofLineageAppendUndo;
+
+static int aofAppendLineageToIncrFile(const char *filepath,
+                                      int integrity,
+                                      uint64_t empty_file_cksum,
+                                      aofLineageAppendUndo *undo) {
+    if (undo) undo->applied = 0;
+    /* Drain any in-flight BIO AOF flush and pending in-memory writes first so
+     * file size and running checksum are exact before opening for append. */
+    flushAppendOnlyFile(1);
+    bioDrainWorker(BIO_AOF_FSYNC);
+    processAofBioFlushResult();
+    if (sdslen(server.aof_retry_buf) > 0 || sdslen(server.aof_buf) > 0) {
+        serverLog(LL_WARNING, "AA: Refusing lineage tail append while AOF buffers are non-empty.");
+        return C_ERR;
+    }
+    /* Snapshot globals after draining pending flushes (so rollback never loses
+     * legitimate commands flushed before the lineage frame) and record the exact
+     * fstat pre_size for truncation if manifest persistence subsequently fails. */
+    if (undo) {
+        undo->prev_aof_cur_size = server.aof_current_size;
+        undo->prev_aof_last_incr_size = server.aof_last_incr_size;
+        undo->prev_aof_last_incr_fsync_offset = server.aof_last_incr_fsync_offset;
+        undo->prev_aof_running_checksum = server.aof_running_checksum;
+    }
+    sds frame = aaBuildOriginLineageFrame(0);
+    if (!frame) return C_OK;
+
+    int fd = open(filepath, O_WRONLY | O_APPEND);
+    if (fd == -1) {
+        sdsfree(frame);
+        return C_ERR;
+    }
+    struct valkey_stat sb;
+    if (valkey_fstat(fd, &sb) == -1) {
+        close(fd);
+        sdsfree(frame);
+        return C_ERR;
+    }
+    off_t pre_size = sb.st_size;
+    if (undo) undo->pre_size = pre_size;
+
+    sds payload = NULL;
+    uint64_t base_cksum = (pre_size == 0) ? empty_file_cksum : server.aof_running_checksum;
+    uint64_t new_cksum = base_cksum;
+    if (integrity) {
+        sds hdr = sdscatprintf(sdsempty(), "#HDR:v1;len:%llu;checksum:", (unsigned long long)sdslen(frame));
+        new_cksum = crc64(base_cksum, (unsigned char *)hdr, sdslen(hdr));
+        new_cksum = crc64(new_cksum, (unsigned char *)";\r\n", 3);
+        new_cksum = crc64(new_cksum, (unsigned char *)frame, sdslen(frame));
+        hdr = sdscatprintf(hdr, "%llu;\r\n", (unsigned long long)new_cksum);
+        payload = sdscatlen(hdr, frame, sdslen(frame));
+        sdsfree(frame);
+    } else {
+        payload = frame;
+    }
+
+    int rc = aofWriteAllFd(fd, payload, sdslen(payload));
+    if (rc == C_OK) {
+        while (fsync(fd) == -1) {
+            if (errno == EINTR) continue;
+            rc = C_ERR;
+            break;
+        }
+    }
+    if (rc != C_OK) {
+        while (ftruncate(fd, pre_size) == -1 && errno == EINTR) {
+        }
+    }
+    if (close(fd) == -1) rc = C_ERR;
+    if (rc == C_OK) {
+        off_t plen = (off_t)sdslen(payload);
+        server.aof_current_size += plen;
+        server.aof_last_incr_size = pre_size + plen;
+        server.aof_last_incr_fsync_offset = server.aof_last_incr_size;
+        if (integrity) server.aof_running_checksum = new_cksum;
+        if (undo) undo->applied = 1;
+    }
+    sdsfree(payload);
+    return rc;
+}
 
 /* ----------------------------------------------------------------------------
  * AOF Manifest file implementation.
@@ -1051,7 +1223,7 @@ int openNewIncrAofForAppend(void) {
         new_aof_name = sdsdup(getNewIncrAofName(temp_am));
     }
     sds new_aof_filepath = makePath(server.aof_dirname, new_aof_name);
-    newfd = open(new_aof_filepath, O_WRONLY | O_TRUNC | O_CREAT, 0666);
+    newfd = open(new_aof_filepath, O_WRONLY | O_APPEND | O_TRUNC | O_CREAT, 0666);
     sdsfree(new_aof_filepath);
     if (newfd == -1) {
         serverLog(LL_WARNING, "Can't open the append-only file %s: %s", new_aof_name, strerror(errno));
@@ -1215,6 +1387,10 @@ void stopAppendOnly(void) {
     server.aof_fd = -1;
     server.aof_selected_db = -1;
     server.aof_state = AOF_OFF;
+    if (server.aa_enabled && !server.aa_sim_fsync_hold) {
+        aofMarkAaBatchesDrained(server.aa_aof_batch_seq_next);
+        aaOnDurableCommit(server.aa_aof_batch_seq_next, 0);
+    }
     if (server.aof_rewrite_scheduled) {
         server.aof_rewrite_scheduled = 0;
         serverLog(LL_NOTICE, "AOF was disabled but there is a scheduled AOF background, cancel it.");
@@ -1354,7 +1530,7 @@ int restartAOFWithSyncRdb(void) {
 
     new_incr_filename = getNewIncrAofName(temp_am);
     new_incr_filepath = makePath(server.aof_dirname, new_incr_filename);
-    newfd = open(new_incr_filepath, O_WRONLY | O_TRUNC | O_CREAT, 0666);
+    newfd = open(new_incr_filepath, O_WRONLY | O_APPEND | O_TRUNC | O_CREAT, 0666);
     if (newfd == -1) {
         serverLog(LL_WARNING, "Can't open the append-only file %s: %s", new_incr_filename, strerror(errno));
         goto cleanup;
@@ -1599,6 +1775,12 @@ static void processAofBioFlushResult(void) {
             server.aof_last_write_status = C_OK;
         }
         atomic_store_explicit(&server.aof_bio_flush_state, AOF_BIO_FLUSH_IDLE, memory_order_release);
+        uint64_t saved_seq = aof_bio_pending_batch_seq;
+        aof_bio_pending_batch_seq = 0;
+        if (saved_seq > server.aa_aof_batch_seq_committed) {
+            server.aa_aof_batch_seq_committed = saved_seq;
+        }
+        aaOnDurableCommit(saved_seq, 0);
         notifyReplyBlockingProgress();
         return;
     }
@@ -1608,6 +1790,9 @@ static void processAofBioFlushResult(void) {
         off_t partial = atomic_load_explicit(&server.aof_bio_flush_size, memory_order_relaxed);
         server.aof_last_write_errno = err;
         atomic_store_explicit(&server.aof_bio_flush_state, AOF_BIO_FLUSH_IDLE, memory_order_release);
+        uint64_t saved_seq = aof_bio_pending_batch_seq;
+        aof_bio_pending_batch_seq = 0;
+        aaOnDurableCommit(saved_seq, 1);
 
         /* Like the synchronous path: remove a partial command left by a short
          * write, so the AOF still loads with aof-load-truncated no. */
@@ -1656,6 +1841,7 @@ static int tryOffloadAofFlushToBio(void) {
     /* The buffer still uses memory until the write completes; like aof_buf,
      * it is not counted against maxmemory (freeMemoryGetNotCountedMemory()). */
     server.aof_bio_flush_buf_alloc = sdsAllocSize(server.aof_buf);
+    aof_bio_pending_batch_seq = server.aa_aof_batch_seq_next;
     bioCreateAofFsyncNotifyJob(server.aof_fd, server.aof_buf, server.primary_repl_offset);
     server.aof_buf = sdsempty();
     server.aof_flush_postponed_start = 0;
@@ -1705,6 +1891,27 @@ void flushAppendOnlyFile(int force) {
     /* A partially written block must be completed before anything else is written. */
     if (sdslen(server.aof_retry_buf) > 0 && aofWriteRetryBuf() == C_ERR) return;
 
+    int aa_emitted_lineage = 0;
+    int aa_promote_durable = (server.aa_enabled &&
+                              server.aof_fsync == AOF_FSYNC_ALWAYS &&
+                              !server.aa_sim_fsync_hold &&
+                              !(server.aof_no_fsync_on_rewrite && hasActiveChildProcess()));
+    if (server.aa_enabled && server.aa_aof_lineage_dirty) {
+        /* Coalesce skipped unowned frames into at most one lineage bookmark per flush batch
+         * so appendfsync always drains outbound hold queues without writing raw payloads.
+         * Promote durable_offset in the serialized frame only when this flush will fsync
+         * immediately so in-memory durable_offset still waits for valkey_fsync(). */
+        if (sdslen(server.aof_buf) == 0 || !server.aof_integrity_active) {
+            sds lframe = aaBuildOriginLineageFrame(aa_promote_durable);
+            if (lframe) {
+                server.aof_buf = sdscatlen(server.aof_buf, lframe, sdslen(lframe));
+                sdsfree(lframe);
+                aa_emitted_lineage = 1;
+            }
+        }
+        server.aa_aof_lineage_dirty = 0;
+    }
+
     if (sdslen(server.aof_buf) == 0) {
         /* Nothing to write: the paths below fsync on the main thread if
          * anything written is not fsynced, so the request is satisfied. */
@@ -1731,9 +1938,19 @@ void flushAppendOnlyFile(int force) {
              * in which case primary_repl_offset will increase but fsynced_reploff_pending won't be updated
              * (because there's no reason, from the AOF POV, to call fsync) and then WAITAOF may wait on
              * the higher offset (which contains data that was only propagated to replicas, and not to AOF) */
-            if (!sync_in_progress && server.aof_fsync != AOF_FSYNC_NO)
+            if (!sync_in_progress && server.aof_fsync != AOF_FSYNC_NO) {
                 atomic_store_explicit(&server.fsynced_reploff_pending, server.primary_repl_offset,
                                       memory_order_relaxed);
+                if (server.aof_last_incr_fsync_offset == server.aof_last_incr_size && !aofFsyncInProgress()) {
+                    if (aof_last_written_batch_seq > aof_pending_sync_batch_seq) {
+                        aof_pending_sync_batch_seq = aof_last_written_batch_seq;
+                    }
+                    if (aof_pending_sync_batch_seq > server.aa_aof_batch_seq_committed) {
+                        server.aa_aof_batch_seq_committed = aof_pending_sync_batch_seq;
+                    }
+                }
+            }
+            aaOnDurableCommit(server.aa_aof_batch_seq_committed, 0);
             return;
         }
     }
@@ -1791,37 +2008,66 @@ void flushAppendOnlyFile(int force) {
         usleep(server.aof_flush_sleep);
     }
 
-    size_t expected_len = sdslen(server.aof_buf);
+    uint64_t batch_seq_flushed = server.aa_aof_batch_seq_next;
     uint64_t checksum = 0;
-    char hdr[128];
+    sds hdr_sds = NULL;
     int hdr_len = 0;
     struct iovec iov[2];
     int iovcnt = 0;
 
     if (server.aof_integrity_active) {
-        char *p = hdr;
-        memcpy(p, "#HDR:v1;len:", 12);
-        p += 12;
-        p += ull2string(p, sizeof(hdr) - (p - hdr), (unsigned long long)sdslen(server.aof_buf));
-        memcpy(p, ";checksum:", 10);
-        p += 10;
+        int emit_inline_lineage = 0;
+        sds vrepl_str = NULL;
+        sds vrepl2_str = NULL;
+        if (server.aa_enabled) {
+            vrepl_str = aaFormatVReplString(0);
+            vrepl2_str = aaFormatVRepl2StringForFlush(aa_promote_durable);
+            size_t est = 64 + (vrepl_str ? sdslen(vrepl_str) + 8 : 0) + (vrepl2_str ? sdslen(vrepl2_str) + 9 : 0);
+            if (est > AA_AOF_HDR_MAX_BYTES) {
+                emit_inline_lineage = 1;
+                sdsfree(vrepl2_str);
+                vrepl2_str = NULL;
+                if (vrepl_str && 64 + sdslen(vrepl_str) + 8 > AA_AOF_HDR_MAX_BYTES) {
+                    sdsfree(vrepl_str);
+                    vrepl_str = NULL;
+                }
+            }
+        }
+        if (emit_inline_lineage && !aa_emitted_lineage) {
+            sds lframe = aaBuildOriginLineageFrame(aa_promote_durable);
+            if (lframe) {
+                server.aof_buf = sdscatlen(server.aof_buf, lframe, sdslen(lframe));
+                sdsfree(lframe);
+            }
+        }
+
+        hdr_sds = sdscatprintf(sdsempty(), "#HDR:v1;len:%llu", (unsigned long long)sdslen(server.aof_buf));
+        if (vrepl_str && sdslen(vrepl_str) > 0) {
+            hdr_sds = sdscatlen(hdr_sds, ";vrepl:", 7);
+            hdr_sds = sdscatlen(hdr_sds, vrepl_str, sdslen(vrepl_str));
+        }
+        if (vrepl2_str && sdslen(vrepl2_str) > 0) {
+            hdr_sds = sdscatlen(hdr_sds, ";vrepl2:", 8);
+            hdr_sds = sdscatlen(hdr_sds, vrepl2_str, sdslen(vrepl2_str));
+        }
+        sdsfree(vrepl_str);
+        sdsfree(vrepl2_str);
+        hdr_sds = sdscatlen(hdr_sds, ";checksum:", 10);
 
         /* The checksum covers the whole block except its own value. The running
          * checksum is only updated once the block is on disk, see below. */
-        checksum = crc64(server.aof_running_checksum, (unsigned char *)hdr, p - hdr);
+        checksum = crc64(server.aof_running_checksum, (unsigned char *)hdr_sds, sdslen(hdr_sds));
         checksum = crc64(checksum, (unsigned char *)";\r\n", 3);
         checksum = crc64(checksum, (unsigned char *)server.aof_buf, sdslen(server.aof_buf));
 
-        p += ull2string(p, sizeof(hdr) - (p - hdr), (unsigned long long)checksum);
-        memcpy(p, ";\r\n", 3);
-        p += 3;
-        hdr_len = p - hdr;
-        expected_len += hdr_len;
+        hdr_sds = sdscatprintf(hdr_sds, "%llu;\r\n", (unsigned long long)checksum);
+        hdr_len = (int)sdslen(hdr_sds);
 
-        iov[iovcnt].iov_base = hdr;
-        iov[iovcnt].iov_len = hdr_len;
+        iov[iovcnt].iov_base = hdr_sds;
+        iov[iovcnt].iov_len = (size_t)hdr_len;
         iovcnt++;
     }
+    size_t expected_len = sdslen(server.aof_buf) + (size_t)hdr_len;
     iov[iovcnt].iov_base = server.aof_buf;
     iov[iovcnt].iov_len = sdslen(server.aof_buf);
     iovcnt++;
@@ -1919,7 +2165,7 @@ void flushAppendOnlyFile(int force) {
                      * before anything else, and chain the next block from this one. */
                     if ((size_t)nwritten < (size_t)hdr_len) {
                         /* Failed during header write. Save remaining header and all data. */
-                        server.aof_retry_buf = sdscatlen(server.aof_retry_buf, hdr + nwritten, hdr_len - nwritten);
+                        server.aof_retry_buf = sdscatlen(server.aof_retry_buf, hdr_sds + nwritten, hdr_len - nwritten);
                         server.aof_retry_buf = sdscatlen(server.aof_retry_buf, server.aof_buf, sdslen(server.aof_buf));
                     } else {
                         /* Header fully written, failed during data write. */
@@ -1932,6 +2178,7 @@ void flushAppendOnlyFile(int force) {
                     sdsrange(server.aof_buf, nwritten, -1);
                 }
             }
+            sdsfree(hdr_sds);
             return; /* We'll try again on the next call... */
         }
     } else {
@@ -1942,7 +2189,9 @@ void flushAppendOnlyFile(int force) {
             server.aof_last_write_status = C_OK;
         }
         if (hdr_len) server.aof_running_checksum = checksum;
+        if (batch_seq_flushed > aof_last_written_batch_seq) aof_last_written_batch_seq = batch_seq_flushed;
     }
+    sdsfree(hdr_sds);
     server.aof_current_size += nwritten;
     server.aof_last_incr_size += nwritten;
 
@@ -1957,8 +2206,8 @@ void flushAppendOnlyFile(int force) {
 
 try_fsync:
     /* Don't fsync if no-appendfsync-on-rewrite is set to yes and there are
-     * children doing I/O in the background. */
-    if (server.aof_no_fsync_on_rewrite && hasActiveChildProcess()) return;
+     * children doing I/O in the background (including FULLSYNC_AA senders). */
+    if (server.aof_no_fsync_on_rewrite && (hasActiveChildProcess() || aaHasActiveFullSyncChild())) return;
 
     /* Perform the fsync if needed. */
     if (server.aof_fsync == AOF_FSYNC_ALWAYS) {
@@ -1982,6 +2231,13 @@ try_fsync:
         server.aof_last_incr_fsync_offset = server.aof_last_incr_size;
         server.aof_last_fsync = server.mstime;
         atomic_store_explicit(&server.fsynced_reploff_pending, server.primary_repl_offset, memory_order_relaxed);
+        if (aof_last_written_batch_seq > aof_pending_sync_batch_seq) {
+            aof_pending_sync_batch_seq = aof_last_written_batch_seq;
+        }
+        if (aof_pending_sync_batch_seq > server.aa_aof_batch_seq_committed) {
+            server.aa_aof_batch_seq_committed = aof_pending_sync_batch_seq;
+        }
+        aaOnDurableCommit(server.aa_aof_batch_seq_committed, 0);
     } else if (server.aof_fsync == AOF_FSYNC_EVERYSEC && server.mstime - server.aof_last_fsync >= 1000) {
         if (!sync_in_progress) {
             aof_background_fsync(server.aof_fd);
@@ -2393,13 +2649,65 @@ int aofChecksumBlock(FILE *fp, long long len, char *buf, uint64_t *crc) {
     return C_OK;
 }
 
-/* Parses an AOF integrity header line, including its CRLF, as specified in
- * design-docs/aof-header-spec.md. Unknown fields are ignored. Returns C_OK and
- * fills *hdr, or C_ERR with *err describing the problem. */
-int aofParseHeader(const char *line, size_t linelen, aofHeader *hdr, const char **err) {
+/* Reads one annotation line preserving exact byte length (including embedded NULs),
+ * growing dynamically into *out_heap up to AA_AOF_HDR_MAX_BYTES + 256 bytes. */
+static char *aofReadAnnotationLine(aofReadCtx *rctx,
+                                   char *stack_buf,
+                                   size_t stack_sz,
+                                   sds *out_heap,
+                                   size_t *out_len) {
+    *out_heap = NULL;
+    *out_len = 0;
+    size_t max_len = AA_AOF_HDR_MAX_BYTES + 256;
+    size_t len = 0;
+    sds dyn = NULL;
+
+    while (len < max_len) {
+        unsigned char c = 0;
+        size_t got = aofBlockRead(rctx, (char *)&c, 1, 0);
+        if (got == 0) {
+            int ch = fgetc(rctx->fp);
+            if (ch == EOF) break;
+            c = (unsigned char)ch;
+        }
+        if (!dyn && len + 1 < stack_sz) {
+            stack_buf[len++] = (char)c;
+        } else {
+            if (!dyn) {
+                dyn = sdsnewlen(stack_buf, len);
+            }
+            dyn = sdscatlen(dyn, &c, 1);
+            len = sdslen(dyn);
+        }
+        if (c == '\n') break;
+    }
+    if (len == 0) {
+        sdsfree(dyn);
+        return NULL;
+    }
+    if (dyn) {
+        *out_heap = dyn;
+        *out_len = len;
+        return dyn;
+    }
+    stack_buf[len] = '\0';
+    *out_len = len;
+    return stack_buf;
+}
+
+/* Parses an AOF integrity header line, optionally staging ;vrepl: and ;vrepl2:
+ * for commit only after len bounds and CRC64 verification pass. */
+static int aofParseHeaderEx(const char *line,
+                            size_t linelen,
+                            aofHeader *hdr,
+                            sds *out_vrepl,
+                            sds *out_vrepl2,
+                            const char **err) {
     const char *p = line, *end = line + linelen;
 
     memset(hdr, 0, sizeof(*hdr));
+    if (out_vrepl) *out_vrepl = NULL;
+    if (out_vrepl2) *out_vrepl2 = NULL;
     if (linelen < 7 || memcmp(p, "#HDR:", 5) || end[-2] != '\r' || end[-1] != '\n') {
         *err = "malformed header line";
         return C_ERR;
@@ -2419,46 +2727,74 @@ int aofParseHeader(const char *line, size_t linelen, aofHeader *hdr, const char 
         while (p < end && *p != ':' && *p != ';' && isgraph((unsigned char)*p)) p++;
         if (p == end || *p != ':' || p == key) {
             *err = "malformed field";
-            return C_ERR;
+            goto parse_err;
         }
         size_t keylen = p - key;
         const char *val = ++p;
         while (p < end && *p != ';' && isgraph((unsigned char)*p)) p++;
         if (p == end || *p != ';') {
             *err = "malformed field";
-            return C_ERR;
+            goto parse_err;
         }
         size_t vallen = p++ - val;
 
         if (keylen == 3 && !memcmp(key, "len", 3)) {
             if (seen_len) {
                 *err = "duplicate len field";
-                return C_ERR;
+                goto parse_err;
             }
             if (!string2ll(val, vallen, &hdr->len) || hdr->len < 0) {
                 *err = "invalid len";
-                return C_ERR;
+                goto parse_err;
             }
             seen_len = 1;
         } else if (keylen == 8 && !memcmp(key, "checksum", 8)) {
             if (hdr->has_checksum) {
                 *err = "duplicate checksum field";
-                return C_ERR;
+                goto parse_err;
             }
             if (!aofParseUint64(val, vallen, &hdr->checksum)) {
                 *err = "invalid checksum";
-                return C_ERR;
+                goto parse_err;
             }
             hdr->has_checksum = 1;
             hdr->checksum_start = val - line;
             hdr->checksum_end = hdr->checksum_start + vallen;
+        } else if (keylen == 5 && !memcmp(key, "vrepl", 5)) {
+            if (out_vrepl) {
+                if (*out_vrepl) sdsfree(*out_vrepl);
+                *out_vrepl = sdsnewlen(val, vallen);
+            }
+        } else if (keylen == 6 && !memcmp(key, "vrepl2", 6)) {
+            if (out_vrepl2) {
+                if (*out_vrepl2) sdsfree(*out_vrepl2);
+                *out_vrepl2 = sdsnewlen(val, vallen);
+            }
         }
     }
     if (!seen_len) {
         *err = "missing len field";
-        return C_ERR;
+        goto parse_err;
     }
     return C_OK;
+
+parse_err:
+    if (out_vrepl && *out_vrepl) {
+        sdsfree(*out_vrepl);
+        *out_vrepl = NULL;
+    }
+    if (out_vrepl2 && *out_vrepl2) {
+        sdsfree(*out_vrepl2);
+        *out_vrepl2 = NULL;
+    }
+    return C_ERR;
+}
+
+/* Parses an AOF integrity header line, including its CRLF, as specified in
+ * design-docs/aof-header-spec.md. Unknown fields are ignored. Returns C_OK and
+ * fills *hdr, or C_ERR with *err describing the problem. */
+int aofParseHeader(const char *line, size_t linelen, aofHeader *hdr, const char **err) {
+    return aofParseHeaderEx(line, linelen, hdr, NULL, NULL, err);
 }
 
 /* Truncate 'aof_filepath' to 'valid_up_to' bytes and fsync it so the new file
@@ -2649,54 +2985,81 @@ int loadSingleAppendOnlyFile(char *filename, aof_file_type type, int integrity, 
             /* A line without a newline at the end of the file is a torn annotation.
              * Treat it as a short read. Otherwise the next write would be appended
              * to the torn line, and the next load would fail. */
-            if (aofReadLine(&rctx, buf, sizeof(buf)) == NULL || feof(fp)) goto readerr;
-            if (verify_crc && !strncmp(buf, AOF_CRC, strlen(AOF_CRC))) {
-                size_t len = strlen(buf), prefix_len = strlen(AOF_CRC);
+            sds heap_line = NULL;
+            size_t linelen = 0;
+            char *line = aofReadAnnotationLine(&rctx, buf, sizeof(buf), &heap_line, &linelen);
+            if (line == NULL || feof(fp)) {
+                sdsfree(heap_line);
+                goto readerr;
+            }
+            if (linelen == 0 || line[linelen - 1] != '\n') {
+                sdsfree(heap_line);
+                goto fmterr;
+            }
+            if (verify_crc && !strncmp(line, AOF_CRC, strlen(AOF_CRC))) {
+                size_t len = linelen, prefix_len = strlen(AOF_CRC);
                 uint64_t expected;
-                if (len < prefix_len + 2 || buf[len - 2] != '\r' ||
-                    !aofParseUint64(buf + prefix_len, len - prefix_len - 2, &expected) || expected != rctx.crc) {
+                if (len < prefix_len + 2 || line[len - 2] != '\r' ||
+                    !aofParseUint64(line + prefix_len, len - prefix_len - 2, &expected) || expected != rctx.crc) {
                     serverLog(LL_WARNING, "AOF base file %s checksum mismatch", filename);
+                    sdsfree(heap_line);
                     goto fmterr;
                 }
                 /* Nothing may follow it, as it wouldn't be covered. */
                 if (fgetc(fp) != EOF) {
                     serverLog(LL_WARNING, "Unexpected data after the checksum of AOF base file %s", filename);
+                    sdsfree(heap_line);
                     goto fmterr;
                 }
                 crc_seen = 1;
+                sdsfree(heap_line);
                 break;
             }
-            if (verify_crc) rctx.crc = crc64(rctx.crc, (unsigned char *)buf, strlen(buf));
-            if (verify && !strncmp(buf, AOF_HDR_V1, strlen(AOF_HDR_V1))) {
+            if (verify_crc) rctx.crc = crc64(rctx.crc, (unsigned char *)line, linelen);
+            if (verify && !strncmp(line, AOF_HDR_V1, strlen(AOF_HDR_V1))) {
                 /* The server never writes a header inside a block. If there is one, drop
                  * the rest of the buffered block and continue from the file, since the
                  * block below is read from the file. */
                 if (rctx.block) {
                     off_t pos = aofReadOffset(&rctx);
                     rctx.block = NULL;
-                    if (fseek(fp, pos, SEEK_SET) == -1) goto readerr;
+                    if (fseek(fp, pos, SEEK_SET) == -1) {
+                        sdsfree(heap_line);
+                        goto readerr;
+                    }
                 }
                 off_t current_pos = ftello(fp);
-                off_t hdr_offset = current_pos - (off_t)strlen(buf);
+                off_t hdr_offset = current_pos - (off_t)linelen;
                 aofHeader hdr;
+                sds staged_vrepl = NULL;
+                sds staged_vrepl2 = NULL;
                 const char *err;
-                if (aofParseHeader(buf, strlen(buf), &hdr, &err) == C_ERR) {
+                if (aofParseHeaderEx(line, linelen, &hdr, &staged_vrepl, &staged_vrepl2, &err) == C_ERR) {
                     serverLog(LL_WARNING, "Malformed AOF integrity header in %s at offset %lld: %s", filename,
                               (long long)hdr_offset, err);
+                    sdsfree(staged_vrepl);
+                    sdsfree(staged_vrepl2);
+                    sdsfree(heap_line);
                     goto fmterr;
                 }
                 if (!hdr.has_checksum) {
                     serverLog(LL_WARNING, "AOF integrity header in %s at offset %lld lacks a checksum", filename,
                               (long long)hdr_offset);
+                    sdsfree(staged_vrepl);
+                    sdsfree(staged_vrepl2);
+                    sdsfree(heap_line);
                     goto fmterr;
                 }
                 if (file_size != -1 && hdr.len > file_size - current_pos) {
                     serverLog(LL_WARNING, "AOF integrity block in %s at offset %lld extends past the end of the file",
                               filename, (long long)hdr_offset);
+                    sdsfree(staged_vrepl);
+                    sdsfree(staged_vrepl2);
+                    sdsfree(heap_line);
                     goto uxeof;
                 }
 
-                uint64_t computed_checksum = aofChecksumHeader(server.aof_running_checksum, buf, strlen(buf), &hdr);
+                uint64_t computed_checksum = aofChecksumHeader(server.aof_running_checksum, line, linelen, &hdr);
                 int buffered = hdr.len <= AOF_LOAD_BLOCK_BUF_MAX;
                 if (buffered && (size_t)hdr.len > block_buf_size) {
                     block_buf = zrealloc(block_buf, hdr.len);
@@ -2706,6 +3069,9 @@ int loadSingleAppendOnlyFile(char *filename, aof_file_type type, int integrity, 
                 if (aofChecksumBlock(fp, hdr.len, buffered ? block_buf : NULL, &computed_checksum) == C_ERR) {
                     serverLog(LL_WARNING, "AOF short read in %s in the block at offset %lld", filename,
                               (long long)hdr_offset);
+                    sdsfree(staged_vrepl);
+                    sdsfree(staged_vrepl2);
+                    sdsfree(heap_line);
                     goto readerr;
                 }
 
@@ -2717,8 +3083,19 @@ int loadSingleAppendOnlyFile(char *filename, aof_file_type type, int integrity, 
                     if (hdr_offset == 0)
                         serverLog(LL_WARNING, "That's the first block of %s, so the AOF file before it may be missing blocks at its end",
                                   filename);
+                    sdsfree(staged_vrepl);
+                    sdsfree(staged_vrepl2);
+                    sdsfree(heap_line);
                     goto fmterr;
                 }
+                if (server.aa_enabled && (staged_vrepl || staged_vrepl2)) {
+                    aaApplyAofLineageHeader(staged_vrepl ? staged_vrepl : "",
+                                            staged_vrepl ? sdslen(staged_vrepl) : 0,
+                                            staged_vrepl2 ? staged_vrepl2 : "",
+                                            staged_vrepl2 ? sdslen(staged_vrepl2) : 0);
+                }
+                sdsfree(staged_vrepl);
+                sdsfree(staged_vrepl2);
                 if (buffered) {
                     if (hdr.len) {
                         rctx.block = block_buf;
@@ -2729,11 +3106,13 @@ int loadSingleAppendOnlyFile(char *filename, aof_file_type type, int integrity, 
                 } else if (fseek(fp, current_pos, SEEK_SET) == -1) {
                     serverLog(LL_WARNING, "Error seeking in AOF file %s to offset %lld: %s", filename,
                               (long long)current_pos, strerror(errno));
+                    sdsfree(heap_line);
                     goto readerr;
                 }
                 integrity_validated_until = current_pos + hdr.len;
                 server.aof_running_checksum = computed_checksum;
             }
+            sdsfree(heap_line);
             continue;
         }
         if (ch != '*') {
@@ -3506,6 +3885,10 @@ int rewriteModuleObject(rio *r, robj *key, robj *o, int dbid) {
     ValkeyModuleIO io;
     moduleValue *mv = objectGetVal(o);
     moduleType *mt = mv->type;
+    if (!mt->aof_rewrite) {
+        serverLog(LL_WARNING, "Module type '%s' has no aof_rewrite callback", mt->name);
+        return 0;
+    }
     moduleInitIOContext(&io, mt, r, key, dbid);
     mt->aof_rewrite(&io, key, mv->value);
     if (io.ctx) {
@@ -3603,38 +3986,90 @@ int rewriteObjectRio(rio *aof, robj *o, int db_num) {
 int rewriteSlotToAppendOnlyFileRio(rio *aof, int db_num, int hashslot, size_t *key_count) {
     long long updated_time = 0;
 
-    if (dbHasNoKeys(db_num)) return C_OK;
-
     serverDb *db = server.db[db_num];
-    if (kvstoreHashtableSize(db->keys, hashslot) == 0) return C_OK;
+    if (db == NULL) return C_OK;
+    if (kvstoreHashtableSize(db->keys, hashslot) == 0 && !aaDbHasSlotData(db, hashslot)) return C_OK;
 
     /* SELECT the DB */
     if (rewriteSelectDbRio(aof, db_num) == C_ERR) return C_ERR;
 
-    kvstoreHashtableIterator *iter = kvstoreGetHashtableIterator(db->keys, hashslot, HASHTABLE_ITER_SAFE | HASHTABLE_ITER_PREFETCH_VALUES);
-    void *next;
-    while (kvstoreHashtableIteratorNext(iter, &next)) {
-        robj *o = next;
+    if (kvstoreHashtableSize(db->keys, hashslot) > 0) {
+        kvstoreHashtableIterator *iter = kvstoreGetHashtableIterator(db->keys, hashslot, HASHTABLE_ITER_SAFE | HASHTABLE_ITER_PREFETCH_VALUES);
+        void *next;
+        while (kvstoreHashtableIteratorNext(iter, &next)) {
+            robj *o = next;
 
-        /* Update info every 1 second (approximately).
-         * in order to avoid calling mstime() on each iteration, we will
-         * check the diff every 1024 keys */
-        if (key_count && ((*key_count)++ & 1023) == 0) {
-            long long now = mstime();
-            if (now - updated_time >= 1000) {
-                sendChildInfo(CHILD_INFO_TYPE_CURRENT_INFO, *key_count, "Slot migration");
-                updated_time = now;
+            /* Update info every 1 second (approximately).
+             * in order to avoid calling mstime() on each iteration, we will
+             * check the diff every 1024 keys */
+            if (key_count && ((*key_count)++ & 1023) == 0) {
+                long long now = mstime();
+                if (now - updated_time >= 1000) {
+                    sendChildInfo(CHILD_INFO_TYPE_CURRENT_INFO, *key_count, "Slot migration");
+                    updated_time = now;
+                }
+            }
+
+            if (server.aa_enabled && o->type == OBJ_STRING) {
+                aaKeyMeta *km = aaGetKeyMeta(o);
+                if (km && km->hlc != 0) {
+                    sds ksds = objectGetKey(o);
+                    robj kobj;
+                    initStaticStringObject(kobj, ksds);
+                    long long exp = objectGetExpire(o);
+                    sds frame = NULL;
+                    if (exp != EXPIRY_NONE) {
+                        robj *pxat = createStringObjectFromLongLong(exp);
+                        robj *sub[5] = {shared.set, &kobj, o, shared.pxat, pxat};
+                        frame = aaBuildFrameResp(AA_OP_LWW_BLIND, (uint16_t)db_num, 0, km->hlc, km->deployment_id, NULL, 0, 0, 0, sub, 5);
+                        decrRefCount(pxat);
+                    } else {
+                        robj *sub[3] = {shared.set, &kobj, o};
+                        frame = aaBuildFrameResp(AA_OP_LWW_BLIND, (uint16_t)db_num, 0, km->hlc, km->deployment_id, NULL, 0, 0, 0, sub, 3);
+                    }
+                    int ok = rioWrite(aof, frame, sdslen(frame));
+                    sdsfree(frame);
+                    if (!ok) {
+                        kvstoreReleaseHashtableIterator(iter);
+                        return C_ERR;
+                    }
+                    continue;
+                }
+            }
+
+            if (server.aa_enabled && o->type == OBJ_MODULE) {
+                sds frame = NULL;
+                if (aaCrdtBuildSlotMigrateFrame(o, db_num, &frame) == C_OK && frame != NULL) {
+                    int ok = rioWrite(aof, frame, sdslen(frame));
+                    sdsfree(frame);
+                    if (!ok) {
+                        kvstoreReleaseHashtableIterator(iter);
+                        return C_ERR;
+                    }
+                    continue;
+                }
+                kvstoreReleaseHashtableIterator(iter);
+                return C_ERR;
+            }
+
+            if (rewriteObjectRio(aof, o, db_num) == C_ERR) {
+                kvstoreReleaseHashtableIterator(iter);
+                return C_ERR;
             }
         }
 
-        if (rewriteObjectRio(aof, o, db_num) == C_ERR) return C_ERR;
+        kvstoreReleaseHashtableIterator(iter);
     }
 
-    kvstoreReleaseHashtableIterator(iter);
+    if (server.aa_enabled && aaRewriteSlotExtrasRio(aof, db_num, hashslot, key_count) == C_ERR) return C_ERR;
     return C_OK;
 }
 
 int rewriteAppendOnlyFileRio(rio *aof) {
+    if (server.aa_enabled && !server.aof_use_rdb_preamble) {
+        serverLog(LL_WARNING, "AA: Refusing text-only AOF rewrite without aof-use-rdb-preamble yes.");
+        return C_ERR;
+    }
     int j;
     long key_count = 0;
     long long updated_time = 0;
@@ -3721,10 +4156,14 @@ int rewriteAppendOnlyFile(char *filename) {
 
     startSaving(RDBFLAGS_AOF_PREAMBLE);
 
+    if (server.aa_enabled && !server.aof_use_rdb_preamble) {
+        serverLog(LL_WARNING, "AA: Refusing AOF rewrite without aof-use-rdb-preamble yes.");
+        goto werr;
+    }
     if (server.aof_use_rdb_preamble) {
         int error;
         compressionAlgo compression_algo = rdbCompressionAlgorithm(server.rdb_compression);
-        if (rdbSaveRio(compression_algo, REPLICA_REQ_NONE, RDB_VERSION, &aof, &error,
+        if (rdbSaveRio(compression_algo, REPLICA_REQ_NONE, rdbEmitVersion(), &aof, &error,
                        RDBFLAGS_AOF_PREAMBLE, NULL) == C_ERR) {
             errno = error;
             goto werr;
@@ -4013,6 +4452,7 @@ void backgroundRewriteDoneHandler(int exitcode, int bysignal) {
             sdsfree(new_base_filepath);
             server.aof_lastbgrewrite_status = C_ERR;
             server.stat_aofrw_consecutive_failures++;
+            aaOnPostFullSyncAofRewriteDone(0);
             goto cleanup;
         }
         latencyEndMonitor(latency);
@@ -4042,6 +4482,7 @@ void backgroundRewriteDoneHandler(int exitcode, int bysignal) {
                 sdsfree(temp_incr_aof_name);
                 server.aof_lastbgrewrite_status = C_ERR;
                 server.stat_aofrw_consecutive_failures++;
+                aaOnPostFullSyncAofRewriteDone(0);
                 goto cleanup;
             }
             latencyEndMonitor(latency);
@@ -4063,8 +4504,101 @@ void backgroundRewriteDoneHandler(int exitcode, int bysignal) {
             temp_am->base_aof_info->has_checksum = 1;
         }
 
+        sds active_incr_path = NULL;
+        aofLineageAppendUndo lineage_undo = {0};
+        if (server.aa_enabled) {
+            int lineage_ok = 1;
+            if (aaLineageConfSaveAtomic() == C_ERR) {
+                serverLog(LL_WARNING, "AA: Failed to persist lineage file before AOF manifest update.");
+                lineage_ok = 0;
+            }
+            uint64_t empty_file_cksum =
+                (temp_am->base_aof_info && temp_am->base_aof_info->has_checksum)
+                    ? temp_am->base_aof_info->last_checksum
+                    : 0;
+            if (lineage_ok && new_incr_filepath != NULL) {
+                int incr_integrity = ((aofInfo *)listNodeValue(listLast(temp_am->incr_aof_list)))->integrity;
+                if (aofAppendLineageToIncrFile(new_incr_filepath, incr_integrity, empty_file_cksum, &lineage_undo) == C_ERR) {
+                    serverLog(LL_WARNING, "AA: Failed to append AA_OP_ORIGIN_LINEAGE tail to %s", new_incr_filepath);
+                    lineage_ok = 0;
+                }
+            } else if (lineage_ok && temp_am->incr_aof_list && listLength(temp_am->incr_aof_list) > 0) {
+                aofInfo *last_incr = listNodeValue(listLast(temp_am->incr_aof_list));
+                active_incr_path = makePath(server.aof_dirname, last_incr->file_name);
+                if (aofAppendLineageToIncrFile(active_incr_path, last_incr->integrity, empty_file_cksum, &lineage_undo) == C_ERR) {
+                    serverLog(LL_WARNING, "AA: Failed to append AA_OP_ORIGIN_LINEAGE tail to %s", active_incr_path);
+                    lineage_ok = 0;
+                }
+            }
+            if (!lineage_ok) {
+                bg_unlink(new_base_filepath);
+                aofManifestFree(temp_am);
+                sdsfree(new_base_filepath);
+                if (new_incr_filepath) {
+                    bg_unlink(new_incr_filepath);
+                    sdsfree(new_incr_filepath);
+                }
+                if (active_incr_path) sdsfree(active_incr_path);
+                server.aof_lastbgrewrite_status = C_ERR;
+                server.stat_aofrw_consecutive_failures++;
+                aaOnPostFullSyncAofRewriteDone(0);
+                goto cleanup;
+            }
+        }
+
         /* Persist our modifications. */
         if (persistAofManifest(temp_am) == C_ERR) {
+            if (lineage_undo.applied) {
+                int restore_globals = 1;
+                if (new_incr_filepath == NULL && active_incr_path != NULL) {
+                    int trunc_ok = 1;
+                    while (truncate(active_incr_path, lineage_undo.pre_size) == -1) {
+                        if (errno == EINTR) continue;
+                        serverLog(LL_WARNING,
+                                  "AA: Failed to truncate %s back to %lld after manifest persist failure: %s; "
+                                  "keeping post-append AOF globals",
+                                  active_incr_path, (long long)lineage_undo.pre_size, strerror(errno));
+                        trunc_ok = 0;
+                        break;
+                    }
+                    if (trunc_ok) {
+                        int tfd = open(active_incr_path, O_WRONLY);
+                        if (tfd == -1) {
+                            serverLog(LL_WARNING,
+                                      "AA: Failed to open %s for fsync after rollback truncate to %lld: %s; "
+                                      "restoring AOF globals to match truncated file",
+                                      active_incr_path, (long long)lineage_undo.pre_size, strerror(errno));
+                        } else {
+                            while (fsync(tfd) == -1) {
+                                if (errno == EINTR) continue;
+                                serverLog(LL_WARNING,
+                                          "AA: Failed to fsync %s after rollback truncate to %lld: %s; "
+                                          "restoring AOF globals to match truncated file",
+                                          active_incr_path, (long long)lineage_undo.pre_size, strerror(errno));
+                                break;
+                            }
+                            if (close(tfd) == -1) {
+                                serverLog(LL_WARNING,
+                                          "AA: Failed to close %s after rollback truncate to %lld: %s",
+                                          active_incr_path, (long long)lineage_undo.pre_size, strerror(errno));
+                            }
+                        }
+                    }
+                    /* Use fstat pre_size so rollback removes only the appended
+                     * lineage frame. Restore the AOF globals whenever
+                     * truncate() itself succeeds (even if follow-up fsync
+                     * fails) so in-memory size/checksum match the truncated
+                     * file visible to subsequent O_APPEND writes in page cache;
+                     * only keep post-append globals if truncate() fails. */
+                    restore_globals = trunc_ok;
+                }
+                if (restore_globals) {
+                    server.aof_current_size = lineage_undo.prev_aof_cur_size;
+                    server.aof_last_incr_size = lineage_undo.prev_aof_last_incr_size;
+                    server.aof_last_incr_fsync_offset = lineage_undo.prev_aof_last_incr_fsync_offset;
+                    server.aof_running_checksum = lineage_undo.prev_aof_running_checksum;
+                }
+            }
             bg_unlink(new_base_filepath);
             aofManifestFree(temp_am);
             sdsfree(new_base_filepath);
@@ -4072,12 +4606,15 @@ void backgroundRewriteDoneHandler(int exitcode, int bysignal) {
                 bg_unlink(new_incr_filepath);
                 sdsfree(new_incr_filepath);
             }
+            if (active_incr_path) sdsfree(active_incr_path);
             server.aof_lastbgrewrite_status = C_ERR;
             server.stat_aofrw_consecutive_failures++;
+            aaOnPostFullSyncAofRewriteDone(0);
             goto cleanup;
         }
         sdsfree(new_base_filepath);
         if (new_incr_filepath) sdsfree(new_incr_filepath);
+        if (active_incr_path) sdsfree(active_incr_path);
 
         /* We can safely let `server.aof_manifest` point to 'temp_am' and free the previous one. */
         aofManifestFreeAndUpdate(temp_am);
@@ -4107,11 +4644,13 @@ void backgroundRewriteDoneHandler(int exitcode, int bysignal) {
                 atomic_load_explicit(&server.fsynced_reploff_pending, memory_order_relaxed);
             server.fsynced_reploff = fsynced_reploff_pending;
         }
+        if (server.aa_enabled) aaOnPostFullSyncAofRewriteDone(1);
 
         serverLog(LL_VERBOSE, "Background AOF rewrite signal handler took %lldus", ustime() - now);
     } else if (!bysignal && exitcode != 0) {
         server.aof_lastbgrewrite_status = C_ERR;
         server.stat_aofrw_consecutive_failures++;
+        if (server.aa_enabled) aaOnPostFullSyncAofRewriteDone(0);
 
         serverLog(LL_WARNING, "Background AOF rewrite terminated with error");
     } else {
@@ -4121,6 +4660,7 @@ void backgroundRewriteDoneHandler(int exitcode, int bysignal) {
             server.aof_lastbgrewrite_status = C_ERR;
             server.stat_aofrw_consecutive_failures++;
         }
+        if (server.aa_enabled) aaOnPostFullSyncAofRewriteDone(0);
 
         serverLog(LL_WARNING, "Background AOF rewrite terminated by signal %d", bysignal);
     }

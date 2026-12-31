@@ -521,6 +521,8 @@ ENGINE_TRACE_OBJ = \
     trace/trace_rdb.o \
     trace/trace_server.o
 ENGINE_SERVER_OBJ = \
+    aa.o \
+    aa_lineage.o \
     acl.o \
     adlist.o \
     ae.o \
@@ -565,6 +567,7 @@ ENGINE_SERVER_OBJ = \
     geohash.o \
     geohash_helper.o \
     hashtable.o \
+    hlc.o \
     hotkeys.o \
     space_saving.o \
     hyperloglog.o \

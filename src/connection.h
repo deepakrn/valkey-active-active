@@ -166,6 +166,9 @@ typedef struct ConnectionType {
 
     /* TLS specified methods */
     sds (*get_peer_cert)(struct connection *conn);
+    int (*set_verify_host)(struct connection *conn, const char *host);
+    int (*has_verified_peer_cert)(struct connection *conn);
+    int (*peer_cert_matches_any_san)(struct connection *conn, const char *allowed_csv);
 
     /* Get peer user based on connection type. If cert_username is non-NULL,
      * it is set to the extracted certificate field value. */
@@ -464,6 +467,37 @@ static inline sds connGetPeerCert(connection *conn) {
     }
 
     return NULL;
+}
+
+/* Configure expected hostname/IP SAN verification on an outbound TLS connection.
+ * Fails closed (C_ERR) when unsupported or invalid. */
+static inline int connTLSSetVerifyHost(connection *conn, const char *host) {
+    if (!conn || !conn->type || !conn->type->set_verify_host) {
+        return -1; /* C_ERR (connection.h is included before server.h defines C_ERR) */
+    }
+    return conn->type->set_verify_host(conn, host);
+}
+
+/* Return 1 iff conn carries a peer certificate verified with X509_V_OK
+ * (and server-side TLS_CLIENT_AUTH_NO is never treated as verified). */
+static inline int connHasVerifiedPeerCert(connection *conn) {
+    if (!conn || !conn->type || !conn->type->has_verified_peer_cert) {
+        return 0;
+    }
+    return conn->type->has_verified_peer_cert(conn);
+}
+
+/* Return 1 iff allowed_csv is empty, conn is client-side TLS (identity checked by
+ * connTLSSetVerifyHost), or conn's accepted server-side peer cert matches at least
+ * one configured DNS/wildcard/IP entry via RFC 6125 checks. */
+static inline int connPeerCertMatchesAnySan(connection *conn, const char *allowed_csv) {
+    if (!allowed_csv || allowed_csv[0] == '\0') {
+        return 1;
+    }
+    if (!conn || !conn->type || !conn->type->peer_cert_matches_any_san) {
+        return 0;
+    }
+    return conn->type->peer_cert_matches_any_san(conn, allowed_csv);
 }
 
 /* Get peer user based on connection type. If cert_username is non-NULL,

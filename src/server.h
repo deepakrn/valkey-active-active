@@ -88,6 +88,8 @@
 #include "trace/trace.h"
 #include "entry.h"
 #include "lrulfu.h"
+#include "aa_contract.h"
+#include "hlc.h"
 
 /*
  * Sanity check: we require large-file support. If include order caused
@@ -383,10 +385,37 @@ typedef enum blocking_type {
 #define CLIENT_TYPE_PRIMARY 3     /* Primary. */
 #define CLIENT_TYPE_SLOT_IMPORT 4 /* Slot import. */
 #define CLIENT_TYPE_SLOT_EXPORT 5 /* Slot export. */
-#define CLIENT_TYPE_COUNT 6       /* Total number of client types. */
-#define CLIENT_TYPE_OBUF_COUNT 3  /* Number of clients to expose to output \
-                                     buffer configuration. Just the first  \
-                                     three: normal, replica, pubsub. */
+#define CLIENT_TYPE_AA_PEER 6     /* Outbound Active-Active peer stream. */
+#define CLIENT_TYPE_COUNT 7       /* Total number of client types. */
+
+#define CLIENT_OBUF_NORMAL 0      /* Output-buffer limit class: normal */
+#define CLIENT_OBUF_REPLICA 1     /* Output-buffer limit class: replica */
+#define CLIENT_OBUF_PUBSUB 2      /* Output-buffer limit class: pubsub */
+#define CLIENT_OBUF_AA_PEER 3     /* Output-buffer limit class: aa-peer */
+#define CLIENT_TYPE_OBUF_COUNT 4  /* Number of output-buffer limit classes. */
+
+static inline int getClientObufClass(int client_class) {
+    switch (client_class) {
+    case CLIENT_TYPE_NORMAL:
+    case CLIENT_TYPE_PRIMARY:
+    case CLIENT_TYPE_SLOT_IMPORT: return CLIENT_OBUF_NORMAL;
+    case CLIENT_TYPE_REPLICA:
+    case CLIENT_TYPE_SLOT_EXPORT: return CLIENT_OBUF_REPLICA;
+    case CLIENT_TYPE_PUBSUB:      return CLIENT_OBUF_PUBSUB;
+    case CLIENT_TYPE_AA_PEER:     return CLIENT_OBUF_AA_PEER;
+    default:                      return -1;
+    }
+}
+
+static inline int obufClassToClientType(int obuf_class) {
+    switch (obuf_class) {
+    case CLIENT_OBUF_NORMAL:  return CLIENT_TYPE_NORMAL;
+    case CLIENT_OBUF_REPLICA: return CLIENT_TYPE_REPLICA;
+    case CLIENT_OBUF_PUBSUB:  return CLIENT_TYPE_PUBSUB;
+    case CLIENT_OBUF_AA_PEER: return CLIENT_TYPE_AA_PEER;
+    default:                  return -1;
+    }
+}
 
 /* Type of commandlog */
 typedef enum {
@@ -475,6 +504,7 @@ typedef enum {
 #define REPLICA_CAPA_LZ4 (1 << 4)               /* Accepts LZ4 streaming-compressed replication payloads. */
 #define REPLICA_CAPA_ZSTD (1 << 5)              /* Accepts Zstd streaming-compressed replication payloads. */
 #define REPLICA_CAPA_INBAND_REPL (1 << 6)       /* Supports RDB_OPCODE_UPDATE for inline replication. */
+#define REPLICA_CAPA_AA (1 << 7)                /* Supports RDB_VERSION_AA (82). */
 #define REPLICA_CAPA_COMPRESSION_MASK (REPLICA_CAPA_LZ4 | REPLICA_CAPA_ZSTD)
 
 /* Replica capability strings */
@@ -482,6 +512,7 @@ typedef enum {
 #define REPLICA_CAPA_LZ4_STR "lz4"                             /* Accepts LZ4 streaming-compressed replication payloads. */
 #define REPLICA_CAPA_ZSTD_STR "zstd"                           /* Accepts Zstd streaming-compressed replication payloads. */
 #define REPLICA_CAPA_INBAND_REPL_STR "inband-repl"             /* Supports RDB_OPCODE_UPDATE for inline replication. */
+#define REPLICA_CAPA_AA_STR "aa"                               /* Supports RDB_VERSION_AA (82). */
 
 /* Replica requirements */
 #define REPLICA_REQ_NONE 0
@@ -984,6 +1015,13 @@ typedef struct replBufBlock {
     char buf[];
 } replBufBlock;
 
+/* Per-slot flush metadata for slot-scoped FLUSHSLOT ordering */
+typedef struct aaSlotFlushMeta {
+    uint64_t flush_hlc;
+    uint16_t flush_deployment;
+    uint64_t flush_epoch;
+} aaSlotFlushMeta;
+
 /* Database representation. There are multiple databases identified
  * by integers from 0 (the default database) up to the max configured
  * database. The database number is the 'id' field in the structure. */
@@ -1007,6 +1045,14 @@ typedef struct serverDb {
      * for consistent writes with reply-blocking */
     hashtable *uncommitted_keys; /* Map of dirty keys to the offset that must be durably committed */
     long long dirty_repl_offset; /* Replication offset for a dirty DB */
+
+    /* Active-Active (L1-L4) state */
+    kvstore *tombstones;                  /* Slot-sharded active delete tombstones (aaTombstone) */
+    kvstore *ttl_meta;                    /* Sparse standalone-TTL causal metadata (aaTtlMeta) */
+    uint64_t aa_db_epoch;                 /* O(1) FLUSHDB/FLUSHALL epoch */
+    uint64_t aa_hlc_flush;                /* Latest HLC of database flush */
+    uint16_t aa_flush_deployment;             /* Originating shard of database flush */
+    aaSlotFlushMeta *aa_slot_flush_meta;  /* Sparse CLUSTER_SLOTS array for CLUSTER FLUSHSLOT */
 } serverDb;
 
 /* forward declaration for functions ctx */
@@ -1309,6 +1355,8 @@ typedef struct ClientFlags {
     uint64_t priority_source : 1;          /* Client connection originated from priority-subnets */
     uint64_t forkless_managed : 1;         /* Client is owned by forkless save. Written only on the
                                             * main thread. The save thread only reads it */
+    uint64_t icr_peer : 1;                 /* Active-Active inter-cluster replication peer link */
+    uint64_t aa_outbound_peer : 1;         /* Active-Active outbound peer stream */
 } ClientFlags;
 /* Ensure ClientFlags never silently grows beyond two uint64_t words.
  * If this fires, move a flag to a separate field or widen the limit. */
@@ -1551,6 +1599,7 @@ typedef struct client {
 #ifdef LOG_REQ_RES
     clientReqResInfo reqres;
 #endif
+    struct aaClientState *aa;
     struct clientReplyBlockingState reply_blocking_state;
 } client;
 
@@ -1577,6 +1626,7 @@ static inline int clientConnPostponeMaskFromIOState(client *c) {
  */
 static inline int getClientType(client *c) {
     if (unlikely(c->flag.primary)) return CLIENT_TYPE_PRIMARY;
+    if (unlikely(c->flag.aa_outbound_peer)) return CLIENT_TYPE_AA_PEER;
     /* Even though MONITOR clients are marked as replicas, we
      * want the expose them as normal clients. */
     if (unlikely(c->flag.replica) && !c->flag.monitor) return CLIENT_TYPE_REPLICA;
@@ -1713,6 +1763,7 @@ struct serverMemOverhead {
     size_t replicas_repl_buffer;
     size_t clients_replicas;
     size_t clients_normal;
+    size_t clients_aa_peer;
     size_t cluster_links;
     size_t cluster_slot_import;
     size_t cluster_slot_export;
@@ -1909,6 +1960,30 @@ typedef enum childInfoType {
     CHILD_INFO_TYPE_SLOT_MIGRATION_COW_SIZE,
     CHILD_INFO_TYPE_REPL_OUTPUT_BYTES
 } childInfoType;
+
+/* Bounded lineage history entry for clean failover continuity */
+typedef struct aaLineageHistEntry {
+    char replid[CONFIG_RUN_ID_SIZE + 1]; /* NUL-terminated 40-char lowercase hex */
+    uint64_t failover_epoch;
+    uint64_t start_offset; /* inclusive canonical offset */
+    uint64_t end_offset;   /* exclusive canonical cutover */
+} aaLineageHistEntry;
+
+/* Sequenced outbound frame batch awaiting durable AOF commit */
+typedef struct aaHoldBatch {
+    uint64_t seq;           /* Monotonic AOF flush batch sequence (> 0) */
+    aaShardId shard_id;
+    uint16_t deployment_id;
+    uint64_t end_offset;
+    uint64_t hlc_watermark;
+    uint16_t *deployment_overflow;
+    size_t deployment_overflow_len;
+    uint8_t *deployment_overflow_bmp; /* Non-NULL only when >=65 distinct IDs >=65 (8,192 B) */
+    sds frame;
+} aaHoldBatch;
+
+#define AA_REJOIN_DESTRUCTIVE 0
+#define AA_REJOIN_MERGE_POST_GC 1
 
 struct valkeyServer {
     /* General */
@@ -2633,6 +2708,145 @@ struct valkeyServer {
     int hotkeys_top_k;               /* Number of top keys to track (Space-Saving K); 0 disables detection. */
     int hotkeys_window_seconds;      /* Length of the QPS accounting window in seconds. */
     struct spaceSavingManager *hotkeys_manager;
+    /* Active-Active (AA) configuration and state */
+    int aa_enabled;
+    int aa_proto_version;
+    int aa_allow_v1_compat;
+    int aa_deployment_id;
+    bool aa_deployment_id_set; /* Distinguish an explicit zero from the default. */
+    bool aa_deployment_id_conflict;
+    char *aa_shard_uuid_cfg;
+    char *aa_cluster_peers;
+    char *aa_peer_user;
+    char *aa_peer_allowed_sans;
+    aaShardId aa_shard_id;
+    char *aa_lineage_filename;
+    int aa_debug_sim_fenced;
+    int aa_zombie_write_fenced;
+    int aa_zombie_fenced;
+    int aa_topology_fenced;
+    mstime_t aa_failover_grace_until;
+    char aa_failover_former_primary[AA_CLUSTER_SHARD_HEX]; /* Matches CLUSTER_NAMELEN */
+    uint64_t aa_last_emitted_epoch;
+    int aa_emitted_at_epoch;
+    uint64_t aa_duplicate_shard_id_total;
+    uint64_t aa_same_deployment_tie_total;
+    uint64_t aa_pfcount_suppressed_total;
+    uint64_t aa_unsafe_fallback_total;
+    int aa_lww_fallback_on_collections;
+    int aa_unsafe_nx_predicates;
+    int aa_allow_insecure_plaintext;
+    uint64_t aa_frames_recv_total;
+    uint64_t aa_slot_filtered_total;
+    uint64_t aa_frames_sent_total;
+    uint64_t aa_overflow_drop_total;
+    uint64_t aa_crdt_gc_sweep_gen;
+    uint64_t aa_crdt_fold_incomplete_keys;
+    uint64_t aa_streams_retired_gc_total;
+    uint64_t aa_crdt_archived_slots_total;
+    uint64_t aa_fork_detected_total;
+    uint64_t aa_fork_sibling_merged_total;
+    uint64_t aa_fork_orphan_ring_evicted_total;
+    uint64_t aa_v1_downgrade_frames_total;
+    uint64_t aa_peer_auth_failures_total;
+    uint64_t aa_peer_tls_failures_total;
+    uint64_t aa_tls_reloads_total;
+    uint64_t aa_spoofed_admin_aaframe_total;
+    uint64_t aa_unexpected_evict_blocked_total;
+    uint64_t aa_oom_backpressure_events_total;
+    uint32_t aa_pull_pause_reasons;
+    uint64_t aa_lww_remote_won_total;
+    uint64_t aa_lww_remote_lost_total;
+    uint64_t aa_type_clash_total;
+    unsigned long long aa_max_tombstone_bytes;
+    _Atomic size_t aa_tombstone_mem;
+    _Atomic size_t aa_ttl_meta_mem;
+    size_t aa_dedup_mem;
+    unsigned long long aa_ttl_inline_value_bytes;
+    unsigned long long aa_origin_backlog_size;
+    unsigned long long aa_max_total_backlog_bytes;
+    unsigned long long aa_max_outbound_hold_bytes;
+    int aa_max_concurrent_fullsyncs;
+    long long aa_fullsync_stall_timeout_ms;
+    unsigned long long aa_max_fullsync_rdb_bytes;
+    long long aa_fullsync_load_budget_us;
+    int aa_fullsync_load_max_keys;
+    long long aa_peer_eject_timeout_ms;
+    long long aa_eject_cooldown_ms;
+    long long aa_emergency_eject_min_silence_ms;
+    int aa_self_fence_on_quorum_loss;
+    int aa_self_fenced_quorum_loss;
+    long long aa_quorum_loss_since_mstime;
+    long long aa_quorum_heal_since_mstime;
+    int aa_restore_rotate_lineage;
+    int aa_restore_awaiting_hlc_sync;
+    int aa_gc_drain_in_progress;
+    long long aa_last_eject_mstime;
+    uint64_t aa_slot_fence_seq;
+    int aa_fenced_rejoin_policy;
+    char *aa_fenced_rejoin_dump_path;
+    struct aaIncrRdbLoadState *aa_incr_load;
+    uint64_t aa_fenced_drops_total;
+    int aa_active_fullsyncs;
+    size_t aa_fullsync_last_cow_size;
+    size_t aa_fullsync_current_cow_peak;
+    list *aa_fullsync_senders;
+    int aa_sim_fsync_hold;
+    unsigned long long aa_dedup_max_entries;
+    unsigned long long aa_max_retired_writers;
+    unsigned long long aa_max_known_peers;
+    unsigned long long aa_max_acked_origins;
+    uint64_t aa_dedup_evictions_total;
+    uint64_t aa_backlog_budget_exhausted_total;
+    uint64_t aa_hold_cap_reject_total;
+    uint64_t aa_hold_cap_overshoot_total;
+    uint64_t aa_fullsync_stalled_total;
+    uint64_t aa_crdt_apply_fail_total;
+    uint64_t aa_fullsync_backlog_evicted_total;
+    uint64_t aa_known_peers_cap_reject_total;
+    uint64_t aa_acked_origins_cap_reject_total;
+    uint64_t aa_dropped_bad_dbid_total;
+    uint64_t aa_partial_mset_del_stall_total;
+    int aa_lineage_save_dirty;
+    uint64_t aa_global_hlc_flush;
+    uint16_t aa_global_flush_deployment;
+    aaLineageHistEntry aa_lineage_history[AA_LINEAGE_HISTORY_CAP];
+    int aa_lineage_hist_head;
+    int aa_lineage_hist_count;
+    list *aa_origin_backlogs;
+    size_t aa_backlog_total_bytes;
+    list *aa_v_repl;
+    list *aa_known_peers;
+    hashtable *aa_retired_writers;
+    list *aa_peer_links;
+    list *aa_outbound_peers;
+    uint64_t aa_applied_hlc_watermark;
+    uint64_t aa_durable_hlc_watermark;
+    list *aa_outbound_hold_list;
+    size_t aa_outbound_hold_bytes;
+    uint64_t aa_aof_batch_seq_next;
+    uint64_t aa_aof_batch_seq_committed;
+    int aa_aof_lineage_dirty;
+    int aa_fwd_local_overflow;
+    int aa_post_sync_aof_rewrite_pending;
+    int aa_rewrite_promote_ready;
+    uint64_t aa_post_sync_merge_gen;
+    uint64_t aa_rewrite_promote_gen;
+    list *aa_post_sync_promote;
+    list *aa_rewrite_promote_snap;
+    uint64_t aa_backlog_oversize_reset_total;
+    uint64_t aa_router_reroutes_total;
+    long long aa_expire_grace_ms;
+    long long aa_max_hlc_borrow_ms;
+    long long aa_max_clock_skew_ms;
+    int aa_embed_threshold_bytes;
+    uint64_t aa_failover_epoch;
+    uint64_t aa_prev_failover_epoch;
+    char aa_origin_replid2[CONFIG_RUN_ID_SIZE + 1];
+    uint64_t aa_second_replid_offset;
+    uint64_t aa_gc_floor_hlc;
+    uint64_t aa_aof_hdr_max_epoch;
+    hlcClock aa_clock;
 };
 
 #define MAX_KEYS_BUFFER 256
@@ -3004,6 +3218,8 @@ struct serverCommand {
                                     * (not the fullname), and the value is the serverCommand structure pointer. */
     struct serverCommand *parent;
     struct ValkeyModuleCommand *module_cmd; /* A pointer to the module command data (NULL if native command) */
+    uint8_t aa_crdt_write_id;               /* Registered AA CRDT writer type ID (0 = native/non-CRDT) */
+    uint8_t aa_crdt_read_id;                /* Registered AA CRDT reader type ID (0 = native/non-CRDT) */
     sds info_cache[RESP_CACHE_INDEX_MAX];   /* Cached COMMAND INFO response: [0]=RESP2, [1]=RESP3 */
 };
 
@@ -3492,6 +3708,7 @@ void trimStringObjectIfNeeded(robj *o, int trim_small_values);
 
 /* Objects with val and/or key embedded */
 robj *objectSetKeyAndExpire(robj *o, const_sds key, long long expire);
+robj *objectSetExpireWithDb(robj *o, long long expire, int dbid);
 robj *objectSetExpire(robj *o, long long expire);
 void objectSetVal(robj *o, void *val);
 void objectUnembedVal(robj *o);
@@ -3513,9 +3730,11 @@ unsigned int objectGetRefcount(const robj *o);
 unsigned int objectGetLRU(const robj *o);
 void objectSetLRU(robj *o, unsigned int lru);
 /* Object metadata management */
+void objectRegisterMetadataSlot(int slot_id, size_t size);
 void objectSetMetadataSize(size_t size);
 size_t objectGetMetadataSize(const robj *o);
 void *objectGetMetadata(const robj *o);
+void *objectGetMetadataSlot(const robj *o, int slot_id);
 void objectCopyMetadata(robj *dst, const robj *src);
 
 /* Synchronous I/O with timeout */
@@ -3620,6 +3839,7 @@ void aofRemoveTempFile(pid_t childpid, int from_signal);
 int rewriteAppendOnlyFileBackground(void);
 int loadAppendOnlyFiles(aofManifest *am);
 void stopAppendOnly(void);
+void aofMarkAaBatchesDrained(uint64_t seq);
 int startAppendOnly(void);
 int restartAOFWithSyncRdb(void);
 void backgroundRewriteDoneHandler(int exitcode, int bysignal);
@@ -3651,6 +3871,8 @@ void sendChildInfo(childInfoType info_type, size_t keys, char *pname);
 void receiveChildInfo(void);
 
 /* Fork helpers */
+void setupChildSignalHandlers(void);
+void closeChildUnusedResourceAfterFork(void);
 int serverFork(int purpose);
 int hasActiveChildProcess(void);
 int isSaveInProgress(void);
@@ -4549,6 +4771,7 @@ void readonlyCommand(client *c);
 void readwriteCommand(client *c);
 int verifyDumpPayload(unsigned char *p, size_t len, uint16_t *rdbver_ptr);
 void dumpCommand(client *c);
+void createDumpPayload(rio *payload, robj *o, robj *keyobj, int dbid);
 void objectCommand(client *c);
 void memoryCommand(client *c);
 void clientCommand(client *c);
@@ -4733,6 +4956,8 @@ void debugPauseProcess(void);
 
 void serverInitThreadAttribute(pthread_attr_t *attr);
 int iAmPrimary(void);
+
+#include "aa.h"
 
 #define STRINGIFY_(x) #x
 #define STRINGIFY(x) STRINGIFY_(x)

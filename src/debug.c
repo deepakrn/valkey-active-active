@@ -28,6 +28,7 @@
  */
 
 #include "server.h"
+#include "aa_lineage.h"
 #include "ordered_index.h"
 #include "util.h"
 #include "sha1.h" /* SHA1 is used for DEBUG DIGEST */
@@ -638,11 +639,24 @@ void debugCommand(client *c) {
         if (flush) flags |= RDBFLAGS_EMPTY_DATA;
 
         protectClient(c);
+        if (server.aa_enabled) aaClearLoadedRdbIdentity();
         int ret = rdbLoad(server.rdb_filename, NULL, flags);
         unprotectClient(c);
         if (ret != RDB_OK) {
+            if (server.aa_enabled) aaClearLoadedRdbIdentity();
             addReplyError(c, "Error trying to load the RDB dump, check server logs.");
             return;
+        }
+        if (server.aa_enabled) {
+            int id_ok = aaVerifyLoadedRdbIdentity("debug-reload");
+            aaClearLoadedRdbIdentity();
+            if (id_ok != C_OK) {
+                addReplyError(c, "AA: Loaded RDB identity does not match local configuration.");
+                return;
+            }
+            if (aaOnNonSyncReloadLineageRotate("debug-reload") == C_ERR) {
+                serverLog(LL_WARNING, "AA: Failed to persist rotated lineage after DEBUG RELOAD.");
+            }
         }
         serverLog(LL_NOTICE, "DB reloaded by DEBUG RELOAD");
         addReply(c, shared.ok);
@@ -658,11 +672,24 @@ void debugCommand(client *c) {
         if (server.aof_manifest) aofManifestFree(server.aof_manifest);
         aofLoadManifestFromDisk();
         aofDelHistoryFiles();
+        if (server.aa_enabled) aaClearLoadedRdbIdentity();
         int ret = loadAppendOnlyFiles(server.aof_manifest);
         unprotectClient(c);
         if (ret != AOF_OK && ret != AOF_EMPTY) {
+            if (server.aa_enabled) aaClearLoadedRdbIdentity();
             addReplyError(c, "Error trying to load the AOF files, check server logs.");
             return;
+        }
+        if (server.aa_enabled) {
+            int id_ok = aaVerifyLoadedRdbIdentity("debug-loadaof");
+            aaClearLoadedRdbIdentity();
+            if (id_ok != C_OK) {
+                addReplyError(c, "AA: Loaded AOF preamble identity does not match local configuration.");
+                return;
+            }
+            if (aaOnNonSyncReloadLineageRotate("debug-loadaof") == C_ERR) {
+                serverLog(LL_WARNING, "AA: Failed to persist rotated lineage after DEBUG LOADAOF.");
+            }
         }
         server.dirty = 0; /* Prevent AOF / replication */
         serverLog(LL_NOTICE, "Append Only File loaded by DEBUG LOADAOF");

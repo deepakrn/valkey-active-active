@@ -201,11 +201,16 @@ configEnum repl_compression_enum[] = {{"no", REPL_COMPRESSION_NO},
                                       {"zstd", REPL_COMPRESSION_ZSTD},
                                       {NULL, 0}};
 
+configEnum aa_fenced_rejoin_policy_enum[] = {{"destructive", AA_REJOIN_DESTRUCTIVE},
+                                              {"merge-post-gc", AA_REJOIN_MERGE_POST_GC},
+                                              {NULL, 0}};
+
 /* Output buffer limits presets. */
 clientBufferLimitsConfig clientBufferLimitsDefaults[CLIENT_TYPE_OBUF_COUNT] = {
-    {0, 0, 0},                                 /* normal */
-    {1024 * 1024 * 256, 1024 * 1024 * 64, 60}, /* replica */
-    {1024 * 1024 * 32, 1024 * 1024 * 8, 60}    /* pubsub */
+    {0, 0, 0},                                  /* normal */
+    {1024 * 1024 * 256, 1024 * 1024 * 64, 60},  /* replica */
+    {1024 * 1024 * 32, 1024 * 1024 * 8, 60},    /* pubsub */
+    {1024 * 1024 * 512, 1024 * 1024 * 128, 60}  /* aa-peer */
 };
 
 /* OOM Score defaults */
@@ -457,7 +462,9 @@ static int updateClientOutputBufferLimit(sds *args, int arg_len, const char **er
      * error in a single client class is present. */
     for (j = 0; j < arg_len; j += 4) {
         class = getClientTypeByName(args[j]);
-        if (class == -1 || class == CLIENT_TYPE_PRIMARY) {
+        int obuf_class = getClientObufClass(class);
+        if (class == -1 || class == CLIENT_TYPE_PRIMARY || class == CLIENT_TYPE_SLOT_IMPORT ||
+            class == CLIENT_TYPE_SLOT_EXPORT || obuf_class < 0) {
             if (err)
                 *err = "Invalid client class specified in "
                        "buffer limit configuration.";
@@ -474,10 +481,10 @@ static int updateClientOutputBufferLimit(sds *args, int arg_len, const char **er
             return 0;
         }
 
-        values[class].hard_limit_bytes = hard;
-        values[class].soft_limit_bytes = soft;
-        values[class].soft_limit_seconds = soft_seconds;
-        classes[class] = 1;
+        values[obuf_class].hard_limit_bytes = hard;
+        values[obuf_class].soft_limit_bytes = soft;
+        values[obuf_class].soft_limit_seconds = soft_seconds;
+        classes[obuf_class] = 1;
     }
 
     /* Finally set the new config. */
@@ -1632,7 +1639,7 @@ void rewriteConfigClientOutputBufferLimitOption(standardConfig *config,
         rewriteConfigFormatMemory(hard, sizeof(hard), server.client_obuf_limits[j].hard_limit_bytes);
         rewriteConfigFormatMemory(soft, sizeof(soft), server.client_obuf_limits[j].soft_limit_bytes);
 
-        char *typename = getClientTypeName(j);
+        char *typename = getClientTypeName(obufClassToClientType(j));
         if (!strcmp(typename, "slave")) typename = "replica";
         line = sdscatprintf(sdsempty(), "%s %s %s %s %ld", name, typename, hard, soft,
                             (long)server.client_obuf_limits[j].soft_limit_seconds);
@@ -1892,9 +1899,10 @@ int rewriteConfig(char *path, int force_write) {
     dictEntry *de;
     while ((de = dictNext(di)) != NULL) {
         standardConfig *config = dictGetVal(de);
+        const char *name = dictGetKey(de);
         /* Only rewrite the primary names */
         if (config->flags & ALIAS_CONFIG) continue;
-        if (config->interface.rewrite) config->interface.rewrite(config, dictGetKey(de), state);
+        if (config->interface.rewrite) config->interface.rewrite(config, name, state);
     }
     dictReleaseIterator(di);
 
@@ -2762,6 +2770,18 @@ static int updateReplBacklogSize(const char **err) {
     return 1;
 }
 
+static int updateAaDedupMaxEntries(const char **err) {
+    UNUSED(err);
+    aaResizeAllDedupTables();
+    return 1;
+}
+
+static int updateAaBacklogLimits(const char **err) {
+    UNUSED(err);
+    aaApplyBacklogLimits();
+    return 1;
+}
+
 static int updateMaxmemory(const char **err) {
     UNUSED(err);
     if (server.maxmemory) {
@@ -2904,10 +2924,73 @@ int updateAppendFsync(const char **err) {
          * between updates to `fsynced_reploff_pending` done in the main thread and those done on the
          * worker thread. */
         bioDrainWorker(BIO_AOF_FSYNC);
+    } else if (server.aa_enabled && server.aof_state != AOF_OFF && !server.aa_sim_fsync_hold) {
+        /* Drain held outbound batches FIFO when leaving fsync-gated mode. */
+        aofMarkAaBatchesDrained(server.aa_aof_batch_seq_next);
+        aaOnDurableCommit(server.aa_aof_batch_seq_next, 0);
     }
     /* Reply-blocking requires bio-aof-offload-enabled, appendfsync always and
      * AOF on, so toggling appendfsync may enable or disable it. */
     replyBlockingReset();
+    return 1;
+}
+
+static int isValidAppendOnly(int val, const char **err) {
+    if (val && server.aa_enabled && !server.aof_use_rdb_preamble) {
+        if (err) *err = "Active-Active with AOF requires aof-use-rdb-preamble yes";
+        return 0;
+    }
+    return 1;
+}
+
+static int isValidAofUseRdbPreamble(int val, const char **err) {
+    if (!val && server.aa_enabled && server.aof_enabled) {
+        if (err) *err = "Active-Active with AOF requires aof-use-rdb-preamble yes";
+        return 0;
+    }
+    return 1;
+}
+
+static int isValidAaFencedRejoinPolicy(int val, const char **err) {
+    if (val == AA_REJOIN_MERGE_POST_GC && server.aa_enabled &&
+        aa_hooks.has_capability &&
+        aa_hooks.has_capability(VALKEYMODULE_AACRDT_CAP_REQUIRES_DESTRUCTIVE_REJOIN)) {
+        if (err) *err = "merge-post-gc rejoin policy is unsupported with loaded CRDT capabilities";
+        return 0;
+    }
+    return 1;
+}
+
+static int isValidAaDebugSimFenced(int val, const char **err) {
+    if (!val && server.aa_zombie_fenced) {
+        if (err) *err = "Cannot clear aa-debug-sim-fenced while zombie-fenced; use AA RESET-LINEAGE FORCE";
+        return 0;
+    }
+    return 1;
+}
+
+static int updateAaDebugSimFenced(const char **err) {
+    UNUSED(err);
+    if (server.aa_debug_sim_fenced) aaCheckFencedClients();
+    return 1;
+}
+
+static int updateAaSimFsyncHold(const char **err) {
+    UNUSED(err);
+    if (!server.aa_sim_fsync_hold) {
+        uint64_t seq = (server.aof_state == AOF_OFF)
+                           ? server.aa_aof_batch_seq_next
+                           : server.aa_aof_batch_seq_committed;
+        aaOnDurableCommit(seq, 0);
+    }
+    return 1;
+}
+
+static int isValidAaAllowV1Compat(int val, const char **err) {
+    if (val && server.aa_enabled) {
+        if (err) *err = "aa-allow-v1-compat yes is rejected when aa-enabled yes";
+        return 0;
+    }
     return 1;
 }
 
@@ -3004,9 +3087,7 @@ static int updateClusterAvailabilityZone(const char **err) {
     return 1;
 }
 
-static int applyTlsCfg(const char **err) {
-    UNUSED(err);
-
+static int applyTlsCfgNoDrain(const char **err) {
     /* If TLS is enabled, try to configure OpenSSL. */
     if ((server.tls_port || server.tls_replication || server.tls_cluster) &&
         connTypeConfigure(connectionTypeTls(), &server.tls_ctx_config, 1) == C_ERR) {
@@ -3014,6 +3095,42 @@ static int applyTlsCfg(const char **err) {
         return 0;
     }
     tlsResetCertInfo();
+    return 1;
+}
+
+static int applyTlsCfg(const char **err) {
+    if (!applyTlsCfgNoDrain(err)) return 0;
+    aaOnTlsContextReload();
+    return 1;
+}
+
+static int applyTlsAuthClients(const char **err) {
+    UNUSED(err);
+    aaOnTlsContextReload();
+    return 1;
+}
+
+static int maxmemoryPolicyIsValid(int val, const char **err) {
+    if (server.aa_enabled && val != MAXMEMORY_NO_EVICTION) {
+        if (err) *err = "Active-Active requires maxmemory-policy noeviction";
+        return 0;
+    }
+    return 1;
+}
+
+static int isValidAaPeerAllowedSans(char *val, const char **err) {
+    return aaValidateAllowedSansConfig(val, err);
+}
+
+static int applyAaPeerUserCfg(const char **err) {
+    UNUSED(err);
+    aaOnPeerAuthConfigChanged(0);
+    return 1;
+}
+
+static int applyAaPeerAllowedSansCfg(const char **err) {
+    UNUSED(err);
+    aaOnPeerAuthConfigChanged(1);
     return 1;
 }
 
@@ -3036,6 +3153,7 @@ static int applyTLSPort(const char **err) {
         return 0;
     }
     tlsResetCertInfo();
+    aaOnTlsContextReload();
     return 1;
 }
 
@@ -3141,7 +3259,8 @@ static sds getConfigClientOutputBufferLimitOption(standardConfig *config) {
     sds buf = sdsempty();
     int j;
     for (j = 0; j < CLIENT_TYPE_OBUF_COUNT; j++) {
-        buf = sdscatprintf(buf, "%s %llu %llu %ld", getClientTypeName(j), server.client_obuf_limits[j].hard_limit_bytes,
+        buf = sdscatprintf(buf, "%s %llu %llu %ld", getClientTypeName(obufClassToClientType(j)),
+                           server.client_obuf_limits[j].hard_limit_bytes,
                            server.client_obuf_limits[j].soft_limit_bytes,
                            (long)server.client_obuf_limits[j].soft_limit_seconds);
         if (j != CLIENT_TYPE_OBUF_COUNT - 1) buf = sdscatlen(buf, " ", 1);
@@ -3514,6 +3633,16 @@ static int isValidDbHashSeed(sds val, const char **err) {
     return 1;
 }
 
+/* The enable flag may follow the ID in the config file. Defer rejection of
+ * conflicting assignments until all startup options have been parsed. */
+static int aaDeploymentIdIsValid(long long val, const char **err) {
+    UNUSED(err);
+    if (server.aa_deployment_id_set && val != server.aa_deployment_id)
+        server.aa_deployment_id_conflict = true;
+    server.aa_deployment_id_set = true;
+    return 1;
+}
+
 standardConfig static_configs[] = {
     /* Bool configs */
     createBoolConfig("rdbchecksum", NULL, IMMUTABLE_CONFIG, server.rdb_checksum, 1, NULL, NULL),
@@ -3539,7 +3668,7 @@ standardConfig static_configs[] = {
     createBoolConfig("cluster-require-full-coverage", NULL, MODIFIABLE_CONFIG, server.cluster_require_full_coverage, 1, NULL, updateClusterState),
     createBoolConfig("rdb-save-incremental-fsync", NULL, MODIFIABLE_CONFIG, server.rdb_save_incremental_fsync, 1, NULL, NULL),
     createBoolConfig("aof-load-truncated", NULL, MODIFIABLE_CONFIG, server.aof_load_truncated, 1, NULL, NULL),
-    createBoolConfig("aof-use-rdb-preamble", NULL, MODIFIABLE_CONFIG, server.aof_use_rdb_preamble, 1, NULL, NULL),
+    createBoolConfig("aof-use-rdb-preamble", NULL, MODIFIABLE_CONFIG, server.aof_use_rdb_preamble, 1, isValidAofUseRdbPreamble, NULL),
     createBoolConfig("aof-timestamp-enabled", NULL, MODIFIABLE_CONFIG, server.aof_timestamp_enabled, 0, NULL, NULL),
     createBoolConfig("aof-integrity-check", NULL, MODIFIABLE_CONFIG | DENY_LOADING_CONFIG, server.aof_integrity_check, 0, NULL, updateAofIntegrityCheck),
     createBoolConfig("replica-lazy-flush", "slave-lazy-flush", MODIFIABLE_CONFIG, server.repl_replica_lazy_flush, 1, NULL, NULL),
@@ -3551,7 +3680,7 @@ standardConfig static_configs[] = {
     createBoolConfig("forkless-infrastructure-enabled", NULL, IMMUTABLE_CONFIG, server.forkless_infrastructure_enabled, 0, NULL, NULL),
     createBoolConfig("syslog-enabled", NULL, IMMUTABLE_CONFIG, server.syslog_enabled, 0, NULL, NULL),
     createBoolConfig("cluster-enabled", NULL, IMMUTABLE_CONFIG, server.cluster_enabled, 0, NULL, NULL),
-    createBoolConfig("appendonly", NULL, MODIFIABLE_CONFIG | DENY_LOADING_CONFIG, server.aof_enabled, 0, NULL, updateAppendOnly),
+    createBoolConfig("appendonly", NULL, MODIFIABLE_CONFIG | DENY_LOADING_CONFIG, server.aof_enabled, 0, isValidAppendOnly, updateAppendOnly),
     createBoolConfig("cluster-allow-reads-when-down", NULL, MODIFIABLE_CONFIG, server.cluster_allow_reads_when_down, 0, NULL, NULL),
     createBoolConfig("cluster-allow-pubsubshard-when-down", NULL, MODIFIABLE_CONFIG, server.cluster_allow_pubsubshard_when_down, 1, NULL, NULL),
     createBoolConfig("crash-log-enabled", NULL, MODIFIABLE_CONFIG, server.crashlog_enabled, 1, NULL, updateSighandlerEnabled),
@@ -3571,6 +3700,15 @@ standardConfig static_configs[] = {
     createBoolConfig("import-mode", NULL, DEBUG_CONFIG | MODIFIABLE_CONFIG, server.import_mode, 0, NULL, NULL),
     createBoolConfig("io-threads-always-active", NULL, MODIFIABLE_CONFIG | HIDDEN_CONFIG, server.io_threads_always_active, 0, NULL, NULL),
     createBoolConfig("bio-aof-offload-enabled", NULL, MODIFIABLE_CONFIG, server.bio_aof_offload_enabled, 0, NULL, updateBioAofOffloadEnabled),
+    createBoolConfig("aa-enabled", NULL, IMMUTABLE_CONFIG, server.aa_enabled, 0, NULL, NULL),
+    createBoolConfig("aa-allow-v1-compat", NULL, MODIFIABLE_CONFIG, server.aa_allow_v1_compat, 0, isValidAaAllowV1Compat, NULL),
+    createBoolConfig("aa-self-fence-on-quorum-loss", NULL, MODIFIABLE_CONFIG, server.aa_self_fence_on_quorum_loss, 0, NULL, NULL),
+    createBoolConfig("aa-lww-fallback-on-collections", NULL, MODIFIABLE_CONFIG, server.aa_lww_fallback_on_collections, 0, NULL, NULL),
+    createBoolConfig("aa-unsafe-nx-predicates", NULL, MODIFIABLE_CONFIG, server.aa_unsafe_nx_predicates, 0, NULL, NULL),
+    createBoolConfig("aa-debug-sim-fenced", "aa-sim-fenced", MODIFIABLE_CONFIG | HIDDEN_CONFIG | DEBUG_CONFIG, server.aa_debug_sim_fenced, 0, isValidAaDebugSimFenced, updateAaDebugSimFenced),
+    createBoolConfig("aa-allow-insecure-plaintext", NULL, IMMUTABLE_CONFIG | PROTECTED_CONFIG, server.aa_allow_insecure_plaintext, 0, NULL, NULL),
+    createBoolConfig("aa-restore-rotate-lineage", NULL, IMMUTABLE_CONFIG | PROTECTED_CONFIG, server.aa_restore_rotate_lineage, 0, NULL, NULL),
+    createBoolConfig("aa-sim-fsync-hold", NULL, MODIFIABLE_CONFIG | HIDDEN_CONFIG | DEBUG_CONFIG, server.aa_sim_fsync_hold, 0, NULL, updateAaSimFsyncHold),
 
     /* String Configs */
     createStringConfig("aclfile", NULL, IMMUTABLE_CONFIG, ALLOW_EMPTY_STRING, server.acl_filename, "", NULL, NULL),
@@ -3604,6 +3742,12 @@ standardConfig static_configs[] = {
 #endif
     createStringConfig("locale-collate", NULL, MODIFIABLE_CONFIG, ALLOW_EMPTY_STRING, server.locale_collate, "", NULL, updateLocaleCollate),
     createStringConfig("debug-context", NULL, MODIFIABLE_CONFIG | DEBUG_CONFIG | HIDDEN_CONFIG, ALLOW_EMPTY_STRING, server.debug_context, "", NULL, NULL),
+    createStringConfig("aa-shard-uuid", NULL, IMMUTABLE_CONFIG, ALLOW_EMPTY_STRING, server.aa_shard_uuid_cfg, "", NULL, NULL),
+    createStringConfig("aa-lineage-filename", NULL, IMMUTABLE_CONFIG, ALLOW_EMPTY_STRING, server.aa_lineage_filename, "aa-lineage.conf", NULL, NULL),
+    createStringConfig("aa-fenced-rejoin-dump-path", NULL, MODIFIABLE_CONFIG, ALLOW_EMPTY_STRING, server.aa_fenced_rejoin_dump_path, "", NULL, NULL),
+    createStringConfig("aa-cluster-peers", NULL, IMMUTABLE_CONFIG, ALLOW_EMPTY_STRING, server.aa_cluster_peers, "", NULL, NULL),
+    createStringConfig("aa-peer-user", NULL, MODIFIABLE_CONFIG | PROTECTED_CONFIG, ALLOW_EMPTY_STRING, server.aa_peer_user, "", NULL, applyAaPeerUserCfg),
+    createStringConfig("aa-peer-allowed-sans", NULL, MODIFIABLE_CONFIG | PROTECTED_CONFIG, ALLOW_EMPTY_STRING, server.aa_peer_allowed_sans, "", isValidAaPeerAllowedSans, applyAaPeerAllowedSansCfg),
 
     /* SDS Configs */
     createSDSConfig("primaryauth", "masterauth", MODIFIABLE_CONFIG | SENSITIVE_CONFIG, EMPTY_STRING_IS_NULL, server.primary_auth, NULL, NULL, NULL),
@@ -3616,7 +3760,7 @@ standardConfig static_configs[] = {
     createEnumConfig("syslog-facility", NULL, IMMUTABLE_CONFIG, syslog_facility_enum, server.syslog_facility, LOG_LOCAL0, NULL, NULL),
     createEnumConfig("repl-diskless-load", NULL, DEBUG_CONFIG | MODIFIABLE_CONFIG | DENY_LOADING_CONFIG, repl_diskless_load_enum, server.repl_diskless_load, REPL_DISKLESS_LOAD_DISABLED, NULL, NULL),
     createEnumConfig("loglevel", NULL, MODIFIABLE_CONFIG, loglevel_enum, server.verbosity, LL_NOTICE, NULL, NULL),
-    createEnumConfig("maxmemory-policy", NULL, MODIFIABLE_CONFIG, maxmemory_policy_enum, server.maxmemory_policy, MAXMEMORY_NO_EVICTION, NULL, NULL),
+    createEnumConfig("maxmemory-policy", NULL, MODIFIABLE_CONFIG, maxmemory_policy_enum, server.maxmemory_policy, MAXMEMORY_NO_EVICTION, maxmemoryPolicyIsValid, NULL),
     createEnumConfig("appendfsync", NULL, MODIFIABLE_CONFIG, aof_fsync_enum, server.aof_fsync, AOF_FSYNC_EVERYSEC, NULL, updateAppendFsync),
     createEnumConfig("oom-score-adj", NULL, MODIFIABLE_CONFIG, oom_score_adj_enum, server.oom_score_adj, OOM_SCORE_ADJ_NO, NULL, updateOOMScoreAdj),
     createEnumConfig("acl-pubsub-default", NULL, MODIFIABLE_CONFIG, acl_pubsub_default_enum, server.acl_pubsub_default, 0, NULL, NULL),
@@ -3691,6 +3835,15 @@ standardConfig static_configs[] = {
     createIntConfig("hotkeys-sampling-percentage", NULL, MODIFIABLE_CONFIG, 1, 100, server.hotkeys_sampling_percentage, 1, INTEGER_CONFIG, NULL, hotkeysSamplingCallback),
     createIntConfig("hotkeys-top-k", NULL, MODIFIABLE_CONFIG, 0, 1000, server.hotkeys_top_k, 0, INTEGER_CONFIG, NULL, hotkeysTopKCallback),
     createIntConfig("hotkeys-window-seconds", NULL, MODIFIABLE_CONFIG, 1, 300, server.hotkeys_window_seconds, 1, INTEGER_CONFIG, NULL, hotkeysWindowCallback),
+    createIntConfig("aa-fullsync-load-max-keys", NULL, MODIFIABLE_CONFIG, 1, 1000000, server.aa_fullsync_load_max_keys, AA_FULLSYNC_LOAD_MAX_KEYS_DEFAULT, INTEGER_CONFIG, NULL, NULL),
+    createIntConfig("aa-max-concurrent-fullsyncs", NULL, MODIFIABLE_CONFIG, 1, 1024, server.aa_max_concurrent_fullsyncs, AA_MAX_CONCURRENT_FULLSYNCS_DEFAULT, INTEGER_CONFIG, NULL, NULL),
+    createEnumConfig("aa-fenced-rejoin-policy", NULL, MODIFIABLE_CONFIG, aa_fenced_rejoin_policy_enum, server.aa_fenced_rejoin_policy, AA_REJOIN_DESTRUCTIVE, isValidAaFencedRejoinPolicy, NULL),
+    createLongLongConfig("aa-peer-eject-timeout-ms", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.aa_peer_eject_timeout_ms, AA_PEER_EJECT_TIMEOUT_MS_DEFAULT, INTEGER_CONFIG, NULL, NULL),
+    createLongLongConfig("aa-eject-cooldown-ms", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.aa_eject_cooldown_ms, AA_EJECT_COOLDOWN_MS_DEFAULT, INTEGER_CONFIG, NULL, NULL),
+    createLongLongConfig("aa-emergency-eject-min-silence-ms", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.aa_emergency_eject_min_silence_ms, AA_EMERGENCY_EJECT_MIN_SILENCE_MS_DEFAULT, INTEGER_CONFIG, NULL, NULL),
+    createIntConfig("aa-proto-version", NULL, IMMUTABLE_CONFIG, 4, 4, server.aa_proto_version, 4, INTEGER_CONFIG, NULL, NULL),
+    createIntConfig("aa-deployment-id", NULL, IMMUTABLE_CONFIG, 0, 65534, server.aa_deployment_id, 0, INTEGER_CONFIG, aaDeploymentIdIsValid, NULL),
+    createIntConfig("aa-embed-threshold-bytes", NULL, IMMUTABLE_CONFIG, 128, 144, server.aa_embed_threshold_bytes, 128, INTEGER_CONFIG, NULL, NULL),
 
     /* Unsigned int configs */
     createUIntConfig("maxclients", NULL, MODIFIABLE_CONFIG, 1, UINT_MAX, server.maxclients, 10000, INTEGER_CONFIG, NULL, updateMaxclients),
@@ -3726,10 +3879,25 @@ standardConfig static_configs[] = {
     createLongLongConfig("stream-node-max-entries", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.stream_node_max_entries, 100, INTEGER_CONFIG, NULL, NULL),
     createLongLongConfig("repl-backlog-size", NULL, MODIFIABLE_CONFIG, 1, LLONG_MAX, server.repl_backlog_size, 10 * 1024 * 1024, MEMORY_CONFIG, NULL, updateReplBacklogSize), /* Default: 10mb */
     createLongLongConfig("cluster-manual-failover-timeout", NULL, MODIFIABLE_CONFIG, 1, INT_MAX, server.cluster_mf_timeout, 5000, INTEGER_CONFIG, NULL, NULL),
+    createLongLongConfig("aa-fullsync-load-budget-us", NULL, MODIFIABLE_CONFIG, 100, LLONG_MAX, server.aa_fullsync_load_budget_us, AA_FULLSYNC_LOAD_BUDGET_US_DEFAULT, INTEGER_CONFIG, NULL, NULL),
+    createLongLongConfig("aa-fullsync-stall-timeout-ms", NULL, MODIFIABLE_CONFIG, 0, 86400000LL, server.aa_fullsync_stall_timeout_ms, AA_FULLSYNC_STALL_TIMEOUT_MS_DEFAULT, INTEGER_CONFIG, NULL, NULL),
+    createLongLongConfig("aa-max-hlc-borrow-ms", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.aa_max_hlc_borrow_ms, AA_MAX_BORROW_MS_DEFAULT, INTEGER_CONFIG, NULL, NULL),
+    createLongLongConfig("aa-max-clock-skew-ms", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.aa_max_clock_skew_ms, AA_MAX_SKEW_MS_DEFAULT, INTEGER_CONFIG, NULL, NULL),
+    createLongLongConfig("aa-expire-grace-ms", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.aa_expire_grace_ms, 10000, INTEGER_CONFIG, NULL, NULL),
 
     /* Unsigned Long Long configs */
     createULongLongConfig("maxmemory", NULL, MODIFIABLE_CONFIG, 0, ULLONG_MAX, server.maxmemory, 0, MEMORY_CONFIG, NULL, updateMaxmemory),
     createULongLongConfig("cluster-link-sendbuf-limit", NULL, MODIFIABLE_CONFIG, 0, ULLONG_MAX, server.cluster_link_msg_queue_limit_bytes, 0, MEMORY_CONFIG, NULL, NULL),
+    createULongLongConfig("aa-max-tombstone-bytes", NULL, MODIFIABLE_CONFIG, 0, ULLONG_MAX, server.aa_max_tombstone_bytes, 268435456ULL, MEMORY_CONFIG, NULL, NULL),
+    createULongLongConfig("aa-origin-backlog-size", NULL, MODIFIABLE_CONFIG, 1024, ULLONG_MAX, server.aa_origin_backlog_size, AA_ORIGIN_BACKLOG_SIZE_DEFAULT, MEMORY_CONFIG, NULL, updateAaBacklogLimits),
+    createULongLongConfig("aa-max-total-backlog-bytes", NULL, MODIFIABLE_CONFIG, 1024, ULLONG_MAX, server.aa_max_total_backlog_bytes, AA_MAX_TOTAL_BACKLOG_BYTES_DEFAULT, MEMORY_CONFIG, NULL, updateAaBacklogLimits),
+    createULongLongConfig("aa-max-fullsync-rdb-bytes", NULL, MODIFIABLE_CONFIG, 1, ULLONG_MAX, server.aa_max_fullsync_rdb_bytes, AA_MAX_FULLSYNC_RDB_BYTES_DEFAULT, MEMORY_CONFIG, NULL, NULL),
+    createULongLongConfig("aa-max-outbound-hold-bytes", NULL, MODIFIABLE_CONFIG, 0, ULLONG_MAX, server.aa_max_outbound_hold_bytes, AA_MAX_OUTBOUND_HOLD_BYTES_DEFAULT, MEMORY_CONFIG, NULL, NULL),
+    createULongLongConfig("aa-dedup-max-entries", NULL, MODIFIABLE_CONFIG, 1024, AA_DEDUP_MAX_ENTRIES_LIMIT, server.aa_dedup_max_entries, AA_DEDUP_MAX_ENTRIES_DEFAULT, INTEGER_CONFIG, NULL, updateAaDedupMaxEntries),
+    createULongLongConfig("aa-max-retired-writers", NULL, MODIFIABLE_CONFIG, 0, AA_MAX_RETIRED_WRITERS_HARD, server.aa_max_retired_writers, AA_MAX_RETIRED_WRITERS_DEFAULT, INTEGER_CONFIG, NULL, NULL),
+    createULongLongConfig("aa-max-known-peers", NULL, MODIFIABLE_CONFIG, 0, AA_MAX_KNOWN_PEERS_HARD, server.aa_max_known_peers, AA_MAX_KNOWN_PEERS_DEFAULT, INTEGER_CONFIG, NULL, NULL),
+    createULongLongConfig("aa-max-acked-origins", NULL, MODIFIABLE_CONFIG, 0, AA_MAX_ACKED_ORIGINS_HARD, server.aa_max_acked_origins, AA_MAX_ACKED_ORIGINS_DEFAULT, INTEGER_CONFIG, NULL, NULL),
+    createULongLongConfig("aa-ttl-inline-value-bytes", NULL, MODIFIABLE_CONFIG, 0, ULLONG_MAX, server.aa_ttl_inline_value_bytes, AA_TTL_INLINE_VALUE_BYTES_DEFAULT, MEMORY_CONFIG, NULL, NULL),
 
     /* Size_t configs */
     createSizeTConfig("hash-max-listpack-entries", "hash-max-ziplist-entries", MODIFIABLE_CONFIG, 0, LONG_MAX, server.hash_max_listpack_entries, 512, INTEGER_CONFIG, NULL, NULL),
@@ -3755,15 +3923,15 @@ standardConfig static_configs[] = {
 
     /* Tls configs */
     createIntConfig("tls-port", NULL, MODIFIABLE_CONFIG, 0, 65535, server.tls_port, 0, INTEGER_CONFIG, NULL, applyTLSPort), /* TCP port. */
-    createIntConfig("tls-session-cache-size", NULL, MODIFIABLE_CONFIG, 0, INT_MAX, server.tls_ctx_config.session_cache_size, 20 * 1024, INTEGER_CONFIG, NULL, applyTlsCfg),
-    createIntConfig("tls-session-cache-timeout", NULL, MODIFIABLE_CONFIG, 0, INT_MAX, server.tls_ctx_config.session_cache_timeout, 300, INTEGER_CONFIG, NULL, applyTlsCfg),
-    createIntConfig("tls-auto-reload-interval", NULL, MODIFIABLE_CONFIG, 0, INT_MAX, server.tls_ctx_config.auto_reload_interval, 0, INTEGER_CONFIG, NULL, applyTlsCfg),
+    createIntConfig("tls-session-cache-size", NULL, MODIFIABLE_CONFIG, 0, INT_MAX, server.tls_ctx_config.session_cache_size, 20 * 1024, INTEGER_CONFIG, NULL, applyTlsCfgNoDrain),
+    createIntConfig("tls-session-cache-timeout", NULL, MODIFIABLE_CONFIG, 0, INT_MAX, server.tls_ctx_config.session_cache_timeout, 300, INTEGER_CONFIG, NULL, applyTlsCfgNoDrain),
+    createIntConfig("tls-auto-reload-interval", NULL, MODIFIABLE_CONFIG, 0, INT_MAX, server.tls_ctx_config.auto_reload_interval, 0, INTEGER_CONFIG, NULL, applyTlsCfgNoDrain),
     createBoolConfig("tls-cluster", NULL, MODIFIABLE_CONFIG, server.tls_cluster, 0, NULL, applyTlsCfg),
     createBoolConfig("tls-replication", NULL, MODIFIABLE_CONFIG, server.tls_replication, 0, NULL, applyTlsCfg),
-    createEnumConfig("tls-auth-clients", NULL, MODIFIABLE_CONFIG, tls_auth_clients_enum, server.tls_auth_clients, TLS_CLIENT_AUTH_YES, NULL, NULL),
+    createEnumConfig("tls-auth-clients", NULL, MODIFIABLE_CONFIG, tls_auth_clients_enum, server.tls_auth_clients, TLS_CLIENT_AUTH_YES, NULL, applyTlsAuthClients),
     createEnumConfig("tls-auth-clients-user", NULL, MODIFIABLE_CONFIG, tls_client_auth_user_enum, server.tls_ctx_config.client_auth_user, TLS_CLIENT_FIELD_OFF, NULL, NULL),
     createBoolConfig("tls-prefer-server-ciphers", NULL, MODIFIABLE_CONFIG, server.tls_ctx_config.prefer_server_ciphers, 0, NULL, applyTlsCfg),
-    createBoolConfig("tls-session-caching", NULL, MODIFIABLE_CONFIG, server.tls_ctx_config.session_caching, 1, NULL, applyTlsCfg),
+    createBoolConfig("tls-session-caching", NULL, MODIFIABLE_CONFIG, server.tls_ctx_config.session_caching, 1, NULL, applyTlsCfgNoDrain),
     createStringConfig("tls-cert-file", NULL, VOLATILE_CONFIG | MODIFIABLE_CONFIG, EMPTY_STRING_IS_NULL, server.tls_ctx_config.cert_file, NULL, NULL, applyTlsCfg),
     createStringConfig("tls-key-file", NULL, VOLATILE_CONFIG | MODIFIABLE_CONFIG, EMPTY_STRING_IS_NULL, server.tls_ctx_config.key_file, NULL, NULL, applyTlsCfg),
     createStringConfig("tls-key-file-pass", NULL, MODIFIABLE_CONFIG | SENSITIVE_CONFIG, EMPTY_STRING_IS_NULL, server.tls_ctx_config.key_file_pass, NULL, NULL, applyTlsCfg),

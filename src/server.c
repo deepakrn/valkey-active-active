@@ -32,6 +32,7 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 #include "server.h"
+#include "aa_lineage.h"
 #include "hotkeys.h"
 #include "ordered_index.h"
 #include "connection.h"
@@ -1528,7 +1529,8 @@ void checkChildrenDone(void) {
             }
             resetChildState();
         } else {
-            if (!scriptingEngineDebuggerRemoveChild(pid)) {
+            if (!aaTryReapFullSyncChild(pid, exitcode, bysignal) &&
+                !scriptingEngineDebuggerRemoveChild(pid)) {
                 serverLog(LL_WARNING, "Warning, detected child with unmatched pid: %ld", (long)pid);
             }
         }
@@ -1832,6 +1834,10 @@ long long serverCron(struct aeEventLoop *eventLoop, long long id, void *clientDa
         run_with_period(100) modulesCron();
     }
 
+    if (server.aa_enabled) {
+        run_with_period(100) aaCron();
+    }
+
     /* Fire the cron loop modules event. */
     ValkeyModuleCronLoopV1 ei = {VALKEYMODULE_CRON_LOOP_VERSION, server.hz};
     moduleFireServerEvent(VALKEYMODULE_EVENT_CRON_LOOP, 0, &ei);
@@ -2008,6 +2014,7 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
 
     /* Release keys from bgIteration before processing unblocked clients. */
     bgIteration_beforeSleep();
+    if (server.aa_enabled) aaFlushAllFullSyncTailSpools();
     /* Handle blocked clients.
      * must be done before flushAppendOnlyFile, in case of appendfsync=always,
      * since the unblocked clients may write data. */
@@ -3081,6 +3088,7 @@ serverDb *createDatabase(int id) {
     db->watched_keys = dictCreate(&keylistDictType);
     db->id = id;
 
+    aaInitDb(db);
     replyBlockingInitDatabase(db);
     resetDbExpiryState(db);
     return db;
@@ -3228,13 +3236,12 @@ void initServer(void) {
     server.created_db_count = 0;
     server.created_db_capacity = 0;
 
-    /* Set object metadata size before creating any database key objects */
+    /* Set object metadata size before creating any database key objects.
+     * aaInitServer() registers Slot 0 (12 B aaKeyMeta) when aa-enabled is yes,
+     * followed by Slot 1 (4 B BgIteration) when forkless-infrastructure-enabled is yes. */
+    aaInitServer();
     if (server.forkless_infrastructure_enabled) {
-        /* NOTE: At this time, there is only one reason for dbEntry metadata: bgIteration.  However,
-         * if/when new metadata options are added, we will need to compute the size of a variable
-         * size metadata, and provide appropriate accessors to access the specific portion of the
-         * metadata (each of which may/may not exist, based on immutable startup parameters).  */
-        objectSetMetadataSize(BGITERATION_ENTRY_METADATA_SIZE);
+        objectRegisterMetadataSlot(AA_META_SLOT_BGITER, BGITERATION_ENTRY_METADATA_SIZE);
     }
 
     createDatabaseIfNeeded(0); /* The default database should always exist */
@@ -3858,7 +3865,7 @@ int isReplicatedClient(client *c) {
 
 /* Commands arriving from the primary client or AOF client, should never be rejected. */
 int mustObeyClient(client *c) {
-    return c->id == CLIENT_ID_AOF || isReplicatedClient(c);
+    return c->id == CLIENT_ID_AOF || isReplicatedClient(c) || c->flag.icr_peer;
 }
 
 bool clientSupportStandAloneRedirect(client *c) {
@@ -4296,6 +4303,78 @@ void call(client *c, int flags) {
      * In that case, the module is in charge of propagation. */
 
     /* Call the command. */
+    uint8_t aa_crdt_id = 0;
+    aaCmdGateAction aa_act = AA_GATE_PASS_LOCAL_NO_AA;
+    if (server.aa_enabled && !c->flag.icr_peer && !c->flag.primary && c->id != CLIENT_ID_AOF && !c->slot_migration_job) {
+        int aa_zombie_block = aaIsFencedCommandBlocked(c);
+        int aa_topo_cluster_block = 0;
+        if (aaIsTopologyFenced() && c->cmd->proc == clusterCommand && c->argc >= 2) {
+            const char *sub = objectGetVal(c->argv[1]);
+            if (!strcasecmp(sub, "flushslot") ||
+                !strcasecmp(sub, "failover") ||
+                !strcasecmp(sub, "bumpepoch") ||
+                !strcasecmp(sub, "set-config-epoch") ||
+                !strcasecmp(sub, "setslot") ||
+                (!strcasecmp(sub, "syncslots") && c->argc >= 3 && !strcasecmp(objectGetVal(c->argv[2]), "establish"))) {
+                aa_topo_cluster_block = 1;
+            }
+        }
+        int aa_topo_block = aaIsTopologyFenced() &&
+                            (aa_topo_cluster_block ||
+                             (c->cmd->proc != clusterCommand && c->cmd->proc != aaCommand &&
+                              c->cmd->proc != configSetCommand && c->cmd->proc != configRewriteCommand &&
+                              (c->cmd->proc == execCommand || c->cmd->proc == evalCommand ||
+                               c->cmd->proc == evalShaCommand || c->cmd->proc == fcallCommand ||
+                               (c->cmd->flags & (CMD_WRITE | CMD_MAY_REPLICATE)))));
+        if (aa_zombie_block || aa_topo_block) {
+            if (!c->flag.reply_off) {
+                if (aaIsNodeFenced() && aa_zombie_block) {
+                    sds zerr = sdscatprintf(sdsempty(), "-AAFENCED_ZOMBIE %d %llu\r\n",
+                                            server.aa_deployment_id, (unsigned long long)aaCurrentEpoch());
+                    addReplyProto(c, zerr, sdslen(zerr));
+                    sdsfree(zerr);
+                } else {
+                    static const char dup_err[] = "-DUPLICATE_SHARD_ID intra-deployment multi-primary\r\n";
+                    addReplyProto(c, dup_err, sizeof(dup_err) - 1);
+                }
+            }
+            c->duration = 0;
+            c->cmd->rejected_calls++;
+            server.executing_client = prev_client;
+            server.in_call--;
+            return;
+        }
+        aa_act = aa_hooks.on_command_gate ? aa_hooks.on_command_gate(c, false, &aa_crdt_id) : AA_GATE_PASS_LOCAL_NO_AA;
+        if (aa_act == AA_GATE_REJECT_FAIL_CLOSED) {
+            if (!c->flag.reply_off) {
+                addReplyErrorFormat(c, "-ERR command '%s' is not convergent in active-active mode", c->cmd->fullname);
+            }
+            c->duration = 0;
+            c->cmd->rejected_calls++;
+            server.executing_client = prev_client;
+            server.in_call--;
+            return;
+        }
+        if ((aa_act == AA_GATE_ALLOW_LWW ||
+             (aa_act == AA_GATE_DELEGATE_CRDT && c->cmd->aa_crdt_write_id == aa_crdt_id) ||
+             aa_act == AA_GATE_ALLOW_OPTIN_LWW) &&
+            !aaCanReserveCommandHlc(c, 0)) {
+            server.aa_clock.borrow_stalls_total++;
+            if (!c->flag.reply_off) {
+                addReplyError(c, "-TRYAGAIN HLC borrow budget exhausted");
+            }
+            c->duration = 0;
+            c->cmd->rejected_calls++;
+            server.executing_client = prev_client;
+            server.in_call--;
+            return;
+        }
+    } else if (!server.aa_enabled && c->cmd->aa_crdt_read_id) {
+        aa_crdt_id = aaCrdtCheckNonAaModuleRead(c);
+        if (aa_crdt_id) aa_act = AA_GATE_DELEGATE_CRDT;
+    }
+    if (server.aa_enabled && aa_act != AA_GATE_DELEGATE_CRDT) aaBeforeCommandCall(c);
+
     dirty = server.dirty;
     long long old_primary_repl_offset = server.primary_repl_offset;
     incrCommandStatsOnError(NULL, 0);
@@ -4331,7 +4410,16 @@ void call(client *c, int flags) {
         }
     }
 
-    c->cmd->proc(c);
+    if (aa_act == AA_GATE_DELEGATE_CRDT) {
+        int crc = aaCrdtExecuteCommand(c, aa_crdt_id);
+        if (crc == AA_INTERCEPT_PASSTHROUGH) {
+            aa_act = AA_GATE_PASS_LOCAL_NO_AA;
+            if (server.aa_enabled) aaBeforeCommandCall(c);
+            c->cmd->proc(c);
+        }
+    } else {
+        c->cmd->proc(c);
+    }
 
     if (c->flag.argv_borrowed && server.enable_debug_assert) {
         robj **argv = c->original_argv ? c->original_argv : c->argv;
@@ -4456,7 +4544,7 @@ void call(client *c, int flags) {
      * propagated if needed (see propagatePendingCommands).
      * Also, module commands take care of themselves */
     if (flags & CMD_CALL_PROPAGATE && !c->flag.prevent_prop && c->cmd->proc != execCommand &&
-        !(c->cmd->flags & CMD_MODULE)) {
+        !(c->cmd->flags & CMD_MODULE) && aa_act != AA_GATE_DELEGATE_CRDT) {
         int propagate_flags = PROPAGATE_NONE;
 
         /* Check if the command operated changes in the data set. If so
@@ -4476,9 +4564,34 @@ void call(client *c, int flags) {
         if (c->flag.prevent_aof_prop || c->flag.module_prevent_aof_prop || !(flags & CMD_CALL_PROPAGATE_AOF))
             propagate_flags &= ~PROPAGATE_AOF;
 
+        if (server.aa_enabled) {
+            if (c->cmd->proc == pfcountCommand) {
+                propagate_flags = PROPAGATE_NONE;
+            } else {
+                aaAfterCommandCall(c, dirty, propagate_flags);
+                if (!c->flag.icr_peer && !c->flag.primary && !c->slot_migration_job &&
+                    c->id != CLIENT_ID_AOF &&
+                    c->cmd->proc != aaframeCommand && c->cmd->proc != psyncAACommand &&
+                    c->cmd->proc != fullsyncAACommand && c->cmd->proc != aaCommand &&
+                    c->cmd->proc != aaFetchMissingCommand &&
+                    c->cmd->proc != clusterCommand &&
+                    c->cmd->proc != publishCommand && c->cmd->proc != spublishCommand &&
+                    c->cmd->proc != replconfCommand && c->cmd->proc != syncCommand &&
+                    c->cmd->proc != replicaofCommand &&
+                    (aa_act == AA_GATE_ALLOW_LWW || aa_act == AA_GATE_DELEGATE_CRDT ||
+                     aa_act == AA_GATE_ALLOW_OPTIN_LWW)) {
+                    /* AA emits canonical AAFRAME to AOF and replicas; clear raw AOF/REPL propagation. */
+                    propagate_flags &= ~(PROPAGATE_AOF | PROPAGATE_REPL);
+                }
+            }
+        }
+
         /* Call alsoPropagate() only if at least one of AOF / replication
          * propagation is needed. */
         if (propagate_flags != PROPAGATE_NONE) alsoPropagate(c->db->id, c->argv, c->argc, propagate_flags, c->slot);
+    } else if (server.aa_enabled && !c->flag.icr_peer && !c->flag.primary && !c->slot_migration_job &&
+               c->id != CLIENT_ID_AOF && aa_act != AA_GATE_DELEGATE_CRDT) {
+        aaAfterCommandCall(c, dirty, PROPAGATE_NONE);
     }
 
     /* Restore the old replication flags, since call() can be executed
@@ -4784,6 +4897,21 @@ int processCommand(client *c) {
         }
         c->cmd = c->lastcmd = c->realcmd = cmd;
 
+        /* Outbound AA peer streams may only send control acks, PING, or QUIT. */
+        if (c->flag.aa_outbound_peer && !aaIsAllowedOutboundPeerCommand(c)) {
+            static mstime_t last_ob_warn_ms = 0;
+            server.aa_spoofed_admin_aaframe_total++;
+            mstime_t now = mstime();
+            if (now - last_ob_warn_ms >= 1000) {
+                last_ob_warn_ms = now;
+                serverLog(LL_WARNING,
+                          "AA: Disconnecting aa_outbound_peer attempting disallowed command '%s'",
+                          (c->argc > 0 && c->argv[0]) ? (char *)objectGetVal(c->argv[0]) : "?");
+            }
+            freeClientAsync(c);
+            return C_ERR;
+        }
+
         if (authRequired(c)) {
             /* AUTH and HELLO and no auth commands are valid even in
              * non-authenticated state. */
@@ -4843,6 +4971,21 @@ int processCommand(client *c) {
     int is_deny_async_loading_command = (combined_flags & CMD_NO_ASYNC_LOADING);
 
     const int obey_client = mustObeyClient(c);
+
+    /* Fenced primary disconnects/pauses ICR_PEER and ASM import links via freeClientAsync
+     * (never emits -ERR onto c->flag.reply_off streams). During recoverable quorum
+     * self-fence, keep icr_peer control commands (REPLCONF/PING/QUIT) alive so probes heal. */
+    if (server.aa_enabled && aaIsNodeFenced() &&
+        (c->slot_migration_job != NULL ||
+         (c->flag.icr_peer &&
+          (aaIsHardFenced() ||
+           (c->cmd->proc != replconfCommand &&
+            c->cmd->proc != pingCommand &&
+            c->cmd->proc != quitCommand))))) {
+        server.aa_fenced_drops_total++;
+        freeClientAsync(c);
+        return C_ERR;
+    }
 
     if (c->flag.multi && c->cmd->flags & CMD_NO_MULTI) {
         sds nomulti_err =
@@ -5124,9 +5267,11 @@ int processCommand(client *c) {
         return C_OK;
     }
 
-    /* If the server is paused, block the client until the pause has ended. Replicas and slot
-     * export clients are never paused to allow failover/slot migration to succeed. */
-    if (!c->flag.replica && (!c->slot_migration_job || isImportSlotMigrationJob(c->slot_migration_job)) &&
+    /* If the server is paused, block the client until the pause has ended. Replicas,
+     * primaries, AA replication links, and slot migration clients are never paused
+     * so failover, AA convergence, and migration succeed. */
+    if (!c->flag.replica && !c->flag.primary && !c->flag.icr_peer &&
+        (!c->slot_migration_job || isImportSlotMigrationJob(c->slot_migration_job)) &&
         ((isPausedActions(PAUSE_ACTION_CLIENT_ALL)) || ((isPausedActions(PAUSE_ACTION_CLIENT_WRITE)) && is_may_replicate_command))) {
         blockPostponeClient(c);
         return C_OK;
@@ -5134,10 +5279,315 @@ int processCommand(client *c) {
 
     if (throttle_throttleClientIfNeeded(c)) return C_OK;
 
+    /* Reject fenced EXEC, EVAL, EVALSHA, FCALL, mutating commands, and
+     * state-changing CLUSTER subcommands before queueing or executing (no CMD_ADMIN bypass). */
+    int aa_fenced_cluster_block = 0;
+    int aa_topo_cluster_block = 0;
+    if (server.aa_enabled && (aaIsNodeFenced() || aaIsTopologyFenced()) &&
+        c->cmd->proc == clusterCommand && c->argc >= 2) {
+        const char *sub = objectGetVal(c->argv[1]);
+        int is_topo_sub = !strcasecmp(sub, "flushslot") ||
+                          !strcasecmp(sub, "failover") ||
+                          !strcasecmp(sub, "bumpepoch") ||
+                          !strcasecmp(sub, "set-config-epoch") ||
+                          !strcasecmp(sub, "setslot") ||
+                          (!strcasecmp(sub, "syncslots") && c->argc >= 3 &&
+                           !strcasecmp(objectGetVal(c->argv[2]), "establish"));
+        if (aaIsNodeFenced() &&
+            (is_topo_sub || !strcasecmp(sub, "reset") || !strcasecmp(sub, "replicate"))) {
+            aa_fenced_cluster_block = 1;
+        }
+        if (aaIsTopologyFenced() && is_topo_sub) {
+            aa_topo_cluster_block = 1;
+        }
+    }
+    int aa_zombie_block = server.aa_enabled && aaIsNodeFenced() &&
+                          (aa_fenced_cluster_block || aaIsFencedCommandBlocked(c));
+    int aa_topo_block = server.aa_enabled && aaIsTopologyFenced() &&
+                        !c->flag.icr_peer && !c->flag.primary &&
+                        c->id != CLIENT_ID_AOF && !c->slot_migration_job &&
+                        (aa_topo_cluster_block ||
+                         (c->cmd->proc != clusterCommand && c->cmd->proc != aaCommand &&
+                          c->cmd->proc != configSetCommand && c->cmd->proc != configRewriteCommand &&
+                          (is_exec || is_write_command || is_may_replicate_command ||
+                           c->cmd->proc == evalCommand || c->cmd->proc == evalShaCommand ||
+                           c->cmd->proc == fcallCommand)));
+    if (aa_zombie_block || aa_topo_block) {
+        if (is_exec) discardTransaction(c);
+        if (aa_zombie_block) {
+            sds zerr = sdscatprintf(sdsempty(), "-AAFENCED_ZOMBIE %d %llu\r\n",
+                                    server.aa_deployment_id, (unsigned long long)aaCurrentEpoch());
+            addReplyProto(c, zerr, sdslen(zerr));
+            sdsfree(zerr);
+        } else {
+            static const char dup_err[] = "-DUPLICATE_SHARD_ID intra-deployment multi-primary\r\n";
+            addReplyProto(c, dup_err, sizeof(dup_err) - 1);
+        }
+        c->cmd->rejected_calls++;
+        c->duration = 0;
+        return C_OK;
+    }
+
+    if (server.aa_enabled && server.aa_restore_awaiting_hlc_sync &&
+        !c->flag.icr_peer && !c->flag.primary && !c->slot_migration_job &&
+        c->id != CLIENT_ID_AOF &&
+        c->cmd->proc != aaCommand && c->cmd->proc != clusterCommand &&
+        c->cmd->proc != configSetCommand && c->cmd->proc != configRewriteCommand &&
+        c->cmd->proc != replconfCommand &&
+        (is_exec || is_write_command || is_may_replicate_command ||
+         c->cmd->proc == evalCommand || c->cmd->proc == evalShaCommand ||
+         c->cmd->proc == fcallCommand)) {
+        if (is_exec) discardTransaction(c);
+        static const char hlc_err[] = "-TRYAGAIN AA restore awaiting initial peer HLC sync\r\n";
+        addReplyProto(c, hlc_err, sizeof(hlc_err) - 1);
+        c->cmd->rejected_calls++;
+        c->duration = 0;
+        return C_OK;
+    }
+
+    if (server.aa_enabled && !c->flag.icr_peer && !c->flag.primary && !c->slot_migration_job &&
+        c->id != CLIENT_ID_AOF &&
+        c->cmd->proc != aaframeCommand && c->cmd->proc != psyncAACommand &&
+        c->cmd->proc != fullsyncAACommand && c->cmd->proc != aaCommand &&
+        c->cmd->proc != aaFetchMissingCommand && c->cmd->proc != replconfCommand &&
+        (is_exec || is_write_command)) {
+        if (server.aa_max_outbound_hold_bytes > 0 &&
+            (server.aa_sim_fsync_hold || (server.aof_state != AOF_OFF && server.aof_fsync == AOF_FSYNC_ALWAYS))) {
+            size_t est_bytes = 0;
+            if (is_exec && c->mstate) {
+                typedef struct aaPendingMultiKey {
+                    robj *key;
+                    size_t val_len;
+                    int has_expire;
+                    int deleted;
+                } aaPendingMultiKey;
+                aaPendingMultiKey stack_pk[16];
+                aaPendingMultiKey *pks = stack_pk;
+                size_t pk_cnt = 0, pk_cap = 16;
+                int overflow = 0;
+                for (int mi = 0; mi < c->mstate->count && !overflow; mi++) {
+                    multiCmd *mc = &c->mstate->commands[mi];
+                    size_t cmd_base = 256;
+                    for (int ai = 0; ai < mc->argc; ai++) {
+                        robj *a = mc->argv[ai];
+                        size_t alen = (a->encoding == OBJ_ENCODING_INT) ? 24 : stringObjectLen(a);
+                        if (alen > SIZE_MAX - 16 || cmd_base > SIZE_MAX - (alen + 16)) {
+                            overflow = 1;
+                            break;
+                        }
+                        cmd_base += alen + 16;
+                    }
+                    if (overflow || est_bytes > SIZE_MAX - cmd_base) {
+                        overflow = 1;
+                        break;
+                    }
+                    est_bytes += cmd_base;
+                    if (!mc->cmd || mc->argc < 2) continue;
+                    if (mc->cmd->proc == setCommand && mc->argc >= 3) {
+                        robj *k = mc->argv[1];
+                        size_t vlen = stringObjectLen(mc->argv[2]);
+                        int has_exp = 0;
+                        int keep_ttl = 0;
+                        for (int ai = 3; ai < mc->argc; ai++) {
+                            robj *opt = getDecodedObject(mc->argv[ai]);
+                            sds os = objectGetVal(opt);
+                            if (!strcasecmp(os, "EX") || !strcasecmp(os, "PX") ||
+                                !strcasecmp(os, "EXAT") || !strcasecmp(os, "PXAT")) {
+                                has_exp = 1;
+                            } else if (!strcasecmp(os, "KEEPTTL")) {
+                                keep_ttl = 1;
+                            }
+                            decrRefCount(opt);
+                        }
+                        size_t found = pk_cnt;
+                        for (size_t pi = 0; pi < pk_cnt; pi++) {
+                            if (equalStringObjects(pks[pi].key, k)) { found = pi; break; }
+                        }
+                        if (found == pk_cnt) {
+                            if (pk_cnt == pk_cap) {
+                                if (pk_cap > SIZE_MAX / 2 / sizeof(*pks)) {
+                                    overflow = 1;
+                                    break;
+                                }
+                                size_t ncap = pk_cap * 2;
+                                aaPendingMultiKey *np = zmalloc(ncap * sizeof(*np));
+                                memcpy(np, pks, pk_cnt * sizeof(*np));
+                                if (pks != stack_pk) zfree(pks);
+                                pks = np;
+                                pk_cap = ncap;
+                            }
+                            pks[pk_cnt].key = k;
+                            pks[pk_cnt].val_len = vlen;
+                            pks[pk_cnt].has_expire = has_exp;
+                            pks[pk_cnt].deleted = 0;
+                            if (keep_ttl) {
+                                robj *kdec = sdsEncodedObject(k) ? k : getDecodedObject(k);
+                                robj *ev = dbFind(c->db, objectGetVal(kdec));
+                                if (kdec != k) decrRefCount(kdec);
+                                if (ev && objectGetExpire(ev) != EXPIRY_NONE) pks[pk_cnt].has_expire = 1;
+                            }
+                            pk_cnt++;
+                        } else {
+                            if (keep_ttl && !pks[found].deleted) {
+                                has_exp = pks[found].has_expire;
+                            }
+                            pks[found].val_len = vlen;
+                            pks[found].has_expire = has_exp;
+                            pks[found].deleted = 0;
+                        }
+                    } else if ((mc->cmd->proc == setexCommand || mc->cmd->proc == psetexCommand) && mc->argc >= 4) {
+                        robj *k = mc->argv[1];
+                        size_t vlen = stringObjectLen(mc->argv[3]);
+                        size_t found = pk_cnt;
+                        for (size_t pi = 0; pi < pk_cnt; pi++) {
+                            if (equalStringObjects(pks[pi].key, k)) { found = pi; break; }
+                        }
+                        if (found == pk_cnt) {
+                            if (pk_cnt == pk_cap) {
+                                if (pk_cap > SIZE_MAX / 2 / sizeof(*pks)) {
+                                    overflow = 1;
+                                    break;
+                                }
+                                size_t ncap = pk_cap * 2;
+                                aaPendingMultiKey *np = zmalloc(ncap * sizeof(*np));
+                                memcpy(np, pks, pk_cnt * sizeof(*np));
+                                if (pks != stack_pk) zfree(pks);
+                                pks = np;
+                                pk_cap = ncap;
+                            }
+                            pks[pk_cnt].key = k;
+                            pks[pk_cnt].val_len = vlen;
+                            pks[pk_cnt].has_expire = 1;
+                            pks[pk_cnt].deleted = 0;
+                            pk_cnt++;
+                        } else {
+                            pks[found].val_len = vlen;
+                            pks[found].has_expire = 1;
+                            pks[found].deleted = 0;
+                        }
+                    } else if (mc->cmd->proc == msetCommand) {
+                        for (int j = 1; j + 1 < mc->argc; j += 2) {
+                            robj *k = mc->argv[j];
+                            size_t vlen = stringObjectLen(mc->argv[j + 1]);
+                            size_t found = pk_cnt;
+                            for (size_t pi = 0; pi < pk_cnt; pi++) {
+                                if (equalStringObjects(pks[pi].key, k)) { found = pi; break; }
+                            }
+                            if (found == pk_cnt) {
+                                if (pk_cnt == pk_cap) {
+                                    size_t ncap = pk_cap * 2;
+                                    aaPendingMultiKey *np = zmalloc(ncap * sizeof(*np));
+                                    memcpy(np, pks, pk_cnt * sizeof(*np));
+                                    if (pks != stack_pk) zfree(pks);
+                                    pks = np;
+                                    pk_cap = ncap;
+                                }
+                                pks[pk_cnt].key = k;
+                                pks[pk_cnt].val_len = vlen;
+                                pks[pk_cnt].has_expire = 0;
+                                pks[pk_cnt].deleted = 0;
+                                pk_cnt++;
+                            } else {
+                                pks[found].val_len = vlen;
+                                pks[found].has_expire = 0;
+                                pks[found].deleted = 0;
+                            }
+                        }
+                    } else if (mc->cmd->proc == delCommand || mc->cmd->proc == unlinkCommand) {
+                        for (int j = 1; j < mc->argc; j++) {
+                            robj *k = mc->argv[j];
+                            size_t found = pk_cnt;
+                            for (size_t pi = 0; pi < pk_cnt; pi++) {
+                                if (equalStringObjects(pks[pi].key, k)) { found = pi; break; }
+                            }
+                            if (found == pk_cnt) {
+                                if (pk_cnt == pk_cap) {
+                                    size_t ncap = pk_cap * 2;
+                                    aaPendingMultiKey *np = zmalloc(ncap * sizeof(*np));
+                                    memcpy(np, pks, pk_cnt * sizeof(*np));
+                                    if (pks != stack_pk) zfree(pks);
+                                    pks = np;
+                                    pk_cap = ncap;
+                                }
+                                pks[pk_cnt].key = k;
+                                pks[pk_cnt].val_len = 0;
+                                pks[pk_cnt].has_expire = 0;
+                                pks[pk_cnt].deleted = 1;
+                                pk_cnt++;
+                            } else {
+                                pks[found].val_len = 0;
+                                pks[found].has_expire = 0;
+                                pks[found].deleted = 1;
+                            }
+                        }
+                    } else if (mc->cmd->proc == expireCommand || mc->cmd->proc == expireatCommand ||
+                               mc->cmd->proc == pexpireCommand || mc->cmd->proc == pexpireatCommand ||
+                               mc->cmd->proc == persistCommand) {
+                        robj *k = mc->argv[1];
+                        int is_persist = (mc->cmd->proc == persistCommand);
+                        size_t found = pk_cnt;
+                        for (size_t pi = 0; pi < pk_cnt; pi++) {
+                            if (equalStringObjects(pks[pi].key, k)) { found = pi; break; }
+                        }
+                        if (found < pk_cnt) {
+                            if (!pks[found].deleted) {
+                                if ((is_persist || pks[found].has_expire) &&
+                                    pks[found].val_len <= server.aa_ttl_inline_value_bytes) {
+                                    size_t add = pks[found].val_len;
+                                    if (est_bytes > SIZE_MAX - add) { overflow = 1; break; }
+                                    est_bytes += add;
+                                }
+                                pks[found].has_expire = is_persist ? 0 : 1;
+                            }
+                        } else {
+                            size_t full_cmd = aaEstimateCommandHoldBytes(mc->cmd, mc->argv, mc->argc, 0, c->db);
+                            size_t extra = (full_cmd > 256) ? (full_cmd - 256) : 0;
+                            if (est_bytes > SIZE_MAX - extra) { overflow = 1; break; }
+                            est_bytes += extra;
+                        }
+                    }
+                }
+                if (pks != stack_pk) zfree(pks);
+                if (overflow) est_bytes = SIZE_MAX;
+            } else {
+                est_bytes = aaEstimateCommandHoldBytes(c->cmd, c->argv, c->argc, c->argv_len_sum, c->db);
+            }
+            if (server.aa_outbound_hold_bytes >= server.aa_max_outbound_hold_bytes ||
+                est_bytes > server.aa_max_outbound_hold_bytes ||
+                server.aa_outbound_hold_bytes > server.aa_max_outbound_hold_bytes - est_bytes) {
+                server.aa_hold_cap_reject_total++;
+                if (is_exec) discardTransaction(c);
+                rejectCommandFormat(c, 1, "-ERR AA AOF durable hold cap exceeded");
+                return C_OK;
+            }
+        } else if (server.aa_max_outbound_hold_bytes > 0 &&
+                   server.aa_outbound_hold_bytes >= server.aa_max_outbound_hold_bytes) {
+            server.aa_hold_cap_reject_total++;
+            if (is_exec) discardTransaction(c);
+            rejectCommandFormat(c, 1, "-ERR AA AOF durable hold cap exceeded");
+            return C_OK;
+        }
+        if ((!c->flag.multi || is_exec) && !aaCanReserveCommandHlc(c, is_exec)) {
+            server.aa_clock.borrow_stalls_total++;
+            if (is_exec) discardTransaction(c);
+            rejectCommandFormat(c, 1, "-TRYAGAIN HLC borrow budget exhausted");
+            return C_OK;
+        }
+    }
+
     /* Exec the command */
     if (c->flag.multi && c->cmd->proc != execCommand && c->cmd->proc != discardCommand &&
         c->cmd->proc != quitCommand &&
         c->cmd->proc != resetCommand) {
+        if (server.aa_enabled && !c->flag.icr_peer && !c->flag.primary && !c->slot_migration_job && c->id != CLIENT_ID_AOF) {
+            uint8_t aa_crdt_id = 0;
+            aaCmdGateAction aa_act =
+                aa_hooks.on_command_gate ? aa_hooks.on_command_gate(c, true, &aa_crdt_id) : AA_GATE_PASS_LOCAL_NO_AA;
+            if (aa_act == AA_GATE_REJECT_FAIL_CLOSED) {
+                rejectCommandFormat(c, 1, "-ERR command '%s' is not convergent in active-active mode", c->cmd->fullname);
+                return C_OK;
+            }
+        }
         queueMultiCommand(c, cmd_flags);
         addReply(c, shared.queued);
     } else {
@@ -5406,6 +5856,9 @@ int finishShutdown(void) {
         killSlotMigrationChild();
     }
 
+    aaAbortActiveFullSyncSenders();
+    aaCancelIncrRdbLoad();
+
     /* Create a new RDB file before exiting. */
     if ((server.saveparamslen > 0 && !nosave) || save) {
         serverLog(LL_NOTICE, "Saving the final RDB snapshot before exiting.");
@@ -5468,6 +5921,8 @@ int finishShutdown(void) {
 
     /* Module unloading may drain IO queues, so stop workers afterward. */
     killIOThreads();
+
+    aaFreeServerState();
 
     serverLog(LL_WARNING, "%s is now ready to exit, bye bye...", server.sentinel_mode ? "Sentinel" : "Valkey");
     return C_OK;
@@ -6848,6 +7303,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 "mem_replicas_repl_buffer:%zu\r\n", server.pending_repl_data.mem,
                 "mem_clients_slaves:%zu\r\n", mh->clients_replicas,
                 "mem_clients_normal:%zu\r\n", mh->clients_normal,
+                "mem_clients_aa_peer:%zu\r\n", mh->clients_aa_peer,
                 "mem_cluster_links:%zu\r\n", mh->cluster_links,
                 "mem_cluster_slot_import:%zu\r\n", mh->cluster_slot_import,
                 "mem_cluster_slot_export:%zu\r\n", mh->cluster_slot_export,
@@ -6922,7 +7378,11 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 "aof_last_cow_size:%zu\r\n", server.stat_aof_cow_bytes,
                 "module_fork_in_progress:%d\r\n", server.child_type == CHILD_TYPE_MODULE,
                 "module_fork_last_cow_size:%zu\r\n", server.stat_module_cow_bytes,
-                "slot_migration_fork_in_progress:%d\r\n", server.child_type == CHILD_TYPE_SLOT_MIGRATION));
+                "slot_migration_fork_in_progress:%d\r\n", server.child_type == CHILD_TYPE_SLOT_MIGRATION,
+                "aa_fullsync_in_progress:%d\r\n", aaHasActiveFullSyncChild(),
+                "aa_fullsync_active_count:%d\r\n", server.aa_active_fullsyncs,
+                "aa_fullsync_last_cow_size:%zu\r\n", server.aa_fullsync_last_cow_size,
+                "aa_fullsync_current_cow_peak:%zu\r\n", server.aa_fullsync_current_cow_peak));
 
         if (server.aof_enabled) {
             info = sdscatprintf(
@@ -7060,6 +7520,320 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 "eventloop_priority_duration_sum:%llu\r\n", server.duration_stats[EL_DURATION_TYPE_PRIORITY_EL].sum,
                 "eventloop_priority_duration_cmd_sum:%llu\r\n", server.duration_stats[EL_DURATION_TYPE_PRIORITY_CMD].sum));
         info = genValkeyInfoStringACLStats(info);
+    }
+
+    /* Replication AA */
+    if (all_sections || (dictFind(section_dict, "replication_aa") != NULL)) {
+        if (sections++) info = sdscat(info, "\r\n");
+        size_t tombs = 0, ttl_metas = 0, retired_streams = 0;
+        size_t tomb_kv_bytes = 0, ttl_kv_bytes = 0;
+        serverDb *db;
+        forEachCreatedDb(db) {
+            if (db->tombstones) tombs += kvstoreSize(db->tombstones);
+            if (db->ttl_meta) ttl_metas += kvstoreSize(db->ttl_meta);
+        }
+        aaGetKvstoreOverheadBytes(&tomb_kv_bytes, &ttl_kv_bytes);
+        size_t tomb_mem = atomic_load_explicit(&server.aa_tombstone_mem, memory_order_relaxed);
+        size_t ttl_mem = atomic_load_explicit(&server.aa_ttl_meta_mem, memory_order_relaxed);
+        size_t aa_obuf_mem = server.stat_clients_type_memory[CLIENT_TYPE_AA_PEER];
+        size_t aa_meta_total = tomb_mem + tomb_kv_bytes + ttl_mem + ttl_kv_bytes +
+                               server.aa_dedup_mem + server.aa_backlog_total_bytes +
+                               server.aa_outbound_hold_bytes + aa_obuf_mem;
+        if (server.aa_known_peers) {
+            listIter rli;
+            listNode *rln;
+            listRewind(server.aa_known_peers, &rli);
+            while ((rln = listNext(&rli)) != NULL) {
+                aaKnownPeer *kp = rln->value;
+                if (kp->retired) retired_streams++;
+            }
+        }
+        char self_id_str[AA_SHARD_ID_STR_MAX + 1];
+        aaShardIdToStr(&server.aa_shard_id, self_id_str);
+        const char *id_kind_str = server.aa_shard_id.kind == AA_SHARD_ID_CLUSTER_HEX40 ? "cluster_hex40" :
+                                  (server.aa_shard_id.kind == AA_SHARD_ID_UUID4 ? "uuid4" : "none");
+        const char *epoch_src_str = server.cluster_enabled ? "cluster_config_epoch" : "standalone_persisted";
+        info = sdscatprintf(info,
+                            "# Replication_AA\r\n"
+                            "aa_enabled:%d\r\n"
+                            "aa_proto_version:%d\r\n"
+                            "aa_deployment_id:%d\r\n"
+                            "aa_region_id:%d\r\n"
+                            "aa_shard_id:%s\r\n"
+                            "aa_shard_id_kind:%s\r\n"
+                            "aa_epoch_source:%s\r\n"
+                            "aa_origin_replid:%s\r\n"
+                            "aa_origin_replid2:%s\r\n"
+                            "aa_second_replid_offset:%llu\r\n"
+                            "aa_failover_epoch:%llu\r\n"
+                            "aa_prev_failover_epoch:%llu\r\n"
+                            "aa_zombie_write_fenced:%d\r\n"
+                            "aa_topology_fenced:%d\r\n"
+                            "aa_self_fenced_quorum_loss:%d\r\n"
+                            "aa_duplicate_shard_id_total:%llu\r\n"
+                            "aa_overflow_drop_total:%llu\r\n"
+                            "last_hlc:%llu\r\n"
+                            "local_borrowed_ms:%lld\r\n"
+                            "borrow_stalls_total:%llu\r\n"
+                            "skew_rejections_total:%llu\r\n"
+                            "tombstone_count:%zu\r\n"
+                            "tombstone_mem_bytes:%zu\r\n"
+                            "tombstone_kvstore_bytes:%zu\r\n"
+                            "ttl_meta_count:%zu\r\n"
+                            "ttl_meta_mem_bytes:%zu\r\n"
+                            "ttl_meta_kvstore_bytes:%zu\r\n"
+                            "aa_dedup_mem_bytes:%zu\r\n"
+                            "aa_clients_obuf_bytes:%zu\r\n"
+                            "aa_metadata_mem_total_bytes:%zu\r\n"
+                            "aa_pull_pause_reasons:%u\r\n"
+                            "aa_oom_backpressure_events_total:%llu\r\n"
+                            "aa_spoofed_admin_aaframe_total:%llu\r\n"
+                            "aa_unexpected_evict_blocked_total:%llu\r\n"
+                            "aa_tls_reloads_total:%llu\r\n"
+                            "stable_horizon_hlc:%llu\r\n"
+                            "applied_hlc_watermark:%llu\r\n"
+                            "durable_hlc_watermark:%llu\r\n"
+                            "outbound_hold_bytes:%zu\r\n"
+                            "aa_backlog_total_bytes:%zu\r\n"
+                            "aa_active_fullsyncs:%d\r\n"
+                            "frames_sent_total:%llu\r\n"
+                            "frames_recv_total:%llu\r\n"
+                            "aa_slot_filtered_total:%llu\r\n"
+                            "fenced_drops_total:%llu\r\n"
+                            "fork_detected_total:%llu\r\n"
+                            "fork_sibling_merged_total:%llu\r\n"
+                            "fork_orphan_ring_evicted_total:%llu\r\n"
+                            "aa_v1_downgrade_frames_total:%llu\r\n"
+                            "aa_peer_auth_failures_total:%llu\r\n"
+                            "aa_peer_tls_failures_total:%llu\r\n"
+                            "aa_backlog_oversize_reset_total:%llu\r\n"
+                            "aa_router_reroutes_total:%llu\r\n"
+                            "aa_dedup_evictions_total:%llu\r\n"
+                            "aa_backlog_budget_exhausted_total:%llu\r\n"
+                            "aa_hold_cap_reject_total:%llu\r\n"
+                            "aa_hold_cap_overshoot_total:%llu\r\n"
+                            "aa_fullsync_stalled_total:%llu\r\n"
+                            "aa_crdt_apply_fail_total:%llu\r\n"
+                            "aa_fullsync_backlog_evicted_total:%llu\r\n"
+                            "aa_known_peers_cap_reject_total:%llu\r\n"
+                            "aa_acked_origins_cap_reject_total:%llu\r\n"
+                            "aa_dropped_bad_dbid_total:%llu\r\n"
+                            "aa_partial_mset_del_stall_total:%llu\r\n"
+                            "aa_paused_icr_peer_count:%zu\r\n"
+                            "aa_tls_cert_expiry_seconds:%lld\r\n"
+                            "type_clash_total:%llu\r\n"
+                            "same_deployment_tie_total:%llu\r\n"
+                            "same_region_tie_total:%llu\r\n"
+                            "streams_retired_count:%zu\r\n"
+                            "streams_retired_gc_total:%llu\r\n"
+                            "crdt_archived_slots_total:%llu\r\n",
+                            server.aa_enabled,
+                            server.aa_proto_version,
+                            server.aa_deployment_id,
+                            server.aa_deployment_id,
+                            self_id_str,
+                            id_kind_str,
+                            epoch_src_str,
+                            server.replid,
+                            server.aa_origin_replid2[0] ? server.aa_origin_replid2 : "-",
+                            (unsigned long long)server.aa_second_replid_offset,
+                            (unsigned long long)aaCurrentEpoch(),
+                            (unsigned long long)server.aa_prev_failover_epoch,
+                            server.aa_zombie_write_fenced,
+                            server.aa_topology_fenced,
+                            server.aa_self_fenced_quorum_loss,
+                            (unsigned long long)server.aa_duplicate_shard_id_total,
+                            (unsigned long long)server.aa_overflow_drop_total,
+                            (unsigned long long)server.aa_clock.last_hlc,
+                            (long long)server.aa_clock.local_borrowed_ms,
+                            (unsigned long long)server.aa_clock.borrow_stalls_total,
+                            (unsigned long long)server.aa_clock.skew_rejections_total,
+                            tombs,
+                            tomb_mem,
+                            tomb_kv_bytes,
+                            ttl_metas,
+                            ttl_mem,
+                            ttl_kv_bytes,
+                            server.aa_dedup_mem,
+                            aa_obuf_mem,
+                            aa_meta_total,
+                            server.aa_pull_pause_reasons,
+                            (unsigned long long)server.aa_oom_backpressure_events_total,
+                            (unsigned long long)server.aa_spoofed_admin_aaframe_total,
+                            (unsigned long long)server.aa_unexpected_evict_blocked_total,
+                            (unsigned long long)server.aa_tls_reloads_total,
+                            (unsigned long long)aaComputeStableHorizon(),
+                            (unsigned long long)server.aa_applied_hlc_watermark,
+                            (unsigned long long)server.aa_durable_hlc_watermark,
+                            server.aa_outbound_hold_bytes,
+                            server.aa_backlog_total_bytes,
+                            server.aa_active_fullsyncs,
+                            (unsigned long long)server.aa_frames_sent_total,
+                            (unsigned long long)server.aa_frames_recv_total,
+                            (unsigned long long)server.aa_slot_filtered_total,
+                            (unsigned long long)server.aa_fenced_drops_total,
+                            (unsigned long long)server.aa_fork_detected_total,
+                            (unsigned long long)server.aa_fork_sibling_merged_total,
+                            (unsigned long long)server.aa_fork_orphan_ring_evicted_total,
+                            (unsigned long long)server.aa_v1_downgrade_frames_total,
+                            (unsigned long long)server.aa_peer_auth_failures_total,
+                            (unsigned long long)server.aa_peer_tls_failures_total,
+                            (unsigned long long)server.aa_backlog_oversize_reset_total,
+                            (unsigned long long)server.aa_router_reroutes_total,
+                            (unsigned long long)server.aa_dedup_evictions_total,
+                            (unsigned long long)server.aa_backlog_budget_exhausted_total,
+                            (unsigned long long)server.aa_hold_cap_reject_total,
+                            (unsigned long long)server.aa_hold_cap_overshoot_total,
+                            (unsigned long long)server.aa_fullsync_stalled_total,
+                            (unsigned long long)server.aa_crdt_apply_fail_total,
+                            (unsigned long long)server.aa_fullsync_backlog_evicted_total,
+                            (unsigned long long)server.aa_known_peers_cap_reject_total,
+                            (unsigned long long)server.aa_acked_origins_cap_reject_total,
+                            (unsigned long long)server.aa_dropped_bad_dbid_total,
+                            (unsigned long long)server.aa_partial_mset_del_stall_total,
+                            aaGetPausedIcrPeerCount(),
+                            aaGetTlsCertExpirySeconds(),
+                            (unsigned long long)server.aa_type_clash_total,
+                            (unsigned long long)server.aa_same_deployment_tie_total,
+                            (unsigned long long)server.aa_same_deployment_tie_total,
+                            retired_streams,
+                            (unsigned long long)server.aa_streams_retired_gc_total,
+                            (unsigned long long)server.aa_crdt_archived_slots_total);
+        {
+            sds ffs = sdsempty();
+            int ffs_first = 1;
+            if (server.aa_known_peers) {
+                listIter ffs_li;
+                listNode *ffs_ln;
+                listRewind(server.aa_known_peers, &ffs_li);
+                while ((ffs_ln = listNext(&ffs_li)) != NULL) {
+                    aaKnownPeer *kp = ffs_ln->value;
+                    if (!aaShardIdIsValid(&kp->shard_id)) continue;
+                    if (kp->force_fullsync_persisted) {
+                        char kp_id[AA_SHARD_ID_STR_MAX + 1];
+                        aaShardIdToStr(&kp->shard_id, kp_id);
+                        if (!ffs_first) ffs = sdscatlen(ffs, ",", 1);
+                        ffs = sdscat(ffs, kp_id);
+                        ffs_first = 0;
+                    }
+                }
+            }
+            sds osh = sdsempty();
+            osh = sdscatprintf(osh, "%s=%llu",
+                               self_id_str, (unsigned long long)aaComputeOriginStableHorizon(&server.aa_shard_id));
+            sds rsh = sdsempty();
+            uint16_t seen_reg_stack[64];
+            uint16_t *seen_regs = seen_reg_stack;
+            size_t seen_reg_cnt = 0, seen_reg_cap = 64;
+            if (server.aa_deployment_id > 0) {
+                seen_regs[seen_reg_cnt++] = (uint16_t)server.aa_deployment_id;
+                rsh = sdscatprintf(rsh, "%d=%llu",
+                                   server.aa_deployment_id,
+                                   (unsigned long long)aaComputeDeploymentStableHorizon((uint16_t)server.aa_deployment_id));
+            }
+            if (server.aa_known_peers) {
+                listIter osh_li;
+                listNode *osh_ln;
+                listRewind(server.aa_known_peers, &osh_li);
+                while ((osh_ln = listNext(&osh_li)) != NULL) {
+                    aaKnownPeer *kp = osh_ln->value;
+                    if (!aaShardIdIsValid(&kp->shard_id)) continue;
+                    char kp_id[AA_SHARD_ID_STR_MAX + 1];
+                    aaShardIdToStr(&kp->shard_id, kp_id);
+                    if (!aaShardIdEq(&kp->shard_id, &server.aa_shard_id)) {
+                        osh = sdscatprintf(osh, ",%s=%llu",
+                                           kp_id, (unsigned long long)aaComputeOriginStableHorizon(&kp->shard_id));
+                    }
+                    if (kp->deployment_id > 0) {
+                        int found = 0;
+                        for (size_t ri = 0; ri < seen_reg_cnt; ri++) {
+                            if (seen_regs[ri] == kp->deployment_id) { found = 1; break; }
+                        }
+                        if (!found) {
+                            if (seen_reg_cnt == seen_reg_cap) {
+                                size_t ncap = seen_reg_cap * 2;
+                                uint16_t *nptr = zmalloc(ncap * sizeof(uint16_t));
+                                memcpy(nptr, seen_regs, seen_reg_cnt * sizeof(uint16_t));
+                                if (seen_regs != seen_reg_stack) zfree(seen_regs);
+                                seen_regs = nptr;
+                                seen_reg_cap = ncap;
+                            }
+                            seen_regs[seen_reg_cnt++] = kp->deployment_id;
+                            if (sdslen(rsh) > 0) rsh = sdscatlen(rsh, ",", 1);
+                            rsh = sdscatprintf(rsh, "%u=%llu",
+                                               (unsigned)kp->deployment_id,
+                                               (unsigned long long)aaComputeDeploymentStableHorizon(kp->deployment_id));
+                        }
+                    }
+                }
+            }
+            if (seen_regs != seen_reg_stack) zfree(seen_regs);
+            sds vr = aaFormatVReplString(0);
+            sds vrf = aaFormatVReplString(1);
+            sds vr2 = aaFormatVRepl2String(0);
+            info = sdscatprintf(info,
+                                "origin_stable_horizon:%s\r\n"
+                                "deployment_stable_horizon:%s\r\n"
+                                "region_stable_horizon:%s\r\n"
+                                "v_repl:%s\r\n"
+                                "v_repl_fsync:%s\r\n"
+                                "v_repl2:%s\r\n"
+                                "force_fullsync_peers:%s\r\n",
+                                osh,
+                                sdslen(rsh) ? rsh : "-",
+                                sdslen(rsh) ? rsh : "-",
+                                (vr && sdslen(vr)) ? vr : "-",
+                                (vrf && sdslen(vrf)) ? vrf : "-",
+                                (vr2 && sdslen(vr2)) ? vr2 : "-",
+                                ffs_first ? "-" : ffs);
+            sdsfree(osh);
+            sdsfree(rsh);
+            sdsfree(ffs);
+            sdsfree(vr);
+            sdsfree(vrf);
+            sdsfree(vr2);
+        }
+        if (server.aa_peer_links) {
+            listIter li;
+            listNode *ln;
+            int idx = 0;
+            mstime_t now = mstime();
+            listRewind(server.aa_peer_links, &li);
+            while ((ln = listNext(&li)) != NULL) {
+                aaPeerLink *link = ln->value;
+                aaKnownPeer *kp = link->has_peer_uuid ? aaFindKnownPeer(&link->peer_shard_id) : NULL;
+                char peer_id_str[AA_SHARD_ID_STR_MAX + 1];
+                if (link->has_peer_uuid && aaShardIdIsValid(&link->peer_shard_id)) {
+                    aaShardIdToStr(&link->peer_shard_id, peer_id_str);
+                } else {
+                    peer_id_str[0] = '-';
+                    peer_id_str[1] = '\0';
+                }
+                long long ack_ms = kp ? (now - kp->last_ack_mstime) : -1;
+                long long ack_recv_ms = (kp && kp->last_direct_ack_recv_mstime > 0)
+                                            ? (now - kp->last_direct_ack_recv_mstime)
+                                            : -1;
+                const char *ack_state = aaPeerAckHealthState(link, kp, now);
+                const char *lerr = (link->last_error && sdslen(link->last_error)) ? link->last_error :
+                                   (kp && kp->last_error && sdslen(kp->last_error)) ? kp->last_error : "none";
+                info = sdscatprintf(info,
+                                    "peer%d:shard_id=%s,deployment=%u,replid=%s,epoch=%llu,state=%d,ack_ms=%lld,last_error=%s,fenced=%d,quorum=%d,retired=%d,obuf=%zu,ack_state=%s,ack_recv_ms=%lld\r\n",
+                                    idx++,
+                                    peer_id_str,
+                                    (unsigned)link->peer_deployment_id,
+                                    link->remote_replid[0] ? link->remote_replid : "-",
+                                    (unsigned long long)link->remote_epoch,
+                                    (int)link->state,
+                                    ack_ms,
+                                    lerr,
+                                    kp ? kp->reintegration_fenced : 0,
+                                    kp ? kp->active_in_quorum : 0,
+                                    (link->retired || (kp && kp->retired)) ? 1 : 0,
+                                    link->icr_client ? getClientOutputBufferMemoryUsage(link->icr_client) : 0,
+                                    ack_state,
+                                    ack_recv_ms);
+            }
+        }
     }
 
     /* Replication */
@@ -8305,6 +9079,9 @@ __attribute__((weak)) int main(int argc, char **argv) {
     if (server.set_proc_title) serverSetProcTitle(NULL);
     serverAsciiArt();
     checkTcpBacklogSettings();
+    if (server.aa_enabled) {
+        aaCheckPreClusterStartupConfig();
+    }
     if (server.cluster_enabled) {
         clusterInit();
     }
@@ -8340,8 +9117,72 @@ __attribute__((weak)) int main(int argc, char **argv) {
     if (!server.sentinel_mode) {
         /* Things not needed when running in Sentinel mode. */
         serverLog(LL_NOTICE, "Server initialized");
+        if (server.aa_enabled) {
+            aaCheckStartupConfig();
+        }
+        int aa_data_nonempty = server.aa_enabled ? aaCheckNonEmptyDataDir() : 0;
         aofLoadManifestFromDisk();
+        if (server.aa_enabled) aaClearLoadedRdbIdentity();
         loadDataFromDisk();
+        if (server.aa_enabled && aaLineageConfLoadAndReconcile(aa_data_nonempty) != C_OK) {
+            serverLog(LL_WARNING, "AA: Failed to load or reconcile aa-lineage.conf on startup; aborting");
+            exit(1);
+        }
+        if (server.aa_enabled && server.aa_restore_rotate_lineage) {
+            serverLog(LL_WARNING,
+                      "AA: aa-restore-rotate-lineage is enabled; rotating local lineage for PITR restore. "
+                      "Remove aa-restore-rotate-lineage after boot completes.");
+            if (server.aa_known_peers) {
+                listIter kpi;
+                listNode *kln;
+                listRewind(server.aa_known_peers, &kpi);
+                while ((kln = listNext(&kpi)) != NULL) {
+                    aaKnownPeer *kp = kln->value;
+                    if (!kp->retired) kp->force_fullsync_persisted = 1;
+                }
+            }
+            if (aaOnNonSyncReloadLineageRotate("pitr-restore") != C_OK) {
+                serverLog(LL_WARNING, "AA: Failed to persist PITR restore lineage rotation; aborting");
+                exit(1);
+            }
+            int has_non_retired_peer = 0;
+            if (server.aa_peer_links) {
+                listIter pli;
+                listNode *pln;
+                listRewind(server.aa_peer_links, &pli);
+                while ((pln = listNext(&pli)) != NULL) {
+                    aaPeerLink *link = pln->value;
+                    if (!link->retired) {
+                        link->force_fullsync = 1;
+                        link->has_hlc_probed = 0;
+                        has_non_retired_peer = 1;
+                    }
+                }
+            }
+            if (server.aa_known_peers) {
+                listIter kpi;
+                listNode *kln;
+                listRewind(server.aa_known_peers, &kpi);
+                while ((kln = listNext(&kpi)) != NULL) {
+                    aaKnownPeer *kp = kln->value;
+                    if (!kp->retired) {
+                        has_non_retired_peer = 1;
+                        break;
+                    }
+                }
+            }
+            int64_t now_ms = mstime();
+            uint64_t floor_hlc = (now_ms > 0) ? ((uint64_t)now_ms << 16) : 0;
+            if (floor_hlc > server.aa_clock.last_hlc) {
+                server.aa_clock.last_hlc = floor_hlc;
+            }
+            if (has_non_retired_peer) {
+                server.aa_restore_awaiting_hlc_sync = 1;
+                serverLog(LL_WARNING,
+                          "AA: Holding local writes (-TRYAGAIN) until non-retired peers complete initial HLC sync");
+            }
+        }
+        if (server.aa_enabled) aaCleanupTempFiles();
         aofOpenIfNeededOnServerStart();
         aofDelHistoryFiles();
         if (server.cluster_enabled) {

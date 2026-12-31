@@ -14,6 +14,7 @@ void clusterHandleSlotMigrationClientOOM(slotMigrationJob *job);
 void clusterFeedSlotExportJobs(int dbid, robj **argv, int argc, int slot);
 bool clusterIsSlotImporting(int slot);
 bool clusterIsSlotExporting(int slot);
+bool clusterIsSlotPendingAaExportDrain(int slot);
 bool clusterIsAnySlotImporting(void);
 bool clusterIsAnySlotExporting(void);
 void clusterMarkImportingSlotsInDb(serverDb *db);
