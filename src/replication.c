@@ -2037,7 +2037,7 @@ void replconfCommand(client *c) {
             addReplyError(c, "TLS required for Active-Active peer commands");
             return;
         }
-        if (!c->flag.icr_peer || !c->aa || !c->aa->has_peer_uuid || !aaShardIdIsValid(&c->aa->peer_shard_id)) {
+        if (!c->flag.icr_peer || !c->flag.aa_outbound_peer || !c->aa || !c->aa->has_peer_uuid || !aaShardIdIsValid(&c->aa->peer_shard_id)) {
             addReplyError(c, "REPLCONF aa-ack is only allowed on authenticated AA peer links");
             return;
         }
@@ -2118,7 +2118,7 @@ void replconfCommand(client *c) {
             addReplyError(c, "TLS required for Active-Active peer commands");
             return;
         }
-        if (!c->flag.icr_peer || !c->aa || !c->aa->has_peer_uuid || !aaShardIdIsValid(&c->aa->peer_shard_id)) {
+        if (!c->flag.icr_peer || !c->flag.aa_outbound_peer || !c->aa || !c->aa->has_peer_uuid || !aaShardIdIsValid(&c->aa->peer_shard_id)) {
             addReplyError(c, "REPLCONF aa-skew is only allowed on authenticated AA peer links");
             return;
         }
@@ -2154,7 +2154,7 @@ void replconfCommand(client *c) {
             addReplyError(c, "TLS required for Active-Active peer commands");
             return;
         }
-        if (!c->flag.icr_peer || !c->aa || !c->aa->has_peer_uuid || !aaShardIdIsValid(&c->aa->peer_shard_id)) {
+        if (!c->flag.icr_peer || !c->flag.aa_outbound_peer || !c->aa || !c->aa->has_peer_uuid || !aaShardIdIsValid(&c->aa->peer_shard_id)) {
             addReplyError(c, "REPLCONF aa-moved is only allowed on authenticated AA peer links");
             return;
         }
@@ -2368,8 +2368,7 @@ void replconfCommand(client *c) {
                 addReplyError(c, "Active-Active is not enabled");
                 return;
             }
-            if (!aaIsInboundTlsAllowed(c)) {
-                addReplyError(c, "TLS required for Active-Active peer commands");
+            if (aaCheckInboundPeerPrincipal(c, "REPLCONF aa-peer") != C_OK) {
                 return;
             }
             if (getClientType(c) == CLIENT_TYPE_REPLICA || c->flag.aa_outbound_peer || c->flag.icr_peer) {
@@ -2388,8 +2387,7 @@ void replconfCommand(client *c) {
                 addReplyError(c, "Active-Active is not enabled");
                 return;
             }
-            if (!aaIsInboundTlsAllowed(c)) {
-                addReplyError(c, "TLS required for Active-Active peer commands");
+            if (aaCheckInboundPeerPrincipal(c, "REPLCONF aa-peer") != C_OK) {
                 return;
             }
             if (getClientType(c) == CLIENT_TYPE_REPLICA || c->flag.aa_outbound_peer || c->flag.icr_peer) {
@@ -2452,8 +2450,7 @@ void replconfCommand(client *c) {
                 addReplyError(c, "Active-Active is not enabled");
                 return;
             }
-            if (!aaIsInboundTlsAllowed(c)) {
-                addReplyError(c, "TLS required for Active-Active peer commands");
+            if (aaCheckInboundPeerPrincipal(c, "REPLCONF aa-peer") != C_OK) {
                 return;
             }
             if (getClientType(c) == CLIENT_TYPE_REPLICA || c->flag.aa_outbound_peer || c->flag.icr_peer) {
@@ -2473,8 +2470,7 @@ void replconfCommand(client *c) {
                 addReplyError(c, "Active-Active is not enabled");
                 return;
             }
-            if (!aaIsInboundTlsAllowed(c)) {
-                addReplyError(c, "TLS required for Active-Active peer commands");
+            if (aaCheckInboundPeerPrincipal(c, "REPLCONF aa-peer") != C_OK) {
                 return;
             }
             if (getClientType(c) == CLIENT_TYPE_REPLICA || c->flag.aa_outbound_peer || c->flag.icr_peer) {
@@ -2493,8 +2489,7 @@ void replconfCommand(client *c) {
                 addReplyError(c, "Active-Active is not enabled");
                 return;
             }
-            if (!aaIsInboundTlsAllowed(c)) {
-                addReplyError(c, "TLS required for Active-Active peer commands");
+            if (aaCheckInboundPeerPrincipal(c, "REPLCONF aa-peer") != C_OK) {
                 return;
             }
             if (getClientType(c) == CLIENT_TYPE_REPLICA || c->flag.aa_outbound_peer || c->flag.icr_peer) {

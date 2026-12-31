@@ -15,6 +15,7 @@ if str(TESTS_AA) not in sys.path:
 
 from aa_testlib import (  # noqa: E402
     AA_OP_LWW_BLIND,
+    MockAAPeerServer,
     RespError,
     ValkeyNode,
     WirePeerServer,
@@ -37,26 +38,31 @@ def case_backlog_hard_budget() -> None:
     )
     try:
         node.start()
-        with node.client() as c:
-            now_hlc = hlc_pack(int(time.time() * 1000), 1)
-            for i in range(1, 65):
-                sid = make_test_uuid(100 + i)
-                hdr = pack_aaframe_hdr_v4(
-                    AA_OP_LWW_BLIND,
-                    deployment_id=2 if i == 1 else (i % 60) + 2,
-                    dbid=0,
-                    flags=0,
-                    hlc=now_hlc + i,
-                    shard_id=sid,
-                    origin_offset=0,
-                    origin_replid="a" * 40,
-                )
-                assert c.cmd("AAFRAME", hdr, "SET", f"bg:{i}", "v") == "OK"
-            info = c.aa_info()
-            total = int(info["aa_backlog_total_bytes"])
-            exhausted = int(info["aa_backlog_budget_exhausted_total"])
-            assert total <= 1024, f"expected total <= 1024, got {total}"
-            assert exhausted > 0, f"expected exhaustion counter > 0, got {exhausted}"
+        with MockAAPeerServer(make_test_uuid(2), peer_deployment_id=2, peer_replid="a" * 40) as mock:
+            mock.attach(node)
+            with node.client() as c:
+                now_hlc = hlc_pack(int(time.time() * 1000), 1)
+                batch = bytearray()
+                for i in range(1, 65):
+                    sid = make_test_uuid(100 + i)
+                    hdr = pack_aaframe_hdr_v4(
+                        AA_OP_LWW_BLIND,
+                        deployment_id=2 if i == 1 else (i % 60) + 2,
+                        dbid=0,
+                        flags=0,
+                        hlc=now_hlc + i,
+                        shard_id=sid,
+                        origin_offset=0,
+                        origin_replid="a" * 40,
+                    )
+                    batch.extend(encode_resp("AAFRAME", hdr, "SET", f"bg:{i}", "v"))
+                mock.send_raw(bytes(batch))
+                wait_until(lambda: c.cmd_str("GET", "bg:64") == "v", timeout=5.0, desc="bg:64 applied")
+                info = c.aa_info()
+                total = int(info["aa_backlog_total_bytes"])
+                exhausted = int(info["aa_backlog_budget_exhausted_total"])
+                assert total <= 1024, f"expected total <= 1024, got {total}"
+                assert exhausted > 0, f"expected exhaustion counter > 0, got {exhausted}"
         print("  PASS backlog_hard_budget")
     finally:
         node.stop()

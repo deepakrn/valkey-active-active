@@ -3077,9 +3077,7 @@ static int updateClusterAvailabilityZone(const char **err) {
     return 1;
 }
 
-static int applyTlsCfg(const char **err) {
-    UNUSED(err);
-
+static int applyTlsCfgNoDrain(const char **err) {
     /* If TLS is enabled, try to configure OpenSSL. */
     if ((server.tls_port || server.tls_replication || server.tls_cluster) &&
         connTypeConfigure(connectionTypeTls(), &server.tls_ctx_config, 1) == C_ERR) {
@@ -3087,6 +3085,42 @@ static int applyTlsCfg(const char **err) {
         return 0;
     }
     tlsResetCertInfo();
+    return 1;
+}
+
+static int applyTlsCfg(const char **err) {
+    if (!applyTlsCfgNoDrain(err)) return 0;
+    aaOnTlsContextReload();
+    return 1;
+}
+
+static int applyTlsAuthClients(const char **err) {
+    UNUSED(err);
+    aaOnTlsContextReload();
+    return 1;
+}
+
+static int maxmemoryPolicyIsValid(int val, const char **err) {
+    if (server.aa_enabled && val != MAXMEMORY_NO_EVICTION) {
+        if (err) *err = "Active-Active requires maxmemory-policy noeviction";
+        return 0;
+    }
+    return 1;
+}
+
+static int isValidAaPeerAllowedSans(char *val, const char **err) {
+    return aaValidateAllowedSansConfig(val, err);
+}
+
+static int applyAaPeerUserCfg(const char **err) {
+    UNUSED(err);
+    aaOnPeerAuthConfigChanged(0);
+    return 1;
+}
+
+static int applyAaPeerAllowedSansCfg(const char **err) {
+    UNUSED(err);
+    aaOnPeerAuthConfigChanged(1);
     return 1;
 }
 
@@ -3109,6 +3143,7 @@ static int applyTLSPort(const char **err) {
         return 0;
     }
     tlsResetCertInfo();
+    aaOnTlsContextReload();
     return 1;
 }
 
@@ -3700,6 +3735,8 @@ standardConfig static_configs[] = {
     createStringConfig("aa-lineage-filename", NULL, IMMUTABLE_CONFIG, ALLOW_EMPTY_STRING, server.aa_lineage_filename, "aa-lineage.conf", NULL, NULL),
     createStringConfig("aa-fenced-rejoin-dump-path", NULL, MODIFIABLE_CONFIG, ALLOW_EMPTY_STRING, server.aa_fenced_rejoin_dump_path, "", NULL, NULL),
     createStringConfig("aa-cluster-peers", NULL, IMMUTABLE_CONFIG, ALLOW_EMPTY_STRING, server.aa_cluster_peers, "", NULL, NULL),
+    createStringConfig("aa-peer-user", NULL, MODIFIABLE_CONFIG | PROTECTED_CONFIG, ALLOW_EMPTY_STRING, server.aa_peer_user, "", NULL, applyAaPeerUserCfg),
+    createStringConfig("aa-peer-allowed-sans", NULL, MODIFIABLE_CONFIG | PROTECTED_CONFIG, ALLOW_EMPTY_STRING, server.aa_peer_allowed_sans, "", isValidAaPeerAllowedSans, applyAaPeerAllowedSansCfg),
 
     /* SDS Configs */
     createSDSConfig("primaryauth", "masterauth", MODIFIABLE_CONFIG | SENSITIVE_CONFIG, EMPTY_STRING_IS_NULL, server.primary_auth, NULL, NULL, NULL),
@@ -3712,7 +3749,7 @@ standardConfig static_configs[] = {
     createEnumConfig("syslog-facility", NULL, IMMUTABLE_CONFIG, syslog_facility_enum, server.syslog_facility, LOG_LOCAL0, NULL, NULL),
     createEnumConfig("repl-diskless-load", NULL, DEBUG_CONFIG | MODIFIABLE_CONFIG | DENY_LOADING_CONFIG, repl_diskless_load_enum, server.repl_diskless_load, REPL_DISKLESS_LOAD_DISABLED, NULL, NULL),
     createEnumConfig("loglevel", NULL, MODIFIABLE_CONFIG, loglevel_enum, server.verbosity, LL_NOTICE, NULL, NULL),
-    createEnumConfig("maxmemory-policy", NULL, MODIFIABLE_CONFIG, maxmemory_policy_enum, server.maxmemory_policy, MAXMEMORY_NO_EVICTION, NULL, NULL),
+    createEnumConfig("maxmemory-policy", NULL, MODIFIABLE_CONFIG, maxmemory_policy_enum, server.maxmemory_policy, MAXMEMORY_NO_EVICTION, maxmemoryPolicyIsValid, NULL),
     createEnumConfig("appendfsync", NULL, MODIFIABLE_CONFIG, aof_fsync_enum, server.aof_fsync, AOF_FSYNC_EVERYSEC, NULL, updateAppendFsync),
     createEnumConfig("oom-score-adj", NULL, MODIFIABLE_CONFIG, oom_score_adj_enum, server.oom_score_adj, OOM_SCORE_ADJ_NO, NULL, updateOOMScoreAdj),
     createEnumConfig("acl-pubsub-default", NULL, MODIFIABLE_CONFIG, acl_pubsub_default_enum, server.acl_pubsub_default, 0, NULL, NULL),
@@ -3875,15 +3912,15 @@ standardConfig static_configs[] = {
 
     /* Tls configs */
     createIntConfig("tls-port", NULL, MODIFIABLE_CONFIG, 0, 65535, server.tls_port, 0, INTEGER_CONFIG, NULL, applyTLSPort), /* TCP port. */
-    createIntConfig("tls-session-cache-size", NULL, MODIFIABLE_CONFIG, 0, INT_MAX, server.tls_ctx_config.session_cache_size, 20 * 1024, INTEGER_CONFIG, NULL, applyTlsCfg),
-    createIntConfig("tls-session-cache-timeout", NULL, MODIFIABLE_CONFIG, 0, INT_MAX, server.tls_ctx_config.session_cache_timeout, 300, INTEGER_CONFIG, NULL, applyTlsCfg),
-    createIntConfig("tls-auto-reload-interval", NULL, MODIFIABLE_CONFIG, 0, INT_MAX, server.tls_ctx_config.auto_reload_interval, 0, INTEGER_CONFIG, NULL, applyTlsCfg),
+    createIntConfig("tls-session-cache-size", NULL, MODIFIABLE_CONFIG, 0, INT_MAX, server.tls_ctx_config.session_cache_size, 20 * 1024, INTEGER_CONFIG, NULL, applyTlsCfgNoDrain),
+    createIntConfig("tls-session-cache-timeout", NULL, MODIFIABLE_CONFIG, 0, INT_MAX, server.tls_ctx_config.session_cache_timeout, 300, INTEGER_CONFIG, NULL, applyTlsCfgNoDrain),
+    createIntConfig("tls-auto-reload-interval", NULL, MODIFIABLE_CONFIG, 0, INT_MAX, server.tls_ctx_config.auto_reload_interval, 0, INTEGER_CONFIG, NULL, applyTlsCfgNoDrain),
     createBoolConfig("tls-cluster", NULL, MODIFIABLE_CONFIG, server.tls_cluster, 0, NULL, applyTlsCfg),
     createBoolConfig("tls-replication", NULL, MODIFIABLE_CONFIG, server.tls_replication, 0, NULL, applyTlsCfg),
-    createEnumConfig("tls-auth-clients", NULL, MODIFIABLE_CONFIG, tls_auth_clients_enum, server.tls_auth_clients, TLS_CLIENT_AUTH_YES, NULL, NULL),
+    createEnumConfig("tls-auth-clients", NULL, MODIFIABLE_CONFIG, tls_auth_clients_enum, server.tls_auth_clients, TLS_CLIENT_AUTH_YES, NULL, applyTlsAuthClients),
     createEnumConfig("tls-auth-clients-user", NULL, MODIFIABLE_CONFIG, tls_client_auth_user_enum, server.tls_ctx_config.client_auth_user, TLS_CLIENT_FIELD_OFF, NULL, NULL),
     createBoolConfig("tls-prefer-server-ciphers", NULL, MODIFIABLE_CONFIG, server.tls_ctx_config.prefer_server_ciphers, 0, NULL, applyTlsCfg),
-    createBoolConfig("tls-session-caching", NULL, MODIFIABLE_CONFIG, server.tls_ctx_config.session_caching, 1, NULL, applyTlsCfg),
+    createBoolConfig("tls-session-caching", NULL, MODIFIABLE_CONFIG, server.tls_ctx_config.session_caching, 1, NULL, applyTlsCfgNoDrain),
     createStringConfig("tls-cert-file", NULL, VOLATILE_CONFIG | MODIFIABLE_CONFIG, EMPTY_STRING_IS_NULL, server.tls_ctx_config.cert_file, NULL, NULL, applyTlsCfg),
     createStringConfig("tls-key-file", NULL, VOLATILE_CONFIG | MODIFIABLE_CONFIG, EMPTY_STRING_IS_NULL, server.tls_ctx_config.key_file, NULL, NULL, applyTlsCfg),
     createStringConfig("tls-key-file-pass", NULL, MODIFIABLE_CONFIG | SENSITIVE_CONFIG, EMPTY_STRING_IS_NULL, server.tls_ctx_config.key_file_pass, NULL, NULL, applyTlsCfg),

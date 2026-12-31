@@ -58,6 +58,7 @@ from aa_testlib import (  # noqa: E402
     RDB_OPCODE_AA_TTL_META,
     VALKEY_CHECK_AOF,
     VALKEY_CHECK_RDB,
+    MockAAPeerServer,
     RespClient,
     RespError,
     ValkeyNode,
@@ -236,26 +237,37 @@ def test_inline_ttl_del_convergence() -> None:
             h_ttl = make_hdr(AA_OP_LWW_BLIND, 1, ttl_hlc, u1, "1", 2, flags=AA_FLAG_HAS_VAL_HLC)
             val_hlc_le = struct.pack("<Q", val_hlc)
 
-            # n1: SET@base -> TTL@base+200 (val_hlc=base) -> DEL@base+100
-            assert c1.cmd("AAFRAME", h_set, "SET", "ttl:del", "v") == "OK"
-            assert c1.cmd("AAFRAME", h_ttl, val_hlc_le, "SET", "ttl:del", "v", "PXAT", str(exp_ms)) == "OK"
-            assert c1.cmd("AAFRAME", h_del, "DEL", "ttl:del") == "OK"
+            with (
+                MockAAPeerServer(u2, peer_deployment_id=2) as inj1,
+                MockAAPeerServer(u1, peer_deployment_id=1) as inj2,
+            ):
+                inj1.attach(n1)
+                inj2.attach(n2)
+                # n1: SET@base -> TTL@base+200 (val_hlc=base) -> DEL@base+100
+                inj1.send_frame("AAFRAME", h_set, "SET", "ttl:del", "v")
+                inj1.send_frame("AAFRAME", h_ttl, val_hlc_le, "SET", "ttl:del", "v", "PXAT", str(exp_ms))
+                inj1.send_frame("AAFRAME", h_del, "DEL", "ttl:del")
 
-            # n2: SET@base -> DEL@base+100 -> TTL@base+200 (val_hlc=base)
-            assert c2.cmd("AAFRAME", h_set, "SET", "ttl:del", "v") == "OK"
-            assert c2.cmd("AAFRAME", h_del, "DEL", "ttl:del") == "OK"
-            assert c2.cmd("AAFRAME", h_ttl, val_hlc_le, "SET", "ttl:del", "v", "PXAT", str(exp_ms)) == "OK"
+                # n2: SET@base -> DEL@base+100 -> TTL@base+200 (val_hlc=base)
+                inj2.send_frame("AAFRAME", h_set, "SET", "ttl:del", "v")
+                inj2.send_frame("AAFRAME", h_del, "DEL", "ttl:del")
+                inj2.send_frame("AAFRAME", h_ttl, val_hlc_le, "SET", "ttl:del", "v", "PXAT", str(exp_ms))
 
-            assert c1.cmd("GET", "ttl:del") is None and c1.cmd_str("AA", "META", "ttl:del").startswith("tombstone ")
-            assert c2.cmd("GET", "ttl:del") is None and c2.cmd_str("AA", "META", "ttl:del").startswith("tombstone ")
-
-            # Sibling: SET "b"@base+150 vs inline-TTL for "a"@base+100 with ttl_hlc=base+300 keeps "b" AND applies TTL.
-            h_b = make_hdr(AA_OP_LWW_BLIND, 2, base + 150, u2, "2", 2)
-            h_a_ttl = make_hdr(AA_OP_LWW_BLIND, 1, base + 300, u1, "1", 3, flags=AA_FLAG_HAS_VAL_HLC)
-            assert c1.cmd("AAFRAME", h_b, "SET", "ttl:sib", "b") == "OK"
-            assert c1.cmd("AAFRAME", h_a_ttl, struct.pack("<Q", base + 100), "SET", "ttl:sib", "a", "PXAT", str(exp_ms)) == "OK"
-            assert c1.cmd_str("GET", "ttl:sib") == "b"
-            assert int(c1.cmd("PTTL", "ttl:sib")) > 0
+                # Sibling: SET "b"@base+150 vs inline-TTL for "a"@base+100 with ttl_hlc=base+300 keeps "b" AND applies TTL.
+                h_b = make_hdr(AA_OP_LWW_BLIND, 2, base + 150, u2, "2", 2)
+                h_a_ttl = make_hdr(AA_OP_LWW_BLIND, 1, base + 300, u1, "1", 3, flags=AA_FLAG_HAS_VAL_HLC)
+                inj1.send_frame("AAFRAME", h_b, "SET", "ttl:sib", "b")
+                inj1.send_frame("AAFRAME", h_a_ttl, struct.pack("<Q", base + 100), "SET", "ttl:sib", "a", "PXAT", str(exp_ms))
+                wait_until(
+                    lambda: c1.cmd("GET", "ttl:del") is None
+                    and c1.cmd_str("AA", "META", "ttl:del").startswith("tombstone ")
+                    and c2.cmd("GET", "ttl:del") is None
+                    and c2.cmd_str("AA", "META", "ttl:del").startswith("tombstone ")
+                    and c1.cmd_str("GET", "ttl:sib") == "b"
+                    and int(c1.cmd("PTTL", "ttl:sib")) > 0,
+                    timeout=5.0,
+                    desc="inline TTL + DEL convergence",
+                )
 
 
 def test_rdb_version_81_default_off_parity() -> None:
@@ -1126,10 +1138,46 @@ def test_mesh_v2_hop_overflow_and_v1_gate() -> None:
                 origin_replid="a" * AA_REPLID_SIZE,
                 origin_offset=100,
             )
-            assert c1.cmd("AAFRAME", mask_hdr, "SET", "loop:drop", "bad") == "OK"
-            assert c1.cmd("GET", "loop:drop") is None
+            with MockAAPeerServer(u65, peer_deployment_id=65, peer_replid="a" * AA_REPLID_SIZE) as inj:
+                inj.attach(n1)
+                inj.send_frame("AAFRAME", mask_hdr, "SET", "loop:drop", "bad")
+                bar_hdr = pack_aaframe_hdr_v4(
+                    AA_OP_LWW_BLIND, deployment_id=65, dbid=0, flags=0, hlc=now_hlc + 10,
+                    shard_id=u65, origin_replid="a" * AA_REPLID_SIZE, origin_offset=0,
+                )
+                inj.send_frame("AAFRAME", bar_hdr, "SET", "loop:bar", "ok")
+                wait_until(lambda: c1.cmd_str("GET", "loop:bar") == "ok", timeout=5.0, desc="loop:drop barrier")
+                assert c1.cmd("GET", "loop:drop") is None
 
-            # Odd-length deployment_overflow trailer must close connection.
+                # AAFRAME v1 (24 B), v2 (80 B), and v3 (96 B) are unconditionally rejected under proto v4
+                # (and restricted to peer links on normal clients under NEW-S1).
+                v1_hdr = pack_aaframe_hdr_v1(AA_OP_LWW_BLIND, origin_id=60, dbid=0, flags=0, hlc=now_hlc + 2)
+                v2_hdr = pack_aaframe_hdr_v2(
+                    AA_OP_LWW_BLIND, origin_id=60, dbid=0, flags=0, hlc=now_hlc + 3,
+                    origin_replid="c" * AA_REPLID_SIZE, origin_offset=1,
+                )
+                v3_hdr = pack_aaframe_hdr_v3(
+                    AA_OP_LWW_BLIND, deployment_id=60, dbid=0, flags=0, hlc=now_hlc + 4,
+                    shard_uuid=u66, origin_replid="d" * AA_REPLID_SIZE, origin_offset=1,
+                )
+                for vh, vk in ((v1_hdr, "v1:k"), (v2_hdr, "v2:k"), (v3_hdr, "v3:k")):
+                    expect_resp_error(
+                        lambda h=vh, k=vk: c1.cmd("AAFRAME", h, "SET", k, "val"),
+                        "NOPERM",
+                        f"normal client {vk} rejected",
+                    )
+                    inj.send_frame("AAFRAME", vh, "SET", vk, "val")
+                bar2_hdr = pack_aaframe_hdr_v4(
+                    AA_OP_LWW_BLIND, deployment_id=65, dbid=0, flags=0, hlc=now_hlc + 11,
+                    shard_id=u65, origin_replid="a" * AA_REPLID_SIZE, origin_offset=0,
+                )
+                inj.send_frame("AAFRAME", bar2_hdr, "SET", "loop:bar2", "ok")
+                wait_until(lambda: c1.cmd_str("GET", "loop:bar2") == "ok", timeout=5.0, desc="v1/v2/v3 barrier")
+                assert c1.cmd("GET", "v1:k") is None
+                assert c1.cmd("GET", "v2:k") is None
+                assert c1.cmd("GET", "v3:k") is None
+
+            # Odd-length deployment_overflow trailer must close authorized peer connection.
             bad_ov_hdr = pack_aaframe_hdr_v4(
                 AA_OP_LWW_BLIND,
                 deployment_id=66,
@@ -1140,42 +1188,11 @@ def test_mesh_v2_hop_overflow_and_v1_gate() -> None:
                 origin_replid="b" * AA_REPLID_SIZE,
                 origin_offset=101,
             )
-            with n1.client() as cb:
-                cb.send_raw(encode_resp("AAFRAME", bad_ov_hdr, b"\x01\x02\x03", "SET", "x", "y"))
-                try:
-                    cb.read_reply()
-                    raise AssertionError("Expected link close on invalid-length deployment_overflow")
-                except (ConnectionError, OSError):
-                    pass
-
-            # AAFRAME v1 (24 B), v2 (80 B), and v3 (96 B) are unconditionally rejected under proto v4.
-            v1_hdr = pack_aaframe_hdr_v1(AA_OP_LWW_BLIND, origin_id=60, dbid=0, flags=0, hlc=now_hlc + 2)
-            expect_resp_error(
-                lambda: c1.cmd("AAFRAME", v1_hdr, "SET", "v1:k", "val"),
-                "rejected under proto v4",
-                "v1 frame rejected under v4",
-            )
-            v2_hdr = pack_aaframe_hdr_v2(
-                AA_OP_LWW_BLIND, origin_id=60, dbid=0, flags=0, hlc=now_hlc + 3,
-                origin_replid="c" * AA_REPLID_SIZE, origin_offset=1,
-            )
-            expect_resp_error(
-                lambda: c1.cmd("AAFRAME", v2_hdr, "SET", "v2:k", "val"),
-                "rejected under proto v4",
-                "v2 frame rejected under v4",
-            )
-            v3_hdr = pack_aaframe_hdr_v3(
-                AA_OP_LWW_BLIND, deployment_id=60, dbid=0, flags=0, hlc=now_hlc + 4,
-                shard_uuid=u66, origin_replid="d" * AA_REPLID_SIZE, origin_offset=1,
-            )
-            expect_resp_error(
-                lambda: c1.cmd("AAFRAME", v3_hdr, "SET", "v3:k", "val"),
-                "rejected under proto v4",
-                "v3 frame rejected under v4",
-            )
-            assert c1.cmd("GET", "v1:k") is None
-            assert c1.cmd("GET", "v2:k") is None
-            assert c1.cmd("GET", "v3:k") is None
+            with MockAAPeerServer(u66, peer_deployment_id=66, peer_replid="b" * AA_REPLID_SIZE) as bad_inj:
+                bad_inj.attach(n1)
+                bad_inj.send_raw(encode_resp("AAFRAME", bad_ov_hdr, b"\x01\x02\x03", "SET", "x", "y"))
+                bad_inj.wait_closed(timeout=3.0)
+                assert c1.cmd("GET", "x") is None
 
 def test_hlc_borrow_exhaustion_and_dedup_key() -> None:
     with ValkeyNode(
@@ -1198,38 +1215,45 @@ def test_hlc_borrow_exhaustion_and_dedup_key() -> None:
                 origin_replid="d" * AA_REPLID_SIZE,
                 origin_offset=500,
             )
-            assert c.cmd("AAFRAME", hdr, "SET", "hlc:future", "1") == "OK"
-            err = expect_resp_error(lambda: c.cmd("SET", "hlc:local", "1"), "borrow budget", "borrow exhaustion")
-            assert err.startswith("TRYAGAIN"), f"expected TRYAGAIN, got {err!r}"
-            assert c.cmd("GET", "hlc:local") is None, "borrow-exhausted SET mutated DB"
-            assert int(c.aa_info()["borrow_stalls_total"]) >= 1
+            with MockAAPeerServer(u2, peer_deployment_id=2, peer_replid="d" * AA_REPLID_SIZE) as inj:
+                inj.attach(n1)
+                inj.send_frame("AAFRAME", hdr, "SET", "hlc:future", "1")
+                wait_until(lambda: c.cmd_str("GET", "hlc:future") == "1", timeout=5.0, desc="hlc:future applied")
+                err = expect_resp_error(lambda: c.cmd("SET", "hlc:local", "1"), "borrow budget", "borrow exhaustion")
+                assert err.startswith("TRYAGAIN"), f"expected TRYAGAIN, got {err!r}"
+                assert c.cmd("GET", "hlc:local") is None, "borrow-exhausted SET mutated DB"
+                assert int(c.aa_info()["borrow_stalls_total"]) >= 1
 
-            assert c.cmd("AAFRAME", hdr, "SET", "hlc:dup_drop", "bad") == "OK"
-            assert c.cmd("GET", "hlc:dup_drop") is None
-            hdr_split = pack_aaframe_hdr_v4(
-                AA_OP_LWW_BLIND,
-                deployment_id=2,
-                dbid=0,
-                flags=AA_FLAG_SPLIT_RECONCILED,
-                hlc=ahead_hlc,
-                shard_id=u2,
-                origin_replid="d" * AA_REPLID_SIZE,
-                origin_offset=500,
-            )
-            assert c.cmd("AAFRAME", hdr_split, "SET", "hlc:split_ok", "good") == "OK"
-            assert c.cmd_str("GET", "hlc:split_ok") == "good"
-            hdr_off2 = pack_aaframe_hdr_v4(
-                AA_OP_LWW_BLIND,
-                deployment_id=2,
-                dbid=0,
-                flags=0,
-                hlc=ahead_hlc,
-                shard_id=u2,
-                origin_replid="d" * AA_REPLID_SIZE,
-                origin_offset=501,
-            )
-            assert c.cmd("AAFRAME", hdr_off2, "SET", "hlc:off2_ok", "good") == "OK"
-            assert c.cmd_str("GET", "hlc:off2_ok") == "good"
+                inj.send_frame("AAFRAME", hdr, "SET", "hlc:dup_drop", "bad")
+                hdr_split = pack_aaframe_hdr_v4(
+                    AA_OP_LWW_BLIND,
+                    deployment_id=2,
+                    dbid=0,
+                    flags=AA_FLAG_SPLIT_RECONCILED,
+                    hlc=ahead_hlc,
+                    shard_id=u2,
+                    origin_replid="d" * AA_REPLID_SIZE,
+                    origin_offset=500,
+                )
+                inj.send_frame("AAFRAME", hdr_split, "SET", "hlc:split_ok", "good")
+                hdr_off2 = pack_aaframe_hdr_v4(
+                    AA_OP_LWW_BLIND,
+                    deployment_id=2,
+                    dbid=0,
+                    flags=0,
+                    hlc=ahead_hlc,
+                    shard_id=u2,
+                    origin_replid="d" * AA_REPLID_SIZE,
+                    origin_offset=501,
+                )
+                inj.send_frame("AAFRAME", hdr_off2, "SET", "hlc:off2_ok", "good")
+                wait_until(
+                    lambda: c.cmd_str("GET", "hlc:split_ok") == "good"
+                    and c.cmd_str("GET", "hlc:off2_ok") == "good",
+                    timeout=5.0,
+                    desc="split and off2 applied",
+                )
+                assert c.cmd("GET", "hlc:dup_drop") is None
 
 def test_skew_rejection_emits_aa_skew_and_preserves_cursor() -> None:
     with ValkeyNode(
@@ -1238,8 +1262,8 @@ def test_skew_rejection_emits_aa_skew_and_preserves_cursor() -> None:
     ) as n1:
         u1 = n1.fetch_shard_id()
         u2 = make_test_uuid(2)
-        with n1.client() as obs, n1.client() as peer:
-            replconf_aa_handshake(peer, u2, 2)
+        with n1.client() as obs, MockAAPeerServer(u2, peer_deployment_id=2, peer_replid="e" * AA_REPLID_SIZE) as peer:
+            peer.attach(n1)
             before_info = obs.aa_info()
             before_skew = int(before_info["skew_rejections_total"])
             before_vrepl = before_info.get("v_repl", "")
@@ -1262,6 +1286,7 @@ def test_skew_rejection_emits_aa_skew_and_preserves_cursor() -> None:
             assert skew_cmd[1].lower() == b"aa-skew"
             assert skew_cmd[2].decode("ascii") == u1
             assert int(skew_cmd[3]) == far_hlc
+            peer.wait_closed(timeout=3.0)
             # Connection should be closed by server after skew rejection.
             wait_until(
                 lambda: obs.cmd("GET", "skew:bad") is None
@@ -2016,8 +2041,11 @@ def test_t4_ring_orphan_and_split_reconciled() -> None:
                     origin_replid="f" * AA_REPLID_SIZE,
                     origin_offset=50,
                 )
-                assert c1.cmd("AAFRAME", orphan_self, "SET", "orp:self", "reconciled") == "OK"
-                wait_until(lambda: c2.cmd_str("GET", "orp:self") == "reconciled", timeout=5.0, desc="self orphan relayed")
+                with MockAAPeerServer(make_test_uuid(250), peer_deployment_id=250) as inj_self:
+                    inj_self.attach(n1)
+                    inj_self.send_frame("AAFRAME", orphan_self, "SET", "orp:self", "reconciled")
+                    wait_until(lambda: c2.cmd_str("GET", "orp:self") == "reconciled", timeout=5.0, desc="self orphan relayed")
+                    assert c1.cmd("AA", "PEER", "DEL", "127.0.0.1", inj_self.port) == "OK"
                 info1 = c1.aa_info()
                 assert int(info1["fork_detected_total"]) >= 1
                 assert int(info1["fork_sibling_merged_total"]) >= 1
@@ -2060,13 +2088,12 @@ def test_t4_ring_orphan_and_split_reconciled() -> None:
                     origin_replid="2" * AA_REPLID_SIZE,
                     origin_offset=10,
                 )
-                p9, _ = open_authenticated_aa_peer(n1, u9, peer_deployment_id=9, replid="1" * AA_REPLID_SIZE)
-                try:
+                with MockAAPeerServer(u9, peer_deployment_id=9, peer_replid="1" * AA_REPLID_SIZE) as p9:
+                    p9.attach(n1)
                     p9.send_raw(encode_resp("AAFRAME", f1, "SET", "orp:f1", "a"))
                     p9.send_raw(encode_resp("AAFRAME", f2, "SET", "orp:f2", "b"))
                     wait_until(lambda: c2.cmd_str("GET", "orp:f2") == "b", timeout=5.0, desc="foreign orphan relayed")
-                finally:
-                    p9.close()
+                    assert c1.cmd("AA", "PEER", "DEL", "127.0.0.1", p9.port) == "OK"
                 # Foreign orphan is re-emitted under self shard_id=u1 / server.replid with AA_FLAG_SPLIT_RECONCILED
                 # so it never poisons foreign stream u9's canonical backlog.
                 saw_split_foreign = False
@@ -2413,7 +2440,12 @@ def test_vector_gc_3deployment_anti_resurrection() -> None:
                     origin_replid="3" * AA_REPLID_SIZE,
                     origin_offset=1,
                 )
-                assert c1.cmd("AAFRAME", late_hdr, "SET", "gc3:k", "zombie_resurrect") == "OK"
+                with MockAAPeerServer(u2, peer_deployment_id=2, peer_replid=r2_gc) as inj:
+                    inj.attach(n1)
+                    fr0 = int(c1.aa_info()["frames_recv_total"])
+                    inj.send_frame("AAFRAME", late_hdr, "SET", "gc3:k", "zombie_resurrect")
+                    wait_until(lambda: int(c1.aa_info()["frames_recv_total"]) > fr0, timeout=5.0, desc="late frame processed")
+                    assert c1.cmd("AA", "PEER", "DEL", "127.0.0.1", inj.port) == "OK"
                 assert c1.cmd("GET", "gc3:k") is None, "lagging peer write resurrected tombstoned key"
 
                 pc.send_raw(encode_aa_ack_v2(u3, adv_hlc, pb_v, r3_gc, 0))
@@ -2644,19 +2676,24 @@ def test_cross_deployment_duplicate_shard_id_no_zombie_fence() -> None:
                     "existing peer region mismatch REPLCONF",
                 )
 
-            # 4) Raw AAFRAME v4 carrying self sid1 with deployment_id=2 and epoch 99 closes link without fencing.
+            # 4) Raw AAFRAME v4 carrying self sid1 with deployment_id=2 and epoch 99:
+            #    normal client gets -NOPERM; authorized peer closes link without fencing.
             dup_hdr = pack_aaframe_hdr_v4(
                 AA_OP_LWW_BLIND, deployment_id=2, dbid=0, flags=0,
                 hlc=hlc_pack(int(time.time() * 1000) + 10, 1),
                 shard_id=sid1, failover_epoch=99, origin_offset=1, origin_replid=rid1,
             )
             with n1.client() as cf:
-                cf.send_raw(encode_resp("AAFRAME", dup_hdr, "SET", make_key_for_slot("dup", 2), "bad"))
-                try:
-                    cf.read_reply()
-                    raise AssertionError("Expected link close on cross-deployment duplicate AAFRAME")
-                except (ConnectionError, OSError):
-                    pass
+                expect_resp_error(
+                    lambda: cf.cmd("AAFRAME", dup_hdr, "SET", make_key_for_slot("dup", 2), "bad"),
+                    "NOPERM",
+                    "normal client duplicate AAFRAME rejected",
+                )
+            with MockAAPeerServer(make_test_cluster_shard_id(252), peer_deployment_id=252) as dup_inj:
+                dup_inj.attach(n1)
+                dup_inj.send_raw(encode_resp("AAFRAME", dup_hdr, "SET", make_key_for_slot("dup", 2), "bad"))
+                dup_inj.wait_closed(timeout=3.0)
+                assert c1.cmd("AA", "PEER", "DEL", "127.0.0.1", dup_inj.port) == "OK"
             assert c1.cmd("GET", make_key_for_slot("dup", 2)) is None
             assert c1.aa_info()["aa_zombie_write_fenced"] == "0"
 
@@ -2793,7 +2830,15 @@ def test_stream_retire_and_gc_no_resurrection() -> None:
                 origin_replid="b" * AA_REPLID_SIZE,
                 origin_offset=99,
             )
-            assert c2.cmd("AAFRAME", late_hdr, "SET", "ret:zombie", "bad") == "OK"
+            # Re-use u1a briefly as MockAAPeerServer so we do not leak a phantom active_in_quorum peer into s2.
+            assert c2.cmd("AA", "PEER", "DEL", "127.0.0.1", s1a.port) == "OK"
+            with MockAAPeerServer(u1a, peer_deployment_id=1) as inj:
+                inj.attach(s2)
+                fr0 = int(c2.aa_info()["frames_recv_total"])
+                inj.send_frame("AAFRAME", late_hdr, "SET", "ret:zombie", "bad")
+                wait_until(lambda: int(c2.aa_info()["frames_recv_total"]) > fr0, timeout=5.0, desc="retired frame processed")
+                assert c2.cmd("AA", "PEER", "DEL", "127.0.0.1", inj.port) == "OK"
+            assert c2.cmd("AA", "PEER", "ADD", "127.0.0.1", s1a.port, u1a) == "OK"
             assert c2.cmd("GET", "ret:zombie") is None
 
             # Tombstones and retired stream descriptor GC cleanly once global_floor_hlc > retired_hlc.
@@ -2967,11 +3012,13 @@ def test_cluster_flushslot_scoped_and_equal_hlc_tiebreak() -> None:
                 AA_OP_DB_EPOCH, deployment_id=20, dbid=0, flags=0, hlc=tie_hlc, shard_id=make_test_uuid(20),
                 origin_replid="2" * 40, origin_offset=1,
             )
-            c1.cmd("AAFRAME", hdr_low, "flushslot", str(s1))
-            c1.cmd("AAFRAME", hdr_key_mid, "SET", k_tie, "mid")
-            assert c1.cmd_str("GET", k_tie) == "mid"
-            c1.cmd("AAFRAME", hdr_high, "flushslot", str(s1))
-            assert c1.cmd("GET", k_tie) is None, "equal-HLC higher origin flushslot did not win"
+            with MockAAPeerServer(make_test_cluster_shard_id(254), peer_deployment_id=254) as inj:
+                inj.attach(n1)
+                inj.send_frame("AAFRAME", hdr_low, "flushslot", str(s1))
+                inj.send_frame("AAFRAME", hdr_key_mid, "SET", k_tie, "mid")
+                wait_until(lambda: c1.cmd_str("GET", k_tie) == "mid", timeout=5.0, desc="tie mid applied")
+                inj.send_frame("AAFRAME", hdr_high, "flushslot", str(s1))
+                wait_until(lambda: c1.cmd("GET", k_tie) is None, timeout=5.0, desc="equal-HLC higher origin flushslot won")
 
 
 
@@ -3202,7 +3249,7 @@ def test_tls_required_and_replconf_pr5447_security() -> None:
             )
             expect_resp_error(
                 lambda: c1.cmd("AAFRAME", def_hdr, "SET", "tls:defplain", "bad"),
-                "tls required",
+                "NOPERM",
                 "default-off plaintext inbound AAFRAME rejected",
             )
             assert c1.cmd("AA", "PEER", "ADD", "127.0.0.1", n2.port, u2_tls) == "OK"
@@ -3293,7 +3340,7 @@ def test_tls_required_and_replconf_pr5447_security() -> None:
                     )
                     expect_resp_error(
                         lambda: cp_plain.cmd("AAFRAME", p_hdr, "SET", "tls:plain", "bad"),
-                        "tls required",
+                        "NOPERM",
                         "plaintext AAFRAME rejected",
                     )
                 assert c1.cmd("GET", "tls:plain") is None
@@ -3412,7 +3459,6 @@ def test_tls_required_and_replconf_pr5447_security() -> None:
                 p_auth.send_raw(encode_resp("REPLCONF", "aa-moved", "1", "bad host", "6379", "1"))
                 p_auth.send_raw(encode_resp("REPLCONF", "aa-moved", "1", "127.0.0.1", "0", "1"))
                 p_auth.send_raw(encode_resp("REPLCONF", "aa-skew", u99_sec, "123"))  # mismatched uuid
-                p_auth.send_raw(encode_resp("REPLCONF", "aa-proto", "99"))
                 time.sleep(0.2)
                 after_info = obs.aa_info()
                 assert int(after_info["aa_proto_version"]) == 4, "post-handshake aa-proto 99 altered aa_proto_version"
@@ -3427,6 +3473,14 @@ def test_tls_required_and_replconf_pr5447_security() -> None:
                     timeout=3.0,
                     desc="valid authenticated aa-skew/aa-moved accepted",
                 )
+                # Under NEW-S1, post-handshake REPLCONF aa-proto on aa_outbound_peer disconnects without altering aa_proto_version.
+                p_auth.send_raw(encode_resp("REPLCONF", "aa-proto", "99"))
+                try:
+                    p_auth.read_reply()
+                    raise AssertionError("expected disconnect on outbound REPLCONF aa-proto 99")
+                except (ConnectionError, OSError):
+                    pass
+                assert int(obs.aa_info()["aa_proto_version"]) == 4
         finally:
             p_auth.close()
 
@@ -3473,15 +3527,16 @@ def test_pipelined_fullsync_dup_guard_and_wait_replconf_backoff() -> None:
             finally:
                 good_rdb.unlink(missing_ok=True)
 
-            # 3) Duplicate FULLSYNC_AA on online socket must NOT inject -TRYAGAIN or +OK mid-stream.
+            # 3) Under NEW-S1, duplicate FULLSYNC_AA on online aa_outbound_peer disconnects cleanly
+            #    without injecting -TRYAGAIN or +OK mid-stream.
             cp.send_raw(encode_resp("FULLSYNC_AA", u9, "9" * 40, "0"))
+            try:
+                cp.read_reply()
+                raise AssertionError("expected disconnect on duplicate FULLSYNC_AA from online aa_outbound_peer")
+            except (ConnectionError, OSError):
+                pass
             with n1.client() as c1:
                 assert c1.cmd("SET", "pipe:after", "clean") == "OK"
-            frame = cp.read_reply()
-            assert isinstance(frame, list) and len(frame) >= 3 and frame[0].upper() == b"AAFRAME", (
-                f"expected clean AAFRAME after duplicate FULLSYNC_AA, got {frame!r}"
-            )
-            assert b"pipe:after" in frame, f"missing pipe:after in streamed AAFRAME: {frame!r}"
 
     # 4) WAIT_REPLCONF -ERR boom causes backoff and records last_error.
     conn_times: list[float] = []
@@ -3577,7 +3632,11 @@ def test_migrateslots_tail_fence_hlc_bump() -> None:
                 origin_offset=1,
             )
             hi_key = f"mb:hi:{{{tag}}}"
-            assert cs.cmd("AAFRAME", hi_hdr, "SET", hi_key, "high") == "OK"
+            with MockAAPeerServer(make_test_uuid(200), peer_deployment_id=200) as inj:
+                inj.attach(src)
+                inj.send_frame("AAFRAME", hi_hdr, "SET", hi_key, "high")
+                wait_until(lambda: cs.cmd_str("GET", hi_key) == "high", timeout=5.0, desc="hi_key applied on src")
+                assert cs.cmd("AA", "PEER", "DEL", "127.0.0.1", inj.port) == "OK"
             assert cs.cmd("CLUSTER", "MIGRATESLOTS", "SLOTSRANGE", str(target_slot), str(target_slot), "NODE", dst_id) == "OK"
             wait_until(
                 lambda: any(
@@ -3624,7 +3683,7 @@ def test_fenced_node_blocks_admin_mutating_cmds() -> None:
             expect_resp_error(
                 lambda: c.cmd("AAFRAME", f_hdr, "SET", "zf:k", "bad"),
                 "AAFENCED_ZOMBIE",
-                "fenced non-AOF AAFRAME",
+                "fenced non-AOF AAFRAME from normal client",
             )
             assert c.cmd("PING") == "PONG"
             assert "aa_zombie_write_fenced:" in c.cmd_str("AA", "INFO")
@@ -3895,8 +3954,8 @@ def test_deployment_mask_1_64_and_overflow_65_plus_offset_invariance() -> None:
                     shard_id=u67, origin_offset=canon_len, origin_replid="6" * AA_REPLID_SIZE,
                 )
                 ov_bytes = struct.pack("<H", 65)
-                p67, _ = open_authenticated_aa_peer(n2, u67, peer_deployment_id=67, replid="6" * AA_REPLID_SIZE)
-                try:
+                with MockAAPeerServer(u67, peer_deployment_id=67, peer_replid="6" * AA_REPLID_SIZE) as p67:
+                    p67.attach(n2)
                     p67.send_raw(encode_resp("AAFRAME", hdr_ov, ov_bytes, "SET", "ov:hop", "ok"))
                     # origin_offset must equal canonical length (overflow excluded!).
                     wait_until(
@@ -3905,8 +3964,6 @@ def test_deployment_mask_1_64_and_overflow_65_plus_offset_invariance() -> None:
                         timeout=4.0,
                         desc="u67 canonical origin_offset recorded excluding overflow",
                     )
-                finally:
-                    p67.close()
                 wait_until(lambda: c3.cmd_str("GET", "ov:hop") == "ok", timeout=6.0, desc="ov:hop reached n3")
 
                 # Live outbound cap66 receives frame with overflow containing 65 & 67 (or self=2 in seen_mask).
@@ -3957,8 +4014,8 @@ def test_deployment_mask_1_64_and_overflow_65_plus_offset_invariance() -> None:
                     AA_OP_LWW_BLIND, deployment_id=65, dbid=0, flags=0, hlc=now_hlc + 1,
                     shard_id=u65, origin_replid="2" * AA_REPLID_SIZE, origin_offset=10,
                 )
-                p65, _ = open_authenticated_aa_peer(n1, u65, peer_deployment_id=65, replid="1" * AA_REPLID_SIZE)
-                try:
+                with MockAAPeerServer(u65, peer_deployment_id=65, peer_replid="1" * AA_REPLID_SIZE) as p65:
+                    p65.attach(n1)
                     p65.send_raw(encode_resp("AAFRAME", f1, "SET", "or:a", "1"))
                     p65.send_raw(encode_resp("AAFRAME", f2, "SET", "or:b", "2"))
                     cap2.sock.settimeout(2.0)
@@ -3972,8 +4029,6 @@ def test_deployment_mask_1_64_and_overflow_65_plus_offset_invariance() -> None:
                             saw_orphan = True
                             break
                     assert saw_orphan, "R1 orphan re-emit for R65 missing seen_mask bit 0"
-                finally:
-                    p65.close()
         finally:
             cap2.close()
 
@@ -3990,7 +4045,10 @@ def test_deployment_mask_1_64_and_overflow_65_plus_offset_invariance() -> None:
                     hlc=hlc_pack(int(time.time() * 1000) + 10, 1),
                     shard_id=make_test_uuid(200), origin_offset=1, origin_replid="a" * AA_REPLID_SIZE,
                 )
-                assert c129.cmd("AAFRAME", hdr_cap, ov64, "SET", "cap:k", "val") == "OK"
+                with MockAAPeerServer(make_test_uuid(200), peer_deployment_id=200) as inj:
+                    inj.attach(n129)
+                    inj.send_frame("AAFRAME", hdr_cap, ov64, "SET", "cap:k", "val")
+                    wait_until(lambda: c129.cmd_str("GET", "cap:k") == "val", timeout=5.0, desc="cap:k applied")
                 for peer_sock, label in ((cap_low, "1..64 peer"), (cap_high, ">=65 peer")):
                     peer_sock.sock.settimeout(2.0)
                     rargs = peer_sock.read_reply()
@@ -4015,7 +4073,18 @@ def test_deployment_mask_1_64_and_overflow_65_plus_offset_invariance() -> None:
                 AA_OP_LWW_BLIND, deployment_id=2, dbid=0, flags=0, hlc=now_hlc,
                 shard_id=make_test_uuid(2), origin_replid="a" * 40, origin_offset=1, reserved=b"\x01\x00\x00",
             )
-            expect_resp_error(lambda: c1.cmd("AAFRAME", res_hdr, "SET", "r:bad", "1"), "reserved", "non-zero reserved[3]")
+            expect_resp_error(lambda: c1.cmd("AAFRAME", res_hdr, "SET", "r:bad", "1"), "NOPERM", "normal client non-zero reserved[3]")
+            with MockAAPeerServer(make_test_uuid(2), peer_deployment_id=2) as inj:
+                inj.attach(n1)
+                inj.send_frame("AAFRAME", res_hdr, "SET", "r:bad", "1")
+                ok_bar = pack_aaframe_hdr_v4(
+                    AA_OP_LWW_BLIND, deployment_id=2, dbid=0, flags=0, hlc=now_hlc + 5,
+                    shard_id=make_test_uuid(2), origin_replid="a" * 40, origin_offset=0,
+                )
+                inj.send_frame("AAFRAME", ok_bar, "SET", "r:bar", "ok")
+                wait_until(lambda: c1.cmd_str("GET", "r:bar") == "ok", timeout=5.0, desc="reserved[3] barrier")
+                assert c1.cmd("GET", "r:bad") is None
+                assert c1.cmd("AA", "PEER", "DEL", "127.0.0.1", inj.port) == "OK"
 
             for bad_ov in (
                 b"",
@@ -4029,13 +4098,12 @@ def test_deployment_mask_1_64_and_overflow_65_plus_offset_invariance() -> None:
                     AA_OP_LWW_BLIND, deployment_id=2, dbid=0, flags=AA_FLAG_HAS_DEPLOYMENT_OVERFLOW,
                     hlc=now_hlc + 1, shard_id=make_test_uuid(2), origin_replid="a" * 40, origin_offset=1,
                 )
-                with n1.client() as cb:
-                    cb.send_raw(encode_resp("AAFRAME", bh, bad_ov, "SET", "ov:bad", "1"))
-                    try:
-                        cb.read_reply()
-                        raise AssertionError(f"Expected close on malformed overflow len={len(bad_ov)}")
-                    except (ConnectionError, OSError):
-                        pass
+                with MockAAPeerServer(make_test_uuid(2), peer_deployment_id=2) as bad_inj:
+                    bad_inj.attach(n1)
+                    bad_inj.send_raw(encode_resp("AAFRAME", bh, bad_ov, "SET", "ov:bad", "1"))
+                    bad_inj.wait_closed(timeout=3.0)
+                    assert c1.cmd("AA", "PEER", "DEL", "127.0.0.1", bad_inj.port) == "OK"
+            assert c1.cmd("GET", "ov:bad") is None
 
     # Non-wire overflow inside AOF exits 1.
     with tempfile.TemporaryDirectory(prefix="valkey_aa_case_") as td:
@@ -4173,36 +4241,35 @@ def test_pncounter_128bit_and_overflow_e2e() -> None:
                 origin_replid="8" * 40,
                 origin_offset=1,
             )
-            assert c1.cmd("AAFRAME", ok_hdr, "pn:big", ok_delta) == "OK"
             expected_plus_7 = str(expected_u128 + 7)
-            assert c1.cmd_str("GET", "pn:big") == expected_plus_7
-            # Inject an overflowing v2 PN delta (INT128_MAX) -> server must fail closed cleanly.
-            over_val = (1 << 127) - 1
-            delta = struct.pack(
-                "<BB16sQHQQ",
-                5,  # PN_DELTA_OP_P_INT128
-                0,
-                over_val.to_bytes(16, "little"),
-                0,
-                0,
-                0,
-                0,
-            )
-            hdr = pack_aaframe_hdr_v4(
-                AA_OP_CRDT_DELTA,
-                deployment_id=9,
-                dbid=0,
-                flags=1 << 8,  # crdt_type_id = 1 (PN-Counter)
-                hlc=hlc_pack(int(time.time() * 1000) + 11, 1),
-                shard_id=make_test_uuid(9),
-                origin_replid="9" * 40,
-                origin_offset=1,
-            )
-            try:
-                reply = c1.cmd("AAFRAME", hdr, "pn:big", delta)
-                raise AssertionError(f"expected -ERR on overflow drop, got {reply!r}")
-            except RespError as exc:
-                assert "CRDT apply failed" in str(exc), f"unexpected overflow error: {exc}"
+            with MockAAPeerServer(make_test_uuid(8), peer_deployment_id=8, peer_replid="8" * 40) as inj:
+                inj.attach(n1)
+                inj.send_frame("AAFRAME", ok_hdr, "pn:big", ok_delta)
+                wait_until(lambda: c1.cmd_str("GET", "pn:big") == expected_plus_7, timeout=5.0, desc="pn:big +7 applied")
+                # Inject an overflowing v2 PN delta (INT128_MAX) -> server must fail closed and close peer link.
+                over_val = (1 << 127) - 1
+                delta = struct.pack(
+                    "<BB16sQHQQ",
+                    5,  # PN_DELTA_OP_P_INT128
+                    0,
+                    over_val.to_bytes(16, "little"),
+                    0,
+                    0,
+                    0,
+                    0,
+                )
+                hdr = pack_aaframe_hdr_v4(
+                    AA_OP_CRDT_DELTA,
+                    deployment_id=9,
+                    dbid=0,
+                    flags=1 << 8,  # crdt_type_id = 1 (PN-Counter)
+                    hlc=hlc_pack(int(time.time() * 1000) + 11, 1),
+                    shard_id=make_test_uuid(9),
+                    origin_replid="9" * 40,
+                    origin_offset=1,
+                )
+                inj.send_frame("AAFRAME", hdr, "pn:big", delta)
+                inj.wait_closed(timeout=3.0)
             assert c1.cmd_str("GET", "pn:big") == expected_plus_7, "overflow wrapped or corrupted PN-Counter"
 
 # --- test_sticky_zombie_fence_and_crdt_borrow_gate (edddfdcf7:tests/aa/run_aa_tests.py:L1916-L2048) ---
@@ -4212,14 +4279,23 @@ def test_sticky_zombie_fence_and_crdt_borrow_gate() -> None:
     # only via AA RESET-LINEAGE FORCE.
     with tempfile.TemporaryDirectory(prefix="valkey_aa_case_") as td:
         d = Path(td)
-        n1 = ValkeyNode(data_dir=d, deployment_id=1)
+        n1 = ValkeyNode(data_dir=d, deployment_id=1, extra_args=["--enable-protected-configs", "yes"])
         try:
             n1.start()
             with n1.client() as c, n1.client() as peer:
                 info1 = c.aa_info()
                 r1 = info1["aa_origin_replid"]
                 u1 = info1["aa_shard_id"]
+                # Plaintext self-shard zombie-fence requires aa-peer-user under NEW-S1.
                 replconf_aa_handshake(peer, u1, 1)
+                expect_resp_error(
+                    lambda: peer.cmd("PSYNC_AA", u1, r1, "5", "0"),
+                    "NOPERM",
+                    "plaintext self-shard PSYNC_AA without aa-peer-user",
+                )
+                assert c.cmd("CONFIG", "SET", "aa-peer-user", "aap") == "OK"
+                assert c.cmd("ACL", "SETUSER", "aap", "on", ">aappass", "+@all") == "OK"
+                assert peer.cmd("AUTH", "aap", "aappass") == "OK"
                 peer.send_raw(encode_resp("PSYNC_AA", u1, r1, "5", "0"))
                 raw_reply = peer.read_line().decode("utf-8")
                 assert raw_reply.startswith("-AAFENCED_ZOMBIE "), f"expected raw -AAFENCED_ZOMBIE, got {raw_reply!r}"
@@ -4327,7 +4403,10 @@ def test_sticky_zombie_fence_and_crdt_borrow_gate() -> None:
                 AA_OP_LWW_BLIND, deployment_id=2, dbid=0, flags=0, hlc=ahead, shard_id=make_test_uuid(2),
                 origin_replid="d" * 40, origin_offset=1,
             )
-            assert c.cmd("AAFRAME", hdr, "SET", "bc:fut", "1") == "OK"
+            with MockAAPeerServer(make_test_uuid(2), peer_deployment_id=2) as inj:
+                inj.attach(n1)
+                inj.send_frame("AAFRAME", hdr, "SET", "bc:fut", "1")
+                wait_until(lambda: c.cmd_str("GET", "bc:fut") == "1", timeout=5.0, desc="bc:fut applied")
             expect_resp_error(lambda: c.cmd("INCRBY", "bc", "5"), "borrow budget", "CRDT INCRBY borrow gate")
             expect_resp_error(lambda: c.cmd("SADD", "bs", "x"), "borrow budget", "CRDT SADD borrow gate")
             expect_resp_error(lambda: c.cmd("HSET", "bh", "f", "v"), "borrow budget", "CRDT HSET borrow gate")
@@ -4365,55 +4444,66 @@ def test_orset_concurrent_srem_vs_del_and_del_deployment() -> None:
                 AA_OP_TOMBSTONE, deployment_id=3, dbid=0, flags=0, hlc=tie_hlc, shard_id=make_test_uuid(3),
                 origin_replid="3" * 40, origin_offset=10,
             )
-            c1.cmd("AAFRAME", tomb_hdr, "DEL", "os:k")
-            c2.cmd("AAFRAME", tomb_hdr, "DEL", "os:k")
-            assert c1.cmd("SMEMBERS", "os:k") == []
-            assert c2.cmd("SMEMBERS", "os:k") == []
-            # Re-add after reset and verify clean convergence.
-            c1.cmd("SADD", "os:k", "reborn")
-            wait_until(lambda: c2.cmd_str("SMEMBERS", "os:k") == ["reborn"], timeout=6.0, desc="post-DEL re-add")
+            with (
+                MockAAPeerServer(make_test_uuid(3), peer_deployment_id=3) as inj1,
+                MockAAPeerServer(make_test_uuid(3), peer_deployment_id=3) as inj2,
+            ):
+                inj1.attach(n1)
+                inj2.attach(n2)
+                inj1.send_frame("AAFRAME", tomb_hdr, "DEL", "os:k")
+                inj2.send_frame("AAFRAME", tomb_hdr, "DEL", "os:k")
+                wait_until(
+                    lambda: c1.cmd("SMEMBERS", "os:k") == [] and c2.cmd("SMEMBERS", "os:k") == [],
+                    timeout=5.0,
+                    desc="OR-Set tombstone reset",
+                )
+                # Re-add after reset and verify clean convergence.
+                c1.cmd("SADD", "os:k", "reborn")
+                wait_until(lambda: c2.cmd_str("SMEMBERS", "os:k") == ["reborn"], timeout=6.0, desc="post-DEL re-add")
 
-            # Out-of-order ORSET_DELTA_REM_V2 (opcode 4) arriving before matching ADD_V2 (opcode 3)
-            # must preserve (dot_hlc, dot_deployment, dot_epoch, dot_replid_tag) and prevent resurrection.
-            dot_hlc = hlc_pack(int(time.time() * 1000) + 40, 2)
-            dot_orig = 5
-            dot_epoch = 7
-            dot_replid = "5" * AA_REPLID_SIZE
-            dot_tag = fnv1a64(dot_replid.encode("ascii"))
-            mem = b"late_m"
-            rem_delta = (
-                struct.pack("<BQH", 4, 0, 0)
-                + uleb128(1)
-                + len_bytes(mem)
-                + uleb128(1)
-                + struct.pack("<QHQQ", dot_hlc, dot_orig, dot_epoch, dot_tag)
-            )
-            add_delta = struct.pack("<BQH", 3, 0, 0) + uleb128(1) + len_bytes(mem)
-            rem_hdr = pack_aaframe_hdr_v4(
-                AA_OP_CRDT_DELTA,
-                deployment_id=dot_orig,
-                dbid=0,
-                flags=2 << 8,  # CRDT_TYPE_ORSET
-                hlc=dot_hlc + 1,
-                shard_id=make_test_uuid(dot_orig),
-                failover_epoch=dot_epoch,
-                origin_offset=100,
-                origin_replid=dot_replid,
-            )
-            add_hdr = pack_aaframe_hdr_v4(
-                AA_OP_CRDT_DELTA,
-                deployment_id=dot_orig,
-                dbid=0,
-                flags=2 << 8,  # CRDT_TYPE_ORSET
-                hlc=dot_hlc,
-                shard_id=make_test_uuid(dot_orig),
-                failover_epoch=dot_epoch,
-                origin_offset=99,
-                origin_replid=dot_replid,
-            )
-            assert c1.cmd("AAFRAME", rem_hdr, "os:ooo", rem_delta) == "OK"
-            assert c1.cmd("AAFRAME", add_hdr, "os:ooo", add_delta) == "OK"
-            assert "late_m" not in c1.cmd_str("SMEMBERS", "os:ooo"), "out-of-order REM_V2 resurrected member"
+                # Out-of-order ORSET_DELTA_REM_V2 (opcode 4) arriving before matching ADD_V2 (opcode 3)
+                # must preserve (dot_hlc, dot_deployment, dot_epoch, dot_replid_tag) and prevent resurrection.
+                dot_hlc = hlc_pack(int(time.time() * 1000) + 40, 2)
+                dot_orig = 5
+                dot_epoch = 7
+                dot_replid = "5" * AA_REPLID_SIZE
+                dot_tag = fnv1a64(dot_replid.encode("ascii"))
+                mem = b"late_m"
+                rem_delta = (
+                    struct.pack("<BQH", 4, 0, 0)
+                    + uleb128(1)
+                    + len_bytes(mem)
+                    + uleb128(1)
+                    + struct.pack("<QHQQ", dot_hlc, dot_orig, dot_epoch, dot_tag)
+                )
+                add_delta = struct.pack("<BQH", 3, 0, 0) + uleb128(1) + len_bytes(mem)
+                rem_hdr = pack_aaframe_hdr_v4(
+                    AA_OP_CRDT_DELTA,
+                    deployment_id=dot_orig,
+                    dbid=0,
+                    flags=2 << 8,  # CRDT_TYPE_ORSET
+                    hlc=dot_hlc + 1,
+                    shard_id=make_test_uuid(dot_orig),
+                    failover_epoch=dot_epoch,
+                    origin_offset=100,
+                    origin_replid=dot_replid,
+                )
+                add_hdr = pack_aaframe_hdr_v4(
+                    AA_OP_CRDT_DELTA,
+                    deployment_id=dot_orig,
+                    dbid=0,
+                    flags=2 << 8,  # CRDT_TYPE_ORSET
+                    hlc=dot_hlc,
+                    shard_id=make_test_uuid(dot_orig),
+                    failover_epoch=dot_epoch,
+                    origin_offset=99,
+                    origin_replid=dot_replid,
+                )
+                fr0 = int(c1.aa_info()["frames_recv_total"])
+                inj1.send_frame("AAFRAME", rem_hdr, "os:ooo", rem_delta)
+                inj1.send_frame("AAFRAME", add_hdr, "os:ooo", add_delta)
+                wait_until(lambda: int(c1.aa_info()["frames_recv_total"]) >= fr0 + 2, timeout=5.0, desc="os:ooo frames applied")
+                assert "late_m" not in c1.cmd_str("SMEMBERS", "os:ooo"), "out-of-order REM_V2 resurrected member"
 
 
 def _encode_uleb128(val: int) -> bytes:
@@ -4457,10 +4547,24 @@ def test_hash_equal_hlc_reset_tiebreak_and_hsetex() -> None:
                 AA_OP_TOMBSTONE, deployment_id=4, dbid=0, flags=0, hlc=tie_hlc, shard_id=make_test_uuid(4),
                 origin_replid="4" * 40, origin_offset=20,
             )
-            assert c1.cmd("AAFRAME", tomb_o4, "DEL", "hs:k") == "OK"
-            assert c1.cmd("AAFRAME", tomb_o3, "DEL", "hs:k") == "OK"
-            assert c2.cmd("AAFRAME", tomb_o3, "DEL", "hs:k") == "OK"
-            assert c2.cmd("AAFRAME", tomb_o4, "DEL", "hs:k") == "OK"
+            with (
+                MockAAPeerServer(make_test_uuid(255), peer_deployment_id=255) as inj1,
+                MockAAPeerServer(make_test_uuid(256), peer_deployment_id=256) as inj2,
+            ):
+                inj1.attach(n1)
+                inj2.attach(n2)
+                fr1 = int(c1.aa_info()["frames_recv_total"])
+                fr2 = int(c2.aa_info()["frames_recv_total"])
+                inj1.send_frame("AAFRAME", tomb_o4, "DEL", "hs:k")
+                inj1.send_frame("AAFRAME", tomb_o3, "DEL", "hs:k")
+                inj2.send_frame("AAFRAME", tomb_o3, "DEL", "hs:k")
+                inj2.send_frame("AAFRAME", tomb_o4, "DEL", "hs:k")
+                wait_until(
+                    lambda: int(c1.aa_info()["frames_recv_total"]) >= fr1 + 2
+                    and int(c2.aa_info()["frames_recv_total"]) >= fr2 + 2,
+                    timeout=5.0,
+                    desc="hs:k equal-HLC tombstones applied",
+                )
             assert c1.cmd("HGETALL", "hs:k") == []
             assert c2.cmd("HGETALL", "hs:k") == []
             m1 = c1.cmd_str("AA", "META", "hs:k")
@@ -4551,7 +4655,11 @@ def test_hash_pn_base_and_archive() -> None:
                 origin_replid=c1.aa_info()["aa_origin_replid"],
                 origin_offset=99999,
             )
-            assert c2.cmd("AAFRAME", h_hdr, "hpn:k", h_payload) == "OK"
+            with MockAAPeerServer(make_test_uuid(257), peer_deployment_id=257) as inj:
+                inj.attach(n2)
+                fr0 = int(c2.aa_info()["frames_recv_total"])
+                inj.send_frame("AAFRAME", h_hdr, "hpn:k", h_payload)
+                wait_until(lambda: int(c2.aa_info()["frames_recv_total"]) > fr0, timeout=5.0, desc="hash OP_ARCHIVE applied")
             meta_after = c2.cmd_str("AA", "META", "hpn:k")
             hlc_after = int(meta_after.split("hlc=", 1)[1].split(" ", 1)[0])
             assert hlc_after == hlc_before, f"Hash OP_ARCHIVE bumped whole-key hlc: {hlc_before} -> {hlc_after}"
@@ -4825,36 +4933,46 @@ def test_same_deployment_tiebreak_3deployment_convergence() -> None:
             origin_replid="2" * AA_REPLID_SIZE, origin_offset=2,
         )
         with r2.client() as c2, r3.client() as c3:
-            # Opposite arrival order for equal-length "alpha" vs "bravo" at (tie_hlc, deployment_id=1) -> "bravo" wins.
-            assert c2.cmd("AAFRAME", h_a, "SET", "tie:str", "alpha") == "OK"
-            assert c2.cmd("AAFRAME", h_b, "SET", "tie:str", "bravo") == "OK"
-            assert c3.cmd("AAFRAME", h_b, "SET", "tie:str", "bravo") == "OK"
-            assert c3.cmd("AAFRAME", h_a, "SET", "tie:str", "alpha") == "OK"
-            assert c2.cmd_str("GET", "tie:str") == "bravo"
-            assert c3.cmd_str("GET", "tie:str") == "bravo"
+            with (
+                MockAAPeerServer(make_test_uuid(258), peer_deployment_id=258) as inj2,
+                MockAAPeerServer(make_test_uuid(259), peer_deployment_id=259) as inj3,
+            ):
+                inj2.attach(r2)
+                inj3.attach(r3)
+                # Opposite arrival order for equal-length "alpha" vs "bravo" at (tie_hlc, deployment_id=1) -> "bravo" wins.
+                inj2.send_frame("AAFRAME", h_a, "SET", "tie:str", "alpha")
+                inj2.send_frame("AAFRAME", h_b, "SET", "tie:str", "bravo")
+                inj3.send_frame("AAFRAME", h_b, "SET", "tie:str", "bravo")
+                inj3.send_frame("AAFRAME", h_a, "SET", "tie:str", "alpha")
 
-            # Opposite arrival order for SET vs DEL at (tie_hlc, deployment_id=1) -> DEL wins!
-            assert c2.cmd("AAFRAME", h_a, "SET", "tie:del", "alive") == "OK"
-            assert c2.cmd("AAFRAME", h_tomb, "DEL", "tie:del") == "OK"
-            assert c3.cmd("AAFRAME", h_tomb, "DEL", "tie:del") == "OK"
-            assert c3.cmd("AAFRAME", h_a, "SET", "tie:del", "alive") == "OK"
-            assert c2.cmd("GET", "tie:del") is None
-            assert c3.cmd("GET", "tie:del") is None
-            assert c2.cmd_str("AA", "META", "tie:del").startswith("tombstone ")
-            assert c3.cmd_str("AA", "META", "tie:del").startswith("tombstone ")
+                # Opposite arrival order for SET vs DEL at (tie_hlc, deployment_id=1) -> DEL wins!
+                inj2.send_frame("AAFRAME", h_a, "SET", "tie:del", "alive")
+                inj2.send_frame("AAFRAME", h_tomb, "DEL", "tie:del")
+                inj3.send_frame("AAFRAME", h_tomb, "DEL", "tie:del")
+                inj3.send_frame("AAFRAME", h_a, "SET", "tie:del", "alive")
 
-            # Opposite arrival order for CRDT PN-Counter vs live SET at (tie_hlc, deployment_id=1) -> CRDT wins!
-            pn_delta = struct.pack("<BB16sQHQQ", 5, 0, (42).to_bytes(16, "little"), 0, 0, 0, 0)
-            h_crdt = pack_aaframe_hdr_v4(
-                AA_OP_CRDT_DELTA, deployment_id=1, dbid=0, flags=(1 << AA_FLAG_CRDT_TYPE_SHIFT),
-                hlc=tie_hlc, shard_id=u1b, origin_replid="2" * AA_REPLID_SIZE, origin_offset=3,
-            )
-            assert c2.cmd("AAFRAME", h_a, "SET", "tie:crdt", "plain") == "OK"
-            assert c2.cmd("AAFRAME", h_crdt, "tie:crdt", pn_delta) == "OK"
-            assert c3.cmd("AAFRAME", h_crdt, "tie:crdt", pn_delta) == "OK"
-            assert c3.cmd("AAFRAME", h_a, "SET", "tie:crdt", "plain") == "OK"
-            assert c2.cmd_str("GET", "tie:crdt") == "42"
-            assert c3.cmd_str("GET", "tie:crdt") == "42"
+                # Opposite arrival order for CRDT PN-Counter vs live SET at (tie_hlc, deployment_id=1) -> CRDT wins!
+                pn_delta = struct.pack("<BB16sQHQQ", 5, 0, (42).to_bytes(16, "little"), 0, 0, 0, 0)
+                h_crdt = pack_aaframe_hdr_v4(
+                    AA_OP_CRDT_DELTA, deployment_id=1, dbid=0, flags=(1 << AA_FLAG_CRDT_TYPE_SHIFT),
+                    hlc=tie_hlc, shard_id=u1b, origin_replid="2" * AA_REPLID_SIZE, origin_offset=3,
+                )
+                inj2.send_frame("AAFRAME", h_a, "SET", "tie:crdt", "plain")
+                inj2.send_frame("AAFRAME", h_crdt, "tie:crdt", pn_delta)
+                inj3.send_frame("AAFRAME", h_crdt, "tie:crdt", pn_delta)
+                inj3.send_frame("AAFRAME", h_a, "SET", "tie:crdt", "plain")
+                wait_until(
+                    lambda: c2.cmd_str("GET", "tie:str") == "bravo"
+                    and c3.cmd_str("GET", "tie:str") == "bravo"
+                    and c2.cmd("GET", "tie:del") is None
+                    and c3.cmd("GET", "tie:del") is None
+                    and c2.cmd_str("AA", "META", "tie:del").startswith("tombstone ")
+                    and c3.cmd_str("AA", "META", "tie:del").startswith("tombstone ")
+                    and c2.cmd_str("GET", "tie:crdt") == "42"
+                    and c3.cmd_str("GET", "tie:crdt") == "42",
+                    timeout=5.0,
+                    desc="same-deployment equal-HLC tie-breaks",
+                )
 
             assert int(c2.aa_info()["same_deployment_tie_total"]) >= 1
             assert int(c2.aa_info()["same_region_tie_total"]) >= 1
@@ -4902,25 +5020,40 @@ def test_mixed_type_set_crdt_convergence() -> None:
         h_pn_set = mk_hdr(AA_OP_LWW_BLIND, 2, base + 10, u2, "2", 2)
 
         with r_live.client() as cl, r_sync.client() as cs, r_set.client() as cr:
-            # r_live applies losing SET via live AAFRAME after CRDT writes.
-            assert cl.cmd("AAFRAME", h_s_x, "mt:s", add_x) == "OK"
-            assert cl.cmd("AAFRAME", h_s_y, "mt:s", add_y) == "OK"
-            assert sorted(cl.cmd_str("SMEMBERS", "mt:s")) == ["x", "y"]
-            assert cl.cmd("AAFRAME", h_s_set, "SET", "mt:s", "old") == "OK"
-            assert cl.cmd_str("SMEMBERS", "mt:s") == ["y"], "live AAFRAME failed to reset OR-Set at losing SET hlc"
+            with (
+                MockAAPeerServer(make_test_uuid(260), peer_deployment_id=260) as il,
+                MockAAPeerServer(make_test_uuid(261), peer_deployment_id=261) as isy,
+                MockAAPeerServer(make_test_uuid(262), peer_deployment_id=262) as ir,
+            ):
+                il.attach(r_live)
+                isy.attach(r_sync)
+                ir.attach(r_set)
+                # r_live applies losing SET via live AAFRAME after CRDT writes.
+                il.send_frame("AAFRAME", h_s_x, "mt:s", add_x)
+                il.send_frame("AAFRAME", h_s_y, "mt:s", add_y)
+                wait_until(lambda: sorted(cl.cmd_str("SMEMBERS", "mt:s")) == ["x", "y"], timeout=5.0, desc="mt:s xy")
+                il.send_frame("AAFRAME", h_s_set, "SET", "mt:s", "old")
+                wait_until(lambda: cl.cmd_str("SMEMBERS", "mt:s") == ["y"], timeout=5.0, desc="live AAFRAME reset OR-Set")
 
-            assert cl.cmd("AAFRAME", h_pn_state, "mt:pn", pn_state) == "OK"
-            assert cl.cmd_str("GET", "mt:pn") == "105"
-            assert cl.cmd("AAFRAME", h_pn_set, "SET", "mt:pn", "old") == "OK"
-            assert cl.cmd_str("GET", "mt:pn") == "5", "live AAFRAME failed to reset PN base at losing SET hlc"
+                il.send_frame("AAFRAME", h_pn_state, "mt:pn", pn_state)
+                wait_until(lambda: cl.cmd_str("GET", "mt:pn") == "105", timeout=5.0, desc="mt:pn 105")
+                il.send_frame("AAFRAME", h_pn_set, "SET", "mt:pn", "old")
+                wait_until(lambda: cl.cmd_str("GET", "mt:pn") == "5", timeout=5.0, desc="live AAFRAME reset PN base")
 
-            # r_sync holds CRDTs and receives losing SETs via FULLSYNC_AA (aaMergeRdbEntry).
-            assert cs.cmd("AAFRAME", h_s_x, "mt:s", add_x) == "OK"
-            assert cs.cmd("AAFRAME", h_s_y, "mt:s", add_y) == "OK"
-            assert cs.cmd("AAFRAME", h_pn_state, "mt:pn", pn_state) == "OK"
-            assert cs.cmd_str("GET", "mt:pn") == "105"
-            assert cr.cmd("AAFRAME", h_s_set, "SET", "mt:s", "old") == "OK"
-            assert cr.cmd("AAFRAME", h_pn_set, "SET", "mt:pn", "old") == "OK"
+                # r_sync holds CRDTs and receives losing SETs via FULLSYNC_AA (aaMergeRdbEntry).
+                isy.send_frame("AAFRAME", h_s_x, "mt:s", add_x)
+                isy.send_frame("AAFRAME", h_s_y, "mt:s", add_y)
+                isy.send_frame("AAFRAME", h_pn_state, "mt:pn", pn_state)
+                ir.send_frame("AAFRAME", h_s_set, "SET", "mt:s", "old")
+                ir.send_frame("AAFRAME", h_pn_set, "SET", "mt:pn", "old")
+                wait_until(
+                    lambda: cs.cmd_str("GET", "mt:pn") == "105"
+                    and sorted(cs.cmd_str("SMEMBERS", "mt:s")) == ["x", "y"]
+                    and cr.cmd_str("GET", "mt:s") == "old"
+                    and cr.cmd_str("GET", "mt:pn") == "old",
+                    timeout=5.0,
+                    desc="r_sync and r_set seeded",
+                )
 
             u_rset = r_set.fetch_shard_id()
             assert cs.cmd("AA", "PEER", "ADD", "127.0.0.1", r_set.port, u_rset) == "OK"
@@ -5008,107 +5141,131 @@ def test_retired_writer_maintenance_vs_stale_and_bad_e2e() -> None:
 
             wait_until(_try_retire, timeout=3.0, desc="AA STREAM RETIRE p4")
 
-            def _send(client, op, cid, key, payload, hlc, dep, sid, replid, off):
-                h = pack_aaframe_hdr_v4(
-                    op_type=op, dbid=0, flags=(cid << 8), hlc=hlc,
-                    deployment_id=dep, shard_id=sid, seen_mask=deployment_mask_bit(dep),
-                    origin_offset=off, origin_replid=replid,
+            with MockAAPeerServer(make_test_uuid(263), peer_deployment_id=263) as inj1, \
+                 MockAAPeerServer(make_test_uuid(264), peer_deployment_id=264) as inj3:
+                inj1.attach(n1)
+                inj3.attach(n3)
+                now_ms = int(time.time() * 1000)
+
+                def _send_wait(peer, client, op, cid, key, payload, hlc, dep, sid, replid, off):
+                    fr0 = int(client.aa_info()["frames_recv_total"])
+                    h = pack_aaframe_hdr_v4(
+                        op_type=op, dbid=0, flags=(cid << 8), hlc=hlc,
+                        deployment_id=dep, shard_id=sid, seen_mask=deployment_mask_bit(dep),
+                        origin_offset=off, origin_replid=replid,
+                    )
+                    peer.send_frame("AAFRAME", h, key, payload)
+                    wait_until(lambda: int(client.aa_info()["frames_recv_total"]) > fr0, timeout=5.0, desc=f"frame {key} processed")
+
+                clash_before = int(c1.aa_info()["type_clash_total"])
+                # MAINT-01: valid 78 B PN OP_ARCHIVE from retired stream p4 folds cleanly without meta/TTL/clash drift.
+                arch_pn = _pack_pn_archive_78(0, 0, 4, 1, 0x4444, 7, 0, hlc_pack(now_ms + 10, 1), hlc_pack(now_ms + 20, 1), 0)
+                _send_wait(inj1, c1, AA_OP_CRDT_DELTA, 1, "pn", arch_pn, hlc_pack(now_ms + 20, 1), 4, p4_sid, p4_replid, 1)
+                assert c1.cmd_str("GET", "pn") == "17"
+                assert c1.cmd_str("AA", "META", "pn") == meta_pn_before
+                assert c1.cmd("PTTL", "pn") > 0
+
+                # MAINT-02: Hash-wrapped 78 B OP_ARCHIVE (0x13) from retired stream p4 folds live HF_PN,
+                # skips listpack hash and missing key without resurrection.
+                hash_arch = struct.pack("<BQH", 0x13, 0, 0) + _encode_uleb128(3) + b"cnt" + _encode_uleb128(78) + arch_pn
+                _send_wait(inj1, c1, AA_OP_CRDT_DELTA, 3, "hh", hash_arch, hlc_pack(now_ms + 21, 1), 4, p4_sid, p4_replid, 2)
+                assert c1.cmd_str("HGET", "hh", "cnt") == "12"
+                assert c1.cmd_str("AA", "META", "hh") == meta_hh_before
+                assert c1.cmd("PTTL", "hh") > 0
+                _send_wait(inj1, c1, AA_OP_CRDT_DELTA, 3, "lp", hash_arch, hlc_pack(now_ms + 22, 1), 4, p4_sid, p4_replid, 3)
+                assert c1.cmd_str("HGET", "lp", "f") == "v"
+                _send_wait(inj1, c1, AA_OP_CRDT_DELTA, 3, "missing_hh", hash_arch, hlc_pack(now_ms + 23, 1), 4, p4_sid, p4_replid, 4)
+                assert c1.cmd("EXISTS", "missing_hh") == 0
+                assert int(c1.aa_info()["type_clash_total"]) == clash_before
+
+                # STALE-01: create gone_pn, delete via AA_OP_TOMBSTONE at T_del, then send ordinary PN
+                # deltas from retired stream p4 at both < T_del and > T_del; neither may revive gone_pn.
+                stale_ms = int(time.time() * 1000)
+                assert c1.cmd("INCRBY", "gone_pn", "5") == 5
+                t_gone_del = hlc_pack(stale_ms + 200, 1)
+                h_gone_del = pack_aaframe_hdr_v4(
+                    op_type=AA_OP_TOMBSTONE, dbid=0, flags=0, hlc=t_gone_del,
+                    deployment_id=2, shard_id=p2_sid, seen_mask=deployment_mask_bit(2),
+                    origin_offset=1, origin_replid=p2_replid,
                 )
-                return client.cmd_str("AAFRAME", h, key, payload)
+                fr_gd = int(c1.aa_info()["frames_recv_total"])
+                inj1.send_frame("AAFRAME", h_gone_del, "DEL", "gone_pn")
+                wait_until(lambda: int(c1.aa_info()["frames_recv_total"]) > fr_gd, timeout=5.0, desc="gone_pn DEL")
+                assert c1.cmd("EXISTS", "gone_pn") == 0
+                lost_before = int(c1.aa_info()["lww_remote_lost_total"])
+                stale_pn_before = struct.pack("<BBQQQHQQ", 5, 0, 99, 0, 0, 0, 1, 0x4444)
+                assert len(stale_pn_before) == 44
+                _send_wait(inj1, c1, AA_OP_CRDT_DELTA, 1, "gone_pn", stale_pn_before, hlc_pack(stale_ms + 150, 1), 4, p4_sid, p4_replid, 5)
+                assert c1.cmd("EXISTS", "gone_pn") == 0
+                stale_pn_after = struct.pack("<BBQQQHQQ", 5, 0, 77, 0, 0, 0, 1, 0x4444)
+                _send_wait(inj1, c1, AA_OP_CRDT_DELTA, 1, "gone_pn", stale_pn_after, hlc_pack(stale_ms + 300, 1), 4, p4_sid, p4_replid, 6)
+                assert c1.cmd("EXISTS", "gone_pn") == 0
+                assert int(c1.aa_info()["lww_remote_lost_total"]) >= lost_before + 2
 
-            clash_before = int(c1.aa_info()["type_clash_total"])
-            # MAINT-01: valid 78 B PN OP_ARCHIVE from retired stream p4 folds cleanly without meta/TTL/clash drift.
-            arch_pn = _pack_pn_archive_78(0, 0, 4, 1, 0x4444, 7, 0, hlc_pack(now_ms + 10, 1), hlc_pack(now_ms + 20, 1), 0)
-            assert _send(c1, AA_OP_CRDT_DELTA, 1, "pn", arch_pn, hlc_pack(now_ms + 20, 1), 4, p4_sid, p4_replid, 1) == "OK"
-            assert c1.cmd_str("GET", "pn") == "17"
-            assert c1.cmd_str("AA", "META", "pn") == meta_pn_before
-            assert c1.cmd("PTTL", "pn") > 0
+                # BAD-01/02/03/05: spoofed, truncated, trailing, is_float=2, Hash trailing/nested, unknown id=255.
+                vr_bad_before = c1.aa_info()["v_repl2"]
+                bad_cases = [
+                    (1, b"\x07garbage"),
+                    (1, arch_pn[:77]),
+                    (1, arch_pn + b"\x00"),
+                    (1, arch_pn[:77] + b"\x02"),
+                    (3, hash_arch + b"\x00"),
+                    (3, struct.pack("<BQH", 0x13, 0, 0) + _encode_uleb128(3) + b"cnt" + _encode_uleb128(len(hash_arch)) + hash_arch),
+                    (255, b"opaque"),
+                ]
+                for cid, bad_payload in bad_cases:
+                    with MockAAPeerServer(make_test_uuid(265), peer_deployment_id=265) as bad_inj:
+                        bad_inj.attach(n1)
+                        hb = pack_aaframe_hdr_v4(
+                            op_type=AA_OP_CRDT_DELTA, dbid=0, flags=(cid << 8), hlc=hlc_pack(now_ms + 40, 1),
+                            deployment_id=4, shard_id=p4_sid, seen_mask=deployment_mask_bit(4),
+                            origin_offset=7, origin_replid=p4_replid,
+                        )
+                        bad_inj.send_frame("AAFRAME", hb, "pn", bad_payload)
+                        bad_inj.wait_closed(timeout=3.0)
+                        assert c1.cmd("AA", "PEER", "DEL", "127.0.0.1", bad_inj.port) == "OK"
+                vr_bad_after = parse_v_repl2(c1.aa_info()["v_repl2"])
+                vr_bad_pre = parse_v_repl2(vr_bad_before)
+                assert vr_bad_after.get(p4_sid) == vr_bad_pre.get(p4_sid)
+                assert vr_bad_after.get(p2_sid) == vr_bad_pre.get(p2_sid)
 
-            # MAINT-02: Hash-wrapped 78 B OP_ARCHIVE (0x13) from retired stream p4 folds live HF_PN,
-            # skips listpack hash and missing key without resurrection.
-            hash_arch = struct.pack("<BQH", 0x13, 0, 0) + _encode_uleb128(3) + b"cnt" + _encode_uleb128(78) + arch_pn
-            assert _send(c1, AA_OP_CRDT_DELTA, 3, "hh", hash_arch, hlc_pack(now_ms + 21, 1), 4, p4_sid, p4_replid, 2) == "OK"
-            assert c1.cmd_str("HGET", "hh", "cnt") == "12"
-            assert c1.cmd_str("AA", "META", "hh") == meta_hh_before
-            assert c1.cmd("PTTL", "hh") > 0
-            assert _send(c1, AA_OP_CRDT_DELTA, 3, "lp", hash_arch, hlc_pack(now_ms + 22, 1), 4, p4_sid, p4_replid, 3) == "OK"
-            assert c1.cmd_str("HGET", "lp", "f") == "v"
-            assert _send(c1, AA_OP_CRDT_DELTA, 3, "missing_hh", hash_arch, hlc_pack(now_ms + 23, 1), 4, p4_sid, p4_replid, 4) == "OK"
-            assert c1.cmd("EXISTS", "missing_hh") == 0
-            assert int(c1.aa_info()["type_clash_total"]) == clash_before
-
-            # STALE-01: create gone_pn, delete via AA_OP_TOMBSTONE at T_del, then send ordinary PN
-            # deltas from retired stream p4 at both < T_del and > T_del; neither may revive gone_pn.
-            assert c1.cmd("INCRBY", "gone_pn", "5") == 5
-            t_gone_del = hlc_pack(now_ms + 25, 1)
-            h_gone_del = pack_aaframe_hdr_v4(
-                op_type=AA_OP_TOMBSTONE, dbid=0, flags=0, hlc=t_gone_del,
-                deployment_id=2, shard_id=p2_sid, seen_mask=deployment_mask_bit(2),
-                origin_offset=1, origin_replid=p2_replid,
-            )
-            assert c1.cmd_str("AAFRAME", h_gone_del, "DEL", "gone_pn") == "OK"
-            assert c1.cmd("EXISTS", "gone_pn") == 0
-            lost_before = int(c1.aa_info()["lww_remote_lost_total"])
-            stale_pn_before = struct.pack("<BBQQQHQQ", 5, 0, 99, 0, 0, 0, 1, 0x4444)
-            assert len(stale_pn_before) == 44
-            assert _send(c1, AA_OP_CRDT_DELTA, 1, "gone_pn", stale_pn_before, hlc_pack(now_ms + 20, 1), 4, p4_sid, p4_replid, 5) == "OK"
-            assert c1.cmd("EXISTS", "gone_pn") == 0
-            stale_pn_after = struct.pack("<BBQQQHQQ", 5, 0, 77, 0, 0, 0, 1, 0x4444)
-            assert _send(c1, AA_OP_CRDT_DELTA, 1, "gone_pn", stale_pn_after, hlc_pack(now_ms + 30, 1), 4, p4_sid, p4_replid, 6) == "OK"
-            assert c1.cmd("EXISTS", "gone_pn") == 0
-            assert int(c1.aa_info()["lww_remote_lost_total"]) >= lost_before + 2
-
-            # BAD-01/02/03/05: spoofed, truncated, trailing, is_float=2, Hash trailing/nested, unknown id=255.
-            vr_bad_before = c1.aa_info()["v_repl2"]
-            bad_cases = [
-                (1, b"\x07garbage"),
-                (1, arch_pn[:77]),
-                (1, arch_pn + b"\x00"),
-                (1, arch_pn[:77] + b"\x02"),
-                (3, hash_arch + b"\x00"),
-                (3, struct.pack("<BQH", 0x13, 0, 0) + _encode_uleb128(3) + b"cnt" + _encode_uleb128(len(hash_arch)) + hash_arch),
-                (255, b"opaque"),
-            ]
-            for cid, bad_payload in bad_cases:
-                expect_resp_error(
-                    lambda ci=cid, bp=bad_payload: _send(c1, AA_OP_CRDT_DELTA, ci, "pn", bp, hlc_pack(now_ms + 40, 1), 4, p4_sid, p4_replid, 7),
-                    "",
-                    f"reject bad payload cid={cid} len={len(bad_payload)}",
+                # N2 (3-node OP_ARCHIVE-vs-DEL retry):
+                n2_ms = int(time.time() * 1000)
+                t_del = hlc_pack(n2_ms + 500, 1)
+                t_fold = hlc_pack(n2_ms + 600, 1)
+                assert c3.cmd("INCRBY", "rkey", "10") == 10
+                n1_sid = self_sid
+                n1_replid = f"{1:040x}"
+                fwd_arch = _pack_pn_archive_78(t_del, 2, 1, 1, 0x1111, 9, 0, t_del + 1, t_fold, 0)
+                with MockAAPeerServer(make_test_uuid(266), peer_deployment_id=266) as fwd_inj:
+                    fwd_inj.attach(n3)
+                    hf = pack_aaframe_hdr_v4(
+                        op_type=AA_OP_CRDT_DELTA, dbid=0, flags=(1 << 8), hlc=t_fold,
+                        deployment_id=1, shard_id=n1_sid, seen_mask=deployment_mask_bit(1),
+                        origin_offset=1, origin_replid=n1_replid,
+                    )
+                    fwd_inj.send_frame("AAFRAME", hf, "rkey", fwd_arch)
+                    fwd_inj.wait_closed(timeout=3.0)
+                    assert c3.cmd("AA", "PEER", "DEL", "127.0.0.1", fwd_inj.port) == "OK"
+                vr_n2_after = parse_v_repl2(c3.aa_info()["v_repl2"])
+                assert n1_sid not in vr_n2_after or (vr_n2_after[n1_sid][3] == 0 and vr_n2_after[n1_sid][4] == 0), (
+                    f"N2 forward OP_ARCHIVE advanced v_repl2: {vr_n2_after}"
                 )
-            assert c1.aa_info()["v_repl2"] == vr_bad_before
-
-            # N2 (3-node OP_ARCHIVE-vs-DEL retry):
-            # Seed key 'rkey' on n3 with INCRBY 10 @ T1; deliver D1's OP_ARCHIVE carrying forward
-            # delta_reset_hlc = T_del BEFORE D2's DEL tombstone -> rejected (MAINT-07).
-            # Then deliver D2's DEL tombstone @ T_del and retry the exact same OP_ARCHIVE -> succeeds!
-            t_del = hlc_pack(now_ms + 500, 1)
-            t_fold = hlc_pack(now_ms + 600, 1)
-            assert c3.cmd("INCRBY", "rkey", "10") == 10
-            n1_sid = self_sid
-            n1_replid = f"{1:040x}"
-            fwd_arch = _pack_pn_archive_78(t_del, 2, 1, 1, 0x1111, 9, 0, t_del + 1, t_fold, 0)
-            expect_resp_error(
-                lambda: _send(c3, AA_OP_CRDT_DELTA, 1, "rkey", fwd_arch, t_fold, 1, n1_sid, n1_replid, 1),
-                "apply failed",
-                "N2 forward OP_ARCHIVE before DEL rejected",
-            )
-            vr_n2_after = parse_v_repl2(c3.aa_info()["v_repl2"])
-            assert n1_sid not in vr_n2_after or (vr_n2_after[n1_sid][3] == 0 and vr_n2_after[n1_sid][4] == 0), (
-                f"N2 forward OP_ARCHIVE advanced v_repl2: {vr_n2_after}"
-            )
-            assert c3.cmd_str("GET", "rkey") == "10"
-            h_del = pack_aaframe_hdr_v4(
-                op_type=AA_OP_TOMBSTONE, dbid=0, flags=0, hlc=t_del,
-                deployment_id=2, shard_id=p2_sid, seen_mask=deployment_mask_bit(2),
-                origin_offset=1, origin_replid=p2_replid,
-            )
-            assert c3.cmd_str("AAFRAME", h_del, "DEL", "rkey") == "OK"
-            post_inc = struct.pack("<BBQQQHQQ", 5, 1, 1, 0, t_del, 2, 1, 0x1111)
-            assert _send(c3, AA_OP_CRDT_DELTA, 1, "rkey", post_inc, t_del + 2, 1, n1_sid, n1_replid, 2) == "OK"
-            # Retry the exact same OP_ARCHIVE frame from D1 (same offset=1) -> succeeds cleanly!
-            assert _send(c3, AA_OP_CRDT_DELTA, 1, "rkey", fwd_arch, t_fold, 1, n1_sid, n1_replid, 1) == "OK"
-            assert c3.cmd_str("GET", "rkey") == "1"
-            assert c2.cmd_str("PING") == "PONG"
+                assert c3.cmd_str("GET", "rkey") == "10"
+                h_del = pack_aaframe_hdr_v4(
+                    op_type=AA_OP_TOMBSTONE, dbid=0, flags=0, hlc=t_del,
+                    deployment_id=2, shard_id=p2_sid, seen_mask=deployment_mask_bit(2),
+                    origin_offset=1, origin_replid=p2_replid,
+                )
+                fr_d = int(c3.aa_info()["frames_recv_total"])
+                inj3.send_frame("AAFRAME", h_del, "DEL", "rkey")
+                wait_until(lambda: int(c3.aa_info()["frames_recv_total"]) > fr_d, timeout=5.0, desc="rkey DEL")
+                post_inc = struct.pack("<BBQQQHQQ", 5, 1, 1, 0, t_del, 2, 1, 0x1111)
+                _send_wait(inj3, c3, AA_OP_CRDT_DELTA, 1, "rkey", post_inc, t_del + 2, 1, n1_sid, n1_replid, 2)
+                # Retry the exact same OP_ARCHIVE frame from D1 (same offset=1) -> succeeds cleanly!
+                _send_wait(inj3, c3, AA_OP_CRDT_DELTA, 1, "rkey", fwd_arch, t_fold, 1, n1_sid, n1_replid, 1)
+                assert c3.cmd_str("GET", "rkey") == "1"
+                assert c2.cmd_str("PING") == "PONG"
 
 
 def test_premature_unfence_blocked_and_merge_post_gc_rejected() -> None:
@@ -5252,15 +5409,17 @@ def test_fetch_missing_orphan_pn_and_fullsync_crdt() -> None:
                     AA_OP_CRDT_DELTA, deployment_id=9, dbid=0, flags=(1 << AA_FLAG_CRDT_TYPE_SHIFT),
                     hlc=now_hlc + 1, shard_id=u9, origin_replid="2" * AA_REPLID_SIZE, origin_offset=10,
                 )
-                p9, _ = open_authenticated_aa_peer(n1, u9, peer_deployment_id=9, replid="1" * AA_REPLID_SIZE)
-                try:
+                with MockAAPeerServer(u9, peer_deployment_id=9, peer_replid="1" * AA_REPLID_SIZE) as p9:
+                    p9.attach(n1)
                     p9.send_raw(encode_resp("AAFRAME", f1, "orp:pn", d1))
                     p9.send_raw(encode_resp("AAFRAME", f2, "orp:pn", d2))
                     wait_until(lambda: c2.cmd_str("GET", "orp:pn") == "12", timeout=6.0, desc="n2 received orp:pn=12")
-                finally:
-                    p9.close()
                 # Re-injecting the original deployment_id=9 frame on n2 must NOT double-count (12 -> 19).
-                assert c2.cmd("AAFRAME", f2, "orp:pn", d2) == "OK"
+                with MockAAPeerServer(make_test_uuid(267), peer_deployment_id=267) as inj2:
+                    inj2.attach(n2)
+                    fr0 = int(c2.aa_info()["frames_recv_total"])
+                    inj2.send_frame("AAFRAME", f2, "orp:pn", d2)
+                    wait_until(lambda: int(c2.aa_info()["frames_recv_total"]) > fr0, timeout=5.0, desc="n2 dup frame")
                 assert c2.cmd_str("GET", "orp:pn") == "12", "foreign-orphan SPLIT_RECONCILED double-counted PN-Counter!"
 
                 saw_reg9 = False
@@ -5297,25 +5456,37 @@ def test_fetch_missing_orphan_pn_and_fullsync_crdt() -> None:
                 AA_OP_LWW_BLIND, deployment_id=3, dbid=0, flags=0, hlc=hlc_pack(now_ms - 500, 1),
                 shard_id=u_f1, origin_replid="3" * AA_REPLID_SIZE, origin_offset=2,
             )
-            assert c1.cmd("AAFRAME", h_gt_s, "SET", "mc:gt", "str_wins") == "OK"
-            assert c1.cmd("AAFRAME", h_lt_s, "SET", "mc:lt", "str_loses") == "OK"
-            assert c1.cmd_str("GET", "mc:gt") == "str_wins"
-            assert c1.cmd_str("GET", "mc:lt") == "str_loses"
+            with (
+                MockAAPeerServer(make_test_uuid(268), peer_deployment_id=268) as inj1,
+                MockAAPeerServer(make_test_uuid(269), peer_deployment_id=269) as inj2,
+            ):
+                inj1.attach(s1)
+                inj2.attach(s2)
+                inj1.send_frame("AAFRAME", h_gt_s, "SET", "mc:gt", "str_wins")
+                inj1.send_frame("AAFRAME", h_lt_s, "SET", "mc:lt", "str_loses")
+                wait_until(
+                    lambda: c1.cmd_str("GET", "mc:gt") == "str_wins" and c1.cmd_str("GET", "mc:lt") == "str_loses",
+                    timeout=5.0,
+                    desc="s1 seeded",
+                )
 
-            pn_10 = struct.pack("<BB16sQHQQ", 5, 0, (10).to_bytes(16, "little"), 0, 0, 0, 0)
-            pn_20 = struct.pack("<BB16sQHQQ", 5, 0, (20).to_bytes(16, "little"), 0, 0, 0, 0)
-            h_gt_c = pack_aaframe_hdr_v4(
-                AA_OP_CRDT_DELTA, deployment_id=4, dbid=0, flags=(1 << AA_FLAG_CRDT_TYPE_SHIFT),
-                hlc=hlc_pack(now_ms - 200, 1), shard_id=u_f2, origin_replid="4" * AA_REPLID_SIZE, origin_offset=1,
-            )
-            h_lt_c = pack_aaframe_hdr_v4(
-                AA_OP_CRDT_DELTA, deployment_id=4, dbid=0, flags=(1 << AA_FLAG_CRDT_TYPE_SHIFT),
-                hlc=hlc_pack(now_ms + 100, 1), shard_id=u_f2, origin_replid="4" * AA_REPLID_SIZE, origin_offset=2,
-            )
-            assert c2.cmd("AAFRAME", h_gt_c, "mc:gt", pn_10) == "OK"
-            assert c2.cmd("AAFRAME", h_lt_c, "mc:lt", pn_20) == "OK"
-            assert c2.cmd_str("GET", "mc:gt") == "10"
-            assert c2.cmd_str("GET", "mc:lt") == "20"
+                pn_10 = struct.pack("<BB16sQHQQ", 5, 0, (10).to_bytes(16, "little"), 0, 0, 0, 0)
+                pn_20 = struct.pack("<BB16sQHQQ", 5, 0, (20).to_bytes(16, "little"), 0, 0, 0, 0)
+                h_gt_c = pack_aaframe_hdr_v4(
+                    AA_OP_CRDT_DELTA, deployment_id=4, dbid=0, flags=(1 << AA_FLAG_CRDT_TYPE_SHIFT),
+                    hlc=hlc_pack(now_ms - 200, 1), shard_id=u_f2, origin_replid="4" * AA_REPLID_SIZE, origin_offset=1,
+                )
+                h_lt_c = pack_aaframe_hdr_v4(
+                    AA_OP_CRDT_DELTA, deployment_id=4, dbid=0, flags=(1 << AA_FLAG_CRDT_TYPE_SHIFT),
+                    hlc=hlc_pack(now_ms + 100, 1), shard_id=u_f2, origin_replid="4" * AA_REPLID_SIZE, origin_offset=2,
+                )
+                inj2.send_frame("AAFRAME", h_gt_c, "mc:gt", pn_10)
+                inj2.send_frame("AAFRAME", h_lt_c, "mc:lt", pn_20)
+                wait_until(
+                    lambda: c2.cmd_str("GET", "mc:gt") == "10" and c2.cmd_str("GET", "mc:lt") == "20",
+                    timeout=5.0,
+                    desc="s2 seeded",
+                )
 
             assert c2.cmd("AA", "PEER", "ADD", "127.0.0.1", s1.port, u_s1) == "OK"
             wait_until(
@@ -5353,16 +5524,18 @@ def test_split_reconciled_pn_no_double_count() -> None:
                     AA_OP_CRDT_DELTA, deployment_id=9, dbid=0, flags=(1 << AA_FLAG_CRDT_TYPE_SHIFT),
                     hlc=now_hlc + 1, shard_id=u9, origin_replid="2" * AA_REPLID_SIZE, origin_offset=10,
                 )
-                p9, _ = open_authenticated_aa_peer(r1, u9, peer_deployment_id=9, replid="1" * AA_REPLID_SIZE)
-                try:
+                with MockAAPeerServer(u9, peer_deployment_id=9, peer_replid="1" * AA_REPLID_SIZE) as p9:
+                    p9.attach(r1)
                     p9.send_raw(encode_resp("AAFRAME", f1, "SET", "sr:base", "ok"))
                     p9.send_raw(encode_resp("AAFRAME", f2, "sr:pn", d_pn5))
                     wait_until(lambda: c2.cmd_str("GET", "sr:pn") == "5", timeout=6.0, desc="r2 received relayed sr:pn=5")
-                finally:
-                    p9.close()
 
                 # Deliver original f2 directly onto r2 (different stream envelope from relay): must stay 5, NOT 10.
-                assert c2.cmd("AAFRAME", f2, "sr:pn", d_pn5) == "OK"
+                with MockAAPeerServer(make_test_uuid(270), peer_deployment_id=270) as inj2:
+                    inj2.attach(r2)
+                    fr2 = int(c2.aa_info()["frames_recv_total"])
+                    inj2.send_frame("AAFRAME", f2, "sr:pn", d_pn5)
+                    wait_until(lambda: int(c2.aa_info()["frames_recv_total"]) > fr2, timeout=5.0, desc="r2 direct dup")
                 assert c1.cmd_str("GET", "sr:pn") == "5"
                 assert c2.cmd_str("GET", "sr:pn") == "5", "SPLIT_RECONCILED PN-Counter double-counted on direct+relayed arrival!"
 
@@ -5386,7 +5559,11 @@ def test_split_reconciled_pn_no_double_count() -> None:
                 # Fresh r3 FULLSYNC_AA from r2 (and r1 merge) must remain 5.
                 assert c3.cmd("AA", "PEER", "ADD", "127.0.0.1", r2.port, u2) == "OK"
                 wait_until(lambda: c3.cmd_str("GET", "sr:pn") == "5", timeout=6.0, desc="r3 synced sr:pn=5")
-                assert c3.cmd("AAFRAME", f2, "sr:pn", d_pn5) == "OK"
+                with MockAAPeerServer(make_test_uuid(271), peer_deployment_id=271) as inj3:
+                    inj3.attach(r3)
+                    fr3 = int(c3.aa_info()["frames_recv_total"])
+                    inj3.send_frame("AAFRAME", f2, "sr:pn", d_pn5)
+                    wait_until(lambda: int(c3.aa_info()["frames_recv_total"]) > fr3, timeout=5.0, desc="r3 direct dup")
                 assert c3.cmd_str("GET", "sr:pn") == "5", "FULLSYNC_AA + direct orphan double-counted PN-Counter!"
             finally:
                 cap.close()
@@ -5453,10 +5630,10 @@ def test_post_promotion_pre_closure_orphan_crdt_delta_reemitted() -> None:
                     origin_offset=cutover_off + 200,
                     origin_replid=pre_promo_rid,
                 )
-                assert cs.cmd("AAFRAME", orp_hdr, "po:pn", pn_plus_7) == "OK"
-                assert cs.cmd_str("GET", "po:pn") == "12", (
-                    "pre-closure live orphaned AA_OP_CRDT_DELTA was silently dropped after promotion!"
-                )
+                with MockAAPeerServer(make_test_uuid(272), peer_deployment_id=272) as inj:
+                    inj.attach(standby)
+                    inj.send_frame("AAFRAME", orp_hdr, "po:pn", pn_plus_7)
+                    wait_until(lambda: cs.cmd_str("GET", "po:pn") == "12", timeout=5.0, desc="pre-closure orphan applied")
                 cap3.sock.settimeout(2.0)
                 saw_split = False
                 for _ in range(10):
@@ -5840,8 +6017,8 @@ def test_cme_non_failover_epoch_bump_case1_psync() -> None:
                     AA_OP_LWW_BLIND, deployment_id=9, dbid=0, flags=0, hlc=now_hlc + 1,
                     shard_id=syn_sid, failover_epoch=4, origin_offset=canon_a + canon_len, origin_replid=syn_rid,
                 )
-                p_syn, _ = open_authenticated_aa_peer(r1, syn_sid, peer_deployment_id=9, replid=syn_rid, epoch=5)
-                try:
+                with MockAAPeerServer(syn_sid, peer_deployment_id=9, peer_replid=syn_rid, epoch=5) as p_syn:
+                    p_syn.attach(r1)
                     p_syn.send_raw(encode_resp("AAFRAME", h_hi, "SET", "vr:a", "1"))
                     wait_until(
                         lambda: syn_sid in parse_v_repl2(c1.aa_info()["v_repl2"])
@@ -5855,8 +6032,6 @@ def test_cme_non_failover_epoch_bump_case1_psync() -> None:
                         timeout=4.0,
                         desc="older-epoch frame on same replid advanced v_repl cursor",
                     )
-                finally:
-                    p_syn.close()
 
                 # Post-bump write + peer ack progress (lineage_ok) converges without FULLSYNC_AA.
                 assert c1.cmd("SET", "cb:k3", "v3") == "OK"
@@ -5951,8 +6126,10 @@ def test_cme_boot_empty_configepoch_zero() -> None:
                 hlc=hlc_pack(int(time.time() * 1000) + 10, 1), shard_id=make_test_cluster_shard_id(7),
                 failover_epoch=0, origin_offset=1, origin_replid="7" * AA_REPLID_SIZE,
             )
-            assert c1.cmd("AAFRAME", h0, "z:pn0", pn0) == "OK"
-            assert c1.cmd_str("GET", "z:pn0") == "9"
+            with MockAAPeerServer(make_test_cluster_shard_id(7), peer_deployment_id=7, peer_replid="7" * AA_REPLID_SIZE) as inj:
+                inj.attach(n1)
+                inj.send_frame("AAFRAME", h0, "z:pn0", pn0)
+                wait_until(lambda: c1.cmd_str("GET", "z:pn0") == "9", timeout=5.0, desc="z:pn0 applied")
 
             # Bump 0 -> 1 and confirm subsequent writes replicate and old epoch 0 was retired with self_owned=1.
             c1.cmd("CLUSTER", "BUMPEPOCH")
@@ -6476,9 +6653,11 @@ def test_deployment_id_compat_and_conflicts() -> None:
                 sid2 = d2.fetch_shard_id()
                 h1 = pack_aaframe_hdr_v4(AA_OP_LWW_BLIND, 1, 0, 0, tie_hlc, shard_id=sid1, origin_replid="1" * AA_REPLID_SIZE, origin_offset=1000)
                 h2 = pack_aaframe_hdr_v4(AA_OP_LWW_BLIND, 2, 0, 0, tie_hlc, shard_id=sid2, origin_replid="2" * AA_REPLID_SIZE, origin_offset=1000)
-                assert c1.cmd("AAFRAME", h1, "SET", "mv06:tie", "win1") == "OK"
-                assert c1.cmd("AAFRAME", h2, "SET", "mv06:tie", "win2") == "OK"
-                assert c1.cmd_str("GET", "mv06:tie") == "win2"
+                with MockAAPeerServer(make_test_uuid(273), peer_deployment_id=273) as inj:
+                    inj.attach(d1)
+                    inj.send_frame("AAFRAME", h1, "SET", "mv06:tie", "win1")
+                    inj.send_frame("AAFRAME", h2, "SET", "mv06:tie", "win2")
+                    wait_until(lambda: c1.cmd_str("GET", "mv06:tie") == "win2", timeout=5.0, desc="mv06 tie win2")
 
 
 def _build_canon_lww_frame(
@@ -6611,9 +6790,12 @@ def test_bug1_relayed_hub_and_spoke_diamond_and_fsync_chain() -> None:
         u2 = make_test_uuid(12)
         r1 = "1" * AA_REPLID_SIZE
         r2 = "2" * AA_REPLID_SIZE
-        p_relay, _ = open_authenticated_aa_peer(n3, u2, peer_deployment_id=2, replid=r2, epoch=1)
-        p_direct, _ = open_authenticated_aa_peer(n3, u1, peer_deployment_id=1, replid=r1, epoch=1)
-        try:
+        with (
+            MockAAPeerServer(u2, peer_deployment_id=2, peer_replid=r2, epoch=1) as p_relay,
+            MockAAPeerServer(u1, peer_deployment_id=1, peer_replid=r1, epoch=1) as p_direct,
+        ):
+            p_relay.attach(n3)
+            p_direct.attach(n3)
             with n3.client() as c3:
                 base_ms = int(time.time() * 1000)
                 _, f1_raw, off1 = _build_canon_lww_frame(1, 0, hlc_pack(base_ms + 1000, 1), u1, r1, 1, 0, "SET", "dia:k", "win1")
@@ -6679,9 +6861,6 @@ def test_bug1_relayed_hub_and_spoke_diamond_and_fsync_chain() -> None:
                 ))
                 wait_until(lambda: c3.cmd_str("GET", "dia:barrier") == "ok", timeout=5.0, desc="barrier applied")
                 assert c3.cmd("GET", "dia:gap4_dup") is None
-        finally:
-            p_relay.close()
-            p_direct.close()
 
     # (c) 4-node appendfsync always chain: D1 -> D2 -> D3 -> D4.
     aof_args = [
@@ -6773,8 +6952,8 @@ def test_bug2_sustained_dedup_fifo_and_config_resize() -> None:
             assert c1.cmd("CONFIG", "SET", "aa-dedup-max-entries", "1024") == "OK"
 
         # Part (a): > 2,500 contiguous in-order frames on live icr_peer -> 0 evictions, 0 disconnects.
-        p_in, _ = open_authenticated_aa_peer(n1, u2, peer_deployment_id=2, replid=r2, epoch=1)
-        try:
+        with MockAAPeerServer(u2, peer_deployment_id=2, peer_replid=r2, epoch=1) as p_in:
+            p_in.attach(n1)
             with n1.client() as c1:
                 base_hlc = hlc_pack(int(time.time() * 1000), 1)
                 off = 0
@@ -6798,12 +6977,10 @@ def test_bug2_sustained_dedup_fifo_and_config_resize() -> None:
                 p_in.send_raw(raw_last)
                 wait_until(lambda: c1.cmd_str("GET", "io:2600") == "alive", timeout=5.0, desc="in-order peer stayed connected")
                 assert int(c1.aa_info()["aa_dedup_evictions_total"]) == 0
-        finally:
-            p_in.close()
 
         # Part (b): > 2,500 out-of-order / SPLIT_RECONCILED / foreign-orphan frames past cap=1024 -> FIFO evict, 0 disconnects.
-        p_ooo, _ = open_authenticated_aa_peer(n1, u3, peer_deployment_id=3, replid=r3, epoch=1)
-        try:
+        with MockAAPeerServer(u3, peer_deployment_id=3, peer_replid=r3, epoch=1) as p_ooo:
+            p_ooo.attach(n1)
             with n1.client() as c1:
                 base_hlc = hlc_pack(int(time.time() * 1000), 1)
                 off = 0
@@ -6877,8 +7054,6 @@ def test_bug2_sustained_dedup_fifo_and_config_resize() -> None:
                 ))
                 wait_until(lambda: c1.cmd_str("GET", "ooo:evicted_reapply") == "yes", timeout=5.0, desc="evicted entry reapplied & peer alive")
                 assert c1.cmd("GET", "ooo:survive_dup") is None
-        finally:
-            p_ooo.close()
 
 
 def _build_canon_aaframe(
@@ -7160,8 +7335,8 @@ def test_slot_filter_asymmetric_relay_and_gc() -> None:
 
             # Verify lazy DB creation: unowned frame targeting dbid=5 does not instantiate db5.
             filt_before = int(ca.aa_info()["aa_slot_filtered_total"])
-            p_db5, _ = open_authenticated_aa_peer(s2a, make_test_uuid(199), peer_deployment_id=4, replid="4" * AA_REPLID_SIZE, epoch=1)
-            try:
+            with MockAAPeerServer(make_test_uuid(199), peer_deployment_id=4, peer_replid="4" * AA_REPLID_SIZE, epoch=1) as p_db5:
+                p_db5.attach(s2a)
                 h_db5 = pack_aaframe_hdr_v4(
                     AA_OP_LWW_BLIND, 4, 5, 0, hlc_pack(int(time.time() * 1000) + 100, 1),
                     shard_id=make_test_uuid(199), failover_epoch=1, origin_offset=10, origin_replid="4" * AA_REPLID_SIZE,
@@ -7175,8 +7350,6 @@ def test_slot_filter_asymmetric_relay_and_gc() -> None:
                 assert "db5:" not in ca.cmd_str("INFO", "keyspace")
                 assert int(ca.aa_info()["tombstone_count"]) == 0
                 assert int(ca.aa_info()["ttl_meta_count"]) == 1
-            finally:
-                p_db5.close()
 
 
 def test_slot_filter_cme_ha_replica_gossip_lag_and_bookmark() -> None:
@@ -7530,8 +7703,8 @@ def test_slot_filter_aof_always_coalesced_and_lineage_restart() -> None:
             with n.client() as c:
                 c.cmd("CLUSTER", "ADDSLOTSRANGE", "0", "8191")
                 wait_cluster_ok(c)
-            p, _ = open_authenticated_aa_peer(n, u_p, peer_deployment_id=1, replid=r0, epoch=0)
-            try:
+            with MockAAPeerServer(u_p, peer_deployment_id=1, peer_replid=r0, epoch=0) as p:
+                p.attach(n)
                 base_hlc = hlc_pack(int(time.time() * 1000) + 100, 1)
                 _, f0, off0 = _build_canon_lww_frame(1, 0, base_hlc, u_p, r0, 0, 0, "SET", make_key_for_slot("lin:0", 9000), "v0")
                 p.send_raw(f0)
@@ -7541,8 +7714,6 @@ def test_slot_filter_aof_always_coalesced_and_lineage_restart() -> None:
                         timeout=5.0,
                         desc="ep=0 unowned frame durable",
                     )
-            finally:
-                p.close()
             n.stop(cleanup_dir=False)
 
             n = ValkeyNode(data_dir=d_dir, deployment_id=2, cluster_enabled=True, extra_args=aof_int)
@@ -7598,9 +7769,12 @@ def test_slot_filter_migrateslots_wtarget_and_abort_cleanup() -> None:
         u_d1 = make_test_uuid(150)
         r1 = "1" * AA_REPLID_SIZE
         r_alt = "9" * AA_REPLID_SIZE
-        p_a, _ = open_authenticated_aa_peer(sa, u_d1, peer_deployment_id=1, replid=r1, epoch=1)
-        p_b, _ = open_authenticated_aa_peer(sb, u_d1, peer_deployment_id=1, replid=r1, epoch=1)
-        try:
+        with (
+            MockAAPeerServer(u_d1, peer_deployment_id=1, peer_replid=r1, epoch=1) as p_a,
+            MockAAPeerServer(u_d1, peer_deployment_id=1, peer_replid=r1, epoch=1) as p_b,
+        ):
+            p_a.attach(sa)
+            p_b.attach(sb)
             with sa.client() as ca, sb.client() as cb:
                 base_hlc = hlc_pack(int(time.time() * 1000) + 100, 1)
                 # (a) Race 1: B ahead of A on D1 (slot 500).
@@ -7705,9 +7879,6 @@ def test_slot_filter_migrateslots_wtarget_and_abort_cleanup() -> None:
                 assert "503" not in next(
                     ln for ln in cb.cmd_str("CLUSTER", "NODES").splitlines() if "myself" in ln
                 )
-        finally:
-            p_a.close()
-            p_b.close()
 
     # (d) Fail-closed replid mismatch (non-resurrection: transitions immediately to failed, not waiting_to_pause).
     with (
@@ -7718,9 +7889,12 @@ def test_slot_filter_migrateslots_wtarget_and_abort_cleanup() -> None:
         u_d1 = make_test_uuid(151)
         r_a = "a" * AA_REPLID_SIZE
         r_b = "b" * AA_REPLID_SIZE
-        p_a, _ = open_authenticated_aa_peer(sa, u_d1, peer_deployment_id=1, replid=r_a, epoch=1)
-        p_b, _ = open_authenticated_aa_peer(sb, u_d1, peer_deployment_id=1, replid=r_b, epoch=1)
-        try:
+        with (
+            MockAAPeerServer(u_d1, peer_deployment_id=1, peer_replid=r_a, epoch=1) as p_a,
+            MockAAPeerServer(u_d1, peer_deployment_id=1, peer_replid=r_b, epoch=1) as p_b,
+        ):
+            p_a.attach(sa)
+            p_b.attach(sb)
             with sa.client() as ca, sb.client() as cb:
                 base_hlc = hlc_pack(int(time.time() * 1000) + 100, 1)
                 _, fa, offa = _build_canon_lww_frame(1, 0, base_hlc, u_d1, r_a, 1, 0, "SET", make_key_for_slot("div:a", 500), "va")
@@ -7742,9 +7916,6 @@ def test_slot_filter_migrateslots_wtarget_and_abort_cleanup() -> None:
                 migs = str(ca.cmd_str("CLUSTER", "GETSLOTMIGRATIONS")).lower()
                 assert "origin_replid mismatch" in migs, migs
                 assert "waiting-to-pause" not in migs, migs
-        finally:
-            p_a.close()
-            p_b.close()
 
     # (f) Aborted-import metadata cleanup on BOTH primary B AND HA replica R_B.
     with (
@@ -7780,8 +7951,8 @@ def test_slot_filter_migrateslots_wtarget_and_abort_cleanup() -> None:
 
         u_d1 = make_test_uuid(152)
         r1 = "d" * AA_REPLID_SIZE
-        p_b, _ = open_authenticated_aa_peer(sb, u_d1, peer_deployment_id=1, replid=r1, epoch=1)
-        try:
+        with MockAAPeerServer(u_d1, peer_deployment_id=1, peer_replid=r1, epoch=1) as p_b:
+            p_b.attach(sb)
             with sa.client() as ca, sb.client() as cb, rb.client() as cr:
                 k_ttl = make_key_for_slot("ab:ttl", 600)
                 k_del = make_key_for_slot("ab:del", 600)
@@ -7821,8 +7992,6 @@ def test_slot_filter_migrateslots_wtarget_and_abort_cleanup() -> None:
                     timeout=6.0,
                     desc="aborted import cleared keys, tombstones, ttl_meta, and tombstone_mem_bytes on BOTH B and R_B",
                 )
-        finally:
-            p_b.close()
 
 
 def test_slot_filter_edge_cases_and_fullsync() -> None:
@@ -7881,11 +8050,11 @@ def test_slot_filter_edge_cases_and_fullsync() -> None:
                             hlc_pack(now_ms + 50, 1), shard_id=u_p, failover_epoch=1,
                             origin_offset=1, origin_replid=r_p,
                         )
-                        expect_resp_error(
-                            lambda h=h_bad, p=bad_payload: ca.cmd("AAFRAME", h, k_un_arch, p),
-                            "",
-                            f"unowned corrupt/unknown CRDT delta cid={cid} rejected",
-                        )
+                        with MockAAPeerServer(make_test_uuid(274), peer_deployment_id=274) as bad_inj:
+                            bad_inj.attach(sa)
+                            bad_inj.send_frame("AAFRAME", h_bad, k_un_arch, bad_payload)
+                            bad_inj.wait_closed(timeout=3.0)
+                            assert ca.cmd("AA", "PEER", "DEL", "127.0.0.1", bad_inj.port) == "OK"
                     vr_after = parse_v_repl2(ca.aa_info()["v_repl2"])
                     assert vr_after.get(u_p, (1, "0" * 40, 0, 0, 0)) == (1, "0" * 40, 0, 0, 0), (
                         f"rejected delta advanced v_repl2[{u_p}]: {vr_after}"
@@ -7895,8 +8064,8 @@ def test_slot_filter_edge_cases_and_fullsync() -> None:
 
                     # Valid 78 B OP_ARCHIVE on unowned slot 9000 skips local apply, advances v_repl2, and relays to D3.
                     arch = _pack_pn_archive_78(0, 0, 1, 1, 0x1111, 7, 0, hlc_pack(now_ms + 10, 1), hlc_pack(now_ms + 20, 1), 0)
-                    p_crdt, _ = open_authenticated_aa_peer(sa, u_p, peer_deployment_id=1, replid=r_p, epoch=1)
-                    try:
+                    with MockAAPeerServer(u_p, peer_deployment_id=1, peer_replid=r_p, epoch=1) as p_crdt:
+                        p_crdt.attach(sa)
                         _, f_arch, off_arch = _build_canon_aaframe(
                             AA_OP_CRDT_DELTA, 1, 0, 1 << AA_FLAG_CRDT_TYPE_SHIFT,
                             hlc_pack(now_ms + 60, 1), u_p, r_p, 1, 0, k_un_arch, arch,
@@ -7935,8 +8104,10 @@ def test_slot_filter_edge_cases_and_fullsync() -> None:
                             AA_OP_LWW_BLIND, 1, 0, 0, hlc_pack(now_ms + 210, 1),
                             shard_id=u_p, failover_epoch=1, origin_offset=0, origin_replid=r_p,
                         )
-                        ca.cmd("AAFRAME", h_bad_res, "RESTORE", k_own_tomb, "0", b"corrupt-dump")
-                        ca.cmd("AAFRAME", h_bad_res, "RESTORE", k_own_ttl, "0", b"corrupt-dump")
+                        fr_r = int(ca.aa_info()["frames_recv_total"])
+                        p_crdt.send_frame("AAFRAME", h_bad_res, "RESTORE", k_own_tomb, "0", b"corrupt-dump")
+                        p_crdt.send_frame("AAFRAME", h_bad_res, "RESTORE", k_own_ttl, "0", b"corrupt-dump")
+                        wait_until(lambda: int(ca.aa_info()["frames_recv_total"]) >= fr_r + 2, timeout=5.0, desc="corrupt RESTORE frames processed")
                         assert int(ca.aa_info()["tombstone_count"]) == 1
                         assert int(ca.aa_info()["ttl_meta_count"]) == 1
                         assert ca.cmd("PTTL", k_own_ttl) > 0
@@ -7962,13 +8133,15 @@ def test_slot_filter_edge_cases_and_fullsync() -> None:
                                 shard_id=u_sa, failover_epoch=int(ca.aa_info()["aa_failover_epoch"]),
                                 origin_offset=9999, origin_replid=r_orp,
                             )
-                            assert ca.cmd("AAFRAME", h_so, "SET", k_orp, "s") == "OK"
                             # Foreign orphan on unowned slot.
                             h_fo = pack_aaframe_hdr_v4(
                                 AA_OP_LWW_BLIND, 1, 0, 0, hlc_pack(now_ms + 301, 1),
                                 shard_id=u_p, failover_epoch=1, origin_offset=9999, origin_replid=r_orp,
                             )
-                            assert ca.cmd("AAFRAME", h_fo, "SET", k_orp, "f") == "OK"
+                            fr_o = int(ca.aa_info()["frames_recv_total"])
+                            p_crdt.send_frame("AAFRAME", h_so, "SET", k_orp, "s")
+                            p_crdt.send_frame("AAFRAME", h_fo, "SET", k_orp, "f")
+                            wait_until(lambda: int(ca.aa_info()["frames_recv_total"]) >= fr_o + 2, timeout=5.0, desc="unowned orphan frames processed")
                             assert int(ca.aa_info()["fork_sibling_merged_total"]) == fsm_before
                             # Slot 9000 is unserved on sa; only k_own_ttl remains in db0.
                             assert ca.cmd("DBSIZE") == 1
@@ -8022,8 +8195,6 @@ def test_slot_filter_edge_cases_and_fullsync() -> None:
                             desc="losing FLUSHSLOT recorded as lost_frame",
                         )
                         assert int(ca.aa_info()["lww_remote_lost_total"]) == lost_fs + 1
-                    finally:
-                        p_crdt.close()
 
                     # Stop sa while it is still primary so its nodes.conf stays primary on restart,
                     # then promote replica ra and confirm its retained flushslot fence rejects t_lo.
@@ -8035,8 +8206,14 @@ def test_slot_filter_edge_cases_and_fullsync() -> None:
                         AA_OP_DB_EPOCH, 1, 0, 0, t_lo, shard_id=u_p, failover_epoch=1,
                         origin_offset=0, origin_replid=r_p,
                     )
-                    assert cr.cmd("AAFRAME", h_lo, "FLUSHSLOT", "9000") == "OK"
-                    assert int(cr.aa_info()["lww_remote_lost_total"]) == r_lost_before + 1
+                    with MockAAPeerServer(make_test_uuid(275), peer_deployment_id=275) as inj_r:
+                        inj_r.attach(ra)
+                        inj_r.send_frame("AAFRAME", h_lo, "FLUSHSLOT", "9000")
+                        wait_until(
+                            lambda: int(cr.aa_info()["lww_remote_lost_total"]) == r_lost_before + 1,
+                            timeout=5.0,
+                            desc="promoted ra rejected t_lo FLUSHSLOT",
+                        )
 
             # Restart sa and confirm unowned FLUSHSLOT fence survived AOF replay.
             sa = ValkeyNode(data_dir=sa_dir, deployment_id=2, cluster_enabled=True, load_crdt=True, extra_args=aof_args)
@@ -8047,8 +8224,14 @@ def test_slot_filter_edge_cases_and_fullsync() -> None:
                     AA_OP_DB_EPOCH, 1, 0, 0, t_lo,
                     shard_id=make_test_uuid(160), failover_epoch=1, origin_offset=0, origin_replid="4" * AA_REPLID_SIZE,
                 )
-                assert ca.cmd("AAFRAME", h_lo, "FLUSHSLOT", "9000") == "OK"
-                assert int(ca.aa_info()["lww_remote_lost_total"]) == sa_lost_before + 1
+                with MockAAPeerServer(make_test_uuid(276), peer_deployment_id=276) as inj_sa:
+                    inj_sa.attach(sa)
+                    inj_sa.send_frame("AAFRAME", h_lo, "FLUSHSLOT", "9000")
+                    wait_until(
+                        lambda: int(ca.aa_info()["lww_remote_lost_total"]) == sa_lost_before + 1,
+                        timeout=5.0,
+                        desc="restarted sa rejected t_lo FLUSHSLOT",
+                    )
         finally:
             sa.stop(cleanup_dir=False)
 

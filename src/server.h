@@ -1763,6 +1763,7 @@ struct serverMemOverhead {
     size_t replicas_repl_buffer;
     size_t clients_replicas;
     size_t clients_normal;
+    size_t clients_aa_peer;
     size_t cluster_links;
     size_t cluster_slot_import;
     size_t cluster_slot_export;
@@ -2716,6 +2717,8 @@ struct valkeyServer {
     bool aa_deployment_id_conflict;
     char *aa_shard_uuid_cfg;
     char *aa_cluster_peers;
+    char *aa_peer_user;
+    char *aa_peer_allowed_sans;
     aaShardId aa_shard_id;
     char *aa_lineage_filename;
     int aa_debug_sim_fenced;
@@ -2747,11 +2750,18 @@ struct valkeyServer {
     uint64_t aa_v1_downgrade_frames_total;
     uint64_t aa_peer_auth_failures_total;
     uint64_t aa_peer_tls_failures_total;
+    uint64_t aa_tls_reloads_total;
+    uint64_t aa_spoofed_admin_aaframe_total;
+    uint64_t aa_unexpected_evict_blocked_total;
+    uint64_t aa_oom_backpressure_events_total;
+    uint32_t aa_pull_pause_reasons;
     uint64_t aa_lww_remote_won_total;
     uint64_t aa_lww_remote_lost_total;
     uint64_t aa_type_clash_total;
     unsigned long long aa_max_tombstone_bytes;
     _Atomic size_t aa_tombstone_mem;
+    _Atomic size_t aa_ttl_meta_mem;
+    size_t aa_dedup_mem;
     unsigned long long aa_ttl_inline_value_bytes;
     unsigned long long aa_origin_backlog_size;
     unsigned long long aa_max_total_backlog_bytes;

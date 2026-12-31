@@ -11,6 +11,40 @@
 #define AA_PEER_MAX_CTRL_LINE_LEN (64U * 1024U)
 #define AA_PEER_MAX_VECTOR_LINE_LEN (1024U * 1024U)
 
+static void aaDedupAccountAdd(size_t bytes) {
+    server.aa_dedup_mem = (bytes > SIZE_MAX - server.aa_dedup_mem)
+                              ? SIZE_MAX
+                              : (server.aa_dedup_mem + bytes);
+}
+
+static void aaDedupAccountSub(size_t bytes) {
+    server.aa_dedup_mem = (server.aa_dedup_mem >= bytes)
+                              ? (server.aa_dedup_mem - bytes)
+                              : 0;
+}
+
+static void aaDedupFreeArrays(aaOriginOffset *v) {
+    if (!v) return;
+    if (v->seen_entries) {
+        aaDedupAccountSub(zmalloc_size(v->seen_entries));
+        zfree(v->seen_entries);
+        v->seen_entries = NULL;
+    }
+    if (v->seen_idx) {
+        aaDedupAccountSub(zmalloc_size(v->seen_idx));
+        zfree(v->seen_idx);
+        v->seen_idx = NULL;
+    }
+}
+
+void aaSdsFreeSecure(sds s) {
+    if (!s) return;
+    volatile unsigned char *p = (volatile unsigned char *)s;
+    size_t len = sdslen(s);
+    for (size_t i = 0; i < len; i++) p[i] = 0;
+    sdsfree(s);
+}
+
 static int aa_takeover_pending = 0;
 static uint64_t aa_takeover_prev_epoch = 0;
 static int aa_reset_in_progress = 0;
@@ -390,8 +424,7 @@ int aaOnClusterReset(int hard) {
             listNode *ln = listFirst(server.aa_v_repl);
             aaOriginOffset *v = ln->value;
             if (v) {
-                zfree(v->seen_entries);
-                zfree(v->seen_idx);
+                aaDedupFreeArrays(v);
                 zfree(v);
             }
             listDelNode(server.aa_v_repl, ln);
@@ -535,7 +568,16 @@ static const void *aaTtlMetaEntryGetKey(const void *entry) {
 }
 
 static void aaTtlMetaDestructor(void *entry) {
-    zfree(entry);
+    aaTtlMeta *m = entry;
+    size_t sz = zmalloc_size(m);
+    size_t cur = atomic_load_explicit(&server.aa_ttl_meta_mem, memory_order_relaxed);
+    while (1) {
+        size_t next = (cur >= sz) ? (cur - sz) : 0;
+        if (atomic_compare_exchange_weak_explicit(&server.aa_ttl_meta_mem, &cur, next,
+                                                  memory_order_relaxed, memory_order_relaxed))
+            break;
+    }
+    zfree(m);
 }
 
 hashtableType aaTtlMetaKVStoreType = {
@@ -552,14 +594,13 @@ hashtableType aaTtlMetaKVStoreType = {
 static aaTombstone *aaAllocTombstone(const char *key, size_t key_len, uint64_t delete_hlc, uint16_t deployment_id, uint8_t flags) {
     char sds_type = sdsReqType(key_len);
     size_t sds_sz = sdsReqSize(key_len, sds_type);
-    size_t usable = 0;
-    aaTombstone *t = zmalloc_usable(sizeof(aaTombstone) + sds_sz, &usable);
+    aaTombstone *t = zmalloc(sizeof(aaTombstone) + sds_sz);
     t->delete_hlc = delete_hlc;
     t->deployment_id = deployment_id;
     t->flags = flags;
     t->key_hdr_size = (uint8_t)sdsHdrSize(sds_type);
     sdswrite(t->key_data, sds_sz, sds_type, key, key_len);
-    atomic_fetch_add_explicit(&server.aa_tombstone_mem, usable, memory_order_relaxed);
+    atomic_fetch_add_explicit(&server.aa_tombstone_mem, zmalloc_size(t), memory_order_relaxed);
     return t;
 }
 
@@ -572,7 +613,19 @@ static aaTtlMeta *aaAllocTtlMeta(const char *key, size_t key_len, uint64_t ttl_h
     m->persisted = persisted;
     m->key_hdr_size = (uint8_t)sdsHdrSize(sds_type);
     sdswrite(m->key_data, sds_sz, sds_type, key, key_len);
+    atomic_fetch_add_explicit(&server.aa_ttl_meta_mem, zmalloc_size(m), memory_order_relaxed);
     return m;
+}
+
+void aaGetKvstoreOverheadBytes(size_t *out_tombstone_kv, size_t *out_ttl_meta_kv) {
+    size_t tomb_kv = 0, ttl_kv = 0;
+    serverDb *db;
+    forEachCreatedDb(db) {
+        if (db->tombstones) tomb_kv += kvstoreMemUsage(db->tombstones);
+        if (db->ttl_meta) ttl_kv += kvstoreMemUsage(db->ttl_meta);
+    }
+    if (out_tombstone_kv) *out_tombstone_kv = tomb_kv;
+    if (out_ttl_meta_kv) *out_ttl_meta_kv = ttl_kv;
 }
 
 static int aaKeyIndex(const char *key, size_t key_len) {
@@ -743,10 +796,17 @@ void aaInitServer(void) {
     server.aa_fork_detected_total = 0;
     server.aa_peer_auth_failures_total = 0;
     server.aa_peer_tls_failures_total = 0;
+    server.aa_tls_reloads_total = 0;
+    server.aa_spoofed_admin_aaframe_total = 0;
+    server.aa_unexpected_evict_blocked_total = 0;
+    server.aa_oom_backpressure_events_total = 0;
+    server.aa_pull_pause_reasons = 0;
     server.aa_lww_remote_won_total = 0;
     server.aa_lww_remote_lost_total = 0;
     server.aa_type_clash_total = 0;
     atomic_store_explicit(&server.aa_tombstone_mem, 0, memory_order_relaxed);
+    atomic_store_explicit(&server.aa_ttl_meta_mem, 0, memory_order_relaxed);
+    server.aa_dedup_mem = 0;
     if (server.aa_enabled) {
         /* Slot 0 MUST register before Slot 1 (BgIteration) so aaKeyMeta stays at offset 0. */
         objectRegisterMetadataSlot(AA_META_SLOT_KEY, sizeof(aaKeyMeta));
@@ -790,6 +850,29 @@ void aaCheckPreClusterStartupConfig(void) {
 void aaCheckStartupConfig(void) {
     if (!server.aa_enabled) return;
     aaCheckPreClusterStartupConfig();
+    if (server.maxmemory_policy != MAXMEMORY_NO_EVICTION) {
+        serverLog(LL_WARNING,
+                  "AA: Active-Active requires maxmemory-policy noeviction; aborting");
+        exit(1);
+    }
+    if (server.maxmemory > 0) {
+        const clientBufferLimitsConfig *aa_lim = &server.client_obuf_limits[CLIENT_OBUF_AA_PEER];
+        if (aa_lim->hard_limit_bytes == 0 || aa_lim->hard_limit_bytes >= server.maxmemory) {
+            serverLog(LL_WARNING,
+                      "AA: aa-peer client-output-buffer-limit hard limit (%llu) is unlimited or >= maxmemory (%llu); slow peers may trigger OOM on local writes",
+                      aa_lim->hard_limit_bytes, server.maxmemory);
+        }
+        if (server.aa_max_outbound_hold_bytes == 0 || server.aa_max_outbound_hold_bytes >= server.maxmemory) {
+            serverLog(LL_WARNING,
+                      "AA: aa-max-outbound-hold-bytes (%llu) is unlimited or >= maxmemory (%llu); held batches count against maxmemory",
+                      server.aa_max_outbound_hold_bytes, server.maxmemory);
+        }
+        if (server.aa_max_total_backlog_bytes >= server.maxmemory) {
+            serverLog(LL_WARNING,
+                      "AA: aa-max-total-backlog-bytes (%llu) >= maxmemory (%llu); backlog memory counts against maxmemory",
+                      server.aa_max_total_backlog_bytes, server.maxmemory);
+        }
+    }
     if (server.aof_enabled && !server.aof_use_rdb_preamble) {
         serverLog(LL_WARNING, "AA: Active-Active with AOF requires aof-use-rdb-preamble yes; aborting");
         exit(1);
@@ -930,8 +1013,7 @@ void aaFreeServerState(void) {
             listNode *ln = listFirst(server.aa_v_repl);
             aaOriginOffset *v = ln->value;
             if (v) {
-                zfree(v->seen_entries);
-                zfree(v->seen_idx);
+                aaDedupFreeArrays(v);
                 zfree(v);
             }
             listDelNode(server.aa_v_repl, ln);
@@ -2016,9 +2098,208 @@ void aaPropagateLocalOnly(serverDb *db, robj **argv, int argc) {
     }
 }
 
+int aaValidateAllowedSansConfig(const char *allowed_csv, const char **err) {
+    if (!allowed_csv || allowed_csv[0] == '\0') return 1;
+    const char *p = allowed_csv;
+    for (;;) {
+        const char *comma = strchr(p, ',');
+        size_t tlen = comma ? (size_t)(comma - p) : strlen(p);
+        while (tlen > 0 && (*p == ' ' || *p == '\t')) { p++; tlen--; }
+        while (tlen > 0 && (p[tlen - 1] == ' ' || p[tlen - 1] == '\t')) { tlen--; }
+        if (tlen == 0 || tlen >= NET_HOST_STR_LEN) {
+            if (err) *err = "aa-peer-allowed-sans contains an empty or oversized entry";
+            return 0;
+        }
+        char tok[NET_HOST_STR_LEN];
+        memcpy(tok, p, tlen);
+        tok[tlen] = '\0';
+        const char *norm = tok;
+        char unbr[NET_HOST_STR_LEN];
+        if (tok[0] == '[' || tok[tlen - 1] == ']') {
+            if (tlen < 3 || tok[0] != '[' || tok[tlen - 1] != ']') {
+                if (err) *err = "aa-peer-allowed-sans contains malformed IPv6 brackets";
+                return 0;
+            }
+            memcpy(unbr, tok + 1, tlen - 2);
+            unbr[tlen - 2] = '\0';
+            struct in6_addr a6;
+            if (inet_pton(AF_INET6, unbr, &a6) != 1) {
+                if (err) *err = "aa-peer-allowed-sans bracketed entry must be a valid IPv6 literal";
+                return 0;
+            }
+            norm = unbr;
+        } else {
+            unsigned char abuf[sizeof(struct in6_addr)];
+            if (inet_pton(AF_INET, norm, abuf) != 1 && inet_pton(AF_INET6, norm, abuf) != 1) {
+                const char *d = norm;
+                if (strncmp(d, "*.", 2) == 0) {
+                    d += 2;
+                    if (*d == '\0') {
+                        if (err) *err = "aa-peer-allowed-sans wildcard entry is invalid";
+                        return 0;
+                    }
+                }
+                int label_len = 0;
+                for (; *d; d++) {
+                    unsigned char ch = (unsigned char)*d;
+                    if (ch == '.') {
+                        if (label_len == 0) {
+                            if (err) *err = "aa-peer-allowed-sans contains an empty DNS label";
+                            return 0;
+                        }
+                        label_len = 0;
+                    } else if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                               (ch >= '0' && ch <= '9') || ch == '-' || ch == '_') {
+                        label_len++;
+                    } else {
+                        if (err) *err = "aa-peer-allowed-sans contains an invalid DNS or IP entry";
+                        return 0;
+                    }
+                }
+                if (label_len == 0) {
+                    if (err) *err = "aa-peer-allowed-sans contains a trailing dot or empty label";
+                    return 0;
+                }
+            }
+        }
+        if (!comma) break;
+        p = comma + 1;
+    }
+    return 1;
+}
+
 int aaIsInboundTlsAllowed(client *c) {
-    /* Fail closed: require TLS unless aa-allow-insecure-plaintext is explicitly enabled. */
-    return (server.aa_allow_insecure_plaintext || (c && c->conn && connIsTLS(c->conn)));
+    if (c && c->conn && connIsTLS(c->conn)) {
+        if (server.tls_auth_clients == TLS_CLIENT_AUTH_NO ||
+            !connHasVerifiedPeerCert(c->conn) ||
+            (server.aa_peer_allowed_sans && server.aa_peer_allowed_sans[0] != '\0' &&
+             !connPeerCertMatchesAnySan(c->conn, server.aa_peer_allowed_sans))) {
+            server.aa_peer_tls_failures_total++;
+            return 0;
+        }
+        return 1;
+    }
+    /* Non-TLS connection: fail closed unless aa-allow-insecure-plaintext is explicitly enabled. */
+    if (server.aa_allow_insecure_plaintext) return 1;
+    server.aa_peer_tls_failures_total++;
+    return 0;
+}
+
+int aaCheckInboundPeerPrincipal(client *c, const char *cmdname) {
+    if (!aaIsInboundTlsAllowed(c)) {
+        addReplyErrorFormat(c, "TLS required for Active-Active %s", cmdname ? cmdname : "peer commands");
+        return C_ERR;
+    }
+    if (server.aa_peer_user && server.aa_peer_user[0] != '\0') {
+        if (!c || !c->user || !c->user->name || strcmp(c->user->name, server.aa_peer_user) != 0) {
+            static mstime_t last_warn_ms = 0;
+            server.aa_peer_auth_failures_total++;
+            mstime_t now = mstime();
+            if (now - last_warn_ms >= 1000) {
+                last_warn_ms = now;
+                serverLog(LL_WARNING,
+                          "AA: Rejecting %s from user='%s' (expected aa-peer-user='%s')",
+                          cmdname ? cmdname : "peer command",
+                          (c && c->user && c->user->name) ? c->user->name : "(null)",
+                          server.aa_peer_user);
+            }
+            addReplyErrorFormat(c, "-NOPERM %s requires configured aa-peer-user",
+                                cmdname ? cmdname : "peer command");
+            return C_ERR;
+        }
+    }
+    return C_OK;
+}
+
+int aaIsAuthorizedAaFrameClient(client *c) {
+    if (!c) return 0;
+    if (c->id == CLIENT_ID_AOF) return 1;
+    if (c->slot_migration_job != NULL) return isImportSlotMigrationJob(c->slot_migration_job) ? 1 : 0;
+    if (c->flag.primary) return 1;
+    if (c->flag.icr_peer && !c->flag.aa_outbound_peer && c->aa != NULL && c->aa->peer_link != NULL) return 1;
+    return 0;
+}
+
+int aaIsAllowedOutboundPeerCommand(client *c) {
+    if (!c || !c->cmd) return 0;
+    if (c->cmd->proc == pingCommand || c->cmd->proc == quitCommand) return 1;
+    if (c->cmd->proc == replconfCommand && c->argc >= 2) {
+        const char *sub = objectGetVal(c->argv[1]);
+        if (!strcasecmp(sub, "aa-ack") || !strcasecmp(sub, "aa-skew") || !strcasecmp(sub, "aa-moved")) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+void aaOnTlsContextReload(void) {
+    if (!server.aa_enabled) return;
+    size_t drained_pull = 0, drained_push = 0;
+    if (server.aa_peer_links) {
+        listIter li;
+        listNode *ln;
+        listRewind(server.aa_peer_links, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            aaPeerLink *link = ln->value;
+            int is_tls = (link->conn && connIsTLS(link->conn)) ||
+                         (link->icr_client && link->icr_client->conn && connIsTLS(link->icr_client->conn));
+            if (!is_tls) continue;
+            link->auth_backoff_ms = 0;
+            link->next_connect_mstime = 0;
+            link->last_connect_try = 0;
+            aaPeerLinkResetConn(link);
+            drained_pull++;
+        }
+    }
+    if (server.aa_outbound_peers) {
+        listIter li;
+        listNode *ln;
+        listRewind(server.aa_outbound_peers, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            client *c = ln->value;
+            if (!c || !c->conn || !connIsTLS(c->conn)) continue;
+            if (!c->flag.close_asap) freeClientAsync(c);
+            drained_push++;
+        }
+    }
+    server.aa_tls_reloads_total++;
+    serverLog(LL_NOTICE, "AA: TLS context reloaded; drained %zu pull link(s) and %zu outbound peer(s)",
+              drained_pull, drained_push);
+}
+
+void aaOnPeerAuthConfigChanged(int sans_changed) {
+    if (!server.aa_enabled) return;
+    if (sans_changed) {
+        aaOnTlsContextReload();
+        return;
+    }
+    if (!server.aa_peer_user || server.aa_peer_user[0] == '\0' || !server.aa_outbound_peers) return;
+    listIter li;
+    listNode *ln;
+    listRewind(server.aa_outbound_peers, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        client *c = ln->value;
+        if (!c || c->flag.close_asap) continue;
+        if (!c->user || !c->user->name || strcmp(c->user->name, server.aa_peer_user) != 0) {
+            freeClientAsync(c);
+        }
+    }
+}
+
+sds aaFormatAuthReq(sds user, sds pass) {
+    sds req = sdsempty();
+    if (user && sdslen(user) > 0) {
+        req = sdscatprintf(req, "*3\r\n$4\r\nAUTH\r\n$%zu\r\n", sdslen(user));
+        req = sdscatlen(req, user, sdslen(user));
+        req = sdscatprintf(req, "\r\n$%zu\r\n", sdslen(pass));
+        req = sdscatlen(req, pass, sdslen(pass));
+        req = sdscatlen(req, "\r\n", 2);
+    } else {
+        req = sdscatprintf(req, "*2\r\n$4\r\nAUTH\r\n$%zu\r\n", sdslen(pass));
+        req = sdscatlen(req, pass, sdslen(pass));
+        req = sdscatlen(req, "\r\n", 2);
+    }
+    return req;
 }
 
 static int aaRdbTypeToObjType(int rdbtype) {
@@ -2398,8 +2679,8 @@ void aaFreePeerLink(aaPeerLink *link) {
     sdsfree(link->send_buf);
     link->send_buf = NULL;
     link->send_off = 0;
-    sdsfree(link->auth_user);
-    sdsfree(link->auth_pass);
+    aaSdsFreeSecure(link->auth_user);
+    aaSdsFreeSecure(link->auth_pass);
     sdsfree(link->last_error);
     if (link->stream_origins) zfree(link->stream_origins);
     if (link->stream_start_offsets) zfree(link->stream_start_offsets);
@@ -2974,8 +3255,7 @@ void aaDropStreamState(const aaShardId *shard_uuid) {
         while ((ln = listNext(&li)) != NULL) {
             aaOriginOffset *v = ln->value;
             if (aaShardIdEq(&v->shard_id, shard_uuid)) {
-                zfree(v->seen_entries);
-                zfree(v->seen_idx);
+                aaDedupFreeArrays(v);
                 zfree(v);
                 listDelNode(server.aa_v_repl, ln);
             }
@@ -3167,10 +3447,7 @@ static void aaDedupEvictOldest(aaOriginOffset *v) {
 static void aaDedupResize(aaOriginOffset *v, size_t new_cap) {
     if (!v) return;
     if (new_cap == 0) {
-        zfree(v->seen_entries);
-        zfree(v->seen_idx);
-        v->seen_entries = NULL;
-        v->seen_idx = NULL;
+        aaDedupFreeArrays(v);
         v->seen_cap = 0;
         v->seen_idx_cap = 0;
         v->seen_head = 0;
@@ -3198,8 +3475,9 @@ static void aaDedupResize(aaOriginOffset *v, size_t new_cap) {
             nentries[i] = v->seen_entries[old_pos];
         }
     }
-    zfree(v->seen_entries);
-    zfree(v->seen_idx);
+    aaDedupFreeArrays(v);
+    aaDedupAccountAdd(zmalloc_size(nentries));
+    aaDedupAccountAdd(zmalloc_size(nidx));
     v->seen_entries = nentries;
     v->seen_idx = nidx;
     v->seen_cap = new_cap;
@@ -4178,8 +4456,14 @@ static void aaFeedLocalHaReplicasFrame(uint16_t dbid,
 
 static void aaPeerOnlineReadHandler(connection *conn);
 
-static void aaPauseInboundPullClients(int pause) {
+void aaSetPullPauseReason(uint32_t mask, int on) {
+    if (on) {
+        server.aa_pull_pause_reasons |= mask;
+    } else {
+        server.aa_pull_pause_reasons &= ~mask;
+    }
     if (!server.aa_peer_links) return;
+    int pause = (server.aa_pull_pause_reasons != 0);
     listIter li;
     listNode *ln;
     listRewind(server.aa_peer_links, &li);
@@ -4189,10 +4473,19 @@ static void aaPauseInboundPullClients(int pause) {
         if (link->state != AA_PEER_STATE_ONLINE || !link->icr_client || !link->icr_client->conn) continue;
         if (pause) {
             connSetReadHandler(link->icr_client->conn, NULL);
-        } else {
+        } else if (!link->icr_client->flag.close_asap && !link->icr_client->flag.close_after_reply) {
             connSetReadHandler(link->icr_client->conn, aaPeerOnlineReadHandler);
         }
     }
+}
+
+int aaShouldResumeOomPause(void) {
+    if (server.maxmemory == 0) return 1;
+    size_t mem_used = zmalloc_used_memory();
+    size_t not_counted = freeMemoryGetNotCountedMemory();
+    mem_used = (mem_used > not_counted) ? (mem_used - not_counted) : 0;
+    size_t resume_limit = server.maxmemory - (server.maxmemory / 20);
+    return mem_used < resume_limit;
 }
 
 size_t aaEstimateCommandHoldBytes(struct serverCommand *cmd,
@@ -4242,7 +4535,7 @@ static void aaSendFrameToOutboundPeersSetEx(const char *frame,
              * pre-mutation estimate): never drop the already-applied frame, pause
              * inbound pulls with backoff, and record the overshoot explicitly. */
             server.aa_hold_cap_overshoot_total++;
-            aaPauseInboundPullClients(1);
+            aaSetPullPauseReason(AA_PULL_PAUSE_HOLD_CAP, 1);
             if (server.current_client && server.current_client->flag.icr_peer) {
                 if (server.current_client->aa && server.current_client->aa->peer_link) {
                     aaPeerLink *pl = server.current_client->aa->peer_link;
@@ -4282,7 +4575,7 @@ static void aaSendFrameToOutboundPeersSetEx(const char *frame,
                                             : (server.aa_outbound_hold_bytes + hold_add);
         if (server.aa_max_outbound_hold_bytes > 0 &&
             server.aa_outbound_hold_bytes >= server.aa_max_outbound_hold_bytes) {
-            aaPauseInboundPullClients(1);
+            aaSetPullPauseReason(AA_PULL_PAUSE_HOLD_CAP, 1);
         }
         return;
     }
@@ -4585,7 +4878,7 @@ void aaOnDurableCommit(uint64_t committed_seq, int partial_err) {
 
     if (server.aa_max_outbound_hold_bytes == 0 ||
         server.aa_outbound_hold_bytes < server.aa_max_outbound_hold_bytes / 2) {
-        aaPauseInboundPullClients(0);
+        aaSetPullPauseReason(AA_PULL_PAUSE_HOLD_CAP, 0);
     }
 }
 
@@ -4818,6 +5111,83 @@ void aaPeerTriggerOverflowCapBackoff(aaPeerLink *link, const char *detail) {
     aaPeerLinkResetConn(link);
 }
 
+/* Read one RESP bulk string slice at *pp without mutating buf. */
+static int aaPeekNextBulk(const char **pp, const char *end, const char **out_data, size_t *out_len) {
+    const char *p = *pp;
+    if (p >= end || *p != '$') return 0;
+    p++;
+    const char *nl = memchr(p, '\n', (size_t)(end - p));
+    if (!nl || nl == p || *(nl - 1) != '\r') return 0;
+    uint64_t blen = 0;
+    if (aaParseU64(p, (size_t)((nl - 1) - p), &blen) != C_OK) return 0;
+    p = nl + 1;
+    if (blen > (uint64_t)(end - p) || (size_t)(end - p) - (size_t)blen < 2) return 0;
+    *out_data = p;
+    *out_len = (size_t)blen;
+    *pp = p + blen + 2;
+    return 1;
+}
+
+/* Return 1 if a complete multibulk frame is exempt from AA_PULL_PAUSE_OOM deferral
+ * (control frames, malformed frames, DB_EPOCH/RETIRE/LINEAGE, or TOMBSTONE for a live key). */
+static int aaPeekFrameIsOomExempt(const char *buf, size_t flen, uint8_t *out_op) {
+    if (out_op) *out_op = 0;
+    if (!buf || flen == 0 || buf[0] != '*') return 1;
+    const char *p = buf + 1;
+    const char *end = buf + flen;
+    const char *nl = memchr(p, '\n', (size_t)(end - p));
+    if (!nl || nl == p || *(nl - 1) != '\r') return 1;
+    uint64_t argc = 0;
+    if (aaParseU64(p, (size_t)((nl - 1) - p), &argc) != C_OK || argc < 3) return 1;
+    p = nl + 1;
+    const char *cmd = NULL, *hdr_raw = NULL;
+    size_t cmd_len = 0, hdr_len = 0;
+    if (!aaPeekNextBulk(&p, end, &cmd, &cmd_len)) return 1;
+    if (cmd_len != 7 || strncasecmp(cmd, "AAFRAME", 7) != 0) return 1;
+    if (!aaPeekNextBulk(&p, end, &hdr_raw, &hdr_len) || hdr_len != sizeof(aaFrameHdrV4)) return 1;
+    aaFrameHdrV4 hdr;
+    aaDecodeFrameHdrV4((const uint8_t *)hdr_raw, &hdr);
+    if (hdr.ver != AA_FRAME_HDR_VERSION_V4) return 1;
+    if (out_op) *out_op = hdr.op_type;
+    if (hdr.op_type == AA_OP_DB_EPOCH ||
+        hdr.op_type == AA_OP_STREAM_RETIRE ||
+        hdr.op_type == AA_OP_ORIGIN_LINEAGE) {
+        return 1;
+    }
+    if (hdr.op_type == AA_OP_TOMBSTONE) {
+        uint64_t idx = 2;
+        const char *skip = NULL;
+        size_t skip_len = 0;
+        if (hdr.flags & AA_FLAG_HAS_PREV_HLC) {
+            if (idx >= argc || !aaPeekNextBulk(&p, end, &skip, &skip_len)) return 1;
+            idx++;
+        }
+        if (hdr.flags & AA_FLAG_HAS_VAL_HLC) {
+            if (idx >= argc || !aaPeekNextBulk(&p, end, &skip, &skip_len)) return 1;
+            idx++;
+        }
+        if (hdr.flags & AA_FLAG_HAS_DEPLOYMENT_OVERFLOW) {
+            if (idx >= argc || !aaPeekNextBulk(&p, end, &skip, &skip_len)) return 1;
+            idx++;
+        }
+        if (idx + 2 <= argc) {
+            const char *sub_cmd = NULL, *key_ptr = NULL;
+            size_t sub_len = 0, key_len = 0;
+            if (aaPeekNextBulk(&p, end, &sub_cmd, &sub_len) &&
+                aaPeekNextBulk(&p, end, &key_ptr, &key_len) &&
+                hdr.dbid < server.dbnum && server.db[hdr.dbid]) {
+                char stack_buf[128];
+                sds heap_key = NULL;
+                sds ksds = aaTempSds(key_ptr, key_len, stack_buf, sizeof(stack_buf), &heap_key);
+                int exists = (dbFind(server.db[hdr.dbid], ksds) != NULL);
+                if (heap_key) sdsfree(heap_key);
+                if (exists) return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 /* Intercept raw -AAOVERFLOW_CAP error lines at command boundaries on online and
  * post-header peer links before forwarding complete frames to processInputBuffer(). */
 int aaPeerDrainOnlineRecvBuf(aaPeerLink *link) {
@@ -4855,6 +5225,24 @@ int aaPeerDrainOnlineRecvBuf(aaPeerLink *link) {
             ssize_t flen = aaRespNextMultibulkLen(p, avail);
             if (flen == 0) return C_OK;
             if (flen > 0) {
+                uint8_t peek_op = 0;
+                if (server.maxmemory > 0 &&
+                    !aaPeekFrameIsOomExempt(p, (size_t)flen, &peek_op) &&
+                    getMaxmemoryState(NULL, NULL, NULL, NULL) == C_ERR) {
+                    if (!(server.aa_pull_pause_reasons & AA_PULL_PAUSE_OOM)) {
+                        server.aa_oom_backpressure_events_total++;
+                    }
+                    aaSetPullPauseReason(AA_PULL_PAUSE_OOM, 1);
+                    static mstime_t last_oom_warn_ms = 0;
+                    mstime_t now = mstime();
+                    if (now - last_oom_warn_ms >= 5000) {
+                        last_oom_warn_ms = now;
+                        serverLog(LL_WARNING,
+                                  "AA: Pausing inbound pull link %s:%d due to maxmemory (AA_PULL_PAUSE_OOM, op=%u, FIFO head-of-line deferral active)",
+                                  link->host, link->port, (unsigned)peek_op);
+                    }
+                    return C_OK;
+                }
                 if (icr_c->querybuf == NULL) icr_c->querybuf = sdsempty();
                 icr_c->querybuf = sdscatlen(icr_c->querybuf, p, (size_t)flen);
                 sdsrange(link->recv_buf, (size_t)flen, -1);
@@ -4904,6 +5292,7 @@ static void aaPeerOnlineReadHandler(connection *conn) {
         if (!link->recv_buf) link->recv_buf = sdsempty();
         link->recv_buf = sdscatlen(link->recv_buf, buf, (size_t)nread);
         if (aaPeerDrainOnlineRecvBuf(link) != C_OK) return;
+        if (server.aa_pull_pause_reasons != 0) break;
         if (!link->icr_client || link->icr_client != icr_c || link->state != AA_PEER_STATE_ONLINE) return;
         if (icr_c->flag.close_asap || icr_c->flag.close_after_reply) return;
         if ((size_t)nread < sizeof(buf)) break;
@@ -5519,9 +5908,7 @@ static void aaPeerSyncHandler(connection *conn) {
                 aaPeerLinkResetConn(link);
                 return;
             }
-            sds cert = connGetPeerCert(conn);
-            if (!cert || sdslen(cert) == 0) {
-                if (cert) sdsfree(cert);
+            if (!connHasVerifiedPeerCert(conn)) {
                 server.aa_peer_tls_failures_total++;
                 long long bo = aaNextJitteredBackoff(&link->auth_backoff_ms);
                 link->next_connect_mstime = mstime() + bo;
@@ -5529,26 +5916,17 @@ static void aaPeerSyncHandler(connection *conn) {
                 aaPeerLinkResetConn(link);
                 return;
             }
-            sdsfree(cert);
         }
         if (link->auth_pass && sdslen(link->auth_pass) > 0) {
-            sds req;
-            if (link->auth_user && sdslen(link->auth_user) > 0) {
-                req = sdscatprintf(sdsempty(), "*3\r\n$4\r\nAUTH\r\n$%zu\r\n%s\r\n$%zu\r\n%s\r\n",
-                                   sdslen(link->auth_user), link->auth_user,
-                                   sdslen(link->auth_pass), link->auth_pass);
-            } else {
-                req = sdscatprintf(sdsempty(), "*2\r\n$4\r\nAUTH\r\n$%zu\r\n%s\r\n",
-                                   sdslen(link->auth_pass), link->auth_pass);
-            }
+            sds req = aaFormatAuthReq(link->auth_user, link->auth_pass);
             link->state = AA_PEER_STATE_WAIT_AUTH;
             connSetReadHandler(conn, aaPeerSyncHandler);
             if (aaPeerQueueWrite(link, conn, req, sdslen(req)) != C_OK) {
                 server.aa_peer_auth_failures_total++;
-                sdsfree(req);
+                aaSdsFreeSecure(req);
                 return;
             }
-            sdsfree(req);
+            aaSdsFreeSecure(req);
         } else {
             link->state = AA_PEER_STATE_WAIT_PING;
             connSetReadHandler(conn, aaPeerSyncHandler);
@@ -6027,8 +6405,24 @@ void aaConnectPeerLink(aaPeerLink *link) {
     link->last_connect_try = mstime();
     connection *conn = connCreate(connTypeOfReplication());
     if (!conn) return;
+    if (connGetState(conn) == CONN_STATE_ERROR) {
+        if (connIsTLS(conn)) server.aa_peer_tls_failures_total++;
+        long long bo = aaNextJitteredBackoff(&link->auth_backoff_ms);
+        link->next_connect_mstime = mstime() + bo;
+        aaSetLinkError(link, aaFindKnownPeerForLink(link), connIsTLS(conn) ? "tls-error" : "connect-error");
+        connClose(conn);
+        return;
+    }
     connSetPrivateData(conn, link);
     link->conn = conn;
+    if (connIsTLS(conn) && connTLSSetVerifyHost(conn, link->host) != C_OK) {
+        server.aa_peer_tls_failures_total++;
+        long long bo = aaNextJitteredBackoff(&link->auth_backoff_ms);
+        link->next_connect_mstime = mstime() + bo;
+        aaSetLinkError(link, aaFindKnownPeerForLink(link), "tls-error");
+        aaPeerLinkResetConn(link);
+        return;
+    }
     link->state = AA_PEER_STATE_CONNECTING;
     if (connConnect(conn, link->host, link->port, server.bind_source_addr, 0, aaPeerSyncHandler) == C_ERR) {
         if (connIsTLS(conn)) server.aa_peer_tls_failures_total++;
@@ -8787,6 +9181,23 @@ void aaCron(void) {
         }
     }
     if (!server.aa_incr_load) aaStartNextWaitingLoader();
+    if ((server.aa_pull_pause_reasons & AA_PULL_PAUSE_OOM) && aaShouldResumeOomPause()) {
+        aaSetPullPauseReason(AA_PULL_PAUSE_OOM, 0);
+        if (server.aa_pull_pause_reasons == 0 && server.aa_peer_links) {
+            listIter dli;
+            listNode *dln;
+            listRewind(server.aa_peer_links, &dli);
+            while ((dln = listNext(&dli)) != NULL) {
+                aaPeerLink *plink = dln->value;
+                if (plink->retired || plink->state != AA_PEER_STATE_ONLINE ||
+                    !plink->icr_client || !plink->recv_buf || sdslen(plink->recv_buf) == 0) {
+                    continue;
+                }
+                (void)aaPeerDrainOnlineRecvBuf(plink);
+                if (server.aa_pull_pause_reasons != 0) break;
+            }
+        }
+    }
     if (server.aa_peer_links) {
         listIter li;
         listNode *ln;
@@ -8798,6 +9209,22 @@ void aaCron(void) {
                                          ? link->next_connect_mstime
                                          : (link->last_connect_try + 500);
                 if (now >= ready_at) aaConnectPeerLink(link);
+            } else if (!link->retired &&
+                       link->state >= AA_PEER_STATE_CONNECTING &&
+                       link->state <= AA_PEER_STATE_WAIT_PSYNC) {
+                if (link->last_connect_try > 0 &&
+                    (now - link->last_connect_try) > AA_PEER_HANDSHAKE_TIMEOUT_MS) {
+                    int in_tls_hs = (link->conn && connIsTLS(link->conn) &&
+                                     link->state == AA_PEER_STATE_CONNECTING);
+                    if (in_tls_hs) server.aa_peer_tls_failures_total++;
+                    long long bo = aaNextJitteredBackoff(&link->auth_backoff_ms);
+                    link->next_connect_mstime = now + bo;
+                    aaSetLinkError(link, aaFindKnownPeerForLink(link), "handshake-timeout");
+                    serverLog(LL_WARNING,
+                              "AA: Peer %s:%d handshake timed out in state=%d after %lld ms",
+                              link->host, link->port, (int)link->state, (long long)(now - link->last_connect_try));
+                    aaPeerLinkResetConn(link);
+                }
             } else if (!link->retired && link->state == AA_PEER_STATE_ONLINE) {
                 if (link->auth_backoff_ms > 0 && link->last_online_mstime > 0 &&
                     (now - link->last_online_mstime) >= AA_PEER_STABLE_ONLINE_MS) {
@@ -9083,17 +9510,36 @@ static void aaCollectLocalRetireCandsForShard(const aaShardId *uuid,
 }
 
 void aaCommand(client *c) {
+    /* Redact AUTH credentials before any validation so COMMANDLOG/MONITOR never leak secrets. */
+    if (c->argc >= 6 && aaStrEq(c->argv[1], "peer") &&
+        (aaStrEq(c->argv[2], "add") || aaStrEq(c->argv[2], "set"))) {
+        for (int j = 5; j < c->argc; j++) {
+            if (aaStrEq(c->argv[j], "AUTH")) {
+                if (j + 1 < c->argc) redactClientCommandArgument(c, j + 1);
+                if (j + 2 < c->argc) redactClientCommandArgument(c, j + 2);
+                j += 2;
+            }
+        }
+    }
     if (c->argc >= 2 && aaStrEq(c->argv[1], "info")) {
         if (c->argc != 2) {
             addReplyErrorObject(c, shared.syntaxerr);
             return;
         }
         size_t tombs = 0, ttl_metas = 0;
+        size_t tomb_kv_bytes = 0, ttl_kv_bytes = 0;
         serverDb *db;
         forEachCreatedDb(db) {
             if (db->tombstones) tombs += kvstoreSize(db->tombstones);
             if (db->ttl_meta) ttl_metas += kvstoreSize(db->ttl_meta);
         }
+        aaGetKvstoreOverheadBytes(&tomb_kv_bytes, &ttl_kv_bytes);
+        size_t tomb_mem = atomic_load_explicit(&server.aa_tombstone_mem, memory_order_relaxed);
+        size_t ttl_mem = atomic_load_explicit(&server.aa_ttl_meta_mem, memory_order_relaxed);
+        size_t aa_obuf_mem = server.stat_clients_type_memory[CLIENT_TYPE_AA_PEER];
+        size_t aa_meta_total = tomb_mem + tomb_kv_bytes + ttl_mem + ttl_kv_bytes +
+                               server.aa_dedup_mem + server.aa_backlog_total_bytes +
+                               server.aa_outbound_hold_bytes + aa_obuf_mem;
         size_t retired_cnt = 0;
         if (server.aa_known_peers) {
             listIter rli;
@@ -9156,7 +9602,18 @@ void aaCommand(client *c) {
                                 "skew_rejections_total:%llu\r\n"
                                 "tombstone_count:%zu\r\n"
                                 "tombstone_mem_bytes:%zu\r\n"
+                                "tombstone_kvstore_bytes:%zu\r\n"
                                 "ttl_meta_count:%zu\r\n"
+                                "ttl_meta_mem_bytes:%zu\r\n"
+                                "ttl_meta_kvstore_bytes:%zu\r\n"
+                                "aa_dedup_mem_bytes:%zu\r\n"
+                                "aa_clients_obuf_bytes:%zu\r\n"
+                                "aa_metadata_mem_total_bytes:%zu\r\n"
+                                "aa_pull_pause_reasons:%u\r\n"
+                                "aa_oom_backpressure_events_total:%llu\r\n"
+                                "aa_spoofed_admin_aaframe_total:%llu\r\n"
+                                "aa_unexpected_evict_blocked_total:%llu\r\n"
+                                "aa_tls_reloads_total:%llu\r\n"
                                 "stable_horizon_hlc:%llu\r\n"
                                 "applied_hlc_watermark:%llu\r\n"
                                 "durable_hlc_watermark:%llu\r\n"
@@ -9228,8 +9685,19 @@ void aaCommand(client *c) {
                                 (unsigned long long)server.aa_clock.borrow_stalls_total,
                                 (unsigned long long)server.aa_clock.skew_rejections_total,
                                 tombs,
-                                atomic_load_explicit(&server.aa_tombstone_mem, memory_order_relaxed),
+                                tomb_mem,
+                                tomb_kv_bytes,
                                 ttl_metas,
+                                ttl_mem,
+                                ttl_kv_bytes,
+                                server.aa_dedup_mem,
+                                aa_obuf_mem,
+                                aa_meta_total,
+                                server.aa_pull_pause_reasons,
+                                (unsigned long long)server.aa_oom_backpressure_events_total,
+                                (unsigned long long)server.aa_spoofed_admin_aaframe_total,
+                                (unsigned long long)server.aa_unexpected_evict_blocked_total,
+                                (unsigned long long)server.aa_tls_reloads_total,
                                 (unsigned long long)aaComputeStableHorizon(),
                                 (unsigned long long)server.aa_applied_hlc_watermark,
                                 (unsigned long long)server.aa_durable_hlc_watermark,
@@ -9441,8 +9909,8 @@ void aaCommand(client *c) {
                 idx += 3;
             }
             if (idx != c->argc) {
-                if (auth_user) sdsfree(auth_user);
-                if (auth_pass) sdsfree(auth_pass);
+                aaSdsFreeSecure(auth_user);
+                aaSdsFreeSecure(auth_pass);
                 addReplyErrorObject(c, shared.syntaxerr);
                 return;
             }
@@ -9454,14 +9922,14 @@ void aaCommand(client *c) {
                 while ((dln = listNext(&dli)) != NULL) {
                     aaPeerLink *ex = dln->value;
                     if (aaHostEq(ex->host, host) && ex->port == (int)port) {
-                        if (auth_user) sdsfree(auth_user);
-                        if (auth_pass) sdsfree(auth_pass);
+                        aaSdsFreeSecure(auth_user);
+                        aaSdsFreeSecure(auth_pass);
                         addReplyError(c, "duplicate peer endpoint");
                         return;
                     }
                     if (has_uuid && ex->has_peer_uuid && aaShardIdEq(&ex->peer_shard_id, &peer_uuid)) {
-                        if (auth_user) sdsfree(auth_user);
-                        if (auth_pass) sdsfree(auth_pass);
+                        aaSdsFreeSecure(auth_user);
+                        aaSdsFreeSecure(auth_pass);
                         addReplyError(c, "duplicate peer shard_id");
                         return;
                     }
@@ -9470,15 +9938,15 @@ void aaCommand(client *c) {
             size_t soft_cap = aaGetKnownPeersSoftCap();
             if (has_uuid) {
                 if (!aaGetOrCreateKnownPeerEx(&peer_uuid, 0, 1, AA_KP_CAP_SOFT)) {
-                    if (auth_user) sdsfree(auth_user);
-                    if (auth_pass) sdsfree(auth_pass);
+                    aaSdsFreeSecure(auth_user);
+                    aaSdsFreeSecure(auth_pass);
                     addReplyError(c, "max known peers cap reached");
                     return;
                 }
             } else if (server.aa_peer_links && listLength(server.aa_peer_links) >= soft_cap) {
                 server.aa_known_peers_cap_reject_total++;
-                if (auth_user) sdsfree(auth_user);
-                if (auth_pass) sdsfree(auth_pass);
+                aaSdsFreeSecure(auth_user);
+                aaSdsFreeSecure(auth_pass);
                 addReplyError(c, "max known peers cap reached");
                 return;
             }
@@ -9548,6 +10016,106 @@ void aaCommand(client *c) {
                 }
             }
             addReply(c, deleted > 0 ? shared.ok : shared.czero);
+            return;
+        }
+        if (aaStrEq(c->argv[2], "set") && c->argc >= 5) {
+            long port = 0;
+            if (getRangeLongFromObjectOrReply(c, c->argv[4], 1, 65535, &port, NULL) != C_OK) return;
+            const char *host = objectGetVal(c->argv[3]);
+            aaPeerLink *target = NULL;
+            if (server.aa_peer_links) {
+                listIter li;
+                listNode *ln;
+                listRewind(server.aa_peer_links, &li);
+                while ((ln = listNext(&li)) != NULL) {
+                    aaPeerLink *cand = ln->value;
+                    if (aaHostEq(cand->host, host) && cand->port == (int)port) {
+                        target = cand;
+                        break;
+                    }
+                }
+            }
+            if (!target) {
+                addReplyError(c, "peer not found");
+                return;
+            }
+            if (target->retired) {
+                addReplyError(c, "-AARETIRED stream retired");
+                return;
+            }
+            if (c->argc == 5) {
+                addReplyErrorObject(c, shared.syntaxerr);
+                return;
+            }
+            int has_auth = 0, has_noauth = 0, has_reconnect = 0;
+            sds new_user = NULL, new_pass = NULL;
+            int idx = 5;
+            while (idx < c->argc) {
+                if (aaStrEq(c->argv[idx], "AUTH")) {
+                    if (has_auth || has_noauth || idx + 2 >= c->argc) {
+                        aaSdsFreeSecure(new_user);
+                        aaSdsFreeSecure(new_pass);
+                        addReplyErrorObject(c, shared.syntaxerr);
+                        return;
+                    }
+                    sds u = objectGetVal(c->argv[idx + 1]);
+                    sds p = objectGetVal(c->argv[idx + 2]);
+                    if (sdslen(p) == 0) {
+                        aaSdsFreeSecure(new_user);
+                        aaSdsFreeSecure(new_pass);
+                        addReplyError(c, "password must be non-empty; use NOAUTH to clear credentials");
+                        return;
+                    }
+                    new_user = sdsdup(u);
+                    new_pass = sdsdup(p);
+                    has_auth = 1;
+                    idx += 3;
+                } else if (aaStrEq(c->argv[idx], "NOAUTH")) {
+                    if (has_auth || has_noauth) {
+                        aaSdsFreeSecure(new_user);
+                        aaSdsFreeSecure(new_pass);
+                        addReplyErrorObject(c, shared.syntaxerr);
+                        return;
+                    }
+                    has_noauth = 1;
+                    idx++;
+                } else if (aaStrEq(c->argv[idx], "RECONNECT")) {
+                    if (has_reconnect) {
+                        aaSdsFreeSecure(new_user);
+                        aaSdsFreeSecure(new_pass);
+                        addReplyErrorObject(c, shared.syntaxerr);
+                        return;
+                    }
+                    has_reconnect = 1;
+                    idx++;
+                } else {
+                    aaSdsFreeSecure(new_user);
+                    aaSdsFreeSecure(new_pass);
+                    addReplyErrorObject(c, shared.syntaxerr);
+                    return;
+                }
+            }
+            int creds_changed = 0;
+            if (has_auth) {
+                aaSdsFreeSecure(target->auth_user);
+                aaSdsFreeSecure(target->auth_pass);
+                target->auth_user = new_user;
+                target->auth_pass = new_pass;
+                creds_changed = 1;
+            } else if (has_noauth) {
+                aaSdsFreeSecure(target->auth_user);
+                aaSdsFreeSecure(target->auth_pass);
+                target->auth_user = NULL;
+                target->auth_pass = NULL;
+                creds_changed = 1;
+            }
+            target->auth_backoff_ms = 0;
+            target->next_connect_mstime = 0;
+            target->last_connect_try = 0;
+            if (creds_changed || has_reconnect) {
+                aaPeerLinkResetConn(target);
+            }
+            addReply(c, shared.ok);
             return;
         }
     }
@@ -9856,7 +10424,14 @@ void aaCommand(client *c) {
 }
 
 void aaFetchMissingCommand(client *c) {
-    if (!server.aa_enabled || c->argc < 2) {
+    if (!server.aa_enabled) {
+        addReplyErrorObject(c, shared.syntaxerr);
+        return;
+    }
+    if (aaCheckInboundPeerPrincipal(c, "AA_FETCH_MISSING") != C_OK) {
+        return;
+    }
+    if (c->argc < 2) {
         addReplyErrorObject(c, shared.syntaxerr);
         return;
     }
@@ -9889,8 +10464,7 @@ void psyncAACommand(client *c) {
         addReplyError(c, "Active-Active is not enabled");
         return;
     }
-    if (!aaIsInboundTlsAllowed(c)) {
-        addReplyError(c, "TLS required for Active-Active peer commands");
+    if (aaCheckInboundPeerPrincipal(c, "PSYNC_AA") != C_OK) {
         return;
     }
     if (!iAmPrimary()) {
@@ -9957,6 +10531,11 @@ void psyncAACommand(client *c) {
     }
     if (aaShardIdEq(&peer_uuid, &server.aa_shard_id)) {
         if (has_peer_epoch && peer_epoch > aaCurrentEpoch()) {
+            if ((!c->conn || !connIsTLS(c->conn)) &&
+                (!server.aa_peer_user || server.aa_peer_user[0] == '\0')) {
+                addReplyError(c, "-NOPERM self-shard zombie fence requires TLS mTLS or configured aa-peer-user");
+                return;
+            }
             server.aa_zombie_write_fenced = 1;
             server.aa_zombie_fenced = 1;
             sds zerr = sdscatprintf(sdsempty(), "-AAFENCED_ZOMBIE %d %llu\r\n",
@@ -10011,8 +10590,6 @@ void psyncAACommand(client *c) {
             }
         }
         kp->last_ack_mstime = mstime();
-        c->flag.icr_peer = 1;
-        c->flag.reply_off = 1;
         aaSendFullSyncRdb(c, aas->peer_has_slots ? aas->peer_slots : NULL, "SYNC", sync_gen);
         return;
     }
@@ -10032,8 +10609,6 @@ void psyncAACommand(client *c) {
             else if (!c->conn) freeClientAsync(c);
             return;
         }
-        c->flag.icr_peer = 1;
-        c->flag.reply_off = 1;
         aaSendFullSyncRdb(c, aas->peer_has_slots ? aas->peer_slots : NULL, "SYNC", 0);
         return;
     }
@@ -10238,8 +10813,6 @@ void psyncAACommand(client *c) {
             }
         }
         kp->last_ack_mstime = mstime();
-        c->flag.icr_peer = 1;
-        c->flag.reply_off = 1;
         aaSendFullSyncRdb(c, aas->peer_has_slots ? aas->peer_slots : NULL, fs_mode, sync_gen);
         return;
     }
@@ -10437,7 +11010,26 @@ void aaframeCommand(client *c) {
         addReplyError(c, "Active-Active is not enabled");
         return;
     }
-    if (c->id != CLIENT_ID_AOF && !c->flag.primary && !aaIsInboundTlsAllowed(c)) {
+    if (!aaIsAuthorizedAaFrameClient(c)) {
+        static mstime_t last_spoof_warn_ms = 0;
+        server.aa_spoofed_admin_aaframe_total++;
+        mstime_t now = mstime();
+        if (now - last_spoof_warn_ms >= 1000) {
+            last_spoof_warn_ms = now;
+            serverLog(LL_WARNING,
+                      "AA: Rejected unauthorized AAFRAME from client id=%llu user='%s'",
+                      (unsigned long long)c->id,
+                      (c->user && c->user->name) ? c->user->name : "(null)");
+        }
+        if (!c->flag.reply_off) {
+            addReplyError(c, "-NOPERM AAFRAME is restricted to authenticated Active-Active peer links");
+        }
+        return;
+    }
+    int is_peer_link = (c->id != CLIENT_ID_AOF &&
+                        !(c->slot_migration_job != NULL && isImportSlotMigrationJob(c->slot_migration_job)) &&
+                        !c->flag.primary);
+    if (is_peer_link && !aaIsInboundTlsAllowed(c)) {
         addReplyError(c, "TLS required for Active-Active peer commands");
         return;
     }
@@ -10485,6 +11077,15 @@ void aaframeCommand(client *c) {
         return;
     } else {
         addReplyError(c, "invalid AAFRAME header");
+        return;
+    }
+
+    if (c->flag.primary && !(hdr.flags & AA_FLAG_LOCAL_HA_REPL)) {
+        server.aa_spoofed_admin_aaframe_total++;
+        serverLog(LL_WARNING, "AA: Rejected AAFRAME from primary missing AA_FLAG_LOCAL_HA_REPL");
+        if (!c->flag.reply_off) {
+            addReplyError(c, "-NOPERM AAFRAME from primary requires AA_FLAG_LOCAL_HA_REPL");
+        }
         return;
     }
 
@@ -10852,7 +11453,7 @@ void aaframeCommand(client *c) {
             server.aa_hold_cap_reject_total++;
             if (c->flag.icr_peer) {
                 if (server.aa_outbound_hold_bytes >= server.aa_max_outbound_hold_bytes) {
-                    aaPauseInboundPullClients(1);
+                    aaSetPullPauseReason(AA_PULL_PAUSE_HOLD_CAP, 1);
                 }
                 if (c->aa && c->aa->peer_link) {
                     aaPeerLink *pl = c->aa->peer_link;
@@ -13470,7 +14071,11 @@ static void aaSendFullSyncRdb(client *c, const uint8_t *slot_filter_bmp, const c
         return;
     }
 
+    /* Promote icr_peer, aa_outbound_peer, and reply_off atomically after
+     * temp-file and status-pipe setup succeed. */
+    c->flag.icr_peer = 1;
     c->flag.aa_outbound_peer = 1;
+    c->flag.reply_off = 1;
     server.aa_active_fullsyncs++;
 
     /* Pre-format header prefix before fork so parent only appends $<rdb_size>\r\n. */
@@ -13676,8 +14281,7 @@ void fullsyncAACommand(client *c) {
         addReplyError(c, "Active-Active is not enabled");
         return;
     }
-    if (!aaIsInboundTlsAllowed(c)) {
-        addReplyError(c, "TLS required for Active-Active peer commands");
+    if (aaCheckInboundPeerPrincipal(c, "FULLSYNC_AA") != C_OK) {
         return;
     }
     if (!iAmPrimary()) {
@@ -13747,6 +14351,11 @@ void fullsyncAACommand(client *c) {
     }
     if (aaShardIdEq(&peer_uuid, &server.aa_shard_id)) {
         if (has_peer_epoch && peer_epoch > aaCurrentEpoch()) {
+            if ((!c->conn || !connIsTLS(c->conn)) &&
+                (!server.aa_peer_user || server.aa_peer_user[0] == '\0')) {
+                addReplyError(c, "-NOPERM self-shard zombie fence requires TLS mTLS or configured aa-peer-user");
+                return;
+            }
             server.aa_zombie_write_fenced = 1;
             server.aa_zombie_fenced = 1;
             sds zerr = sdscatprintf(sdsempty(), "-AAFENCED_ZOMBIE %d %llu\r\n",
@@ -13810,8 +14419,5 @@ void fullsyncAACommand(client *c) {
         }
     }
     kp->last_ack_mstime = mstime();
-    /* Promote icr_peer strictly after enabled/role/auth/fence/cap checks pass. */
-    c->flag.icr_peer = 1;
-    c->flag.reply_off = 1;
     aaSendFullSyncRdb(c, filter_ptr, "SYNC", sync_gen);
 }

@@ -15,13 +15,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from aa_testlib import (  # noqa: E402
     AA_FLAG_HAS_DEPLOYMENT_OVERFLOW,
     AA_OP_LWW_BLIND,
+    MockAAPeerServer,
     ValkeyNode,
     alloc_free_port,
     deployment_mask_bit,
     encode_resp,
     hlc_pack,
     make_test_uuid,
-    open_authenticated_aa_peer,
     pack_aaframe_hdr_v4,
     parse_v_repl2,
     read_resp_command_from_sock,
@@ -282,12 +282,10 @@ def test_all_zero_replid_and_self_b_null() -> None:
         # Case 2: Populate self_b and remote ob, then send zero replid with off=0 (CONTINUE) vs off>0 (SYNC, 0 FORK).
         with d1.client() as c:
             c.cmd("SET", "z:a", "1")
-        pc, _ = open_authenticated_aa_peer(d1, p2, 2, replid="b" * 40, epoch=0)
-        try:
-            _send_lww_frame(pc, dep=2, sid=p2, replid="b" * 40, epoch=0, offset=1, hlc=hlc_pack(int(time.time() * 1000)), key="z:b", val="2")
+        with MockAAPeerServer(p2, peer_deployment_id=2, peer_replid="b" * 40, epoch=0) as mock:
+            mock.attach(d1)
+            _send_lww_frame(mock, dep=2, sid=p2, replid="b" * 40, epoch=0, offset=1, hlc=hlc_pack(int(time.time() * 1000)), key="z:b", val="2")
             wait_until(lambda: d1.client().cmd_str("GET", "z:b") == "2", timeout=5.0, desc="p2 frame applied")
-        finally:
-            pc.close()
 
         # Self omitted while v_repl[self].offset > 0 must fail closed to SYNC (not CONTINUE).
         with d1.client() as c:
@@ -343,8 +341,8 @@ def _run_forked_sibling_case(peer_dep: int, wrap_ring: bool, hub_dep: int = 2) -
         assert run_a != run_b
 
         # Inject run A frames from peer_sid into hub (enough to wrap 1024 B ring when wrap_ring=True).
-        pc, _ = open_authenticated_aa_peer(hub, peer_sid, peer_dep, replid=run_a, epoch=0)
-        try:
+        with MockAAPeerServer(peer_sid, peer_deployment_id=peer_dep, peer_replid=run_a, epoch=0) as mock_a:
+            mock_a.attach(hub)
             now_ms = int(time.time() * 1000)
             off = 0
             count = 12 if wrap_ring else 2
@@ -360,12 +358,10 @@ def _run_forked_sibling_case(peer_dep: int, wrap_ring: bool, hub_dep: int = 2) -
                 canon_len = len(encode_resp(b"AAFRAME", hdr, b"SET", k.encode(), v.encode()))
                 off += canon_len
                 _send_lww_frame(
-                    pc, dep=peer_dep, sid=peer_sid, replid=run_a, epoch=0,
+                    mock_a, dep=peer_dep, sid=peer_sid, replid=run_a, epoch=0,
                     offset=off, hlc=hlc_pack(now_ms, i + 1), key=k, val=v,
                 )
             wait_until(lambda: hub.client().cmd_str("GET", last_key) == last_val, timeout=6.0, desc="hub applied run A tail")
-        finally:
-            pc.close()
 
         before = hub.client().aa_info()
         ev_before = int(before["fork_orphan_ring_evicted_total"])
@@ -407,12 +403,10 @@ def _run_forked_sibling_case(peer_dep: int, wrap_ring: bool, hub_dep: int = 2) -
                 raise AssertionError(f"expected hub_dep={hub_dep} preserved in overflow trailer")
 
         # Apply the exact wire frame on the live peer (run B) and verify it applies cleanly!
-        ap, _ = open_authenticated_aa_peer(peer, hub_sid, hub_dep, replid=hub_repl, epoch=int(hub_ep))
-        try:
-            ap.send_raw(encode_resp(*tf))
+        with MockAAPeerServer(hub_sid, peer_deployment_id=hub_dep, peer_replid=hub_repl, epoch=int(hub_ep)) as mock_p:
+            mock_p.attach(peer)
+            mock_p.send_frame(*tf)
             wait_until(lambda: peer.client().cmd_str("GET", last_key) == last_val, timeout=5.0, desc=f"peer dep={peer_dep} applied run A tail")
-        finally:
-            ap.close()
 
 
 def test_forked_sibling_replay() -> None:

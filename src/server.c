@@ -4896,6 +4896,21 @@ int processCommand(client *c) {
         }
         c->cmd = c->lastcmd = c->realcmd = cmd;
 
+        /* Outbound AA peer streams may only send control acks, PING, or QUIT. */
+        if (c->flag.aa_outbound_peer && !aaIsAllowedOutboundPeerCommand(c)) {
+            static mstime_t last_ob_warn_ms = 0;
+            server.aa_spoofed_admin_aaframe_total++;
+            mstime_t now = mstime();
+            if (now - last_ob_warn_ms >= 1000) {
+                last_ob_warn_ms = now;
+                serverLog(LL_WARNING,
+                          "AA: Disconnecting aa_outbound_peer attempting disallowed command '%s'",
+                          (c->argc > 0 && c->argv[0]) ? (char *)objectGetVal(c->argv[0]) : "?");
+            }
+            freeClientAsync(c);
+            return C_ERR;
+        }
+
         if (authRequired(c)) {
             /* AUTH and HELLO and no auth commands are valid even in
              * non-authenticated state. */
@@ -5246,8 +5261,9 @@ int processCommand(client *c) {
     }
 
     /* If the server is paused, block the client until the pause has ended. Replicas,
-     * primaries, and slot migration clients are never paused so failover and migration succeed. */
-    if (!c->flag.replica && !c->flag.primary &&
+     * primaries, AA replication links, and slot migration clients are never paused
+     * so failover, AA convergence, and migration succeed. */
+    if (!c->flag.replica && !c->flag.primary && !c->flag.icr_peer &&
         (!c->slot_migration_job || isImportSlotMigrationJob(c->slot_migration_job)) &&
         ((isPausedActions(PAUSE_ACTION_CLIENT_ALL)) || ((isPausedActions(PAUSE_ACTION_CLIENT_WRITE)) && is_may_replicate_command))) {
         blockPostponeClient(c);
@@ -7263,6 +7279,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 "mem_replicas_repl_buffer:%zu\r\n", server.pending_repl_data.mem,
                 "mem_clients_slaves:%zu\r\n", mh->clients_replicas,
                 "mem_clients_normal:%zu\r\n", mh->clients_normal,
+                "mem_clients_aa_peer:%zu\r\n", mh->clients_aa_peer,
                 "mem_cluster_links:%zu\r\n", mh->cluster_links,
                 "mem_cluster_slot_import:%zu\r\n", mh->cluster_slot_import,
                 "mem_cluster_slot_export:%zu\r\n", mh->cluster_slot_export,
@@ -7481,11 +7498,19 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
     if (all_sections || (dictFind(section_dict, "replication_aa") != NULL)) {
         if (sections++) info = sdscat(info, "\r\n");
         size_t tombs = 0, ttl_metas = 0, retired_streams = 0;
+        size_t tomb_kv_bytes = 0, ttl_kv_bytes = 0;
         serverDb *db;
         forEachCreatedDb(db) {
             if (db->tombstones) tombs += kvstoreSize(db->tombstones);
             if (db->ttl_meta) ttl_metas += kvstoreSize(db->ttl_meta);
         }
+        aaGetKvstoreOverheadBytes(&tomb_kv_bytes, &ttl_kv_bytes);
+        size_t tomb_mem = atomic_load_explicit(&server.aa_tombstone_mem, memory_order_relaxed);
+        size_t ttl_mem = atomic_load_explicit(&server.aa_ttl_meta_mem, memory_order_relaxed);
+        size_t aa_obuf_mem = server.stat_clients_type_memory[CLIENT_TYPE_AA_PEER];
+        size_t aa_meta_total = tomb_mem + tomb_kv_bytes + ttl_mem + ttl_kv_bytes +
+                               server.aa_dedup_mem + server.aa_backlog_total_bytes +
+                               server.aa_outbound_hold_bytes + aa_obuf_mem;
         if (server.aa_known_peers) {
             listIter rli;
             listNode *rln;
@@ -7525,7 +7550,18 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                             "skew_rejections_total:%llu\r\n"
                             "tombstone_count:%zu\r\n"
                             "tombstone_mem_bytes:%zu\r\n"
+                            "tombstone_kvstore_bytes:%zu\r\n"
                             "ttl_meta_count:%zu\r\n"
+                            "ttl_meta_mem_bytes:%zu\r\n"
+                            "ttl_meta_kvstore_bytes:%zu\r\n"
+                            "aa_dedup_mem_bytes:%zu\r\n"
+                            "aa_clients_obuf_bytes:%zu\r\n"
+                            "aa_metadata_mem_total_bytes:%zu\r\n"
+                            "aa_pull_pause_reasons:%u\r\n"
+                            "aa_oom_backpressure_events_total:%llu\r\n"
+                            "aa_spoofed_admin_aaframe_total:%llu\r\n"
+                            "aa_unexpected_evict_blocked_total:%llu\r\n"
+                            "aa_tls_reloads_total:%llu\r\n"
                             "stable_horizon_hlc:%llu\r\n"
                             "applied_hlc_watermark:%llu\r\n"
                             "durable_hlc_watermark:%llu\r\n"
@@ -7581,8 +7617,19 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                             (unsigned long long)server.aa_clock.borrow_stalls_total,
                             (unsigned long long)server.aa_clock.skew_rejections_total,
                             tombs,
-                            atomic_load_explicit(&server.aa_tombstone_mem, memory_order_relaxed),
+                            tomb_mem,
+                            tomb_kv_bytes,
                             ttl_metas,
+                            ttl_mem,
+                            ttl_kv_bytes,
+                            server.aa_dedup_mem,
+                            aa_obuf_mem,
+                            aa_meta_total,
+                            server.aa_pull_pause_reasons,
+                            (unsigned long long)server.aa_oom_backpressure_events_total,
+                            (unsigned long long)server.aa_spoofed_admin_aaframe_total,
+                            (unsigned long long)server.aa_unexpected_evict_blocked_total,
+                            (unsigned long long)server.aa_tls_reloads_total,
                             (unsigned long long)aaComputeStableHorizon(),
                             (unsigned long long)server.aa_applied_hlc_watermark,
                             (unsigned long long)server.aa_durable_hlc_watermark,

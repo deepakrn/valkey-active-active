@@ -128,6 +128,21 @@ aaCmdGateAction aaCommandGate(struct client *c, bool is_multi_queue, uint8_t *ou
 void aaBeforeCommandCall(struct client *c);
 void aaAfterCommandCall(struct client *c, long long dirty_delta, int propagate_flags);
 void aaPropagateLocalOnly(struct serverDb *db, robj **argv, int argc);
+#define AA_PULL_PAUSE_HOLD_CAP (1U << 0)
+#define AA_PULL_PAUSE_OOM (1U << 1)
+#define AA_PEER_HANDSHAKE_TIMEOUT_MS 10000
+
+void aaSdsFreeSecure(sds s);
+void aaGetKvstoreOverheadBytes(size_t *out_tombstone_kv, size_t *out_ttl_meta_kv);
+void aaSetPullPauseReason(uint32_t mask, int on);
+int aaShouldResumeOomPause(void);
+void aaOnTlsContextReload(void);
+void aaOnPeerAuthConfigChanged(int sans_changed);
+int aaValidateAllowedSansConfig(const char *allowed_csv, const char **err);
+int aaIsAuthorizedAaFrameClient(struct client *c);
+int aaIsAllowedOutboundPeerCommand(struct client *c);
+int aaCheckInboundPeerPrincipal(struct client *c, const char *cmdname);
+sds aaFormatAuthReq(sds user, sds pass);
 int aaIsInboundTlsAllowed(struct client *c);
 void aaframeCommand(struct client *c);
 void aaHandleExpiredKey(struct serverDb *db, robj *keyobj, const aaKeyMeta *meta, uint64_t ttl_hlc);

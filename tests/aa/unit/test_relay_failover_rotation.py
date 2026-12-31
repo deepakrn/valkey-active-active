@@ -15,6 +15,7 @@ if str(TESTS_AA) not in sys.path:
 from aa_testlib import (  # noqa: E402
     AA_FLAG_SPLIT_RECONCILED,
     AA_OP_LWW_BLIND,
+    MockAAPeerServer,
     ValkeyNode,
     deployment_mask_bit,
     encode_resp,
@@ -173,9 +174,8 @@ def test_higher_epoch_failover_rotation_behind_hub() -> None:
             ra, rb, rc = "a" * 40, "b" * 40, "c" * 40
             t0 = int(c2.aa_info()["last_hlc"])
 
-            from aa_testlib import open_authenticated_aa_peer
-            p1, _ = open_authenticated_aa_peer(d2, u1, peer_deployment_id=1, replid=ra, epoch=1)
-            try:
+            with MockAAPeerServer(u1, peer_deployment_id=1, peer_replid=ra, epoch=1) as mock:
+                mock.attach(d2)
                 def send_frame(op, dep, flags, hlc, sid, replid, ep, *sub):
                     dummy = pack_aaframe_hdr_v4(
                         op_type=op, deployment_id=dep, dbid=0, flags=flags,
@@ -188,7 +188,7 @@ def test_higher_epoch_failover_rotation_behind_hub() -> None:
                         hlc=hlc, shard_id=sid, seen_mask=deployment_mask_bit(dep),
                         failover_epoch=ep, origin_offset=flen, origin_replid=replid,
                     )
-                    p1.send_raw(encode_resp("AAFRAME", hdr, *sub))
+                    mock.send_frame("AAFRAME", hdr, *sub)
 
                 # Run A at epoch 1.
                 send_frame(AA_OP_LWW_BLIND, 1, 0, t0 + 10, u1, ra, 1, "SET", "fo:k0", "va")
@@ -226,8 +226,6 @@ def test_higher_epoch_failover_rotation_behind_hub() -> None:
                 send_frame(AA_OP_LWW_BLIND, 2, 0, t0 + 50, s2, rc, 99, "SET", "fo:z", "1")
                 wait_until(lambda: int(c2.aa_info()["aa_zombie_write_fenced"]) == 1,
                            timeout=3.0, desc="self zombie-fenced")
-            finally:
-                p1.close()
     print("  PASS test_higher_epoch_failover_rotation_behind_hub")
 
 

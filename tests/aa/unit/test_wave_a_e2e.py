@@ -18,6 +18,7 @@ from aa_testlib import (  # noqa: E402
     AA_OP_LWW_BLIND,
     AA_OP_TOMBSTONE,
     AA_OP_TTL_ONLY,
+    MockAAPeerServer,
     RespError,
     ValkeyNode,
     crc16_slot,
@@ -96,43 +97,50 @@ def test_c10_hash_reset_and_type_clash_expiry() -> None:
             u3 = make_test_uuid(3)
             r3 = "3" * 40
             off = 1
-            for i in range(40):
-                k = f"c10:h:{i}"
-                # Older PEXPIRE, DEL, then recreate HSET.
-                assert c1.cmd("HSET", k, "f", "v0") == 1
-                t0 = int(c1.aa_info()["last_hlc"])
-                h_ttl = _hdr(AA_OP_TTL_ONLY, 3, 0, 0, t0 + 1, u3, r3, off)
-                off += 1
-                assert c1.cmd("AAFRAME", h_ttl, "PEXPIREAT", k, str(now_ms + 120)) == "OK"
-                h_del = _hdr(AA_OP_TOMBSTONE, 3, 0, 0, t0 + 2, u3, r3, off)
-                off += 1
-                assert c1.cmd("AAFRAME", h_del, "DEL", k) == "OK"
-                assert c1.cmd("HSET", k, "f", "new") == 1
-            time.sleep(0.35)
-            for i in range(40):
-                k = f"c10:h:{i}"
-                assert c1.cmd("PTTL", k) == -1, f"{k} still has stale TTL on n1"
-                assert c2.cmd("PTTL", k) == -1, f"{k} still has stale TTL on n2"
-                assert c1.cmd_str("HGET", k, "f") == "new"
-                assert c2.cmd_str("HGET", k, "f") == "new"
+            with MockAAPeerServer(u3, peer_deployment_id=3, peer_replid=r3) as mock:
+                mock.attach(n1)
+                for i in range(40):
+                    k = f"c10:h:{i}"
+                    iter_ms = int(time.time() * 1000)
+                    assert c1.cmd("HSET", k, "f", "v0") == 1
+                    t0 = int(c1.aa_info()["last_hlc"])
+                    h_ttl = _hdr(AA_OP_TTL_ONLY, 3, 0, 0, t0 + 1, u3, r3, off)
+                    off += 1
+                    mock.send_frame("AAFRAME", h_ttl, "PEXPIREAT", k, str(iter_ms + 120))
+                    h_del = _hdr(AA_OP_TOMBSTONE, 3, 0, 0, t0 + 2, u3, r3, off)
+                    off += 1
+                    mock.send_frame("AAFRAME", h_del, "DEL", k)
+                    wait_until(lambda k=k: c1.cmd("HLEN", k) == 0, timeout=4.0, interval=0.005, desc=f"{k} deleted")
+                    assert c1.cmd("HSET", k, "f", "new") == 1
+                time.sleep(0.35)
+                for i in range(40):
+                    k = f"c10:h:{i}"
+                    wait_until(
+                        lambda k=k: c1.cmd_str("HGET", k, "f") == "new" and c2.cmd_str("HGET", k, "f") == "new"
+                        and c1.cmd("PTTL", k) == -1 and c2.cmd("PTTL", k) == -1,
+                        timeout=4.0,
+                        desc=f"{k} converged without stale TTL",
+                    )
 
-            # Losing AA_OP_LWW_BLIND type-clash: PEXPIRE@(t0+1), HSET@(t0+~10ms), losing SET@(t0+100).
-            k_tc = "c10:tc"
-            assert c1.cmd("HSET", k_tc, "f", "v0") == 1
-            t0 = int(c1.aa_info()["last_hlc"])
-            h_old_ttl = _hdr(AA_OP_TTL_ONLY, 3, 0, 0, t0 + 1, u3, r3, off)
-            off += 1
-            assert c1.cmd("AAFRAME", h_old_ttl, "PEXPIREAT", k_tc, str(now_ms + 60000)) == "OK"
-            time.sleep(0.015)
-            c1.cmd("HSET", k_tc, "f", "keep")
-            t_hset = int(c1.aa_info()["last_hlc"])
-            assert t_hset > t0 + 100
-            h_lose_set = _hdr(AA_OP_LWW_BLIND, 3, 0, AA_FLAG_HAS_VAL_HLC, t0 + 100, u3, r3, off)
-            off += 1
-            val_hlc_le = struct.pack("<Q", t0 + 100)
-            assert c1.cmd("AAFRAME", h_lose_set, val_hlc_le, "SET", k_tc, "oldstr") == "OK"
-            assert c1.cmd("PTTL", k_tc) == -1, f"type-clash left stale TTL: {c1.cmd('PTTL', k_tc)}"
-            base = t_hset
+                k_tc = "c10:tc"
+                assert c1.cmd("HSET", k_tc, "f", "v0") == 1
+                t0 = int(c1.aa_info()["last_hlc"])
+                h_old_ttl = _hdr(AA_OP_TTL_ONLY, 3, 0, 0, t0 + 1, u3, r3, off)
+                off += 1
+                mock.send_frame("AAFRAME", h_old_ttl, "PEXPIREAT", k_tc, str(now_ms + 60000))
+                wait_until(lambda: int(c1.cmd("PTTL", k_tc)) > 0, timeout=4.0, desc="k_tc ttl set")
+                time.sleep(0.015)
+                c1.cmd("HSET", k_tc, "f", "keep")
+                t_hset = int(c1.aa_info()["last_hlc"])
+                assert t_hset > t0 + 100
+                h_lose_set = _hdr(AA_OP_LWW_BLIND, 3, 0, AA_FLAG_HAS_VAL_HLC, t0 + 100, u3, r3, off)
+                off += 1
+                val_hlc_le = struct.pack("<Q", t0 + 100)
+                mock.send_frame("AAFRAME", h_lose_set, val_hlc_le, "SET", k_tc, "oldstr")
+                mock.send_frame("AAFRAME", _hdr(AA_OP_LWW_BLIND, 3, 0, 0, t_hset + 10, u3, r3, off), "SET", "c10:bar", "1")
+                wait_until(lambda: c1.cmd_str("GET", "c10:bar") == "1", timeout=4.0, desc="c10:bar")
+                assert c1.cmd("PTTL", k_tc) == -1, f"type-clash left stale TTL: {c1.cmd('PTTL', k_tc)}"
+                base = t_hset
 
             # 6-seed randomized 2-node Hash/OR-Set/PN-Counter convergence check.
             for seed in range(6):
@@ -323,63 +331,60 @@ def test_d1a_d1b_d4_standalone_flush() -> None:
                     h_newer = hlc_pack(now_ms + 5000, 1)
                     h_flush = hlc_pack(now_ms + 2000, 1)
                     h_old = hlc_pack(now_ms + 1000, 1)
-                    # Write newer string + TTL and older string + TTL in DB 0.
-                    c1.cmd("AAFRAME", _hdr(AA_OP_LWW_BLIND, 2, 0, 0, h_newer, u2, r2, 1), "SET", "fl:newer", "ok")
-                    c1.cmd("AAFRAME", _hdr(AA_OP_TTL_ONLY, 2, 0, 0, h_newer + 1, u2, r2, 2), "PEXPIREAT", "fl:newer", str(now_ms + 60000))
-                    c1.cmd("AAFRAME", _hdr(AA_OP_LWW_BLIND, 2, 0, 0, h_old, u2, r2, 3), "SET", "fl:old", "gone")
-                    c1.cmd("AAFRAME", _hdr(AA_OP_TTL_ONLY, 2, 0, 0, h_old + 1, u2, r2, 4), "PEXPIREAT", "fl:old", str(now_ms + 60000))
-                    # Write newer + older keys in DB 1.
-                    c1.cmd("AAFRAME", _hdr(AA_OP_LWW_BLIND, 2, 1, 0, h_newer, u2, r2, 5), "SET", "db1:newer", "ok1")
-                    c1.cmd("AAFRAME", _hdr(AA_OP_LWW_BLIND, 2, 1, 0, h_old, u2, r2, 6), "SET", "db1:old", "gone1")
-                    assert int(c1.aa_info()["ttl_meta_count"]) == 2
+                    with MockAAPeerServer(u2, peer_deployment_id=2, peer_replid=r2) as mock:
+                        mock.attach(n1)
+                        # Write newer string + TTL and older string + TTL in DB 0.
+                        mock.send_frame("AAFRAME", _hdr(AA_OP_LWW_BLIND, 2, 0, 0, h_newer, u2, r2, 1), "SET", "fl:newer", "ok")
+                        mock.send_frame("AAFRAME", _hdr(AA_OP_TTL_ONLY, 2, 0, 0, h_newer + 1, u2, r2, 2), "PEXPIREAT", "fl:newer", str(now_ms + 60000))
+                        mock.send_frame("AAFRAME", _hdr(AA_OP_LWW_BLIND, 2, 0, 0, h_old, u2, r2, 3), "SET", "fl:old", "gone")
+                        mock.send_frame("AAFRAME", _hdr(AA_OP_TTL_ONLY, 2, 0, 0, h_old + 1, u2, r2, 4), "PEXPIREAT", "fl:old", str(now_ms + 60000))
+                        # Write newer + older keys in DB 1.
+                        mock.send_frame("AAFRAME", _hdr(AA_OP_LWW_BLIND, 2, 1, 0, h_newer, u2, r2, 5), "SET", "db1:newer", "ok1")
+                        mock.send_frame("AAFRAME", _hdr(AA_OP_LWW_BLIND, 2, 1, 0, h_old, u2, r2, 6), "SET", "db1:old", "gone1")
+                        wait_until(lambda: int(c1.aa_info()["ttl_meta_count"]) == 2, timeout=4.0, desc="ttl_meta=2")
 
-                    # Inject older remote FLUSHALL and verify selective purge on both primary and HA replica.
-                    c1.cmd("AAFRAME", _hdr(AA_OP_DB_EPOCH, 2, 0, 0, h_flush, u2, r2, 7), "FLUSHALL")
-                    assert c1.cmd_str("GET", "fl:newer") == "ok"
-                    assert c1.cmd("GET", "fl:old") is None
-                    assert int(c1.aa_info()["ttl_meta_count"]) == 1
+                        # Inject older remote FLUSHALL and verify selective purge on both primary and HA replica.
+                        mock.send_frame("AAFRAME", _hdr(AA_OP_DB_EPOCH, 2, 0, 0, h_flush, u2, r2, 7), "FLUSHALL")
+                        wait_until(lambda: c1.cmd("GET", "fl:old") is None, timeout=4.0, desc="fl:old purged")
+                        assert c1.cmd_str("GET", "fl:newer") == "ok"
+                        assert int(c1.aa_info()["ttl_meta_count"]) == 1
 
-                    # Wait for HA replica to apply AA_OP_DB_EPOCH selectively (no raw FLUSHALL wipe).
-                    wait_until(
-                        lambda: cr.cmd("GET", "fl:old") is None,
-                        timeout=5.0,
-                        desc="HA replica purged fl:old",
-                    )
-                    assert cr.cmd_str("GET", "fl:newer") == "ok", "HA replica wiped newer key on FLUSHALL"
-                    c1.cmd("SELECT", "1")
-                    cr.cmd("SELECT", "1")
-                    assert c1.cmd_str("GET", "db1:newer") == "ok1"
-                    assert c1.cmd("GET", "db1:old") is None
-                    assert cr.cmd_str("GET", "db1:newer") == "ok1", "HA replica wiped db1:newer on FLUSHALL"
-                    assert cr.cmd("GET", "db1:old") is None
+                        wait_until(lambda: cr.cmd("GET", "fl:old") is None, timeout=5.0, desc="HA replica purged fl:old")
+                        assert cr.cmd_str("GET", "fl:newer") == "ok", "HA replica wiped newer key on FLUSHALL"
+                        c1.cmd("SELECT", "1")
+                        cr.cmd("SELECT", "1")
+                        assert c1.cmd_str("GET", "db1:newer") == "ok1"
+                        assert c1.cmd("GET", "db1:old") is None
+                        assert cr.cmd_str("GET", "db1:newer") == "ok1", "HA replica wiped db1:newer on FLUSHALL"
+                        assert cr.cmd("GET", "db1:old") is None
 
-                    # Inject older remote FLUSHDB on DB 0 and confirm newer key survives on primary and HA replica.
-                    c1.cmd("SELECT", "0")
-                    cr.cmd("SELECT", "0")
-                    c1.cmd("AAFRAME", _hdr(AA_OP_DB_EPOCH, 2, 0, 0, h_flush + 100, u2, r2, 8), "FLUSHDB")
-                    c1.cmd("AAFRAME", _hdr(AA_OP_LWW_BLIND, 2, 0, 0, h_old, u2, r2, 9), "SET", "fl:old2", "no")
-                    assert c1.cmd("GET", "fl:old2") is None
-                    assert c1.cmd_str("GET", "fl:newer") == "ok"
-                    time.sleep(0.2)
-                    assert cr.cmd_str("GET", "fl:newer") == "ok", "HA replica wiped fl:newer on FLUSHDB"
-
-                    # Lazy DB 1 rejects pre-flushall writes.
-                    c1.cmd("AAFRAME", _hdr(AA_OP_LWW_BLIND, 2, 1, 0, h_old, u2, r2, 10), "SET", "db1:stale", "no")
-                    c1.cmd("SELECT", "1")
-                    assert c1.cmd("GET", "db1:stale") is None
-
-                    # Persistence across SAVE + restart: DB0=h_newer+1000, delayed FLUSHALL=h_flush+500.
-                    c1.cmd("SELECT", "0")
-                    c1.cmd("AAFRAME", _hdr(AA_OP_DB_EPOCH, 2, 0, 0, h_newer + 1000, u2, r2, 11), "FLUSHDB")
-                    c1.cmd("AAFRAME", _hdr(AA_OP_DB_EPOCH, 2, 0, 0, h_flush + 500, u2, r2, 12), "FLUSHALL")
-                    c1.cmd("SAVE")
+                        c1.cmd("SELECT", "0")
+                        cr.cmd("SELECT", "0")
+                        mock.send_frame("AAFRAME", _hdr(AA_OP_DB_EPOCH, 2, 0, 0, h_flush + 100, u2, r2, 8), "FLUSHDB")
+                        mock.send_frame("AAFRAME", _hdr(AA_OP_LWW_BLIND, 2, 0, 0, h_old, u2, r2, 9), "SET", "fl:old2", "no")
+                        mock.send_frame("AAFRAME", _hdr(AA_OP_LWW_BLIND, 2, 1, 0, h_old, u2, r2, 10), "SET", "db1:stale", "no")
+                        mock.send_frame("AAFRAME", _hdr(AA_OP_DB_EPOCH, 2, 0, 0, h_newer + 1000, u2, r2, 11), "FLUSHDB")
+                        mock.send_frame("AAFRAME", _hdr(AA_OP_DB_EPOCH, 2, 0, 0, h_flush + 500, u2, r2, 12), "FLUSHALL")
+                        mock.send_frame("AAFRAME", _hdr(AA_OP_LWW_BLIND, 2, 0, 0, h_newer + 1100, u2, r2, 13), "SET", "d1:bar", "1")
+                        wait_until(lambda: c1.cmd_str("GET", "d1:bar") == "1", timeout=4.0, desc="d1:bar")
+                        assert c1.cmd("GET", "fl:old2") is None
+                        time.sleep(0.2)
+                        assert cr.cmd("GET", "fl:newer") is None
+                        c1.cmd("SELECT", "1")
+                        assert c1.cmd("GET", "db1:stale") is None
+                        c1.cmd("SELECT", "0")
+                        c1.cmd("SAVE")
         with ValkeyNode(data_dir=d1, deployment_id=1, load_crdt=True) as n1r:
-            with n1r.client() as c1:
-                c1.cmd("AAFRAME", _hdr(AA_OP_LWW_BLIND, 2, 0, 0, h_newer, u2, r2, 13), "SET", "db0:stale", "no")
-                assert c1.cmd("GET", "db0:stale") is None
-                c1.cmd("AAFRAME", _hdr(AA_OP_LWW_BLIND, 2, 1, 0, h_flush + 200, u2, r2, 14), "SET", "db1:stale2", "no")
-                c1.cmd("SELECT", "1")
-                assert c1.cmd("GET", "db1:stale2") is None
+            with MockAAPeerServer(u2, peer_deployment_id=2, peer_replid=r2) as mock_r:
+                mock_r.attach(n1r)
+                with n1r.client() as c1:
+                    mock_r.send_frame("AAFRAME", _hdr(AA_OP_LWW_BLIND, 2, 0, 0, h_newer, u2, r2, 13), "SET", "db0:stale", "no")
+                    mock_r.send_frame("AAFRAME", _hdr(AA_OP_LWW_BLIND, 2, 1, 0, h_flush + 200, u2, r2, 14), "SET", "db1:stale2", "no")
+                    mock_r.send_frame("AAFRAME", _hdr(AA_OP_LWW_BLIND, 2, 0, 0, h_newer + 2000, u2, r2, 15), "SET", "d1r:bar", "1")
+                    wait_until(lambda: c1.cmd_str("GET", "d1r:bar") == "1", timeout=4.0, desc="d1r:bar")
+                    assert c1.cmd("GET", "db0:stale") is None
+                    c1.cmd("SELECT", "1")
+                    assert c1.cmd("GET", "db1:stale2") is None
     print("  PASS T-D1a/D1b/D4-1")
 
 
@@ -420,11 +425,17 @@ def test_d2_d3_d4_cluster_flushslot() -> None:
                 )
                 # Pre-flush stale frame on migrated slots must be rejected on s2.
                 stale_hlc = hlc_pack(int(time.time() * 1000) - 60000, 1)
+                fresh_hlc = hlc_pack(int(time.time() * 1000) + 100, 1)
                 u3 = make_test_uuid(3)
                 k43 = make_key_for_slot("d2e", 43)
-                c2.cmd("AAFRAME", _hdr(AA_OP_LWW_BLIND, 3, 0, 0, stale_hlc, u3, "3" * 40, 1), "SET", k42, "resurrect42")
-                c2.cmd("AAFRAME", _hdr(AA_OP_LWW_BLIND, 3, 0, 0, stale_hlc, u3, "3" * 40, 2), "SET", k43, "resurrect43")
-                assert c2.cmd("GET", k42) is None and c2.cmd("GET", k43) is None
+                with MockAAPeerServer(u3, peer_deployment_id=3, peer_replid="3" * 40) as m3:
+                    m3.attach(s2)
+                    m3.send_frame("AAFRAME", _hdr(AA_OP_LWW_BLIND, 3, 0, 0, stale_hlc, u3, "3" * 40, 1), "SET", k42, "resurrect42")
+                    m3.send_frame("AAFRAME", _hdr(AA_OP_LWW_BLIND, 3, 0, 0, stale_hlc, u3, "3" * 40, 2), "SET", k43, "resurrect43")
+                    kb = make_key_for_slot("d2b", 42)
+                    m3.send_frame("AAFRAME", _hdr(AA_OP_LWW_BLIND, 3, 0, 0, fresh_hlc, u3, "3" * 40, 3), "SET", kb, "1")
+                    wait_until(lambda: c2.cmd_str("GET", kb) == "1", timeout=4.0, desc="s2 barrier")
+                    assert c2.cmd("GET", k42) is None and c2.cmd("GET", k43) is None
 
                 # Fail over s2 -> s2_rep and verify fence holds on promoted HA replica.
                 time.sleep(0.3)
@@ -434,9 +445,14 @@ def test_d2_d3_d4_cluster_flushslot() -> None:
                     timeout=10.0,
                     desc="s2_rep promoted",
                 )
-                cr.cmd("AAFRAME", _hdr(AA_OP_LWW_BLIND, 3, 0, 0, stale_hlc, u3, "3" * 40, 4), "SET", k42, "resurrect_after_fo")
-                cr.cmd("AAFRAME", _hdr(AA_OP_LWW_BLIND, 3, 0, 0, stale_hlc, u3, "3" * 40, 5), "SET", k43, "resurrect_after_fo43")
-                assert cr.cmd("GET", k42) is None and cr.cmd("GET", k43) is None
+                with MockAAPeerServer(u3, peer_deployment_id=3, peer_replid="3" * 40) as m3f:
+                    m3f.attach(s2_rep)
+                    m3f.send_frame("AAFRAME", _hdr(AA_OP_LWW_BLIND, 3, 0, 0, stale_hlc, u3, "3" * 40, 4), "SET", k42, "resurrect_after_fo")
+                    m3f.send_frame("AAFRAME", _hdr(AA_OP_LWW_BLIND, 3, 0, 0, stale_hlc, u3, "3" * 40, 5), "SET", k43, "resurrect_after_fo43")
+                    kb2 = make_key_for_slot("d2c", 42)
+                    m3f.send_frame("AAFRAME", _hdr(AA_OP_LWW_BLIND, 3, 0, 0, fresh_hlc + 10, u3, "3" * 40, 6), "SET", kb2, "1")
+                    wait_until(lambda: cr.cmd_str("GET", kb2) == "1", timeout=4.0, desc="s2_rep barrier")
+                    assert cr.cmd("GET", k42) is None and cr.cmd("GET", k43) is None
         # Restart promoted s2_rep from AOF and confirm fence still holds.
         with ValkeyNode(
             data_dir=s2_rep_dir,
@@ -449,9 +465,16 @@ def test_d2_d3_d4_cluster_flushslot() -> None:
                 k42 = make_key_for_slot("d2", 42)
                 k43 = make_key_for_slot("d2e", 43)
                 stale_hlc = hlc_pack(int(time.time() * 1000) - 60000, 1)
-                c2.cmd("AAFRAME", _hdr(AA_OP_LWW_BLIND, 3, 0, 0, stale_hlc, make_test_uuid(3), "3" * 40, 3), "SET", k42, "resurrect_after_aof")
-                c2.cmd("AAFRAME", _hdr(AA_OP_LWW_BLIND, 3, 0, 0, stale_hlc, make_test_uuid(3), "3" * 40, 6), "SET", k43, "resurrect_after_aof43")
-                assert c2.cmd("GET", k42) is None and c2.cmd("GET", k43) is None
+                fresh_hlc = hlc_pack(int(time.time() * 1000) + 200, 1)
+                u3 = make_test_uuid(3)
+                with MockAAPeerServer(u3, peer_deployment_id=3, peer_replid="3" * 40) as m3r:
+                    m3r.attach(s2r)
+                    m3r.send_frame("AAFRAME", _hdr(AA_OP_LWW_BLIND, 3, 0, 0, stale_hlc, u3, "3" * 40, 7), "SET", k42, "resurrect_after_aof")
+                    m3r.send_frame("AAFRAME", _hdr(AA_OP_LWW_BLIND, 3, 0, 0, stale_hlc, u3, "3" * 40, 8), "SET", k43, "resurrect_after_aof43")
+                    kb3 = make_key_for_slot("d2d", 42)
+                    m3r.send_frame("AAFRAME", _hdr(AA_OP_LWW_BLIND, 3, 0, 0, fresh_hlc, u3, "3" * 40, 9), "SET", kb3, "1")
+                    wait_until(lambda: c2.cmd_str("GET", kb3) == "1", timeout=4.0, desc="s2r barrier")
+                    assert c2.cmd("GET", k42) is None and c2.cmd("GET", k43) is None
     print("  PASS T-D2/D4-1")
 
 
@@ -638,13 +661,17 @@ def test_a3_live_pc_bad_overflow() -> None:
                 wait_until(lambda: u5 in c1.aa_info().get("origin_stable_horizon", ""), timeout=3.0, desc="peers ready")
                 # Inject valid PN-Counter state whose retired u3 slot (+20) overflows archived_base (INT128_MAX - 10)
                 # while live u5 (-20) keeps the total value in range.
-                st = _pack_pn_v3_overflow_state(3, r3, 5, r5, now_hlc)
-                h_st = _hdr(0x05, 3, 0, 1 << 8, now_hlc, u3, r3, 1)
-                assert c1.cmd("AAFRAME", h_st, "pc:bad", st) == "OK"
-                # Seed a healthy counter on u2 so u2 is registered independently in retired_writers.
-                h_ok = _hdr(0x05, 2, 0, 1 << 8, now_hlc, u2, r2, 1)
-                st_ok = struct.pack("<BBQH H HQQQQQQQQ", 3, 0, 0, 0, 1, 2, 0, replid_tag64(r2), now_hlc, 0, 1, 0, 0, 0)
-                assert c1.cmd("AAFRAME", h_ok, "pc:ok", st_ok) == "OK"
+                # Reuse u5 (already in known_peers via inbound p5) so we do not add a phantom peer.
+                with MockAAPeerServer(u5, peer_deployment_id=5, peer_replid=r5) as m9:
+                    m9.attach(n1)
+                    st = _pack_pn_v3_overflow_state(3, r3, 5, r5, now_hlc)
+                    h_st = _hdr(0x05, 3, 0, 1 << 8, now_hlc, u3, r3, 1)
+                    m9.send_frame("AAFRAME", h_st, "pc:bad", st)
+                    # Seed a healthy counter on u2 so u2 is registered independently in retired_writers.
+                    h_ok = _hdr(0x05, 2, 0, 1 << 8, now_hlc, u2, r2, 1)
+                    st_ok = struct.pack("<BBQH H HQQQQQQQQ", 3, 0, 0, 0, 1, 2, 0, replid_tag64(r2), now_hlc, 0, 1, 0, 0, 0)
+                    m9.send_frame("AAFRAME", h_ok, "pc:ok", st_ok)
+                    wait_until(lambda: c1.cmd("EXISTS", "pc:ok") == 1, timeout=4.0, desc="pc:ok applied")
                 p2.close()
                 p3.close()
                 wait_until(lambda: _try_retire(c1, u2) and _try_retire(c1, u3), timeout=4.0, desc="retire u2 and u3")

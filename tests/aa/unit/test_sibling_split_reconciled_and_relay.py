@@ -13,11 +13,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from aa_testlib import (  # noqa: E402
     AA_OP_LWW_BLIND,
+    MockAAPeerServer,
     ValkeyNode,
     alloc_free_port,
-    encode_resp,
     hlc_pack,
-    open_authenticated_aa_peer,
     pack_aaframe_hdr_v4,
     wait_until,
 )
@@ -41,15 +40,15 @@ def _test_sibling_split_reconciled(dep: int) -> None:
         d2_repl = d2.client().aa_info()["aa_origin_replid"]
         now_ms = int(time.time() * 1000)
         # Inject an orphan frame authored by S1a (unknown run) so S1a reconciles and emits SPLIT_RECONCILED.
-        p, _ = open_authenticated_aa_peer(s1a, id_2, 2, replid=d2_repl, epoch=0)
-        try:
+        with MockAAPeerServer(id_2, peer_deployment_id=2, peer_replid=d2_repl, epoch=0) as mock:
+            mock.attach(s1a)
             # First establish d2's known run in S1a's v_repl so a mismatched run triggers foreign orphan handling.
             k_seed = f"sr:seed_{dep}"
             hdr_seed = pack_aaframe_hdr_v4(
                 AA_OP_LWW_BLIND, 2, 0, 0, hlc_pack(now_ms, 0),
                 id_2, seen_mask=0, failover_epoch=0, origin_offset=1, origin_replid=d2_repl,
             )
-            p.send_raw(encode_resp(b"AAFRAME", hdr_seed, b"SET", k_seed.encode(), b"seed"))
+            mock.send_frame(b"AAFRAME", hdr_seed, b"SET", k_seed.encode(), b"seed")
             wait_until(lambda: s1a.client().cmd_str("GET", k_seed) == "seed",
                        timeout=5.0, desc=f"s1a seeded d2 v_repl dep={dep}")
 
@@ -58,7 +57,7 @@ def _test_sibling_split_reconciled(dep: int) -> None:
                 AA_OP_LWW_BLIND, dep, 0, 0, hlc_pack(now_ms, 1),
                 id_a, seen_mask=0, failover_epoch=0, origin_offset=999, origin_replid="f" * 40,
             )
-            p.send_raw(encode_resp(b"AAFRAME", hdr, b"SET", k_self.encode(), b"reconciled_self"))
+            mock.send_frame(b"AAFRAME", hdr, b"SET", k_self.encode(), b"reconciled_self")
             wait_until(lambda: s1b.client().cmd_str("GET", k_self) == "reconciled_self",
                        timeout=6.0, desc=f"s1b received self SPLIT_RECONCILED dep={dep}")
 
@@ -69,11 +68,9 @@ def _test_sibling_split_reconciled(dep: int) -> None:
                 AA_OP_LWW_BLIND, 2, 0, 0, hlc_pack(now_ms, 2),
                 id_2, seen_mask=0, failover_epoch=0, origin_offset=1000, origin_replid="e" * 40,
             )
-            p.send_raw(encode_resp(b"AAFRAME", hdr2, b"SET", k_for.encode(), b"reconciled_foreign"))
+            mock.send_frame(b"AAFRAME", hdr2, b"SET", k_for.encode(), b"reconciled_foreign")
             wait_until(lambda: s1b.client().cmd_str("GET", k_for) == "reconciled_foreign",
                        timeout=6.0, desc=f"s1b received foreign SPLIT_RECONCILED dep={dep}")
-        finally:
-            p.close()
 
         # Verify S1a, S1b, and D2 settle with zero bounce loop (frames_recv_total stops growing).
         time.sleep(0.2)

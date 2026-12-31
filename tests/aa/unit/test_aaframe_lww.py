@@ -1,240 +1,169 @@
 #!/usr/bin/env python3
-"""Live valkey-server test for AAFRAME v4 validation and AA_OP_LWW_BLIND apply.
+"""Live valkey-server test for AAFRAME v4 validation and AA_OP_LWW_BLIND apply."""
 
-Run from repository root:
-  python3 tests/aa/unit/test_aaframe_lww.py src/valkey-server
-"""
-import socket
+from __future__ import annotations
+
 import struct
-import subprocess
 import sys
-import tempfile
 import time
+from pathlib import Path
 
-AA_OP_LWW_BLIND = 0x01
-AA_SHARD_ID_UUID4 = 1
-AA_FLAG_HAS_VAL_HLC = 1 << 4
-UUID_R2 = bytes.fromhex("22222222222242228222222222222222") + b"\x00\x00\x00\x00"
-UUID_R3 = bytes.fromhex("33333333333343338333333333333333") + b"\x00\x00\x00\x00"
-REPLID_R2 = b"2" * 40
-REPLID_R3 = b"3" * 40
+TESTS_AA = Path(__file__).resolve().parents[1]
+if str(TESTS_AA) not in sys.path:
+    sys.path.insert(0, str(TESTS_AA))
 
+from aa_testlib import (  # noqa: E402
+    AA_FLAG_HAS_VAL_HLC,
+    AA_OP_LWW_BLIND,
+    MockAAPeerServer,
+    RespError,
+    ValkeyNode,
+    hlc_pack,
+    make_test_uuid,
+    pack_aaframe_hdr_v4,
+    wait_until,
+)
 
-def pack_hlc(ms, logical=0):
-    return (ms << 16) | (logical & 0xFFFF)
-
-
-def pack_hdr_v4(op_type, deployment_id, dbid, flags, hlc, seen_mask=0, epoch=1, offset=0,
-                kind=AA_SHARD_ID_UUID4, raw=UUID_R2, replid=REPLID_R2, reserved=b"\x00\x00\x00"):
-    return struct.pack(
-        "<BBHHHQQQQB3s20s40s",
-        4, op_type, deployment_id, dbid, flags, hlc, seen_mask, epoch, offset,
-        kind, reserved, raw, replid,
-    )
-
-
-def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+UUID_R2 = make_test_uuid(2)
+UUID_R3 = make_test_uuid(3)
+REPLID_R2 = "2" * 40
+REPLID_R3 = "3" * 40
 
 
-def resp_cmd(sock, *args):
-    buf = f"*{len(args)}\r\n".encode()
-    for a in args:
-        b = a if isinstance(a, bytes) else str(a).encode()
-        buf += f"${len(b)}\r\n".encode() + b + b"\r\n"
-    sock.sendall(buf)
-    f = sock.makefile("rb")
-    line = f.readline()
-    prefix, body = line[:1], line[1:].rstrip(b"\r\n")
-    if prefix == b"+":
-        return ("+", body.decode())
-    if prefix == b"-":
-        return ("-", body.decode())
-    if prefix == b":":
-        return (":", int(body))
-    if prefix == b"$":
-        n = int(body)
-        if n < 0:
-            return ("$", None)
-        data = f.read(n)
-        f.read(2)
-        return ("$", data)
-    if prefix == b"*":
-        count = int(body)
-        if count < 0:
-            return ("*", None)
-        items = []
-        for _ in range(count):
-            hdr = f.readline()
-            hp, hb = hdr[:1], hdr[1:].rstrip(b"\r\n")
-            if hp == b"$":
-                n = int(hb)
-                if n < 0:
-                    items.append(None)
-                else:
-                    items.append(f.read(n))
-                    f.read(2)
-            elif hp in (b"+", b"-"):
-                items.append(hb.decode())
-            elif hp == b":":
-                items.append(int(hb))
-            else:
-                raise RuntimeError(f"Unexpected array element RESP: {hdr!r}")
-        return ("*", items)
-    raise RuntimeError(f"Unexpected RESP: {line!r}")
-
-
-def wait_ping(port, proc, timeout=5.0):
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        if proc.poll() is not None:
-            raise RuntimeError(f"server exited rc={proc.returncode}")
-        try:
-            with socket.create_connection(("127.0.0.1", port), timeout=0.5) as s:
-                if resp_cmd(s, "PING") == ("+", "PONG"):
-                    return
-        except OSError:
-            time.sleep(0.05)
-    raise RuntimeError("timed out waiting for server")
-
-
-def with_server(server_bin, tmpdir, extra_args, fn):
-    port = free_port()
-    proc = subprocess.Popen(
-        [server_bin, "--port", str(port), "--dir", tmpdir,
-         "--save", "", "--appendonly", "no", "--unixsocket", ""] + extra_args,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-    )
-    try:
-        wait_ping(port, proc)
-        with socket.create_connection(("127.0.0.1", port), timeout=2.0) as s:
-            fn(s)
-    finally:
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
-
-
-def main():
-    server_bin = sys.argv[1]
+def main() -> None:
     now_ms = int(time.time() * 1000)
-    with tempfile.TemporaryDirectory(prefix="aa_lww_") as tmpdir:
-        # 1. Disabled mode rejects AAFRAME.
-        def check_disabled(s):
-            t, msg = resp_cmd(s, "AAFRAME", pack_hdr_v4(AA_OP_LWW_BLIND, 2, 0, 0, pack_hlc(now_ms)), "SET", "k", "v")
-            assert t == "-" and "not enabled" in msg, (t, msg)
-            print("  PASS disabled_rejects_aaframe")
 
-        with_server(server_bin, tmpdir, ["--aa-enabled", "no"], check_disabled)
+    # 1. Disabled mode rejects AAFRAME.
+    with ValkeyNode(aa_enabled=False) as node:
+        with node.client() as c:
+            hdr = pack_aaframe_hdr_v4(AA_OP_LWW_BLIND, 2, 0, 0, hlc_pack(now_ms), UUID_R2, origin_replid=REPLID_R2)
+            try:
+                c.cmd("AAFRAME", hdr, "SET", "k", "v")
+                raise AssertionError("expected disabled error")
+            except RespError as exc:
+                assert "not enabled" in str(exc), exc
+        print("  PASS disabled_rejects_aaframe")
 
-        # 2. Enabled default requires TLS (fail-closed plaintext rejection).
-        def check_tls_required(s):
-            t, msg = resp_cmd(s, "AAFRAME", pack_hdr_v4(AA_OP_LWW_BLIND, 2, 0, 0, pack_hlc(now_ms)), "SET", "k", "v")
-            assert t == "-" and "TLS required" in msg, (t, msg)
-            print("  PASS tls_required_by_default")
+    # 2. Normal client AAFRAME rejected with -NOPERM; default-on TLS blocks plaintext peer dial.
+    with ValkeyNode(deployment_id=1, allow_insecure_plaintext=False) as node:
+        with node.client() as c:
+            hdr = pack_aaframe_hdr_v4(AA_OP_LWW_BLIND, 2, 0, 0, hlc_pack(now_ms), UUID_R2, origin_replid=REPLID_R2)
+            try:
+                c.cmd("AAFRAME", hdr, "SET", "k", "v")
+                raise AssertionError("expected -NOPERM")
+            except RespError as exc:
+                assert "NOPERM" in str(exc), exc
+            assert int(c.aa_info()["aa_spoofed_admin_aaframe_total"]) == 1
+            with MockAAPeerServer(UUID_R2, peer_deployment_id=2, peer_replid=REPLID_R2) as mock:
+                assert c.cmd("AA", "PEER", "ADD", "127.0.0.1", str(mock.port), UUID_R2) == "OK"
+                wait_until(
+                    lambda: int(c.aa_info()["aa_peer_tls_failures_total"]) >= 1,
+                    timeout=5.0,
+                    desc="plaintext peer dial refused when TLS required",
+                )
+        print("  PASS noperm_and_tls_required_by_default")
 
-        with_server(server_bin, tmpdir, ["--aa-enabled", "yes", "--aa-deployment-id", "1"], check_tls_required)
+    # 3. Core validation & AA_OP_LWW_BLIND semantics via genuine outbound-dialed MockAAPeerServer.
+    with ValkeyNode(deployment_id=1) as node:
+        with MockAAPeerServer(UUID_R2, peer_deployment_id=2, peer_replid=REPLID_R2) as mock:
+            mock.attach(node)
+            with node.client() as c:
+                # Reject legacy v1/v2/v3, non-zero reserved bytes, and invalid deployment_id without applying.
+                for legacy_len in (24, 80, 96):
+                    mock.send_frame("AAFRAME", b"\x01" * legacy_len, "SET", "bad_leg", "v")
+                mock.send_frame(
+                    "AAFRAME",
+                    pack_aaframe_hdr_v4(AA_OP_LWW_BLIND, 2, 0, 0, hlc_pack(now_ms), UUID_R2, origin_replid=REPLID_R2, reserved=b"\x01\x00\x00"),
+                    "SET", "bad_res", "v",
+                )
+                mock.send_frame(
+                    "AAFRAME",
+                    pack_aaframe_hdr_v4(AA_OP_LWW_BLIND, 0, 0, 0, hlc_pack(now_ms), UUID_R2, origin_replid=REPLID_R2),
+                    "SET", "bad_dep", "v",
+                )
 
-        # 3. Core validation & AA_OP_LWW_BLIND semantics on loopback plaintext opt-in.
-        def check_lww(s):
-            # Reject legacy v1 (24 B), v2 (80 B), v3 (96 B) headers.
-            for legacy_len in (24, 80, 96):
-                t, msg = resp_cmd(s, "AAFRAME", b"\x01" * legacy_len, "SET", "k", "v")
-                assert t == "-" and "rejected under proto v4" in msg, (legacy_len, t, msg)
-            # Reject non-zero reserved bytes and invalid deployment_id/shard_id.
-            t, msg = resp_cmd(
-                s, "AAFRAME",
-                pack_hdr_v4(AA_OP_LWW_BLIND, 2, 0, 0, pack_hlc(now_ms), reserved=b"\x01\x00\x00"),
-                "SET", "k", "v",
-            )
-            assert t == "-" and "reserved" in msg, (t, msg)
-            t, msg = resp_cmd(
-                s, "AAFRAME",
-                pack_hdr_v4(AA_OP_LWW_BLIND, 0, 0, 0, pack_hlc(now_ms)),
-                "SET", "k", "v",
-            )
-            assert t == "-" and "invalid AAFRAME deployment_id" in msg, (t, msg)
+                # Newer write wins; older write ignored; exact replay idempotent.
+                h_new = hlc_pack(now_ms + 200, 1)
+                h_old = hlc_pack(now_ms + 100, 1)
+                mock.send_frame("AAFRAME", pack_aaframe_hdr_v4(AA_OP_LWW_BLIND, 2, 0, 0, h_new, UUID_R2, origin_replid=REPLID_R2), "SET", "k", "winner")
+                wait_until(lambda: c.cmd_str("GET", "k") == "winner", timeout=4.0, desc="k=winner")
+                assert c.cmd("GET", "bad_leg") is None
+                assert c.cmd("GET", "bad_res") is None
+                assert c.cmd("GET", "bad_dep") is None
 
-            # Newer write wins; older write ignored; exact replay idempotent.
-            h_new = pack_hlc(now_ms + 200, 1)
-            h_old = pack_hlc(now_ms + 100, 1)
-            assert resp_cmd(s, "AAFRAME", pack_hdr_v4(AA_OP_LWW_BLIND, 2, 0, 0, h_new), "SET", "k", "winner") == ("+", "OK")
-            assert resp_cmd(s, "GET", "k") == ("$", b"winner")
-            assert resp_cmd(s, "AAFRAME", pack_hdr_v4(AA_OP_LWW_BLIND, 3, 0, 0, h_old, raw=UUID_R3, replid=REPLID_R3), "SET", "k", "stale") == ("+", "OK")
-            assert resp_cmd(s, "GET", "k") == ("$", b"winner")
-            assert resp_cmd(s, "AAFRAME", pack_hdr_v4(AA_OP_LWW_BLIND, 2, 0, 0, h_new), "SET", "k", "winner") == ("+", "OK")
-            assert resp_cmd(s, "GET", "k") == ("$", b"winner")
+                mock.send_frame("AAFRAME", pack_aaframe_hdr_v4(AA_OP_LWW_BLIND, 3, 0, 0, h_old, UUID_R3, origin_replid=REPLID_R3), "SET", "k", "stale")
+                mock.send_frame("AAFRAME", pack_aaframe_hdr_v4(AA_OP_LWW_BLIND, 2, 0, 0, h_new, UUID_R2, origin_replid=REPLID_R2), "SET", "k", "winner")
 
-            # Equal (hlc, deployment_id) payload tie-break picks deterministically ("zzz" > "aaa").
-            h_tie = pack_hlc(now_ms + 300, 5)
-            assert resp_cmd(s, "AAFRAME", pack_hdr_v4(AA_OP_LWW_BLIND, 2, 0, 0, h_tie), "SET", "tie", "zzz") == ("+", "OK")
-            assert resp_cmd(s, "AAFRAME", pack_hdr_v4(AA_OP_LWW_BLIND, 2, 0, 0, h_tie), "SET", "tie", "aaa") == ("+", "OK")
-            assert resp_cmd(s, "GET", "tie") == ("$", b"zzz")
+                # Equal (hlc, deployment_id) payload tie-break picks deterministically ("zzz" > "aaa").
+                h_tie = hlc_pack(now_ms + 300, 5)
+                mock.send_frame("AAFRAME", pack_aaframe_hdr_v4(AA_OP_LWW_BLIND, 2, 0, 0, h_tie, UUID_R2, origin_replid=REPLID_R2), "SET", "tie", "zzz")
+                mock.send_frame("AAFRAME", pack_aaframe_hdr_v4(AA_OP_LWW_BLIND, 2, 0, 0, h_tie, UUID_R2, origin_replid=REPLID_R2), "SET", "tie", "aaa")
 
-            # Self-region seen_mask bit loop guard ignores frame cleanly.
-            h_loop = pack_hlc(now_ms + 400, 1)
-            assert resp_cmd(s, "AAFRAME", pack_hdr_v4(AA_OP_LWW_BLIND, 2, 0, 0, h_loop, seen_mask=1), "SET", "k", "looped") == ("+", "OK")
-            assert resp_cmd(s, "GET", "k") == ("$", b"winner")
+                # Self-region seen_mask bit loop guard ignores frame cleanly.
+                h_loop = hlc_pack(now_ms + 400, 1)
+                mock.send_frame("AAFRAME", pack_aaframe_hdr_v4(AA_OP_LWW_BLIND, 2, 0, 0, h_loop, UUID_R2, seen_mask=1, origin_replid=REPLID_R2), "SET", "k", "looped")
+                # Barrier to ensure prior frames processed.
+                mock.send_frame("AAFRAME", pack_aaframe_hdr_v4(AA_OP_LWW_BLIND, 2, 0, 0, hlc_pack(now_ms + 450, 1), UUID_R2, origin_replid=REPLID_R2), "SET", "bar1", "1")
+                wait_until(lambda: c.cmd_str("GET", "bar1") == "1", timeout=4.0, desc="bar1")
+                assert c.cmd_str("GET", "k") == "winner"
+                assert c.cmd_str("GET", "tie") == "zzz"
 
-            # Local DEL tombstone blocks stale write and yields to newer write.
-            assert resp_cmd(s, "DEL", "k") == (":", 1)
-            assert resp_cmd(s, "GET", "k") == ("$", None)
-            assert resp_cmd(s, "AAFRAME", pack_hdr_v4(AA_OP_LWW_BLIND, 2, 0, 0, pack_hlc(now_ms + 150)), "SET", "k", "zombie") == ("+", "OK")
-            assert resp_cmd(s, "GET", "k") == ("$", None)
-            assert resp_cmd(s, "AAFRAME", pack_hdr_v4(AA_OP_LWW_BLIND, 2, 0, 0, pack_hlc(now_ms + 1000)), "SET", "k", "reborn") == ("+", "OK")
-            assert resp_cmd(s, "GET", "k") == ("$", b"reborn")
+                # Local DEL tombstone blocks stale write and yields to newer write.
+                assert c.cmd("DEL", "k") == 1
+                mock.send_frame("AAFRAME", pack_aaframe_hdr_v4(AA_OP_LWW_BLIND, 2, 0, 0, hlc_pack(now_ms + 150), UUID_R2, origin_replid=REPLID_R2), "SET", "k", "zombie")
+                mock.send_frame("AAFRAME", pack_aaframe_hdr_v4(AA_OP_LWW_BLIND, 2, 0, 0, hlc_pack(now_ms + 460), UUID_R2, origin_replid=REPLID_R2), "SET", "bar2", "1")
+                wait_until(lambda: c.cmd_str("GET", "bar2") == "1", timeout=4.0, desc="bar2")
+                assert c.cmd("GET", "k") is None
+                mock.send_frame("AAFRAME", pack_aaframe_hdr_v4(AA_OP_LWW_BLIND, 2, 0, 0, hlc_pack(now_ms + 1000), UUID_R2, origin_replid=REPLID_R2), "SET", "k", "reborn")
+                wait_until(lambda: c.cmd_str("GET", "k") == "reborn", timeout=4.0, desc="k=reborn")
 
-            # Inline-TTL HAS_VAL_HLC uses val_hlc against tombstone (never resurrects newer DEL).
-            assert resp_cmd(s, "DEL", "k") == (":", 1)
-            val_hlc_le = struct.pack("<Q", pack_hlc(now_ms + 50))
-            assert resp_cmd(
-                s, "AAFRAME",
-                pack_hdr_v4(AA_OP_LWW_BLIND, 2, 0, AA_FLAG_HAS_VAL_HLC, pack_hlc(now_ms + 1500)),
-                val_hlc_le, "SET", "k", "stale-val-fresh-ttl",
-            ) == ("+", "OK")
-            assert resp_cmd(s, "GET", "k") == ("$", None)
+                # Inline-TTL HAS_VAL_HLC uses val_hlc against tombstone (never resurrects newer DEL).
+                assert c.cmd("DEL", "k") == 1
+                val_hlc_le = struct.pack("<Q", hlc_pack(now_ms + 50))
+                mock.send_frame(
+                    "AAFRAME",
+                    pack_aaframe_hdr_v4(AA_OP_LWW_BLIND, 2, 0, AA_FLAG_HAS_VAL_HLC, hlc_pack(now_ms + 1500), UUID_R2, origin_replid=REPLID_R2),
+                    val_hlc_le, "SET", "k", "stale-val-fresh-ttl",
+                )
 
-            # PXAT applies deterministic absolute expiration.
-            exp_ms = now_ms + 30000
-            assert resp_cmd(
-                s, "AAFRAME",
-                pack_hdr_v4(AA_OP_LWW_BLIND, 2, 0, 0, pack_hlc(now_ms + 1600)),
-                "SET", "tk", "tv", "PXAT", str(exp_ms),
-            ) == ("+", "OK")
-            t, pttl = resp_cmd(s, "PTTL", "tk")
-            assert t == ":" and 1000 < pttl <= 30000, (t, pttl)
+                # PXAT applies deterministic absolute expiration.
+                exp_ms = now_ms + 30000
+                mock.send_frame(
+                    "AAFRAME",
+                    pack_aaframe_hdr_v4(AA_OP_LWW_BLIND, 2, 0, 0, hlc_pack(now_ms + 1600), UUID_R2, origin_replid=REPLID_R2),
+                    "SET", "tk", "tv", "PXAT", str(exp_ms),
+                )
 
-            # RESTORE with ABSTTL works (exercises aaRdbTypeToObjType).
-            assert resp_cmd(s, "SET", "rsrc", "hello-restore") == ("+", "OK")
-            t, dump = resp_cmd(s, "DUMP", "rsrc")
-            assert t == "$" and dump is not None
-            assert resp_cmd(
-                s, "AAFRAME",
-                pack_hdr_v4(AA_OP_LWW_BLIND, 2, 0, 0, pack_hlc(now_ms + 1700)),
-                "RESTORE", "rdst", "0", dump, "REPLACE", "ABSTTL",
-            ) == ("+", "OK")
-            assert resp_cmd(s, "GET", "rdst") == ("$", b"hello-restore")
-            # Excessive skew emits REPLCONF aa-skew and closes without applying.
-            t, vals = resp_cmd(
-                s, "AAFRAME",
-                pack_hdr_v4(AA_OP_LWW_BLIND, 2, 0, 0, pack_hlc(now_ms + 600000)),
-                "SET", "skewk", "bad",
-            )
-            assert t == "*" and vals and len(vals) == 4 and vals[0] == b"REPLCONF" and vals[1] == b"aa-skew", (t, vals)
-            with socket.create_connection(s.getpeername(), timeout=2.0) as s2:
-                assert resp_cmd(s2, "GET", "skewk") == ("$", None)
-            print("  PASS aaframe_v4_lww_and_anti_resurrection")
+                # RESTORE with ABSTTL works (exercises aaRdbTypeToObjType).
+                assert c.cmd("SET", "rsrc", "hello-restore") == "OK"
+                dump = c.cmd("DUMP", "rsrc")
+                assert dump is not None
+                mock.send_frame(
+                    "AAFRAME",
+                    pack_aaframe_hdr_v4(AA_OP_LWW_BLIND, 2, 0, 0, hlc_pack(now_ms + 1700), UUID_R2, origin_replid=REPLID_R2),
+                    "RESTORE", "rdst", "0", dump, "REPLACE", "ABSTTL",
+                )
+                wait_until(lambda: c.cmd_str("GET", "rdst") == "hello-restore", timeout=4.0, desc="rdst restored")
+                assert c.cmd("GET", "k") is None
+                pttl = int(c.cmd("PTTL", "tk"))
+                assert 1000 < pttl <= 30000, pttl
 
-        with_server(
-            server_bin, tmpdir,
-            ["--aa-enabled", "yes", "--aa-deployment-id", "1", "--aa-allow-insecure-plaintext", "yes"],
-            check_lww,
-        )
+                # Excessive skew emits REPLCONF aa-skew and closes without applying.
+                mock.send_frame(
+                    "AAFRAME",
+                    pack_aaframe_hdr_v4(AA_OP_LWW_BLIND, 2, 0, 0, hlc_pack(now_ms + 600000), UUID_R2, origin_replid=REPLID_R2),
+                    "SET", "skewk", "bad",
+                )
+                saw_skew = False
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    vals = mock.read_reply(timeout=2.0)
+                    if isinstance(vals, list) and len(vals) == 4 and vals[0] == b"REPLCONF" and vals[1] == b"aa-skew":
+                        saw_skew = True
+                        break
+                assert saw_skew, "expected REPLCONF aa-skew"
+                assert c.cmd("GET", "skewk") is None
+                print("  PASS aaframe_v4_lww_and_anti_resurrection")
 
     print("PASS test_aaframe_lww (3/3 live server cases)")
 

@@ -1206,6 +1206,7 @@ void tlsApplyPendingReload(void) {
     SSL_CTX_free(old_client_ctx);
 
     tlsRefreshAllCertInfo();
+    aaOnTlsContextReload();
 
     serverLog(LL_NOTICE, "TLS materials reloaded successfully");
 }
@@ -1854,6 +1855,20 @@ static int connTLSAccept(connection *_conn, ConnectionCallbackFunc accept_handle
     return TLSHandleAcceptResult(conn, call_handler_on_error);
 }
 
+static const char *tlsStripIpv6Brackets(const char *host, char *buf, size_t buf_len) {
+    if (!host) return NULL;
+    size_t len = strlen(host);
+    if (len >= 2 && host[0] == '[' && host[len - 1] == ']') {
+        size_t inner = len - 2;
+        if (inner == 0 || inner >= buf_len) return NULL;
+        memcpy(buf, host + 1, inner);
+        buf[inner] = '\0';
+        return buf;
+    }
+    if (len > 0 && (host[0] == '[' || host[len - 1] == ']')) return NULL;
+    return host;
+}
+
 static int connTLSConnect(connection *conn_,
                           const char *addr,
                           int port,
@@ -1862,14 +1877,18 @@ static int connTLSConnect(connection *conn_,
                           ConnectionCallbackFunc connect_handler) {
     tls_connection *conn = (tls_connection *)conn_;
     unsigned char addr_buf[sizeof(struct in6_addr)];
+    char host_buf[NET_HOST_STR_LEN];
 
     if (conn->c.state != CONN_STATE_NONE) return C_ERR;
     if (addr == NULL) return C_ERR;
     ERR_clear_error();
 
+    /* Strip IPv6 brackets before inet_pton / RFC 6066 SNI checks. */
+    const char *norm = tlsStripIpv6Brackets(addr, host_buf, sizeof(host_buf));
+    const char *sni_host = norm ? norm : addr;
     /* Check whether addr is an IP address, if not, use the value for Server Name Indication */
-    if (inet_pton(AF_INET, addr, addr_buf) != 1 && inet_pton(AF_INET6, addr, addr_buf) != 1) {
-        SSL_set_tlsext_host_name(conn->ssl, addr);
+    if (inet_pton(AF_INET, sni_host, addr_buf) != 1 && inet_pton(AF_INET6, sni_host, addr_buf) != 1) {
+        SSL_set_tlsext_host_name(conn->ssl, sni_host);
     }
 
     /* Initiate Socket connection first */
@@ -2195,6 +2214,93 @@ static sds connTLSGetPeerCert(connection *conn_) {
     return cert_pem;
 }
 
+static int connTLSSetVerifyHostImpl(connection *conn_, const char *host) {
+    if (!conn_ || conn_->type != connectionTypeTls() || !host || host[0] == '\0') return C_ERR;
+    tls_connection *conn = (tls_connection *)conn_;
+    if (!conn->ssl) return C_ERR;
+    char host_buf[NET_HOST_STR_LEN];
+    const char *norm = tlsStripIpv6Brackets(host, host_buf, sizeof(host_buf));
+    if (!norm || norm[0] == '\0') return C_ERR;
+    X509_VERIFY_PARAM *param = SSL_get0_param(conn->ssl);
+    if (!param) return C_ERR;
+    X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+    unsigned char addr_buf[sizeof(struct in6_addr)];
+    if (inet_pton(AF_INET, norm, addr_buf) == 1 || inet_pton(AF_INET6, norm, addr_buf) == 1) {
+        return X509_VERIFY_PARAM_set1_ip_asc(param, norm) == 1 ? C_OK : C_ERR;
+    }
+    return SSL_set1_host(conn->ssl, norm) == 1 ? C_OK : C_ERR;
+}
+
+static int connTLSHasVerifiedPeerCertImpl(connection *conn_) {
+    if (!conn_ || conn_->type != connectionTypeTls()) return 0;
+    tls_connection *conn = (tls_connection *)conn_;
+    if (!conn->ssl) return 0;
+    /* Under SSL_VERIFY_NONE OpenSSL leaves SSL_get_verify_result() == X509_V_OK
+     * even for self-signed client certs; fail closed on server-side sockets. */
+    if (SSL_is_server(conn->ssl) && server.tls_auth_clients == TLS_CLIENT_AUTH_NO) return 0;
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+    X509 *cert = SSL_get0_peer_certificate(conn->ssl);
+#else
+    X509 *cert = SSL_get_peer_certificate(conn->ssl);
+#endif
+    if (!cert) return 0;
+    long vres = SSL_get_verify_result(conn->ssl);
+#if OPENSSL_VERSION_NUMBER < 0x30000000L
+    X509_free(cert);
+#endif
+    return vres == X509_V_OK ? 1 : 0;
+}
+
+static int connTLSPeerCertMatchesAnySanImpl(connection *conn_, const char *allowed_csv) {
+    if (!allowed_csv || allowed_csv[0] == '\0') return 1;
+    if (!conn_ || conn_->type != connectionTypeTls()) return 0;
+    tls_connection *conn = (tls_connection *)conn_;
+    if (!conn->ssl) return 0;
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+    X509 *cert = SSL_get0_peer_certificate(conn->ssl);
+#else
+    X509 *cert = SSL_get_peer_certificate(conn->ssl);
+#endif
+    if (!cert) return 0;
+
+    int has_san_ext = (X509_get_ext_by_NID(cert, NID_subject_alt_name, -1) >= 0);
+    unsigned int host_flags = X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS |
+                              (has_san_ext ? X509_CHECK_FLAG_NEVER_CHECK_SUBJECT : 0);
+    int matched = 0;
+    const char *p = allowed_csv;
+    while (*p) {
+        const char *comma = strchr(p, ',');
+        size_t tlen = comma ? (size_t)(comma - p) : strlen(p);
+        while (tlen > 0 && (*p == ' ' || *p == '\t')) { p++; tlen--; }
+        while (tlen > 0 && (p[tlen - 1] == ' ' || p[tlen - 1] == '\t')) { tlen--; }
+        if (tlen > 0 && tlen < NET_HOST_STR_LEN) {
+            char tok[NET_HOST_STR_LEN];
+            memcpy(tok, p, tlen);
+            tok[tlen] = '\0';
+            char host_buf[NET_HOST_STR_LEN];
+            const char *norm = tlsStripIpv6Brackets(tok, host_buf, sizeof(host_buf));
+            if (norm && norm[0] != '\0') {
+                unsigned char addr_buf[sizeof(struct in6_addr)];
+                if (inet_pton(AF_INET, norm, addr_buf) == 1 || inet_pton(AF_INET6, norm, addr_buf) == 1) {
+                    if (X509_check_ip_asc(cert, norm, 0) == 1) {
+                        matched = 1;
+                        break;
+                    }
+                } else if (X509_check_host(cert, norm, strlen(norm), host_flags, NULL) == 1) {
+                    matched = 1;
+                    break;
+                }
+            }
+        }
+        if (!comma) break;
+        p = comma + 1;
+    }
+#if OPENSSL_VERSION_NUMBER < 0x30000000L
+    X509_free(cert);
+#endif
+    return matched;
+}
+
 static ConnectionType CT_TLS = {
     /* connection type */
     .get_type = connTLSGetType,
@@ -2242,6 +2348,9 @@ static ConnectionType CT_TLS = {
 
     /* TLS specified methods */
     .get_peer_cert = connTLSGetPeerCert,
+    .set_verify_host = connTLSSetVerifyHostImpl,
+    .has_verified_peer_cert = connTLSHasVerifiedPeerCertImpl,
+    .peer_cert_matches_any_san = connTLSPeerCertMatchesAnySanImpl,
     .get_peer_user = tlsGetPeerUser,
 
     /* Miscellaneous */

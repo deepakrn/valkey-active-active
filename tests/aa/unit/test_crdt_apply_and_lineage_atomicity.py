@@ -22,6 +22,7 @@ from aa_testlib import (  # noqa: E402
     AA_OP_CRDT_DELTA,
     AA_OP_LWW_BLIND,
     AA_REPLID_SIZE,
+    MockAAPeerServer,
     RespError,
     ValkeyNode,
     WirePeerServer,
@@ -76,33 +77,35 @@ def case_pncounter_4097_slots_and_reload() -> None:
     )
     try:
         node.start()
-        with node.client(timeout=20.0) as c:
-            base_hlc = hlc_pack(int(time.time() * 1000), 1)
-            flags = CRDT_TYPE_PNCOUNTER << AA_FLAG_CRDT_TYPE_SHIFT
-            cmds = []
-            for i in range(1, 4098):
-                sid = make_test_uuid(200 + (i % 60))
-                dep = ((i - 1) % 65000) + 1
-                delta = encode_pn_p_int128(1, writer_epoch=1, replid_tag=i)
-                hdr = pack_aaframe_hdr_v4(
-                    AA_OP_CRDT_DELTA,
-                    deployment_id=dep,
-                    dbid=0,
-                    flags=flags,
-                    hlc=base_hlc + i,
-                    shard_id=sid,
-                    origin_offset=0,
-                    origin_replid=f"{i:040x}",
-                )
-                cmds.append(("AAFRAME", hdr, "pn:wide", delta))
-                if len(cmds) >= 512:
-                    c.cmd_pipeline(cmds)
-                    cmds.clear()
-            if cmds:
-                c.cmd_pipeline(cmds)
-            assert c.cmd_str("GET", "pn:wide") == "4097"
-            assert c.cmd("SAVE") == "OK"
-            assert "4096" in node.read_log()
+        with MockAAPeerServer(make_test_uuid(201), peer_deployment_id=2, peer_replid="1" * 40) as mock:
+            mock.attach(node)
+            with node.client(timeout=20.0) as c:
+                base_hlc = hlc_pack(int(time.time() * 1000), 1)
+                flags = CRDT_TYPE_PNCOUNTER << AA_FLAG_CRDT_TYPE_SHIFT
+                batch = bytearray()
+                for i in range(1, 4098):
+                    sid = make_test_uuid(200 + (i % 60))
+                    dep = ((i - 1) % 65000) + 1
+                    delta = encode_pn_p_int128(1, writer_epoch=1, replid_tag=i)
+                    hdr = pack_aaframe_hdr_v4(
+                        AA_OP_CRDT_DELTA,
+                        deployment_id=dep,
+                        dbid=0,
+                        flags=flags,
+                        hlc=base_hlc + i,
+                        shard_id=sid,
+                        origin_offset=0,
+                        origin_replid=f"{i:040x}",
+                    )
+                    batch.extend(encode_resp("AAFRAME", hdr, "pn:wide", delta))
+                    if len(batch) >= 256 * 1024:
+                        mock.send_raw(bytes(batch))
+                        batch.clear()
+                if batch:
+                    mock.send_raw(bytes(batch))
+                wait_until(lambda: c.cmd_str("GET", "pn:wide") == "4097", timeout=15.0, desc="pn:wide=4097")
+                assert c.cmd("SAVE") == "OK"
+                assert "4096" in node.read_log()
         node.stop(cleanup_dir=False)
 
         # Restart and confirm RDB/AOF reload succeeds with GET == 4097.
@@ -234,73 +237,73 @@ def case_retired_writer_and_stream_gc_atomicity() -> None:
         with node.client() as c:
             base_hlc = hlc_pack(int(time.time() * 1000) + 50, 1)
             # Emit one frame from u3 so AA STREAM RETIRE creates a retired_writers entry.
-            init_delta = encode_pn_p_int128(1, writer_epoch=1, replid_tag=0x33)
-            init_hdr = pack_aaframe_hdr_v4(
-                AA_OP_CRDT_DELTA, 3, 0, CRDT_TYPE_PNCOUNTER << AA_FLAG_CRDT_TYPE_SHIFT,
-                base_hlc - 10, u3, origin_offset=0, origin_replid=r3,
-            )
-            assert c.cmd("AAFRAME", init_hdr, "retireatom:seed", init_delta) == "OK"
-            assert c.cmd("AA", "STREAM", "RETIRE", u3) == "OK"
-            # Advance self_hlc strictly past u3.retired_hlc so global_floor > retired_hlc triggers stream GC.
-            assert c.cmd("SET", "retireatom:bump", "1") == "OK"
-            conf_before = parse_lineage_conf_v3(node.lineage_path())
-            rs_items = [] if conf_before["retired_streams"] == "-" else conf_before["retired_streams"].split(",")
-            rw_items = [] if conf_before["retired_writers"] == "-" else conf_before["retired_writers"].split(",")
-            assert len(rs_items) == 1, rs_items
-            assert len(rw_items) >= 1, rw_items
-
-            # Make data dir read-only so aaLineageConfSaveAtomic fails cleanly.
-            os.chmod(node.data_dir, 0o555)
-            try:
-                # Run open-writer save-first check before advancing global_floor past retired_hlc:
-                # CRDT frame extending open retired writer hlc must fail atomically with no DB mutation.
-                rw = rw_items[0]
-                parts = rw.split("@")
-                w_dep, w_ep, w_tag_hex = int(parts[0]), int(parts[1]), parts[2]
-                w_tag = int(w_tag_hex, 16)
-                delta = encode_pn_p_int128(5, writer_epoch=w_ep, replid_tag=w_tag)
-                hdr = pack_aaframe_hdr_v4(
-                    AA_OP_CRDT_DELTA, w_dep, 0, CRDT_TYPE_PNCOUNTER << AA_FLAG_CRDT_TYPE_SHIFT,
-                    base_hlc + 50, u2, failover_epoch=w_ep, origin_offset=0, origin_replid=r3,
+            # Reuse u2 (already in known_peers via inbound p2) as MockAAPeerServer so we do not add a phantom peer.
+            with MockAAPeerServer(u2, peer_deployment_id=2, peer_replid=r2) as mock_u3:
+                mock_u3.attach(node)
+                init_delta = encode_pn_p_int128(1, writer_epoch=1, replid_tag=0x33)
+                init_hdr = pack_aaframe_hdr_v4(
+                    AA_OP_CRDT_DELTA, 3, 0, CRDT_TYPE_PNCOUNTER << AA_FLAG_CRDT_TYPE_SHIFT,
+                    base_hlc - 10, u3, origin_offset=0, origin_replid=r3,
                 )
+                mock_u3.send_frame("AAFRAME", init_hdr, "retireatom:seed", init_delta)
+                wait_until(lambda: c.cmd("EXISTS", "retireatom:seed") == 1, timeout=4.0, desc="retireatom:seed")
+                assert c.cmd("AA", "STREAM", "RETIRE", u3) == "OK"
+                # Advance self_hlc strictly past u3.retired_hlc so global_floor > retired_hlc triggers stream GC.
+                assert c.cmd("SET", "retireatom:bump", "1") == "OK"
+                conf_before = parse_lineage_conf_v3(node.lineage_path())
+                rs_items = [] if conf_before["retired_streams"] == "-" else conf_before["retired_streams"].split(",")
+                rw_items = [] if conf_before["retired_writers"] == "-" else conf_before["retired_writers"].split(",")
+                assert len(rs_items) == 1, rs_items
+                assert len(rw_items) >= 1, rw_items
+
+                # Make data dir read-only so aaLineageConfSaveAtomic fails cleanly.
+                os.chmod(node.data_dir, 0o555)
                 try:
-                    c.cmd("AAFRAME", hdr, "retireatom:pn", delta)
-                    raise AssertionError("Expected save-first failure when persisting retired_hlc")
-                except RespError as exc:
-                    assert "retired_hlc" in str(exc), str(exc)
-                assert c.cmd("EXISTS", "retireatom:pn") == 0
-                assert int(c.aa_info()["aa_crdt_apply_fail_total"]) == 0
+                    rw = rw_items[0]
+                    parts = rw.split("@")
+                    w_dep, w_ep, w_tag_hex, w_rhlc = int(parts[0]), int(parts[1]), parts[2], int(parts[3])
+                    w_tag = int(w_tag_hex, 16)
+                    delta = encode_pn_p_int128(5, writer_epoch=w_ep, replid_tag=w_tag)
+                    hdr = pack_aaframe_hdr_v4(
+                        AA_OP_CRDT_DELTA, w_dep, 0, CRDT_TYPE_PNCOUNTER << AA_FLAG_CRDT_TYPE_SHIFT,
+                        w_rhlc + 500, u2, failover_epoch=w_ep, origin_offset=0, origin_replid=r3,
+                    )
+                    mock_u3.send_frame("AAFRAME", hdr, "retireatom:pn", delta)
+                    mock_u3.wait_closed(timeout=3.0)
+                    wait_until(lambda: "retired_hlc" in node.read_log(), timeout=3.0, desc="retired_hlc save-first failure logged")
+                    assert c.cmd("EXISTS", "retireatom:pn") == 0
+                    assert int(c.aa_info()["aa_crdt_apply_fail_total"]) == 0
 
-                # Advance global_floor > u3.retired_hlc; retired-stream GC must not drop u3 when save fails.
-                info = c.aa_info()
-                self_sid = info["aa_shard_id"]
-                self_replid = info["aa_origin_replid"]
-                self_epoch = int(info["aa_failover_epoch"])
-                self_off = parse_v_repl2(info["v_repl2"])[self_sid][3]
-                high_hlc = int(info["last_hlc"])
-                v_repl = ",".join([
-                    fmt_ack_v2_entry(self_sid, self_epoch, self_replid, self_off, high_hlc),
-                    fmt_ack_v2_entry(u2, 0, r2, 0, high_hlc),
-                ])
-                p2.send_raw(encode_aa_ack_v2(u2, high_hlc, v_repl, r2, 0))
+                    # Advance global_floor > u3.retired_hlc; retired-stream GC must not drop u3 when save fails.
+                    info = c.aa_info()
+                    self_sid = info["aa_shard_id"]
+                    self_replid = info["aa_origin_replid"]
+                    self_epoch = int(info["aa_failover_epoch"])
+                    self_off = parse_v_repl2(info["v_repl2"])[self_sid][3]
+                    high_hlc = int(info["last_hlc"])
+                    v_repl = ",".join([
+                        fmt_ack_v2_entry(self_sid, self_epoch, self_replid, self_off, high_hlc),
+                        fmt_ack_v2_entry(u2, 0, r2, 0, high_hlc),
+                    ])
+                    p2.send_raw(encode_aa_ack_v2(u2, high_hlc, v_repl, r2, 0))
+                    wait_until(
+                        lambda: "Failed to persist retired-stream GC removal" in node.read_log(),
+                        timeout=3.0,
+                        desc="retired-stream GC save-first attempted and rejected under chmod 0555",
+                    )
+                    assert int(c.aa_info()["streams_retired_gc_total"]) == 0
+                    streams_txt = "\n".join(c.cmd_str("AA", "STREAM", "LIST"))
+                    assert u3 in streams_txt
+                finally:
+                    os.chmod(node.data_dir, 0o755)
+
+                # After restoring permissions, next GC cycle removes u3 and restart must not resurrect it.
                 wait_until(
-                    lambda: "Failed to persist retired-stream GC removal" in node.read_log(),
-                    timeout=3.0,
-                    desc="retired-stream GC save-first attempted and rejected under chmod 0555",
+                    lambda: int(c.aa_info()["streams_retired_gc_total"]) >= 1,
+                    timeout=4.0,
+                    desc="retired stream GC commits after write perms restored",
                 )
-                assert int(c.aa_info()["streams_retired_gc_total"]) == 0
-                streams_txt = "\n".join(c.cmd_str("AA", "STREAM", "LIST"))
-                assert u3 in streams_txt
-            finally:
-                os.chmod(node.data_dir, 0o755)
-
-            # After restoring permissions, next GC cycle removes u3 and restart must not resurrect it.
-            wait_until(
-                lambda: int(c.aa_info()["streams_retired_gc_total"]) >= 1,
-                timeout=4.0,
-                desc="retired stream GC commits after write perms restored",
-            )
-            assert u3 not in "\n".join(c.cmd_str("AA", "STREAM", "LIST"))
+                assert u3 not in "\n".join(c.cmd_str("AA", "STREAM", "LIST"))
         node.stop(cleanup_dir=False)
         node.start()
         with node.client() as c:
@@ -327,11 +330,14 @@ def case_preverify_crc_and_merge_rw_persist() -> None:
             cs.cmd("SET", "pre:k1", "v1")
             p3, _ = open_authenticated_aa_peer(src, u3, peer_deployment_id=3, replid="3" * 40)
             p3.close()
-            seed_hdr = pack_aaframe_hdr_v4(
-                AA_OP_LWW_BLIND, 3, 0, 0, hlc_pack(int(time.time() * 1000), 1), u3,
-                origin_offset=0, origin_replid="3" * 40,
-            )
-            assert cs.cmd("AAFRAME", seed_hdr, "SET", "u3:k", "1") == "OK"
+            with MockAAPeerServer(make_test_uuid(4), peer_deployment_id=3, peer_replid="3" * 40) as mock_s:
+                mock_s.attach(src)
+                seed_hdr = pack_aaframe_hdr_v4(
+                    AA_OP_LWW_BLIND, 3, 0, 0, hlc_pack(int(time.time() * 1000), 1), u3,
+                    origin_offset=0, origin_replid="3" * 40,
+                )
+                mock_s.send_frame("AAFRAME", seed_hdr, "SET", "u3:k", "1")
+                wait_until(lambda: cs.cmd("EXISTS", "u3:k") == 1, timeout=4.0, desc="u3:k seeded")
             assert cs.cmd("AA", "STREAM", "RETIRE", u3) == "OK"
             src_info = cs.aa_info()
             src_sid = src_info["aa_shard_id"]

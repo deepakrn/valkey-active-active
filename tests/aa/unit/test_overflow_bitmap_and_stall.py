@@ -20,6 +20,7 @@ from aa_testlib import (  # noqa: E402
     AA_MAX_DEPLOYMENT_OVERFLOW,
     AA_OP_LWW_BLIND,
     AA_REPLID_SIZE,
+    MockAAPeerServer,
     ValkeyNode,
     WirePeerServer,
     encode_resp,
@@ -41,70 +42,70 @@ def case_overflow_bitmap_relay_and_validation() -> None:
         node.start()
         p2, _ = open_authenticated_aa_peer(node, make_test_uuid(2), peer_deployment_id=2)
         p130, _ = open_authenticated_aa_peer(node, make_test_uuid(130), peer_deployment_id=130)
-        with node.client() as c:
-            ov64 = struct.pack(f"<{AA_MAX_DEPLOYMENT_OVERFLOW}H", *range(66, 66 + AA_MAX_DEPLOYMENT_OVERFLOW))
-            now_hlc = hlc_pack(int(time.time() * 1000) + 10, 1)
-            hdr = pack_aaframe_hdr_v4(
-                AA_OP_LWW_BLIND,
-                deployment_id=66,
-                dbid=0,
-                flags=AA_FLAG_HAS_DEPLOYMENT_OVERFLOW,
-                hlc=now_hlc,
-                shard_id=make_test_uuid(66),
-                origin_offset=1,
-                origin_replid="a" * AA_REPLID_SIZE,
-            )
-            assert c.cmd("AAFRAME", hdr, ov64, "SET", "ov:k1", "v1") == "OK"
-            for peer_sock, label in ((p2, "dep=2"), (p130, "dep=130")):
-                peer_sock.sock.settimeout(2.0)
-                args = peer_sock.read_reply()
-                assert isinstance(args, list) and args[0] == b"AAFRAME", f"{label}: {args!r}"
-                rh = unpack_aaframe_hdr_v4(args[1])
-                assert (rh["flags"] & AA_FLAG_HAS_DEPLOYMENT_OVERFLOW) != 0, label
-                bmp = args[2]
-                assert len(bmp) == 8192, f"{label}: len={len(bmp)}"
-                assert (bmp[65 >> 3] & (1 << (65 & 7))) != 0, f"{label}: missing bit 65"
-                assert (bmp[129 >> 3] & (1 << (129 & 7))) != 0, f"{label}: missing bit 129"
-            info = c.aa_info()
-            assert int(info["aa_overflow_drop_total"]) == 0
-            assert info["force_fullsync_peers"] == "-"
-
-            # Verify invalid bitmaps (bits 0, 64, 65535, popcount <= 64) and 130 B LE16 are rejected.
-            valid_bmp = bytearray(8192)
-            for dep in range(65, 130):
-                valid_bmp[dep >> 3] |= 1 << (dep & 7)
-            bad_cases = [
-                bytes(130),
-                bytes(bytearray(valid_bmp[:0]) + bytes([valid_bmp[0] | 1]) + valid_bmp[1:]),
-                bytes(valid_bmp[:8] + bytes([valid_bmp[8] | 1]) + valid_bmp[9:]),
-                bytes(valid_bmp[:8191] + bytes([valid_bmp[8191] | 0x80])),
-                bytes(8192),
-            ]
-            for idx, bad in enumerate(bad_cases):
-                bh = pack_aaframe_hdr_v4(
+        with MockAAPeerServer(make_test_uuid(66), peer_deployment_id=66, peer_replid="a" * AA_REPLID_SIZE) as mock:
+            mock.attach(node)
+            with node.client() as c:
+                ov64 = struct.pack(f"<{AA_MAX_DEPLOYMENT_OVERFLOW}H", *range(66, 66 + AA_MAX_DEPLOYMENT_OVERFLOW))
+                now_hlc = hlc_pack(int(time.time() * 1000) + 10, 1)
+                hdr = pack_aaframe_hdr_v4(
                     AA_OP_LWW_BLIND,
                     deployment_id=66,
                     dbid=0,
                     flags=AA_FLAG_HAS_DEPLOYMENT_OVERFLOW,
-                    hlc=now_hlc + 10 + idx,
+                    hlc=now_hlc,
                     shard_id=make_test_uuid(66),
-                    origin_offset=10 + idx,
+                    origin_offset=1,
                     origin_replid="a" * AA_REPLID_SIZE,
                 )
-                with node.client() as cb:
-                    cb.send_raw(encode_resp("AAFRAME", bh, bad, "SET", f"ov:bad:{idx}", "x"))
-                    try:
-                        cb.read_reply()
-                        raise AssertionError(f"expected close for bad overflow case {idx} len={len(bad)}")
-                    except (ConnectionError, OSError):
-                        pass
+                mock.send_frame("AAFRAME", hdr, ov64, "SET", "ov:k1", "v1")
+                for peer_sock, label in ((p2, "dep=2"), (p130, "dep=130")):
+                    peer_sock.sock.settimeout(2.0)
+                    args = peer_sock.read_reply()
+                    assert isinstance(args, list) and args[0] == b"AAFRAME", f"{label}: {args!r}"
+                    rh = unpack_aaframe_hdr_v4(args[1])
+                    assert (rh["flags"] & AA_FLAG_HAS_DEPLOYMENT_OVERFLOW) != 0, label
+                    bmp = args[2]
+                    assert len(bmp) == 8192, f"{label}: len={len(bmp)}"
+                    assert (bmp[65 >> 3] & (1 << (65 & 7))) != 0, f"{label}: missing bit 65"
+                    assert (bmp[129 >> 3] & (1 << (129 & 7))) != 0, f"{label}: missing bit 129"
+                info = c.aa_info()
+                assert int(info["aa_overflow_drop_total"]) == 0
+                assert info["force_fullsync_peers"] == "-"
 
-            # Verify AOF never stores the wire-only 8,192-byte bitmap trailer.
-            c.cmd("SAVE")
-            aof_files = list(node.data_dir.rglob("*.aof"))
-            for af in aof_files:
-                raw = af.read_bytes()
-                assert b"$8192\r\n" not in raw, f"wire bitmap leaked into AOF {af}"
+                # Verify invalid bitmaps (bits 0, 64, 65535, popcount <= 64) and 130 B LE16 are rejected.
+                valid_bmp = bytearray(8192)
+                for dep in range(65, 130):
+                    valid_bmp[dep >> 3] |= 1 << (dep & 7)
+                bad_cases = [
+                    bytes(130),
+                    bytes(bytearray(valid_bmp[:0]) + bytes([valid_bmp[0] | 1]) + valid_bmp[1:]),
+                    bytes(valid_bmp[:8] + bytes([valid_bmp[8] | 1]) + valid_bmp[9:]),
+                    bytes(valid_bmp[:8191] + bytes([valid_bmp[8191] | 0x80])),
+                    bytes(8192),
+                ]
+                for idx, bad in enumerate(bad_cases):
+                    seq = mock.connections
+                    bh = pack_aaframe_hdr_v4(
+                        AA_OP_LWW_BLIND,
+                        deployment_id=66,
+                        dbid=0,
+                        flags=AA_FLAG_HAS_DEPLOYMENT_OVERFLOW,
+                        hlc=now_hlc + 10 + idx,
+                        shard_id=make_test_uuid(66),
+                        origin_offset=10 + idx,
+                        origin_replid="a" * AA_REPLID_SIZE,
+                    )
+                    mock.send_frame("AAFRAME", bh, bad, "SET", f"ov:bad:{idx}", "x")
+                    mock.wait_closed(timeout=3.0)
+                    mock.wait_connected(min_conns=seq + 1, timeout=6.0)
+                    assert c.cmd("GET", f"ov:bad:{idx}") is None
+
+                # Verify AOF never stores the wire-only 8,192-byte bitmap trailer.
+                c.cmd("SAVE")
+                aof_files = list(node.data_dir.rglob("*.aof"))
+                for af in aof_files:
+                    raw = af.read_bytes()
+                    assert b"$8192\r\n" not in raw, f"wire bitmap leaked into AOF {af}"
         print("  PASS overflow_bitmap_relay_and_validation")
     finally:
         if p2:
