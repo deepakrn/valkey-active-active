@@ -7876,9 +7876,10 @@ def test_slot_filter_migrateslots_wtarget_and_abort_cleanup() -> None:
                 assert "foreign-replid orphan" in str(ca.cmd_str("CLUSTER", "GETSLOTMIGRATIONS")).lower()
                 # Verify B did not leave slot 503 importing after rejected ESTABLISH.
                 assert "importing" not in str(cb.cmd_str("CLUSTER", "GETSLOTMIGRATIONS")).lower()
-                assert "503" not in next(
+                myself_ln = next(
                     ln for ln in cb.cmd_str("CLUSTER", "NODES").splitlines() if "myself" in ln
                 )
+                assert "503" not in myself_ln.split()[8:], myself_ln
 
     # (d) Fail-closed replid mismatch (non-resurrection: transitions immediately to failed, not waiting_to_pause).
     with (

@@ -5330,6 +5330,10 @@ static void aaPromoteLinkToOnline(aaPeerLink *link) {
             if (!link->icr_client || link->icr_client != icr_c || link->state != AA_PEER_STATE_ONLINE) return;
             if (icr_c->flag.close_asap || icr_c->flag.close_after_reply) return;
         }
+    } else {
+        /* createClient() installed readQueryFromClient(); disarm so paused links
+         * never bypass aaPeerOnlineReadHandler(), OOM/hold-cap pause, or -AAOVERFLOW_CAP. */
+        connSetReadHandler(conn, NULL);
     }
     link->last_online_mstime = mstime();
     aaSetLinkError(link, aaFindKnownPeerForLink(link), NULL);
@@ -9192,19 +9196,19 @@ void aaCron(void) {
     if (!server.aa_incr_load) aaStartNextWaitingLoader();
     if ((server.aa_pull_pause_reasons & AA_PULL_PAUSE_OOM) && aaShouldResumeOomPause()) {
         aaSetPullPauseReason(AA_PULL_PAUSE_OOM, 0);
-        if (server.aa_pull_pause_reasons == 0 && server.aa_peer_links) {
-            listIter dli;
-            listNode *dln;
-            listRewind(server.aa_peer_links, &dli);
-            while ((dln = listNext(&dli)) != NULL) {
-                aaPeerLink *plink = dln->value;
-                if (plink->retired || plink->state != AA_PEER_STATE_ONLINE ||
-                    !plink->icr_client || !plink->recv_buf || sdslen(plink->recv_buf) == 0) {
-                    continue;
-                }
-                (void)aaPeerDrainOnlineRecvBuf(plink);
-                if (server.aa_pull_pause_reasons != 0) break;
+    }
+    if (server.aa_pull_pause_reasons == 0 && server.aa_peer_links) {
+        listIter dli;
+        listNode *dln;
+        listRewind(server.aa_peer_links, &dli);
+        while ((dln = listNext(&dli)) != NULL) {
+            aaPeerLink *plink = dln->value;
+            if (plink->retired || plink->state != AA_PEER_STATE_ONLINE ||
+                !plink->icr_client || !plink->recv_buf || sdslen(plink->recv_buf) == 0) {
+                continue;
             }
+            (void)aaPeerDrainOnlineRecvBuf(plink);
+            if (server.aa_pull_pause_reasons != 0) break;
         }
     }
     if (server.aa_peer_links) {

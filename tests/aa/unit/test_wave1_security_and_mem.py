@@ -417,6 +417,87 @@ def test_new_b2_b6_memory_accounting_and_oom_pause() -> None:
             finally:
                 os.kill(n2.proc.pid, signal.SIGCONT)
 
+    # 4) P2-B1: peer promoted to ONLINE while AA_PULL_PAUSE_OOM is active must stay
+    #    read-paused (must not keep createClient()'s readQueryFromClient armed).
+    with ValkeyNode(deployment_id=1, extra_args=["--maxmemory", "16mb", "--maxmemory-policy", "noeviction"]) as n1:
+        u2, u3 = make_test_uuid(2), make_test_uuid(3)
+        with (
+            MockAAPeerServer(u2, peer_deployment_id=2) as p2,
+            MockAAPeerServer(u3, peer_deployment_id=3) as p3,
+            n1.client() as c,
+        ):
+            p2.attach(n1)
+            payload2 = "Z" * (70 * 1024)
+            now_hlc = hlc_pack(int(time.time() * 1000), 1)
+            send_err2: list[BaseException] = []
+            send_err3: list[BaseException] = []
+
+            def _send_p2() -> None:
+                try:
+                    for i in range(400):
+                        hdr = pack_aaframe_hdr_v4(
+                            AA_OP_LWW_BLIND, 2, 0, 0, now_hlc + i,
+                            shard_id=u2, origin_replid=f"{2:040x}", origin_offset=0,
+                        )
+                        if p2._conn is not None:
+                            p2._conn.settimeout(20.0)
+                        p2.send_frame("AAFRAME", hdr, "SET", f"p2oom:{i}", payload2)
+                except BaseException as exc:  # noqa: BLE001
+                    send_err2.append(exc)
+
+            t2 = threading.Thread(target=_send_p2, daemon=True)
+            t2.start()
+            wait_until(
+                lambda: (int(c.aa_info()["aa_pull_pause_reasons"]) & 2) != 0,
+                timeout=8.0,
+                desc="p2 triggered AA_PULL_PAUSE_OOM",
+            )
+            p3.attach(n1)
+            assert (int(c.aa_info()["aa_pull_pause_reasons"]) & 2) != 0
+
+            def _send_p3() -> None:
+                try:
+                    hdr0 = pack_aaframe_hdr_v4(
+                        AA_OP_LWW_BLIND, 3, 0, 0, now_hlc + 1000,
+                        shard_id=u3, origin_replid=f"{3:040x}", origin_offset=0,
+                    )
+                    if p3._conn is not None:
+                        p3._conn.settimeout(20.0)
+                    p3.send_frame("AAFRAME", hdr0, "SET", "pg:p3_key", "during_pause")
+                    blob3 = "L" * (100 * 1024)
+                    for i in range(250):
+                        hdr = pack_aaframe_hdr_v4(
+                            AA_OP_LWW_BLIND, 3, 0, 0, now_hlc + 1001 + i,
+                            shard_id=u3, origin_replid=f"{3:040x}", origin_offset=0,
+                        )
+                        p3.send_frame("AAFRAME", hdr, "SET", f"leak:{i}", blob3)
+                except BaseException as exc:  # noqa: BLE001
+                    send_err3.append(exc)
+
+            t3 = threading.Thread(target=_send_p3, daemon=True)
+            t3.start()
+            time.sleep(0.5)
+            used_paused = int(
+                next(ln.split(":")[1] for ln in c.cmd_str("INFO", "memory").splitlines() if ln.startswith("used_memory:"))
+            )
+            assert c.cmd("GET", "pg:p3_key") is None, "p3 bypassed AA_PULL_PAUSE_OOM after promote"
+            assert c.cmd("GET", "leak:0") is None, "p3 leak:0 bypassed AA_PULL_PAUSE_OOM"
+            assert used_paused < 24 * 1024 * 1024, f"p3 blew past maxmemory while paused: {used_paused}"
+            assert (int(c.aa_info()["aa_pull_pause_reasons"]) & 2) != 0
+
+            # Raising maxmemory must re-arm p2 & p3 and drain all queued frames.
+            assert c.cmd("CONFIG", "SET", "maxmemory", "128mb") == "OK"
+            t2.join(timeout=20.0)
+            t3.join(timeout=20.0)
+            assert not send_err2 and not send_err3, f"send errs: p2={send_err2!r} p3={send_err3!r}"
+            wait_until(
+                lambda: c.cmd_str("GET", "pg:p3_key") == "during_pause"
+                and c.cmd("EXISTS", "leak:249") == 1
+                and int(c.aa_info()["aa_pull_pause_reasons"]) == 0,
+                timeout=12.0,
+                desc="p3 drained after maxmemory raised",
+            )
+
 
 def test_new_s5_auth_redaction() -> None:
     with ValkeyNode(deployment_id=1, extra_args=["--commandlog-execution-slower-than", "0"]) as n1:
