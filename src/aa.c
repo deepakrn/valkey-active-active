@@ -2170,8 +2170,9 @@ int aaValidateAllowedSansConfig(const char *allowed_csv, const char **err) {
 
 int aaIsInboundTlsAllowed(client *c) {
     if (c && c->conn && connIsTLS(c->conn)) {
-        if (server.tls_auth_clients == TLS_CLIENT_AUTH_NO ||
-            !connHasVerifiedPeerCert(c->conn) ||
+        /* connHasVerifiedPeerCert() enforces TLS_CLIENT_AUTH_NO for server-side
+         * sockets only, so verified client-side outbound pull links remain allowed. */
+        if (!connHasVerifiedPeerCert(c->conn) ||
             (server.aa_peer_allowed_sans && server.aa_peer_allowed_sans[0] != '\0' &&
              !connPeerCertMatchesAnySan(c->conn, server.aa_peer_allowed_sans))) {
             server.aa_peer_tls_failures_total++;
@@ -2234,6 +2235,9 @@ int aaIsAllowedOutboundPeerCommand(client *c) {
 
 void aaOnTlsContextReload(void) {
     if (!server.aa_enabled) return;
+    /* When tls-replication is enabled, drain plaintext links too so enabling
+     * TLS live cannot leave preexisting plaintext replication sessions active. */
+    int force_all = server.tls_replication ? 1 : 0;
     size_t drained_pull = 0, drained_push = 0;
     if (server.aa_peer_links) {
         listIter li;
@@ -2241,9 +2245,11 @@ void aaOnTlsContextReload(void) {
         listRewind(server.aa_peer_links, &li);
         while ((ln = listNext(&li)) != NULL) {
             aaPeerLink *link = ln->value;
+            int has_conn = (link->conn != NULL || link->icr_client != NULL);
+            if (!has_conn) continue;
             int is_tls = (link->conn && connIsTLS(link->conn)) ||
                          (link->icr_client && link->icr_client->conn && connIsTLS(link->icr_client->conn));
-            if (!is_tls) continue;
+            if (!force_all && !is_tls) continue;
             link->auth_backoff_ms = 0;
             link->next_connect_mstime = 0;
             link->last_connect_try = 0;
@@ -2257,7 +2263,8 @@ void aaOnTlsContextReload(void) {
         listRewind(server.aa_outbound_peers, &li);
         while ((ln = listNext(&li)) != NULL) {
             client *c = ln->value;
-            if (!c || !c->conn || !connIsTLS(c->conn)) continue;
+            if (!c || !c->conn) continue;
+            if (!force_all && !connIsTLS(c->conn)) continue;
             if (!c->flag.close_asap) freeClientAsync(c);
             drained_push++;
         }
@@ -2287,6 +2294,7 @@ void aaOnPeerAuthConfigChanged(int sans_changed) {
 }
 
 sds aaFormatAuthReq(sds user, sds pass) {
+    if (!pass) return NULL;
     sds req = sdsempty();
     if (user && sdslen(user) > 0) {
         req = sdscatprintf(req, "*3\r\n$4\r\nAUTH\r\n$%zu\r\n", sdslen(user));
@@ -5315,12 +5323,13 @@ static void aaPromoteLinkToOnline(aaPeerLink *link) {
     link->state = AA_PEER_STATE_ONLINE;
     link->last_online_mstime = mstime();
     link->ack_missing_warned = 0;
-    connSetReadHandler(conn, aaPeerOnlineReadHandler);
-
-    if (link->recv_buf && sdslen(link->recv_buf) > 0) {
-        if (aaPeerDrainOnlineRecvBuf(link) != C_OK) return;
-        if (!link->icr_client || link->icr_client != icr_c || link->state != AA_PEER_STATE_ONLINE) return;
-        if (icr_c->flag.close_asap || icr_c->flag.close_after_reply) return;
+    if (server.aa_pull_pause_reasons == 0) {
+        connSetReadHandler(conn, aaPeerOnlineReadHandler);
+        if (link->recv_buf && sdslen(link->recv_buf) > 0) {
+            if (aaPeerDrainOnlineRecvBuf(link) != C_OK) return;
+            if (!link->icr_client || link->icr_client != icr_c || link->state != AA_PEER_STATE_ONLINE) return;
+            if (icr_c->flag.close_asap || icr_c->flag.close_after_reply) return;
+        }
     }
     link->last_online_mstime = mstime();
     aaSetLinkError(link, aaFindKnownPeerForLink(link), NULL);
@@ -9906,6 +9915,12 @@ void aaCommand(client *c) {
                 }
                 auth_user = sdsdup(objectGetVal(c->argv[idx + 1]));
                 auth_pass = sdsdup(objectGetVal(c->argv[idx + 2]));
+                if (sdslen(auth_pass) == 0) {
+                    aaSdsFreeSecure(auth_user);
+                    aaSdsFreeSecure(auth_pass);
+                    addReplyError(c, "password must be non-empty");
+                    return;
+                }
                 idx += 3;
             }
             if (idx != c->argc) {
@@ -11030,7 +11045,17 @@ void aaframeCommand(client *c) {
                         !(c->slot_migration_job != NULL && isImportSlotMigrationJob(c->slot_migration_job)) &&
                         !c->flag.primary);
     if (is_peer_link && !aaIsInboundTlsAllowed(c)) {
-        addReplyError(c, "TLS required for Active-Active peer commands");
+        static mstime_t last_tls_warn_ms = 0;
+        mstime_t now = mstime();
+        if (now - last_tls_warn_ms >= 1000) {
+            last_tls_warn_ms = now;
+            serverLog(LL_WARNING, "AA: Closing unauthorized TLS peer pull link on AAFRAME (id=%llu)",
+                      (unsigned long long)c->id);
+        }
+        if (!c->flag.reply_off) {
+            addReplyError(c, "TLS required for Active-Active peer commands");
+        }
+        freeClientAsync(c);
         return;
     }
     preventCommandPropagation(c);

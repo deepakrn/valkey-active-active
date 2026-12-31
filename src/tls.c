@@ -2251,11 +2251,73 @@ static int connTLSHasVerifiedPeerCertImpl(connection *conn_) {
     return vres == X509_V_OK ? 1 : 0;
 }
 
+/* Match a "*.<suffix>" allowlist token against a cert DNS name using RFC 6125
+ * single-label wildcard rules (case-insensitive, no embedded NUL). */
+static int tlsDnsWildcardMatches(const char *pattern, const char *dns_name, size_t dns_len) {
+    if (!pattern || strncmp(pattern, "*.", 2) != 0 || !dns_name || dns_len == 0) return 0;
+    if (memchr(dns_name, '\0', dns_len) != NULL) return 0;
+    size_t plen = strlen(pattern);
+    if (dns_len == plen && strncasecmp(dns_name, pattern, dns_len) == 0) return 1;
+    const char *suffix = pattern + 2;
+    size_t slen = plen - 2;
+    if (slen == 0 || suffix[0] == '.' || strchr(suffix, '*') != NULL) return 0;
+    /* Require "<label>.<suffix>" with at least a 1-char single left-most label. */
+    if (dns_len <= slen + 1) return 0;
+    size_t prefix_len = dns_len - slen - 1;
+    if (dns_name[prefix_len] != '.') return 0;
+    if (strncasecmp(dns_name + prefix_len + 1, suffix, slen) != 0) return 0;
+    if (memchr(dns_name, '.', prefix_len) != NULL) return 0;
+    if (memchr(dns_name, '*', prefix_len) != NULL) return 0;
+    return 1;
+}
+
+static int tlsCertMatchesWildcardDns(X509 *cert, const char *pattern, int has_san_ext) {
+    if (has_san_ext) {
+        GENERAL_NAMES *sans = X509_get_ext_d2i(cert, NID_subject_alt_name, NULL, NULL);
+        if (!sans) return 0;
+        int matched = 0;
+        int count = sk_GENERAL_NAME_num(sans);
+        for (int i = 0; i < count; i++) {
+            const GENERAL_NAME *gen = sk_GENERAL_NAME_value(sans, i);
+            if (!gen || gen->type != GEN_DNS || !gen->d.dNSName) continue;
+            const unsigned char *s = ASN1_STRING_get0_data(gen->d.dNSName);
+            int l = ASN1_STRING_length(gen->d.dNSName);
+            if (s && l > 0 && tlsDnsWildcardMatches(pattern, (const char *)s, (size_t)l)) {
+                matched = 1;
+                break;
+            }
+        }
+        GENERAL_NAMES_free(sans);
+        return matched;
+    }
+    X509_NAME *subj = X509_get_subject_name(cert);
+    if (!subj) return 0;
+    int lastpos = -1;
+    while ((lastpos = X509_NAME_get_index_by_NID(subj, NID_commonName, lastpos)) >= 0) {
+        X509_NAME_ENTRY *entry = X509_NAME_get_entry(subj, lastpos);
+        ASN1_STRING *cn = entry ? X509_NAME_ENTRY_get_data(entry) : NULL;
+        if (!cn) continue;
+        unsigned char *utf8 = NULL;
+        int ulen = ASN1_STRING_to_UTF8(&utf8, cn);
+        if (ulen > 0 && utf8) {
+            int ok = tlsDnsWildcardMatches(pattern, (const char *)utf8, (size_t)ulen);
+            OPENSSL_free(utf8);
+            if (ok) return 1;
+        } else if (utf8) {
+            OPENSSL_free(utf8);
+        }
+    }
+    return 0;
+}
+
 static int connTLSPeerCertMatchesAnySanImpl(connection *conn_, const char *allowed_csv) {
     if (!allowed_csv || allowed_csv[0] == '\0') return 1;
     if (!conn_ || conn_->type != connectionTypeTls()) return 0;
     tls_connection *conn = (tls_connection *)conn_;
     if (!conn->ssl) return 0;
+    /* Scope aa-peer-allowed-sans to server-side accepted peer certs; outbound
+     * server-cert identity is already verified by connTLSSetVerifyHost(). */
+    if (!SSL_is_server(conn->ssl)) return 1;
 #if OPENSSL_VERSION_NUMBER >= 0x30000000L
     X509 *cert = SSL_get0_peer_certificate(conn->ssl);
 #else
@@ -2283,6 +2345,11 @@ static int connTLSPeerCertMatchesAnySanImpl(connection *conn_, const char *allow
                 unsigned char addr_buf[sizeof(struct in6_addr)];
                 if (inet_pton(AF_INET, norm, addr_buf) == 1 || inet_pton(AF_INET6, norm, addr_buf) == 1) {
                     if (X509_check_ip_asc(cert, norm, 0) == 1) {
+                        matched = 1;
+                        break;
+                    }
+                } else if (strncmp(norm, "*.", 2) == 0) {
+                    if (tlsCertMatchesWildcardDns(cert, norm, has_san_ext)) {
                         matched = 1;
                         break;
                     }

@@ -341,9 +341,11 @@ static void test_auth_format_secure_free_and_sans_validator(void) {
     aaSdsFreeSecure(NULL);
     sds empty = sdsempty();
     aaSdsFreeSecure(empty);
+    assert(aaFormatAuthReq(NULL, NULL) == NULL);
 
     /* Binary \x00 password with explicit username */
     sds user = sdsnew("alice");
+    assert(aaFormatAuthReq(user, NULL) == NULL);
     sds pass = sdsnewlen("p\0w\x01" "d", 5);
     sds req = aaFormatAuthReq(user, pass);
     const char exp1[] = "*3\r\n$4\r\nAUTH\r\n$5\r\nalice\r\n$5\r\np\0w\x01" "d\r\n";

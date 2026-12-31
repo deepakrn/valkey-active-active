@@ -1981,8 +1981,7 @@ static int aaHandleReplconfDeploymentId(client *c,
         addReplyError(c, "Active-Active is not enabled");
         return C_ERR;
     }
-    if (!aaIsInboundTlsAllowed(c)) {
-        addReplyError(c, "TLS required for Active-Active peer commands");
+    if (aaCheckInboundPeerPrincipal(c, "REPLCONF deployment-id") != C_OK) {
         return C_ERR;
     }
     if (getClientType(c) == CLIENT_TYPE_REPLICA || c->flag.aa_outbound_peer || c->flag.icr_peer) {

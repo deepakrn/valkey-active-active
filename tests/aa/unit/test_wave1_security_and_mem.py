@@ -244,6 +244,17 @@ def test_new_s1_authz_and_outbound_allowlist() -> None:
                         timeout=5.0,
                         desc="live CONFIG SET aa-peer-user drained existing peer",
                     )
+                    # C2: non-aa-peer-user rejected on REPLCONF deployment-id / region-id too.
+                    expect_resp_error(
+                        lambda: cp.cmd("REPLCONF", "deployment-id", "2"),
+                        "NOPERM",
+                        "non-aa-peer-user REPLCONF deployment-id",
+                    )
+                    expect_resp_error(
+                        lambda: cp.cmd("REPLCONF", "region-id", "2"),
+                        "NOPERM",
+                        "non-aa-peer-user REPLCONF region-id",
+                    )
                     with np.client() as zp2:
                         assert zp2.cmd("AUTH", "aap", "aappass") == "OK"
                         replconf_aa_handshake(zp2, u2, 2)
@@ -538,6 +549,73 @@ def test_new_s6_strict_mtls_and_sans() -> None:
                     "CN-only match rejected when SAN extension exists",
                 )
 
+        # 3b) R1/C1: wildcard aa-peer-allowed-sans "*.prod.local" honors RFC 6125 single-label rules.
+        wc_ok_crt, wc_ok_key = _gen_cert_with_ca(d, ca_key, ca_crt, "wc_ok", "wrong.invalid", "DNS:app.prod.local")
+        wc_deep_crt, wc_deep_key = _gen_cert_with_ca(d, ca_key, ca_crt, "wc_deep", "wrong.invalid", "DNS:a.b.prod.local")
+        wc_apex_crt, wc_apex_key = _gen_cert_with_ca(d, ca_key, ca_crt, "wc_apex", "wrong.invalid", "DNS:prod.local")
+        wc_cn_san_crt, wc_cn_san_key = _gen_cert_with_ca(d, ca_key, ca_crt, "wc_cnsan", "app.prod.local", "DNS:other.example.com")
+        wc_cn_nosan_crt, wc_cn_nosan_key = _gen_cert_with_ca(d, ca_key, ca_crt, "wc_cnnosan", "app.prod.local", None)
+        pw = alloc_free_port()
+        wc_args = [
+            "--tls-port", str(pw),
+            "--tls-replication", "yes",
+            "--tls-ca-cert-file", str(ca_crt),
+            "--tls-cert-file", str(srv_crt),
+            "--tls-key-file", str(srv_key),
+            "--tls-auth-clients", "yes",
+            "--aa-peer-allowed-sans", "*.prod.local",
+        ]
+        with ValkeyNode(deployment_id=1, allow_insecure_plaintext=False, tls_port=pw, tls_ssl_ctx=_make_ssl_ctx(ca_crt, wc_ok_crt, wc_ok_key), extra_args=wc_args) as tw:
+            with tw.client(use_tls=True) as ct:
+                assert ct.cmd("REPLCONF", "aa-peer", make_test_uuid(19)) == "OK"
+            for label, crt, key in (
+                ("wildcard rejects multi-label a.b.prod.local", wc_deep_crt, wc_deep_key),
+                ("wildcard rejects apex prod.local", wc_apex_crt, wc_apex_key),
+                ("wildcard rejects CN match when SAN ext exists", wc_cn_san_crt, wc_cn_san_key),
+            ):
+                tw.tls_ssl_ctx = _make_ssl_ctx(ca_crt, crt, key)
+                with tw.client(use_tls=True) as ct:
+                    expect_resp_error(lambda: ct.cmd("REPLCONF", "aa-peer", make_test_uuid(20)), "tls", label)
+            tw.tls_ssl_ctx = _make_ssl_ctx(ca_crt, wc_cn_nosan_crt, wc_cn_nosan_key)
+            with tw.client(use_tls=True) as ct:
+                assert ct.cmd("REPLCONF", "aa-peer", make_test_uuid(21)) == "OK"
+
+        # 3c) R2 + N1: client-side outbound pull link still receives AAFRAMEs even when
+        #     the pulling node sets tls-auth-clients no and an inbound-only aa-peer-allowed-sans.
+        pa2, pb2 = alloc_free_port(), alloc_free_port()
+        with (
+            ValkeyNode(deployment_id=1, allow_insecure_plaintext=False, tls_port=pa2, tls_ssl_ctx=ctx_valid, extra_args=[
+                "--tls-port", str(pa2),
+                "--tls-replication", "yes",
+                "--tls-ca-cert-file", str(ca_crt),
+                "--tls-cert-file", str(srv_crt),
+                "--tls-key-file", str(srv_key),
+                "--tls-auth-clients", "no",
+                "--aa-peer-allowed-sans", "inbound-only.invalid",
+            ]) as r2a,
+            ValkeyNode(deployment_id=2, allow_insecure_plaintext=False, tls_port=pb2, tls_ssl_ctx=ctx_valid, extra_args=[
+                "--tls-port", str(pb2),
+                "--tls-replication", "yes",
+                "--tls-ca-cert-file", str(ca_crt),
+                "--tls-cert-file", str(srv_crt),
+                "--tls-key-file", str(srv_key),
+                "--tls-auth-clients", "yes",
+            ]) as r2b,
+        ):
+            with r2a.client(use_tls=True) as ca2, r2b.client(use_tls=True) as cb2:
+                assert ca2.cmd("AA", "PEER", "ADD", "127.0.0.1", pb2, r2b.fetch_shard_id()) == "OK"
+                wait_until(
+                    lambda: any("state=9 " in s for s in ca2.cmd_str("AA", "PEER", "LIST")),
+                    timeout=8.0,
+                    desc="r2a outbound pull link ONLINE with tls-auth-clients no",
+                )
+                assert cb2.cmd("SET", "r2:k", "r2:v") == "OK"
+                wait_until(
+                    lambda: ca2.cmd_str("GET", "r2:k") == "r2:v",
+                    timeout=5.0,
+                    desc="r2a received AAFRAME on client-side outbound pull link",
+                )
+
         # 4) IPv6 bracketed [::1] SAN verification (skip only if host lacks ::1 loopback).
         has_v6 = False
         try:
@@ -609,6 +687,11 @@ def test_new_s8_peer_set_tls_reload_and_binary_auth() -> None:
                 "empty password",
             )
             expect_resp_error(
+                lambda: c1.cmd("AA", "PEER", "ADD", "127.0.0.1", "65002", make_test_uuid(55), "AUTH", "default", ""),
+                "empty",
+                "AA PEER ADD empty password",
+            )
+            expect_resp_error(
                 lambda: c1.cmd("AA", "PEER", "SET", "127.0.0.1", "65001", "RECONNECT"),
                 "not found",
                 "missing peer",
@@ -672,6 +755,31 @@ def test_new_s8_peer_set_tls_reload_and_binary_auth() -> None:
                 assert int(c1.aa_info()["aa_tls_reloads_total"]) == r1_cnt + 2
                 assert c1.cmd("CONFIG", "SET", "tls-auth-clients", "yes") == "OK"
                 assert int(c1.aa_info()["aa_tls_reloads_total"]) == r1_cnt + 3
+
+        # 3b) R3: CONFIG SET tls-replication no -> yes drains preexisting plaintext AA links.
+        with ValkeyNode(deployment_id=1) as pt1, ValkeyNode(deployment_id=2) as pt2:
+            with pt1.client() as cpt1, pt2.client() as cpt2:
+                assert cpt1.cmd("AA", "PEER", "ADD", "127.0.0.1", pt2.port, pt2.fetch_shard_id()) == "OK"
+                assert cpt2.cmd("AA", "PEER", "ADD", "127.0.0.1", pt1.port, pt1.fetch_shard_id()) == "OK"
+                wait_until(lambda: any("state=9 " in s for s in cpt1.cmd_str("AA", "PEER", "LIST")), timeout=5.0, desc="plaintext ONLINE before tls-replication yes")
+                # Restore valid server cert/key swapped above.
+                ca_crt2, srv_crt2, srv_key2, _ = generate_test_tls_certs(d / "r3")
+                assert cpt1.cmd("CONFIG", "SET", "tls-ca-cert-file", str(ca_crt2)) == "OK"
+                assert cpt1.cmd("CONFIG", "SET", "tls-cert-file", str(srv_crt2)) == "OK"
+                assert cpt1.cmd("CONFIG", "SET", "tls-key-file", str(srv_key2)) == "OK"
+                r3_cnt0 = int(cpt1.aa_info()["aa_tls_reloads_total"])
+                assert cpt1.cmd("CONFIG", "SET", "tls-replication", "yes") == "OK"
+                assert int(cpt1.aa_info()["aa_tls_reloads_total"]) == r3_cnt0 + 1
+                wait_until(
+                    lambda: not any("state=9 " in s for s in cpt1.cmd_str("AA", "PEER", "LIST")),
+                    timeout=5.0,
+                    desc="plaintext pull link drained after tls-replication yes",
+                )
+                wait_until(
+                    lambda: not any("state=9 " in s for s in cpt2.cmd_str("AA", "PEER", "LIST")),
+                    timeout=5.0,
+                    desc="plaintext peer link from pt2->pt1 drained after tls-replication yes",
+                )
 
     # 4) Silent blackhole peer times out of state=3 within ~10s (accept socket, never reply).
     stop_bh = threading.Event()

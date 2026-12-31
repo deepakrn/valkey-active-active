@@ -487,8 +487,9 @@ static inline int connHasVerifiedPeerCert(connection *conn) {
     return conn->type->has_verified_peer_cert(conn);
 }
 
-/* Return 1 iff allowed_csv is empty or conn's peer cert matches at least one
- * configured DNS/wildcard/IP entry via OpenSSL RFC 6125 checks. */
+/* Return 1 iff allowed_csv is empty, conn is client-side TLS (identity checked by
+ * connTLSSetVerifyHost), or conn's accepted server-side peer cert matches at least
+ * one configured DNS/wildcard/IP entry via RFC 6125 checks. */
 static inline int connPeerCertMatchesAnySan(connection *conn, const char *allowed_csv) {
     if (!allowed_csv || allowed_csv[0] == '\0') {
         return 1;
