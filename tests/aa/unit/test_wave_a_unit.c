@@ -314,7 +314,7 @@ static void test_d3_d4_ttl_meta_and_slot_flush(const char *tmpdir) {
     aaTtlMetaSet(server.db[0], "oldm", 4, 180, 1, 0);
     aaTtlMetaSet(server.db[0], "newm", 4, 380, 1, 0);
 
-    aaPurgeSupersededInSlots(server.db[0], NULL, 200, 1);
+    aaPurgeSupersededInSlots(server.db[0], NULL, 200, 1, 0);
     assert(find_key(server.db[0], "oldk") == NULL && find_key(server.db[0], "newk") != NULL);
     assert(aaTombstoneFind(server.db[0], "oldt", 4, NULL, NULL, NULL) == 0);
     assert(aaTombstoneFind(server.db[0], "newt", 4, NULL, NULL, NULL) == 1);

@@ -15,6 +15,28 @@ void hlcInit(hlcClock *clk, int64_t now_ms) {
     clk->skew_rejections_total = 0;
 }
 
+int hlcCanReserveLocal(const hlcClock *clk, int64_t now_ms, int64_t max_borrow_ms, uint64_t count) {
+    if (!clk) return 0;
+    if (count == 0 || max_borrow_ms < 0) return 1;
+    uint64_t now_u = (now_ms > 0) ? (uint64_t)now_ms : 0ULL;
+    uint64_t prev_ms = AA_HLC_MS(clk->last_hlc);
+    uint16_t prev_log = AA_HLC_LOGICAL(clk->last_hlc);
+    const uint64_t ticks_per_ms = (uint64_t)AA_HLC_LOGICAL_MASK + 1ULL;
+    uint64_t avail;
+    if (now_u > prev_ms) {
+        uint64_t b = (uint64_t)max_borrow_ms + 1ULL;
+        avail = (b > UINT64_MAX / ticks_per_ms) ? UINT64_MAX : (b * ticks_per_ms);
+    } else {
+        uint64_t rem_in_ms = (uint64_t)(AA_HLC_LOGICAL_MASK - prev_log);
+        uint64_t rem_ms = (max_borrow_ms > clk->local_borrowed_ms)
+                              ? (uint64_t)(max_borrow_ms - clk->local_borrowed_ms)
+                              : 0ULL;
+        uint64_t borrow_ticks = (rem_ms > UINT64_MAX / ticks_per_ms) ? UINT64_MAX : (rem_ms * ticks_per_ms);
+        avail = (rem_in_ms > UINT64_MAX - borrow_ticks) ? UINT64_MAX : (rem_in_ms + borrow_ticks);
+    }
+    return count <= avail;
+}
+
 uint64_t hlcTickLocal(hlcClock *clk, int64_t now_ms, int64_t max_borrow_ms, int *out_stalled) {
     uint64_t prev_ms = AA_HLC_MS(clk->last_hlc);
     uint16_t prev_log = AA_HLC_LOGICAL(clk->last_hlc);

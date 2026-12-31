@@ -16168,6 +16168,9 @@ static int aaCrdtOnRemoteApply(client *icr_c,
         long long cur_exp = objectGetExpire(mk->value);
         if (cur_exp == EXPIRY_NONE || cmp > 0 || (cmp == 0 && before_diff_type && became_crdt)) {
             mk->value = setExpire(NULL, db, key_obj, pxat_ms);
+            if (!server.loading) {
+                notifyKeyspaceEvent(NOTIFY_GENERIC, "expire", key_obj, db->id);
+            }
         }
     }
     VM_CloseKey(mk);

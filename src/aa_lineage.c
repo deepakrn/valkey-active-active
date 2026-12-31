@@ -1741,7 +1741,7 @@ void aaRdbCommitPendingGlobalFlush(void) {
             for (int i = 0; i < server.dbnum; i++) {
                 serverDb *db = server.db[i];
                 if (!db) continue;
-                aaPurgeSupersededInSlots(db, NULL, hlc, dep);
+                aaPurgeSupersededInSlots(db, NULL, hlc, dep, 1);
                 if (aaHlcCompare(hlc, dep, db->aa_hlc_flush, db->aa_flush_deployment) > 0) {
                     db->aa_hlc_flush = hlc;
                     db->aa_flush_deployment = dep;

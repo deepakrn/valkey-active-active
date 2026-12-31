@@ -4358,7 +4358,7 @@ void call(client *c, int flags) {
         if ((aa_act == AA_GATE_ALLOW_LWW ||
              (aa_act == AA_GATE_DELEGATE_CRDT && c->cmd->aa_crdt_write_id == aa_crdt_id) ||
              aa_act == AA_GATE_ALLOW_OPTIN_LWW) &&
-            aaHlcBorrowExhausted()) {
+            !aaCanReserveCommandHlc(c, 0)) {
             server.aa_clock.borrow_stalls_total++;
             if (!c->flag.reply_off) {
                 addReplyError(c, "-TRYAGAIN HLC borrow budget exhausted");
@@ -5567,7 +5567,7 @@ int processCommand(client *c) {
             rejectCommandFormat(c, 1, "-ERR AA AOF durable hold cap exceeded");
             return C_OK;
         }
-        if (aaHlcBorrowExhausted()) {
+        if (!aaCanReserveCommandHlc(c, is_exec)) {
             server.aa_clock.borrow_stalls_total++;
             if (is_exec) discardTransaction(c);
             rejectCommandFormat(c, 1, "-TRYAGAIN HLC borrow budget exhausted");

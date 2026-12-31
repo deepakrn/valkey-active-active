@@ -668,7 +668,12 @@ static int pnMergeImpl(ValkeyModuleCtx *ctx,
         uint64_t new_hlc = (cmp > 0) ? remote_hlc : cur_meta.hlc;
         uint16_t new_deployment = (cmp > 0) ? remote_deployment : cur_meta.deployment_id;
         stampCrdtMeta(key, new_hlc, new_deployment, CRDT_TYPE_PNCOUNTER);
-        if (key_name) ValkeyModule_SignalModifiedKey(ctx, key_name);
+        if (key_name) {
+            ValkeyModule_SignalModifiedKey(ctx, key_name);
+            if (!(ValkeyModule_GetContextFlags(ctx) & VALKEYMODULE_CTX_FLAGS_LOADING)) {
+                ValkeyModule_NotifyKeyspaceEvent(ctx, VALKEYMODULE_NOTIFY_STRING, "incrby", key_name);
+            }
+        }
     }
     return VALKEYMODULE_OK;
 }
@@ -788,10 +793,20 @@ static int pnOnTombstoneReset(ValkeyModuleCtx *ctx, ValkeyModuleKey *key, uint64
     /* Guard > 0 so a fail-closed (-1) reset is never treated as truthy. */
     if (pnCounterOnReset(c, del_hlc, remote_deployment) > 0) {
         ValkeyModuleString *kn = (ValkeyModuleString *)ValkeyModule_GetKeyNameFromModuleKey(key);
+        int deleted = 0;
         if (pnCounterIsEmptyAfterReset(c)) {
             ValkeyModule_DeleteKey(key);
+            deleted = 1;
         }
-        if (kn) ValkeyModule_SignalModifiedKey(ctx, kn);
+        if (kn) {
+            ValkeyModule_SignalModifiedKey(ctx, kn);
+            if (!(ValkeyModule_GetContextFlags(ctx) & VALKEYMODULE_CTX_FLAGS_LOADING)) {
+                ValkeyModule_NotifyKeyspaceEvent(ctx,
+                                                 deleted ? VALKEYMODULE_NOTIFY_GENERIC : VALKEYMODULE_NOTIFY_STRING,
+                                                 deleted ? "del" : "incrby",
+                                                 kn);
+            }
+        }
     }
     return VALKEYMODULE_OK;
 }
@@ -1053,7 +1068,12 @@ static int orSetMergeImpl(ValkeyModuleCtx *ctx,
         uint64_t nh = (cmp > 0) ? remote_hlc : cur_meta.hlc;
         uint16_t no = (cmp > 0) ? remote_deployment : cur_meta.deployment_id;
         stampCrdtMeta(key, nh, no, CRDT_TYPE_ORSET);
-        if (key_name) ValkeyModule_SignalModifiedKey(ctx, key_name);
+        if (key_name) {
+            ValkeyModule_SignalModifiedKey(ctx, key_name);
+            if (!(ValkeyModule_GetContextFlags(ctx) & VALKEYMODULE_CTX_FLAGS_LOADING)) {
+                ValkeyModule_NotifyKeyspaceEvent(ctx, VALKEYMODULE_NOTIFY_SET, "sadd", key_name);
+            }
+        }
     }
     return VALKEYMODULE_OK;
 }
@@ -1079,10 +1099,20 @@ static int orSetOnTombstoneReset(ValkeyModuleCtx *ctx, ValkeyModuleKey *key, uin
     /* Guard > 0 so a fail-closed (-1) reset is never treated as truthy. */
     if (orSetOnReset(s, del_hlc, remote_deployment) > 0) {
         ValkeyModuleString *kn = (ValkeyModuleString *)ValkeyModule_GetKeyNameFromModuleKey(key);
+        int deleted = 0;
         if (orSetIsLogicallyEmpty(s) && !orSetHasPendingTombstones(s)) {
             ValkeyModule_DeleteKey(key);
+            deleted = 1;
         }
-        if (kn) ValkeyModule_SignalModifiedKey(ctx, kn);
+        if (kn) {
+            ValkeyModule_SignalModifiedKey(ctx, kn);
+            if (!(ValkeyModule_GetContextFlags(ctx) & VALKEYMODULE_CTX_FLAGS_LOADING)) {
+                ValkeyModule_NotifyKeyspaceEvent(ctx,
+                                                 deleted ? VALKEYMODULE_NOTIFY_GENERIC : VALKEYMODULE_NOTIFY_SET,
+                                                 deleted ? "del" : "sadd",
+                                                 kn);
+            }
+        }
     }
     return VALKEYMODULE_OK;
 }
@@ -1544,7 +1574,12 @@ static int hashMergeImpl(ValkeyModuleCtx *ctx,
         uint64_t nh = (cmp > 0) ? remote_hlc : cur_meta.hlc;
         uint16_t no = (cmp > 0) ? remote_deployment : cur_meta.deployment_id;
         stampCrdtMeta(key, nh, no, CRDT_TYPE_HASH);
-        if (key_name) ValkeyModule_SignalModifiedKey(ctx, key_name);
+        if (key_name) {
+            ValkeyModule_SignalModifiedKey(ctx, key_name);
+            if (!(ValkeyModule_GetContextFlags(ctx) & VALKEYMODULE_CTX_FLAGS_LOADING)) {
+                ValkeyModule_NotifyKeyspaceEvent(ctx, VALKEYMODULE_NOTIFY_HASH, "hset", key_name);
+            }
+        }
     }
     return VALKEYMODULE_OK;
 }
@@ -1584,11 +1619,21 @@ static int hashOnTombstoneReset(ValkeyModuleCtx *ctx, ValkeyModuleKey *key, uint
     /* Guard > 0 so a fail-closed (-1) reset is never treated as truthy. */
     if (aaHashOnReset(h, del_hlc, remote_deployment) > 0) {
         ValkeyModuleString *kn = (ValkeyModuleString *)ValkeyModule_GetKeyNameFromModuleKey(key);
+        int deleted = 0;
         int64_t now_ms = (int64_t)ValkeyModule_Milliseconds();
         if (aaHashIsLogicallyEmpty(h, now_ms) && (!h->is_dict || h->u.dict->total_entries == 0)) {
             ValkeyModule_DeleteKey(key);
+            deleted = 1;
         }
-        if (kn) ValkeyModule_SignalModifiedKey(ctx, kn);
+        if (kn) {
+            ValkeyModule_SignalModifiedKey(ctx, kn);
+            if (!(ValkeyModule_GetContextFlags(ctx) & VALKEYMODULE_CTX_FLAGS_LOADING)) {
+                ValkeyModule_NotifyKeyspaceEvent(ctx,
+                                                 deleted ? VALKEYMODULE_NOTIFY_GENERIC : VALKEYMODULE_NOTIFY_HASH,
+                                                 deleted ? "del" : "hset",
+                                                 kn);
+            }
+        }
     }
     return VALKEYMODULE_OK;
 }

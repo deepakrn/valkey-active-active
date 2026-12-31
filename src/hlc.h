@@ -15,6 +15,7 @@ typedef struct hlcClock {
 } hlcClock;
 
 void hlcInit(hlcClock *clk, int64_t now_ms);
+int hlcCanReserveLocal(const hlcClock *clk, int64_t now_ms, int64_t max_borrow_ms, uint64_t count);
 uint64_t hlcTickLocal(hlcClock *clk, int64_t now_ms, int64_t max_borrow_ms, int *out_stalled);
 int hlcReceive(hlcClock *clk, uint64_t remote_hlc, int64_t now_ms, int64_t max_skew_ms, uint64_t *out_hlc);
 

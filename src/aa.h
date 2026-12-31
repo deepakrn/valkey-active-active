@@ -51,6 +51,11 @@ typedef struct aaClientState {
     struct aaFullSyncSender *fullsync_sender;
     uint8_t *del_exists_bmp;
     size_t del_exists_count;
+    sds *optin_keys;
+    uint8_t *optin_was_present;
+    size_t optin_count;
+    int optin_has_snapshot;
+    struct serverCommand *pre_call_cmd;
 } aaClientState;
 
 /* Global hooks table (defined in aa.c; CRDT modules bind callbacks here) */
@@ -150,7 +155,7 @@ int aaCheckInboundPeerPrincipal(struct client *c, const char *cmdname);
 sds aaFormatAuthReq(sds user, sds pass);
 int aaIsInboundTlsAllowed(struct client *c);
 void aaframeCommand(struct client *c);
-void aaHandleExpiredKey(struct serverDb *db, robj *keyobj, const aaKeyMeta *meta, uint64_t ttl_hlc);
+void aaHandleExpiredKey(struct serverDb *db, robj *keyobj, const aaKeyMeta *meta, uint64_t ttl_hlc, uint16_t ttl_deployment_id);
 
 /* Key metadata and HLC wrappers */
 aaKeyMeta *aaGetKeyMeta(const robj *o);
@@ -158,10 +163,13 @@ void aaStampKeyMeta(robj *o, uint64_t hlc, uint16_t deployment_id, uint16_t flag
 uint64_t aaNextLocalHlc(int *out_stalled);
 int aaAdvanceLocalHlcPast(uint64_t max_hlc);
 int aaHlcBorrowExhausted(void);
+int aaCollectMutatedKeys(struct serverCommand *cmd, robj **argv, int argc, sds **out_keys, size_t *out_count);
+uint64_t aaEstimateCommandHlcTicks(struct client *c);
+int aaCanReserveCommandHlc(struct client *c, int is_exec);
 int aaGetSlotFlushMeta(struct serverDb *db, int slot, aaSlotFlushMeta *out);
 int aaSetSlotFlushMeta(struct serverDb *db, int slot, uint64_t hlc, uint16_t deployment_id, uint64_t epoch);
 void aaClearSlotTtlMeta(int slot);
-void aaPurgeSupersededInSlots(struct serverDb *db, const uint8_t *slot_bmp, uint64_t flush_hlc, uint16_t flush_reg);
+void aaPurgeSupersededInSlots(struct serverDb *db, const uint8_t *slot_bmp, uint64_t flush_hlc, uint16_t flush_reg, int notify);
 void aaMaxFlushMetaForKey(struct serverDb *db, sds key, uint64_t *out_hlc, uint16_t *out_deployment);
 
 /* Tombstone & TTL-meta APIs */

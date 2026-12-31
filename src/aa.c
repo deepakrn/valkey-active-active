@@ -66,7 +66,7 @@ static int aaMakeTempPath(const char *prefix, char *out, size_t out_len);
 static uint64_t aaBumpPendingSyncGen(aaKnownPeer *kp);
 static int aaIsHex40(const char *s, size_t len);
 static int aaIsAllZeroHex40(const char *s);
-static void aaPurgeSupersededInSlot(serverDb *db, int slot, uint64_t flush_hlc, uint16_t flush_reg);
+static void aaPurgeSupersededInSlot(serverDb *db, int slot, uint64_t flush_hlc, uint16_t flush_reg, int notify);
 
 static pid_t *orphan_fullsync_pids = NULL;
 static size_t orphan_fullsync_count = 0;
@@ -1572,6 +1572,23 @@ aaClientState *aaEnsureClientState(client *c) {
     return c->aa;
 }
 
+static void aaClearOptinSnapshot(aaClientState *aas) {
+    if (!aas) return;
+    if (aas->optin_keys) {
+        for (size_t i = 0; i < aas->optin_count; i++) {
+            sdsfree(aas->optin_keys[i]);
+        }
+        zfree(aas->optin_keys);
+        aas->optin_keys = NULL;
+    }
+    if (aas->optin_was_present) {
+        zfree(aas->optin_was_present);
+        aas->optin_was_present = NULL;
+    }
+    aas->optin_count = 0;
+    aas->optin_has_snapshot = 0;
+}
+
 void aaFreeClientState(client *c) {
     if (!c || !c->aa) return;
     if (c->aa->fullsync_sender) {
@@ -1585,6 +1602,7 @@ void aaFreeClientState(client *c) {
         c->aa->del_exists_bmp = NULL;
         c->aa->del_exists_count = 0;
     }
+    aaClearOptinSnapshot(c->aa);
     zfree(c->aa);
     c->aa = NULL;
 }
@@ -1762,6 +1780,241 @@ int aaRewriteSlotExtrasRio(rio *aof, int db_num, int hashslot, size_t *key_count
     return C_OK;
 }
 
+static int aaCmdIsGateExempt(const struct serverCommand *cmd) {
+    if (!cmd) return 1;
+    if (cmd->proc == pfcountCommand) return 1;
+    if (!(cmd->flags & (CMD_WRITE | CMD_MAY_REPLICATE))) return 1;
+    if (cmd->proc == multiCommand || cmd->proc == execCommand || cmd->proc == discardCommand ||
+        cmd->proc == watchCommand || cmd->proc == unwatchCommand ||
+        cmd->proc == aaframeCommand || cmd->proc == psyncAACommand || cmd->proc == fullsyncAACommand ||
+        cmd->proc == aaCommand || cmd->proc == aaFetchMissingCommand ||
+        cmd->proc == publishCommand || cmd->proc == spublishCommand ||
+        cmd->proc == saveCommand || cmd->proc == bgsaveCommand || cmd->proc == bgrewriteaofCommand ||
+        cmd->proc == replconfCommand || cmd->proc == syncCommand || cmd->proc == replicaofCommand ||
+        cmd->proc == clusterCommand) {
+        return 1;
+    }
+    return 0;
+}
+
+static int aaCmdIsOptinExcluded(const struct serverCommand *cmd) {
+    if (!cmd) return 1;
+    if (cmd->proc == evalCommand || cmd->proc == evalShaCommand || cmd->proc == fcallCommand ||
+        cmd->proc == functionLoadCommand || cmd->proc == functionDeleteCommand ||
+        cmd->proc == functionFlushCommand || cmd->proc == functionRestoreCommand ||
+        cmd->proc == scriptCommand || cmd->proc == xgroupCommand || cmd->proc == moduleCommand ||
+        cmd->proc == aclCommand || cmd->proc == swapdbCommand ||
+        cmd->proc == copyCommand || cmd->proc == moveCommand) {
+        return 1;
+    }
+    if (cmd->flags & CMD_BLOCKING) return 1;
+    if (cmd->proc != sortCommand && cmd->proc != migrateCommand &&
+        cmd->proc != restoreCommand && cmd->proc != renameCommand && cmd->proc != renamenxCommand) {
+        for (int i = 0; i < cmd->key_specs_num; i++) {
+            if (cmd->key_specs[i].flags & CMD_KEY_INCOMPLETE) return 1;
+        }
+    }
+    return 0;
+}
+
+static int aaCmdUsesGenericOptinSnapshot(const struct serverCommand *cmd) {
+    if (!cmd || aaCmdIsGateExempt(cmd) || aaCmdIsOptinExcluded(cmd)) return 0;
+    if (cmd->aa_crdt_write_id != 0) return 0;
+    if (cmd->proc == setCommand || cmd->proc == setexCommand || cmd->proc == psetexCommand ||
+        cmd->proc == delCommand || cmd->proc == unlinkCommand || cmd->proc == msetCommand ||
+        cmd->proc == flushdbCommand || cmd->proc == flushallCommand ||
+        cmd->proc == expireCommand || cmd->proc == expireatCommand ||
+        cmd->proc == pexpireCommand || cmd->proc == pexpireatCommand || cmd->proc == persistCommand ||
+        cmd->proc == restoreCommand || cmd->proc == setnxCommand ||
+        cmd->proc == renameCommand || cmd->proc == renamenxCommand ||
+        cmd->proc == migrateCommand) {
+        return 0;
+    }
+    if (cmd->proc == msetnxCommand) return server.aa_unsafe_nx_predicates != 0;
+    return server.aa_lww_fallback_on_collections != 0;
+}
+
+int aaCollectMutatedKeys(struct serverCommand *cmd, robj **argv, int argc, sds **out_keys, size_t *out_count) {
+    if (out_keys) *out_keys = NULL;
+    if (out_count) *out_count = 0;
+    if (!cmd || !argv || argc <= 0) return -1;
+
+    getKeysResult res;
+    initGetKeysResult(&res);
+    /* Use key-specs (with getkeys_proc fallback for variable-flag/unknown specs such
+     * as SORT, BITFIELD, and GEORADIUS) so CMD_KEY_* access flags are preserved. */
+    int n = getKeysFromCommandWithSpecs(cmd, argv, argc, GET_KEYSPEC_DEFAULT, &res);
+    if (n < 0) {
+        getKeysFreeResult(&res);
+        return -1;
+    }
+    if (n == 0) {
+        getKeysFreeResult(&res);
+        return 0;
+    }
+
+    const uint64_t write_mask =
+        CMD_KEY_RW | CMD_KEY_OW | CMD_KEY_RM | CMD_KEY_UPDATE | CMD_KEY_INSERT | CMD_KEY_DELETE;
+    sds *keys = zcalloc((size_t)n * sizeof(sds));
+    size_t cnt = 0;
+    for (int i = 0; i < n; i++) {
+        uint64_t fl = res.keys[i].flags;
+        if ((fl & CMD_KEY_NOT_KEY) || !(fl & write_mask)) continue;
+        int pos = res.keys[i].pos;
+        if (pos < 0 || pos >= argc || !argv[pos]) continue;
+        robj *dec = sdsEncodedObject(argv[pos]) ? NULL : getDecodedObject(argv[pos]);
+        sds ks = objectGetVal(dec ? dec : argv[pos]);
+        int dup = 0;
+        for (size_t j = 0; j < cnt; j++) {
+            if (sdslen(keys[j]) == sdslen(ks) && memcmp(keys[j], ks, sdslen(ks)) == 0) {
+                dup = 1;
+                break;
+            }
+        }
+        if (!dup) {
+            keys[cnt++] = sdsdup(ks);
+        }
+        if (dec) decrRefCount(dec);
+    }
+    getKeysFreeResult(&res);
+    if (cnt == 0) {
+        zfree(keys);
+        keys = NULL;
+    }
+    if (out_keys) *out_keys = keys;
+    else if (keys) {
+        for (size_t i = 0; i < cnt; i++) sdsfree(keys[i]);
+        zfree(keys);
+    }
+    if (out_count) *out_count = cnt;
+    return (int)cnt;
+}
+
+static uint64_t aaEstimateMigrateTicks(struct serverCommand *cmd, robj **argv, int argc) {
+    int is_copy = 0;
+    for (int j = 6; j < argc; j++) {
+        robj *od = sdsEncodedObject(argv[j]) ? NULL : getDecodedObject(argv[j]);
+        sds os = objectGetVal(od ? od : argv[j]);
+        if (!strcasecmp(os, "keys")) {
+            if (od) decrRefCount(od);
+            break;
+        } else if (!strcasecmp(os, "auth")) {
+            j++;
+        } else if (!strcasecmp(os, "auth2")) {
+            j += 2;
+        } else if (!strcasecmp(os, "copy")) {
+            is_copy = 1;
+        }
+        if (od) decrRefCount(od);
+    }
+    if (is_copy) return 0;
+    getKeysResult res;
+    initGetKeysResult(&res);
+    int n = migrateGetKeys(cmd, argv, argc, &res);
+    getKeysFreeResult(&res);
+    if (n < 0) return UINT64_MAX;
+    return (uint64_t)n;
+}
+
+static uint64_t aaEstimateCmdHlcTicksFor(struct serverCommand *cmd, robj **argv, int argc) {
+    if (!cmd || aaCmdIsGateExempt(cmd)) return 0;
+    if (cmd->aa_crdt_write_id != 0) return 1;
+    if (cmd->proc == delCommand || cmd->proc == unlinkCommand) {
+        return (uint64_t)(argc > 1 ? argc - 1 : 0);
+    }
+    if (cmd->proc == msetCommand) {
+        return (uint64_t)(argc > 1 ? (argc - 1) / 2 : 0);
+    }
+    if (cmd->proc == msetnxCommand) {
+        if (!server.aa_unsafe_nx_predicates) return 0;
+        return (uint64_t)(argc > 1 ? (argc - 1) / 2 : 0);
+    }
+    if (cmd->proc == renameCommand || cmd->proc == renamenxCommand) {
+        return server.aa_unsafe_nx_predicates ? 2ULL : 0ULL;
+    }
+    if (cmd->proc == migrateCommand) {
+        if (!server.aa_lww_fallback_on_collections) return 0;
+        return aaEstimateMigrateTicks(cmd, argv, argc);
+    }
+    if (cmd->proc == flushdbCommand || cmd->proc == flushallCommand ||
+        cmd->proc == setCommand || cmd->proc == setexCommand || cmd->proc == psetexCommand ||
+        cmd->proc == expireCommand || cmd->proc == expireatCommand ||
+        cmd->proc == pexpireCommand || cmd->proc == pexpireatCommand ||
+        cmd->proc == persistCommand || cmd->proc == restoreCommand) {
+        return 1ULL;
+    }
+    if (cmd->proc == setnxCommand) {
+        return server.aa_unsafe_nx_predicates ? 1ULL : 0ULL;
+    }
+    if (aaCmdIsOptinExcluded(cmd) || !server.aa_lww_fallback_on_collections) return 0;
+    size_t cnt = 0;
+    int rc = aaCollectMutatedKeys(cmd, argv, argc, NULL, &cnt);
+    if (rc < 0) return UINT64_MAX;
+    return (uint64_t)cnt;
+}
+
+uint64_t aaEstimateCommandHlcTicks(client *c) {
+    if (!c || !c->cmd) return 0;
+    return aaEstimateCmdHlcTicksFor(c->cmd, c->argv, c->argc);
+}
+
+int aaCanReserveCommandHlc(client *c, int is_exec) {
+    if (!server.aa_enabled || !c) return 1;
+    uint64_t needed = 0;
+    if (is_exec && c->mstate) {
+        for (int i = 0; i < c->mstate->count; i++) {
+            multiCmd *mc = &c->mstate->commands[i];
+            uint64_t t = aaEstimateCmdHlcTicksFor(mc->cmd, mc->argv, mc->argc);
+            if (t > UINT64_MAX - needed) {
+                needed = UINT64_MAX;
+                break;
+            }
+            needed += t;
+        }
+    } else {
+        needed = aaEstimateCommandHlcTicks(c);
+    }
+    return hlcCanReserveLocal(&server.aa_clock, mstime(), server.aa_max_hlc_borrow_ms, needed);
+}
+
+static void aaEmitLwwValue(uint16_t dbid, uint16_t reg, uint64_t hlc, serverDb *db, robj *key, robj *val) {
+    if (!db || !key || !val) return;
+    sds ksds = objectGetVal(key);
+    if (val->type != OBJ_STRING && !server.aa_lww_fallback_on_collections) {
+        serverLog(LL_WARNING, "AA: Refusing non-string LWW emit for key '%s' without aa-lww-fallback-on-collections", ksds);
+        return;
+    }
+    aaTombstoneRemove(db, ksds, sdslen(ksds));
+    aaTtlMetaDelete(db, ksds, sdslen(ksds));
+    aaStampKeyMeta(val, hlc, reg, 0);
+    long long exp = objectGetExpire(val);
+    if (val->type == OBJ_STRING) {
+        if (exp != EXPIRY_NONE) {
+            robj *pxat_val = createStringObjectFromLongLong(exp);
+            robj *sub[5] = {shared.set, key, val, shared.pxat, pxat_val};
+            aaEmitFrame(AA_OP_LWW_BLIND, dbid, 0, hlc, reg, &server.aa_shard_id, 0, 0, 0, sub, 5);
+            decrRefCount(pxat_val);
+        } else {
+            robj *sub[3] = {shared.set, key, val};
+            aaEmitFrame(AA_OP_LWW_BLIND, dbid, 0, hlc, reg, &server.aa_shard_id, 0, 0, 0, sub, 3);
+        }
+    } else {
+        rio payload;
+        createDumpPayload(&payload, val, key, dbid);
+        robj *dump_obj = createStringObject(payload.io.buffer.ptr, sdslen(payload.io.buffer.ptr));
+        sdsfree(payload.io.buffer.ptr);
+        robj *ttl_obj = createStringObjectFromLongLong(exp != EXPIRY_NONE ? exp : 0);
+        robj *restore_cmd = createStringObject("RESTORE", 7);
+        robj *rep_obj = createStringObject("REPLACE", 7);
+        robj *sub[6] = {restore_cmd, key, ttl_obj, dump_obj, rep_obj, shared.absttl};
+        aaEmitFrame(AA_OP_LWW_BLIND, dbid, 0, hlc, reg, &server.aa_shard_id, 0, 0, 0, sub, 6);
+        decrRefCount(restore_cmd);
+        decrRefCount(rep_obj);
+        decrRefCount(dump_obj);
+        decrRefCount(ttl_obj);
+    }
+}
+
 aaCmdGateAction aaCommandGateCore(client *c, bool is_multi_queue, uint8_t *out_crdt_type_id) {
     UNUSED(is_multi_queue);
     if (out_crdt_type_id) *out_crdt_type_id = 0;
@@ -1775,21 +2028,8 @@ aaCmdGateAction aaCommandGateCore(client *c, bool is_multi_queue, uint8_t *out_c
         return AA_GATE_PASS_LOCAL_NO_AA;
     }
 
-    if (!(c->cmd->flags & (CMD_WRITE | CMD_MAY_REPLICATE))) {
+    if (aaCmdIsGateExempt(c->cmd)) {
         return AA_GATE_PASS_LOCAL_NO_AA;
-    }
-    if (c->cmd->proc == multiCommand || c->cmd->proc == execCommand || c->cmd->proc == discardCommand ||
-        c->cmd->proc == watchCommand || c->cmd->proc == unwatchCommand ||
-        c->cmd->proc == aaframeCommand || c->cmd->proc == psyncAACommand || c->cmd->proc == fullsyncAACommand ||
-        c->cmd->proc == aaCommand || c->cmd->proc == aaFetchMissingCommand ||
-        c->cmd->proc == publishCommand || c->cmd->proc == spublishCommand ||
-        c->cmd->proc == saveCommand || c->cmd->proc == bgsaveCommand || c->cmd->proc == bgrewriteaofCommand ||
-        c->cmd->proc == replconfCommand || c->cmd->proc == syncCommand || c->cmd->proc == replicaofCommand ||
-        c->cmd->proc == clusterCommand) {
-        return AA_GATE_PASS_LOCAL_NO_AA;
-    }
-    if (aaHlcBorrowExhausted()) {
-        return AA_GATE_REJECT_FAIL_CLOSED;
     }
 
     if (c->cmd->proc == setCommand) {
@@ -1826,7 +2066,61 @@ aaCmdGateAction aaCommandGateCore(client *c, bool is_multi_queue, uint8_t *out_c
                 break;
             }
         }
+        if (!has_replace && !server.aa_unsafe_nx_predicates) {
+            return AA_GATE_REJECT_FAIL_CLOSED;
+        }
+        if (!server.aa_lww_fallback_on_collections && c->argc >= 4) {
+            robj *dec = sdsEncodedObject(c->argv[3]) ? NULL : getDecodedObject(c->argv[3]);
+            sds dump_sds = objectGetVal(dec ? dec : c->argv[3]);
+            uint16_t rdbver = 0;
+            if (verifyDumpPayload((unsigned char *)dump_sds, sdslen(dump_sds), &rdbver) == C_OK) {
+                rio io;
+                rioInitWithBuffer(&io, dump_sds);
+                int rtype = rdbLoadObjectType(&io);
+                if (rtype < 0 || (rdbIsForeignVersion(rdbver) && rtype >= RDB_FOREIGN_TYPE_MIN) ||
+                    rtype != RDB_TYPE_STRING) {
+                    if (dec) decrRefCount(dec);
+                    return AA_GATE_REJECT_FAIL_CLOSED;
+                }
+            }
+            if (dec) decrRefCount(dec);
+        }
         if (has_replace) return AA_GATE_ALLOW_LWW;
+        server.aa_unsafe_fallback_total++;
+        return AA_GATE_ALLOW_OPTIN_LWW;
+    }
+
+    if (c->cmd->proc == renameCommand || c->cmd->proc == renamenxCommand) {
+        if (!server.aa_unsafe_nx_predicates) return AA_GATE_REJECT_FAIL_CLOSED;
+        if (c->argc == 3 && c->db) {
+            robj *sdec = sdsEncodedObject(c->argv[1]) ? NULL : getDecodedObject(c->argv[1]);
+            robj *ddec = sdsEncodedObject(c->argv[2]) ? NULL : getDecodedObject(c->argv[2]);
+            sds src_sds = objectGetVal(sdec ? sdec : c->argv[1]);
+            sds dst_sds = objectGetVal(ddec ? ddec : c->argv[2]);
+            robj *src = dbFind(c->db, src_sds);
+            if (src) {
+                aaKeyMeta *sm = aaGetKeyMeta(src);
+                if ((sm && (sm->flags & AA_KEY_FLAG_IS_CRDT)) ||
+                    (src->type != OBJ_STRING && !server.aa_lww_fallback_on_collections)) {
+                    if (sdec) decrRefCount(sdec);
+                    if (ddec) decrRefCount(ddec);
+                    return AA_GATE_REJECT_FAIL_CLOSED;
+                }
+            }
+            if (server.cluster_enabled &&
+                keyHashSlot(src_sds, (int)sdslen(src_sds)) != keyHashSlot(dst_sds, (int)sdslen(dst_sds))) {
+                if (sdec) decrRefCount(sdec);
+                if (ddec) decrRefCount(ddec);
+                return AA_GATE_REJECT_FAIL_CLOSED;
+            }
+            if (sdec) decrRefCount(sdec);
+            if (ddec) decrRefCount(ddec);
+        }
+        server.aa_unsafe_fallback_total++;
+        return AA_GATE_ALLOW_OPTIN_LWW;
+    }
+
+    if (c->cmd->proc == setnxCommand || c->cmd->proc == msetnxCommand) {
         if (server.aa_unsafe_nx_predicates) {
             server.aa_unsafe_fallback_total++;
             return AA_GATE_ALLOW_OPTIN_LWW;
@@ -1834,20 +2128,17 @@ aaCmdGateAction aaCommandGateCore(client *c, bool is_multi_queue, uint8_t *out_c
         return AA_GATE_REJECT_FAIL_CLOSED;
     }
 
-    if (c->cmd->proc == setnxCommand || c->cmd->proc == msetnxCommand || c->cmd->proc == swapdbCommand ||
-        c->cmd->proc == renameCommand || c->cmd->proc == renamenxCommand) {
-        if (server.aa_unsafe_nx_predicates && c->cmd->proc != swapdbCommand) {
-            server.aa_unsafe_fallback_total++;
-            return AA_GATE_ALLOW_OPTIN_LWW;
-        }
-        return AA_GATE_REJECT_FAIL_CLOSED;
-    }
-
-    if (c->cmd->proc == copyCommand || c->cmd->proc == moveCommand) {
+    if (aaCmdIsOptinExcluded(c->cmd)) {
         return AA_GATE_REJECT_FAIL_CLOSED;
     }
 
     if (server.aa_lww_fallback_on_collections) {
+        if (c->cmd->proc != migrateCommand) {
+            size_t cnt = 0;
+            if (aaCollectMutatedKeys(c->cmd, c->argv, c->argc, NULL, &cnt) < 0) {
+                return AA_GATE_REJECT_FAIL_CLOSED;
+            }
+        }
         server.aa_unsafe_fallback_total++;
         return AA_GATE_ALLOW_OPTIN_LWW;
     }
@@ -1872,6 +2163,10 @@ void aaBeforeCommandCall(client *c) {
         aas->del_exists_bmp = NULL;
         aas->del_exists_count = 0;
     }
+    aaClearOptinSnapshot(aas);
+    aas->pre_call_cmd = NULL;
+    if (c->flag.icr_peer || c->flag.primary || c->id == CLIENT_ID_AOF || c->slot_migration_job) return;
+    aas->pre_call_cmd = c->cmd;
     if ((c->cmd->proc == expireCommand || c->cmd->proc == expireatCommand ||
          c->cmd->proc == pexpireCommand || c->cmd->proc == pexpireatCommand ||
          c->cmd->proc == persistCommand) &&
@@ -1889,34 +2184,72 @@ void aaBeforeCommandCall(client *c) {
                 aas->del_exists_bmp[i >> 3] |= (uint8_t)(1U << (i & 7));
             }
         }
+    } else if (c->db && aaCmdUsesGenericOptinSnapshot(c->cmd)) {
+        sds *keys = NULL;
+        size_t cnt = 0;
+        if (aaCollectMutatedKeys(c->cmd, c->argv, c->argc, &keys, &cnt) >= 0) {
+            aas->optin_has_snapshot = 1;
+            aas->optin_keys = keys;
+            aas->optin_count = cnt;
+            if (cnt > 0) {
+                aas->optin_was_present = zcalloc(cnt);
+                for (size_t i = 0; i < cnt; i++) {
+                    if (dbFind(c->db, keys[i]) != NULL) aas->optin_was_present[i] = 1;
+                }
+            }
+        }
     }
 }
 
 void aaAfterCommandCall(client *c, long long dirty_delta, int propagate_flags) {
     if (!server.aa_enabled || !c || !c->cmd) return;
+    struct serverCommand *pre_cmd = (c->aa && c->aa->pre_call_cmd) ? c->aa->pre_call_cmd : NULL;
+    if (c->aa) c->aa->pre_call_cmd = NULL;
     if (c->flag.icr_peer || c->flag.primary || c->slot_migration_job || c->id == CLIENT_ID_AOF) return;
-    if (dirty_delta <= 0 && c->cmd->proc != flushdbCommand && c->cmd->proc != flushallCommand) return;
-    if (c->cmd->proc == pfcountCommand || c->cmd->proc == clusterCommand) return;
-    if (c->cmd->proc == aaframeCommand || c->cmd->proc == psyncAACommand || c->cmd->proc == fullsyncAACommand ||
-        c->cmd->proc == aaCommand || c->cmd->proc == aaFetchMissingCommand) return;
-    if (!(c->cmd->flags & (CMD_WRITE | CMD_MAY_REPLICATE))) return;
-
-    int stalled = 0;
-    uint64_t hlc = aaNextLocalHlc(&stalled);
-    if (stalled || aaHlcBorrowExhausted()) {
-        serverLog(LL_WARNING, "AA: HLC borrow budget exhausted; refusing to emit duplicate HLC");
+    if ((dirty_delta <= 0 && c->cmd->proc != flushdbCommand && c->cmd->proc != flushallCommand) ||
+        c->cmd->proc == pfcountCommand || c->cmd->proc == clusterCommand ||
+        c->cmd->proc == aaframeCommand || c->cmd->proc == psyncAACommand || c->cmd->proc == fullsyncAACommand ||
+        c->cmd->proc == aaCommand || c->cmd->proc == aaFetchMissingCommand ||
+        !(c->cmd->flags & (CMD_WRITE | CMD_MAY_REPLICATE))) {
+        if (c->aa) {
+            aaClearOptinSnapshot(c->aa);
+            if (c->aa->del_exists_bmp) {
+                zfree(c->aa->del_exists_bmp);
+                c->aa->del_exists_bmp = NULL;
+                c->aa->del_exists_count = 0;
+            }
+        }
         return;
     }
+
     uint16_t reg = (uint16_t)server.aa_deployment_id;
     uint16_t dbid = (uint16_t)c->db->id;
 
     if (aa_hooks.on_local_mutation) {
-        if (aa_hooks.on_local_mutation(c, c->db->id, c->argv, c->argc, c->slot, hlc) == C_OK) return;
+        int stalled = 0;
+        uint64_t hlc = aaNextLocalHlc(&stalled);
+        if (stalled || aaHlcBorrowExhausted()) {
+            serverLog(LL_WARNING, "AA: HLC borrow budget exhausted; refusing to emit duplicate HLC");
+            if (c->aa) aaClearOptinSnapshot(c->aa);
+            return;
+        }
+        if (aa_hooks.on_local_mutation(c, c->db->id, c->argv, c->argc, c->slot, hlc) == C_OK) {
+            if (c->aa) aaClearOptinSnapshot(c->aa);
+            return;
+        }
+        /* Hook declined: fall through to explicit branches below without reusing hlc. */
     }
 
     UNUSED(propagate_flags);
 
     if (c->cmd->proc == flushdbCommand || c->cmd->proc == flushallCommand) {
+        int stalled = 0;
+        uint64_t hlc = aaNextLocalHlc(&stalled);
+        if (stalled) {
+            server.aa_clock.borrow_stalls_total++;
+            serverLog(LL_WARNING, "AA: HLC borrow budget exhausted before FLUSH emission");
+            return;
+        }
         if (c->cmd->proc == flushallCommand) {
             if (!server.cluster_enabled &&
                 aaHlcCompare(hlc, reg, server.aa_global_hlc_flush, server.aa_global_flush_deployment) > 0) {
@@ -1943,19 +2276,101 @@ void aaAfterCommandCall(client *c, long long dirty_delta, int propagate_flags) {
         return;
     }
 
+    if (c->cmd->proc == migrateCommand || (pre_cmd && pre_cmd->proc == migrateCommand)) {
+        if (c->argc < 2 || !aaStrEq(c->argv[0], "del")) {
+            serverLog(LL_WARNING, "AA: Unexpected rewritten MIGRATE vector (argc=%d); skipping emit", c->argc);
+            return;
+        }
+        for (int j = 1; j < c->argc; j++) {
+            robj *kdec = sdsEncodedObject(c->argv[j]) ? NULL : getDecodedObject(c->argv[j]);
+            sds ksds = objectGetVal(kdec ? kdec : c->argv[j]);
+            int kstalled = 0;
+            uint64_t khlc = aaNextLocalHlc(&kstalled);
+            if (kstalled) {
+                server.aa_clock.borrow_stalls_total++;
+                serverLog(LL_WARNING, "AA: HLC stalled mid-MIGRATE at arg=%d/%d; remaining keys unemitted", j, c->argc - 1);
+                if (kdec) decrRefCount(kdec);
+                break;
+            }
+            aaTtlMetaDelete(c->db, ksds, sdslen(ksds));
+            aaTombstoneRecord(c->db, ksds, sdslen(ksds), khlc, reg, 0);
+            robj *sub[2] = {shared.del, c->argv[j]};
+            aaEmitFrame(AA_OP_TOMBSTONE, dbid, 0, khlc, reg, &server.aa_shard_id, 0, 0, 0, sub, 2);
+            if (kdec) decrRefCount(kdec);
+        }
+        return;
+    }
+
+    if (c->cmd->proc == restoreCommand || (pre_cmd && pre_cmd->proc == restoreCommand)) {
+        if (c->argc == 2 && (aaStrEq(c->argv[0], "del") || aaStrEq(c->argv[0], "unlink"))) {
+            sds ksds = objectGetVal(c->argv[1]);
+            int stalled = 0;
+            uint64_t hlc = aaNextLocalHlc(&stalled);
+            if (stalled) {
+                server.aa_clock.borrow_stalls_total++;
+                serverLog(LL_WARNING, "AA: HLC stalled before expired RESTORE REPLACE tombstone");
+                return;
+            }
+            aaTtlMetaDelete(c->db, ksds, sdslen(ksds));
+            aaTombstoneRecord(c->db, ksds, sdslen(ksds), hlc, reg, 0);
+            robj *sub[2] = {shared.del, c->argv[1]};
+            aaEmitFrame(AA_OP_TOMBSTONE, dbid, 0, hlc, reg, &server.aa_shard_id, 0, 0, 0, sub, 2);
+            return;
+        }
+        if (c->argc >= 2) {
+            robj *val = dbFind(c->db, objectGetVal(c->argv[1]));
+            if (val) {
+                int stalled = 0;
+                uint64_t hlc = aaNextLocalHlc(&stalled);
+                if (stalled) {
+                    server.aa_clock.borrow_stalls_total++;
+                    serverLog(LL_WARNING, "AA: HLC stalled before RESTORE emit");
+                    return;
+                }
+                aaEmitLwwValue(dbid, reg, hlc, c->db, c->argv[1], val);
+            }
+        }
+        return;
+    }
+
+    if (c->aa && c->aa->optin_has_snapshot) {
+        aaClientState *aas = c->aa;
+        for (size_t i = 0; i < aas->optin_count; i++) {
+            sds ksds = aas->optin_keys[i];
+            robj *val = dbFind(c->db, ksds);
+            robj kobj;
+            initStaticStringObject(kobj, ksds);
+            if (val != NULL) {
+                int kstalled = 0;
+                uint64_t khlc = aaNextLocalHlc(&kstalled);
+                if (kstalled) {
+                    server.aa_clock.borrow_stalls_total++;
+                    serverLog(LL_WARNING, "AA: HLC stalled mid-optin emit at key=%zu/%zu", i, aas->optin_count);
+                    break;
+                }
+                aaEmitLwwValue(dbid, reg, khlc, c->db, &kobj, val);
+            } else if (aas->optin_was_present && aas->optin_was_present[i]) {
+                int kstalled = 0;
+                uint64_t khlc = aaNextLocalHlc(&kstalled);
+                if (kstalled) {
+                    server.aa_clock.borrow_stalls_total++;
+                    serverLog(LL_WARNING, "AA: HLC stalled mid-optin tombstone at key=%zu/%zu", i, aas->optin_count);
+                    break;
+                }
+                aaTtlMetaDelete(c->db, ksds, sdslen(ksds));
+                aaTombstoneRecord(c->db, ksds, sdslen(ksds), khlc, reg, 0);
+                robj *sub[2] = {shared.del, &kobj};
+                aaEmitFrame(AA_OP_TOMBSTONE, dbid, 0, khlc, reg, &server.aa_shard_id, 0, 0, 0, sub, 2);
+            }
+        }
+        aaClearOptinSnapshot(aas);
+        return;
+    }
+
     if (c->cmd->proc == delCommand || c->cmd->proc == unlinkCommand) {
         aaClientState *aas = c->aa;
         if (!aas || !aas->del_exists_bmp) {
             serverLog(LL_WARNING, "AA: Missing DEL/UNLINK existence bitmap for db=%u; refusing silent omission", dbid);
-            return;
-        }
-        if (aaHlcBorrowExhausted()) {
-            serverLog(LL_WARNING, "AA: HLC borrow budget exhausted before DEL/UNLINK emission for %d args", c->argc - 1);
-            if (aas->del_exists_bmp) {
-                zfree(aas->del_exists_bmp);
-                aas->del_exists_bmp = NULL;
-                aas->del_exists_count = 0;
-            }
             return;
         }
         for (int j = 1; j < c->argc; j++) {
@@ -1966,6 +2381,7 @@ void aaAfterCommandCall(client *c, long long dirty_delta, int propagate_flags) {
             int kstalled = 0;
             uint64_t khlc = aaNextLocalHlc(&kstalled);
             if (kstalled) {
+                server.aa_clock.borrow_stalls_total++;
                 serverLog(LL_WARNING, "AA: HLC stalled mid-DEL/UNLINK at arg=%d/%d; remaining keys unemitted", j, c->argc - 1);
                 break;
             }
@@ -1987,7 +2403,11 @@ void aaAfterCommandCall(client *c, long long dirty_delta, int propagate_flags) {
             if (!val) continue;
             int kstalled = 0;
             uint64_t khlc = aaNextLocalHlc(&kstalled);
-            if (kstalled) return;
+            if (kstalled) {
+                server.aa_clock.borrow_stalls_total++;
+                serverLog(LL_WARNING, "AA: HLC stalled mid-MSET at arg=%d/%d; remaining keys unemitted", j, c->argc - 1);
+                return;
+            }
             aaTombstoneRemove(c->db, ksds, sdslen(ksds));
             aaTtlMetaDelete(c->db, ksds, sdslen(ksds));
             aaStampKeyMeta(val, khlc, reg, 0);
@@ -1997,9 +2417,62 @@ void aaAfterCommandCall(client *c, long long dirty_delta, int propagate_flags) {
         return;
     }
 
+    if (c->cmd->proc == renameCommand || c->cmd->proc == renamenxCommand) {
+        if (c->argc != 3) {
+            serverLog(LL_WARNING, "AA: Unexpected RENAME/RENAMENX argc=%d; skipping emit", c->argc);
+            return;
+        }
+        robj *sdec = sdsEncodedObject(c->argv[1]) ? NULL : getDecodedObject(c->argv[1]);
+        robj *ddec = sdsEncodedObject(c->argv[2]) ? NULL : getDecodedObject(c->argv[2]);
+        sds src_sds = objectGetVal(sdec ? sdec : c->argv[1]);
+        sds dst_sds = objectGetVal(ddec ? ddec : c->argv[2]);
+        if (server.cluster_enabled &&
+            keyHashSlot(src_sds, (int)sdslen(src_sds)) != keyHashSlot(dst_sds, (int)sdslen(dst_sds))) {
+            serverLog(LL_WARNING, "AA: Cross-slot RENAME/RENAMENX bypassed gate; skipping emit");
+            if (sdec) decrRefCount(sdec);
+            if (ddec) decrRefCount(ddec);
+            return;
+        }
+        int sstalled = 0;
+        uint64_t src_hlc = aaNextLocalHlc(&sstalled);
+        if (sstalled) {
+            server.aa_clock.borrow_stalls_total++;
+            serverLog(LL_WARNING, "AA: HLC stalled before RENAME src tombstone");
+            if (sdec) decrRefCount(sdec);
+            if (ddec) decrRefCount(ddec);
+            return;
+        }
+        aaTtlMetaDelete(c->db, src_sds, sdslen(src_sds));
+        aaTombstoneRecord(c->db, src_sds, sdslen(src_sds), src_hlc, reg, 0);
+        robj *dsub[2] = {shared.del, c->argv[1]};
+        aaEmitFrame(AA_OP_TOMBSTONE, dbid, 0, src_hlc, reg, &server.aa_shard_id, 0, 0, 0, dsub, 2);
+
+        robj *val = dbFind(c->db, dst_sds);
+        if (val) {
+            int dstalled = 0;
+            uint64_t dst_hlc = aaNextLocalHlc(&dstalled);
+            if (dstalled) {
+                server.aa_clock.borrow_stalls_total++;
+                serverLog(LL_WARNING, "AA: HLC stalled before RENAME dst emit");
+            } else {
+                aaEmitLwwValue(dbid, reg, dst_hlc, c->db, c->argv[2], val);
+            }
+        }
+        if (sdec) decrRefCount(sdec);
+        if (ddec) decrRefCount(ddec);
+        return;
+    }
+
     if (c->cmd->proc == expireCommand || c->cmd->proc == expireatCommand ||
         c->cmd->proc == pexpireCommand || c->cmd->proc == pexpireatCommand ||
         c->cmd->proc == persistCommand) {
+        int stalled = 0;
+        uint64_t hlc = aaNextLocalHlc(&stalled);
+        if (stalled) {
+            server.aa_clock.borrow_stalls_total++;
+            serverLog(LL_WARNING, "AA: HLC stalled before EXPIRE/PERSIST emit");
+            return;
+        }
         robj *key = c->argv[1];
         sds ksds = objectGetVal(key);
         robj *val = dbFind(c->db, ksds);
@@ -2047,56 +2520,40 @@ void aaAfterCommandCall(client *c, long long dirty_delta, int propagate_flags) {
         return;
     }
 
-    if (c->argc >= 2) {
-        robj *key = c->argv[1];
-        sds ksds = objectGetVal(key);
-        robj *val = dbFind(c->db, ksds);
+    if (c->argc >= 2 &&
+        (c->cmd->proc == setCommand || c->cmd->proc == setexCommand ||
+         c->cmd->proc == psetexCommand || c->cmd->proc == setnxCommand)) {
+        robj *val = dbFind(c->db, objectGetVal(c->argv[1]));
         if (val) {
-            aaTombstoneRemove(c->db, ksds, sdslen(ksds));
-            aaTtlMetaDelete(c->db, ksds, sdslen(ksds));
-            aaStampKeyMeta(val, hlc, reg, 0);
-            long long exp = objectGetExpire(val);
-            if (val->type == OBJ_STRING) {
-                if (exp != EXPIRY_NONE) {
-                    robj *pxat_val = createStringObjectFromLongLong(exp);
-                    robj *sub[5] = {shared.set, key, val, shared.pxat, pxat_val};
-                    aaEmitFrame(AA_OP_LWW_BLIND, dbid, 0, hlc, reg, &server.aa_shard_id, 0, 0, 0, sub, 5);
-                    decrRefCount(pxat_val);
-                } else {
-                    robj *sub[3] = {shared.set, key, val};
-                    aaEmitFrame(AA_OP_LWW_BLIND, dbid, 0, hlc, reg, &server.aa_shard_id, 0, 0, 0, sub, 3);
-                }
-            } else if (server.aa_lww_fallback_on_collections) {
-                rio payload;
-                createDumpPayload(&payload, val, key, dbid);
-                robj *dump_obj = createStringObject(payload.io.buffer.ptr, sdslen(payload.io.buffer.ptr));
-                sdsfree(payload.io.buffer.ptr);
-                robj *ttl_obj = createStringObjectFromLongLong(exp != EXPIRY_NONE ? exp : 0);
-                robj *restore_cmd = createStringObject("RESTORE", 7);
-                robj *rep_obj = createStringObject("REPLACE", 7);
-                robj *sub[6] = {restore_cmd, key, ttl_obj, dump_obj, rep_obj, shared.absttl};
-                aaEmitFrame(AA_OP_LWW_BLIND, dbid, 0, hlc, reg, &server.aa_shard_id, 0, 0, 0, sub, 6);
-                decrRefCount(restore_cmd);
-                decrRefCount(rep_obj);
-                decrRefCount(dump_obj);
-                decrRefCount(ttl_obj);
+            int stalled = 0;
+            uint64_t hlc = aaNextLocalHlc(&stalled);
+            if (stalled) {
+                server.aa_clock.borrow_stalls_total++;
+                serverLog(LL_WARNING, "AA: HLC stalled before SET emit");
+                return;
             }
+            aaEmitLwwValue(dbid, reg, hlc, c->db, c->argv[1], val);
         }
     }
 }
 
 /* ---------- Deterministic Expiry ---------- */
 
-void aaHandleExpiredKey(serverDb *db, robj *keyobj, const aaKeyMeta *meta, uint64_t ttl_hlc) {
+void aaHandleExpiredKey(serverDb *db, robj *keyobj, const aaKeyMeta *meta, uint64_t ttl_hlc, uint16_t ttl_deployment_id) {
     if (!server.aa_enabled || !db || !keyobj) return;
     sds key = objectGetVal(keyobj);
     uint64_t val_hlc = meta ? meta->hlc : 0;
     uint16_t reg = meta ? meta->deployment_id : (uint16_t)server.aa_deployment_id;
-    if (ttl_hlc > val_hlc) val_hlc = ttl_hlc;
+    if (ttl_hlc != 0 && ttl_deployment_id != 0 &&
+        (val_hlc == 0 || aaHlcCompare(ttl_hlc, ttl_deployment_id, val_hlc, reg) > 0)) {
+        val_hlc = ttl_hlc;
+        reg = ttl_deployment_id;
+    }
     if (val_hlc == 0) {
         int stalled = 0;
         val_hlc = aaNextLocalHlc(&stalled);
         if (stalled) return;
+        reg = (uint16_t)server.aa_deployment_id;
     }
     aaTombstoneRecord(db, key, sdslen(key), val_hlc, reg, 0);
     aaTtlMetaDelete(db, key, sdslen(key));
@@ -2716,6 +3173,106 @@ void aaFreePeerLink(aaPeerLink *link) {
     zfree(link);
 }
 
+static int aaParseClusterPeerEntry(const char *entry,
+                                   sds *out_host,
+                                   int *out_port,
+                                   aaShardId *out_id,
+                                   int *out_has_id,
+                                   const char **out_err) {
+    *out_host = NULL;
+    *out_port = 0;
+    *out_has_id = 0;
+    memset(out_id, 0, sizeof(*out_id));
+    if (out_err) *out_err = "invalid entry";
+    if (!entry || entry[0] == '\0') {
+        if (out_err) *out_err = "empty entry";
+        return C_ERR;
+    }
+
+    const char *host_start = entry;
+    size_t host_len = 0;
+    const char *after_host_colon = NULL;
+    int is_ipv6 = 0;
+
+    if (entry[0] == '[') {
+        const char *close = strchr(entry + 1, ']');
+        if (!close) {
+            if (out_err) *out_err = "missing closing ']' for IPv6 address; use [ipv6]:port[:shard_id]";
+            return C_ERR;
+        }
+        host_start = entry + 1;
+        host_len = (size_t)(close - host_start);
+        if (host_len == 0) {
+            if (out_err) *out_err = "empty IPv6 address";
+            return C_ERR;
+        }
+        if (close[1] != ':') {
+            if (out_err) *out_err = "missing :port after ']'; use [ipv6]:port[:shard_id]";
+            return C_ERR;
+        }
+        after_host_colon = close + 2;
+        is_ipv6 = 1;
+    } else {
+        const char *c1 = strchr(entry, ':');
+        if (!c1) {
+            if (out_err) *out_err = "missing :port";
+            return C_ERR;
+        }
+        const char *c2 = strchr(c1 + 1, ':');
+        if (c2) {
+            long long maybe_port = 0;
+            size_t seg_len = (size_t)(c2 - (c1 + 1));
+            if (seg_len == 0 || !string2ll(c1 + 1, seg_len, &maybe_port) || maybe_port < 1 || maybe_port > 65535) {
+                if (out_err) *out_err = "unbracketed IPv6 address; use [ipv6]:port[:shard_id]";
+                return C_ERR;
+            }
+        }
+        host_len = (size_t)(c1 - entry);
+        if (host_len == 0) {
+            if (out_err) *out_err = "empty host";
+            return C_ERR;
+        }
+        after_host_colon = c1 + 1;
+    }
+
+    sds host = sdsnewlen(host_start, host_len);
+    if (is_ipv6) {
+        struct in6_addr a6;
+        if (inet_pton(AF_INET6, host, &a6) != 1) {
+            sdsfree(host);
+            if (out_err) *out_err = "invalid IPv6 address; use [ipv6]:port[:shard_id]";
+            return C_ERR;
+        }
+    }
+
+    const char *c2 = strchr(after_host_colon, ':');
+    size_t port_len = c2 ? (size_t)(c2 - after_host_colon) : strlen(after_host_colon);
+    long long port = 0;
+    if (port_len == 0 || !string2ll(after_host_colon, port_len, &port) || port < 1 || port > 65535) {
+        sdsfree(host);
+        if (out_err) *out_err = "invalid port (expected 1..65535)";
+        return C_ERR;
+    }
+
+    if (c2) {
+        const char *id_str = c2 + 1;
+        size_t id_len = strlen(id_str);
+        aaShardId pid;
+        memset(&pid, 0, sizeof(pid));
+        if (id_len == 0 || aaShardIdFromStr(id_str, id_len, &pid) != C_OK || !aaShardIdIsValid(&pid)) {
+            sdsfree(host);
+            if (out_err) *out_err = "invalid shard_id suffix";
+            return C_ERR;
+        }
+        *out_id = pid;
+        *out_has_id = 1;
+    }
+
+    *out_host = host;
+    *out_port = (int)port;
+    return C_OK;
+}
+
 void aaSeedClusterPeersConfig(void) {
     if (!server.aa_cluster_peers || server.aa_cluster_peers[0] == '\0') return;
     sds copy = sdsnew(server.aa_cluster_peers);
@@ -2724,21 +3281,15 @@ void aaSeedClusterPeersConfig(void) {
     for (int i = 0; i < cnt; i++) {
         sdstrim(parts[i], " \t");
         if (sdslen(parts[i]) == 0) continue;
-        char *c1 = strchr(parts[i], ':');
-        if (!c1) continue;
-        *c1 = '\0';
-        char *c2 = strchr(c1 + 1, ':');
+        sds host = NULL;
+        int port = 0;
         aaShardId pid;
-        memset(&pid, 0, sizeof(pid));
         int has_id = 0;
-        if (c2) {
-            *c2 = '\0';
-            if (aaShardIdFromStr(c2 + 1, strlen(c2 + 1), &pid) == C_OK) {
-                has_id = 1;
-            }
+        const char *perr = NULL;
+        if (aaParseClusterPeerEntry(parts[i], &host, &port, &pid, &has_id, &perr) != C_OK) {
+            serverLog(LL_WARNING, "AA: Skipping invalid aa-cluster-peers entry '%s': %s", parts[i], perr);
+            continue;
         }
-        long long port = 0;
-        if (!string2ll(c1 + 1, strlen(c1 + 1), &port) || port < 1 || port > 65535) continue;
         int is_dup = 0;
         if (server.aa_peer_links) {
             listIter dli;
@@ -2746,7 +3297,7 @@ void aaSeedClusterPeersConfig(void) {
             listRewind(server.aa_peer_links, &dli);
             while ((dln = listNext(&dli)) != NULL) {
                 aaPeerLink *ex = dln->value;
-                if ((aaHostEq(ex->host, parts[i]) && ex->port == (int)port) ||
+                if ((aaHostEq(ex->host, host) && ex->port == port) ||
                     (has_id && ex->has_peer_uuid && aaShardIdEq(&ex->peer_shard_id, &pid))) {
                     is_dup = 1;
                     break;
@@ -2754,18 +3305,20 @@ void aaSeedClusterPeersConfig(void) {
             }
         }
         if (is_dup) {
-            serverLog(LL_WARNING, "AA: Skipping duplicate aa-cluster-peers entry %s:%lld",
-                      parts[i], port);
+            serverLog(LL_WARNING, "AA: Skipping duplicate aa-cluster-peers entry %s:%d",
+                      host, port);
+            sdsfree(host);
             continue;
         }
         if (has_id && !aaGetOrCreateKnownPeerEx(&pid, 0, 0, AA_KP_CAP_HARD)) {
-            serverLog(LL_WARNING, "AA: Skipping aa-cluster-peers entry %s:%lld (known-peers hard cap reached)",
-                      parts[i], port);
+            serverLog(LL_WARNING, "AA: Skipping aa-cluster-peers entry %s:%d (known-peers hard cap reached)",
+                      host, port);
+            sdsfree(host);
             continue;
         }
         aaPeerLink *link = zcalloc(sizeof(*link));
-        link->host = sdsnew(parts[i]);
-        link->port = (int)port;
+        link->host = host;
+        link->port = port;
         if (has_id) {
             link->peer_shard_id = pid;
             link->has_peer_uuid = 1;
@@ -5114,7 +5667,7 @@ void aaOnDurableCommit(uint64_t committed_seq, int partial_err) {
     }
 
     if (server.aa_max_outbound_hold_bytes == 0 ||
-        server.aa_outbound_hold_bytes < server.aa_max_outbound_hold_bytes / 2) {
+        server.aa_outbound_hold_bytes <= server.aa_max_outbound_hold_bytes / 2) {
         aaSetPullPauseReason(AA_PULL_PAUSE_HOLD_CAP, 0);
     }
 }
@@ -6247,13 +6800,20 @@ static int aaStartIncrRdbLoad(aaPeerLink *link) {
             return C_ERR;
         }
         if (server.aa_fenced_rejoin_dump_path && server.aa_fenced_rejoin_dump_path[0] != '\0') {
-            if (rdbSave(REPLICA_REQ_NONE, server.aa_fenced_rejoin_dump_path, NULL, RDBFLAGS_NONE) != C_OK) {
-                serverLog(LL_WARNING, "AA: Failed to write pre-wipe quarantine dump to %s; aborting destructive rejoin",
-                          server.aa_fenced_rejoin_dump_path);
+            mstime_t dump_t0 = mstime();
+            int dump_rc = rdbSave(REPLICA_REQ_NONE, server.aa_fenced_rejoin_dump_path, NULL, RDBFLAGS_NONE);
+            long long dump_elapsed = mstime() - dump_t0;
+            if (dump_rc != C_OK) {
+                serverLog(LL_WARNING, "AA: Failed to write pre-wipe quarantine dump to %s (elapsed=%lld ms); aborting destructive rejoin",
+                          server.aa_fenced_rejoin_dump_path, dump_elapsed);
                 long long bo = aaNextJitteredBackoff(&link->auth_backoff_ms);
                 link->next_connect_mstime = mstime() + bo;
                 aaSetLinkError(link, kp, "rejoin-dump-failed");
                 return C_ERR;
+            }
+            if (dump_elapsed > 100) {
+                serverLog(LL_WARNING, "AA: Synchronous main-thread quarantine dump to %s took %lld ms",
+                          server.aa_fenced_rejoin_dump_path, dump_elapsed);
             }
         }
         rdb_flags |= RDBFLAGS_EMPTY_DATA;
@@ -6761,6 +7321,25 @@ static void aaPeerSyncHandler(connection *conn) {
                 sdsfree(line);
                 aaPeerLinkResetConn(link);
                 return;
+            } else if (!strncmp(line, "-TRYAGAIN", 9)) {
+                static mstime_t last_tryagain_log_ms = 0;
+                uint32_t rv = 0;
+                getRandomBytes((unsigned char *)&rv, sizeof(rv));
+                long long bo = 250 + (long long)(rv % 1251);
+                mstime_t tnow = mstime();
+                link->next_connect_mstime = tnow + bo;
+                const char *err_lbl = strstr(line, "max concurrent FULLSYNC_AA")
+                                          ? "fullsync-busy"
+                                          : (strstr(line, "self-fenced") ? "quorum-self-fenced" : "tryagain-busy");
+                aaSetLinkError(link, aaFindKnownPeerForLink(link), err_lbl);
+                if (tnow - last_tryagain_log_ms >= 5000) {
+                    last_tryagain_log_ms = tnow;
+                    serverLog(LL_NOTICE, "AA: Peer %s:%d returned %s (%s); retrying in %lld ms",
+                              link->host, link->port, err_lbl, line, bo);
+                }
+                sdsfree(line);
+                aaPeerLinkResetConn(link);
+                return;
             } else if (!strncmp(line, "-AAFENCED", 9)) {
                 link->force_fullsync = 1;
                 if (link->has_peer_uuid && aaShardIdIsValid(&link->peer_shard_id)) {
@@ -6901,6 +7480,15 @@ void aaConnectPeerLink(aaPeerLink *link) {
         link->next_connect_mstime = mstime() + bo;
         aaSetLinkError(link, aaFindKnownPeerForLink(link), "connect-failed");
         aaPeerLinkResetConn(link);
+        return;
+    }
+    int ka_interval = (server.repl_ping_replica_period > 0) ? server.repl_ping_replica_period : 10;
+    if (server.tcpkeepalive > 0 && server.tcpkeepalive < ka_interval) {
+        ka_interval = server.tcpkeepalive;
+    }
+    if (connKeepAlive(conn, ka_interval) == C_ERR) {
+        serverLog(LL_WARNING, "AA: Failed to enable TCP keepalive (interval=%ds) on peer link %s:%d",
+                  ka_interval, link->host, link->port);
     }
 }
 
@@ -12225,7 +12813,7 @@ void aaframeCommand(client *c) {
                      * unowned slots so ownership changes cannot resurrect pre-flush writes. */
                     aaSetSlotFlushMeta(db, (int)slot, hdr.hlc, hdr.deployment_id, hdr.failover_epoch);
                     if (owned) {
-                        aaPurgeSupersededInSlot(db, (int)slot, hdr.hlc, hdr.deployment_id);
+                        aaPurgeSupersededInSlot(db, (int)slot, hdr.hlc, hdr.deployment_id, !is_aof_replay);
                         server.aa_lww_remote_won_total++;
                     } else {
                         slot_filtered = 1;
@@ -12246,7 +12834,7 @@ void aaframeCommand(client *c) {
                     for (int i = 0; i < server.dbnum; i++) {
                         serverDb *tdb = server.db[i];
                         if (!tdb) continue;
-                        aaPurgeSupersededInSlots(tdb, NULL, hdr.hlc, hdr.deployment_id);
+                        aaPurgeSupersededInSlots(tdb, NULL, hdr.hlc, hdr.deployment_id, !is_aof_replay);
                         if (aaHlcCompare(hdr.hlc, hdr.deployment_id,
                                          tdb->aa_hlc_flush, tdb->aa_flush_deployment) > 0) {
                             tdb->aa_hlc_flush = hdr.hlc;
@@ -12266,9 +12854,9 @@ void aaframeCommand(client *c) {
                 if (server.cluster_enabled) {
                     uint8_t self_bmp[AA_SLOT_BITMAP_BYTES];
                     aaSlotBitmapGetSelfWithMigrations(self_bmp);
-                    aaPurgeSupersededInSlots(db, self_bmp, hdr.hlc, hdr.deployment_id);
+                    aaPurgeSupersededInSlots(db, self_bmp, hdr.hlc, hdr.deployment_id, !is_aof_replay);
                 } else {
-                    aaPurgeSupersededInSlots(db, NULL, hdr.hlc, hdr.deployment_id);
+                    aaPurgeSupersededInSlots(db, NULL, hdr.hlc, hdr.deployment_id, !is_aof_replay);
                 }
                 server.aa_lww_remote_won_total++;
             } else {
@@ -12646,9 +13234,10 @@ void aaframeCommand(client *c) {
                     goto relay_and_aof;
                 }
             }
-            dbSyncDelete(db, key);
-            signalModifiedKey(NULL, db, key);
-            notifyKeyspaceEvent(NOTIFY_GENERIC, "del", key, db->id);
+            if (dbSyncDelete(db, key)) {
+                signalModifiedKey(NULL, db, key);
+                if (!is_aof_replay) notifyKeyspaceEvent(NOTIFY_GENERIC, "del", key, db->id);
+            }
         } else if (aa_hooks.on_tombstone_apply) {
             aa_hooks.on_tombstone_apply(db, ksds, klen, hdr.hlc, hdr.deployment_id);
         }
@@ -12727,6 +13316,9 @@ void aaframeCommand(client *c) {
         aaTtlMetaSet(db, ksds, klen, hdr.hlc, hdr.deployment_id, (uint8_t)is_persist);
         if (km) km->flags |= AA_KEY_FLAG_HAS_TTL_META;
         signalModifiedKey(NULL, db, key);
+        if (!is_aof_replay) {
+            notifyKeyspaceEvent(NOTIFY_GENERIC, is_persist ? "persist" : "expire", key, db->id);
+        }
         if (!is_aof_replay && !is_local_ha_repl) aaPropagateLocalOnly(db, sub_argv, sub_argc);
         server.aa_lww_remote_won_total++;
     } else if (hdr.op_type == AA_OP_LWW_BLIND) {
@@ -12867,6 +13459,9 @@ void aaframeCommand(client *c) {
                             km = aaGetKeyMeta(cur);
                             if (km) km->flags |= AA_KEY_FLAG_HAS_TTL_META;
                             signalModifiedKey(NULL, db, key);
+                            if (!is_aof_replay) {
+                                notifyKeyspaceEvent(NOTIFY_GENERIC, pxat == EXPIRY_NONE ? "persist" : "expire", key, db->id);
+                            }
                             server.aa_lww_remote_won_total++;
                             goto relay_and_aof;
                         }
@@ -12944,6 +13539,12 @@ void aaframeCommand(client *c) {
             }
             aaStampKeyMeta(newval, eff_val_hlc, hdr.deployment_id, meta_flags);
             signalModifiedKey(NULL, db, key);
+            if (!is_aof_replay) {
+                notifyKeyspaceEvent(NOTIFY_STRING, "set", key, db->id);
+                if (final_exp != EXPIRY_NONE) {
+                    notifyKeyspaceEvent(NOTIFY_GENERIC, "expire", key, db->id);
+                }
+            }
             if (!is_aof_replay && !is_local_ha_repl) aaPropagateLocalOnly(db, sub_argv, sub_argc);
             server.aa_lww_remote_won_total++;
         } else if (is_lww_restore) {
@@ -13143,7 +13744,8 @@ cleanup_noreply:
 static void aaPurgeSupersededInSlot(serverDb *db,
                                     int slot,
                                     uint64_t flush_hlc,
-                                    uint16_t flush_reg) {
+                                    uint16_t flush_reg,
+                                    int notify) {
     if (db->keys && kvstoreHashtableSize(db->keys, slot) > 0) {
         kvstoreHashtableIterator *it =
             kvstoreGetHashtableIterator(db->keys, slot, HASHTABLE_ITER_SAFE);
@@ -13154,7 +13756,9 @@ static void aaPurgeSupersededInSlot(serverDb *db,
             if (!km || aaHlcCompare(km->hlc, km->deployment_id, flush_hlc, flush_reg) <= 0) {
                 robj kobj;
                 initStaticStringObject(kobj, objectGetKey(o));
+                signalModifiedKey(NULL, db, &kobj);
                 dbSyncDelete(db, &kobj);
+                if (notify) notifyKeyspaceEvent(NOTIFY_GENERIC, "del", &kobj, db->id);
             }
         }
         kvstoreReleaseHashtableIterator(it);
@@ -13190,12 +13794,13 @@ static void aaPurgeSupersededInSlot(serverDb *db,
 void aaPurgeSupersededInSlots(serverDb *db,
                               const uint8_t *slot_bmp,
                               uint64_t flush_hlc,
-                              uint16_t flush_reg) {
+                              uint16_t flush_reg,
+                              int notify) {
     if (slot_bmp && server.cluster_enabled) {
         /* Iterate only matching slot buckets (O(bucket)) instead of scanning the full DB. */
         for (int slot = 0; slot < CLUSTER_SLOTS; slot++) {
             if (!aaSlotBitmapTest(slot_bmp, slot)) continue;
-            aaPurgeSupersededInSlot(db, slot, flush_hlc, flush_reg);
+            aaPurgeSupersededInSlot(db, slot, flush_hlc, flush_reg, notify);
         }
         return;
     }
@@ -13212,7 +13817,9 @@ void aaPurgeSupersededInSlots(serverDb *db,
         if (!km || aaHlcCompare(km->hlc, km->deployment_id, flush_hlc, flush_reg) <= 0) {
             robj kobj;
             initStaticStringObject(kobj, ksds);
+            signalModifiedKey(NULL, db, &kobj);
             dbSyncDelete(db, &kobj);
+            if (notify) notifyKeyspaceEvent(NOTIFY_GENERIC, "del", &kobj, db->id);
         }
     }
     kvstoreIteratorRelease(it);
@@ -13388,8 +13995,10 @@ int aaRdbLoadTombstoneEx(rio *rdb, serverDb *db, int rdbflags, int *out_is_load_
                 } else {
                     robj keyobj;
                     initStaticStringObject(keyobj, key);
-                    dbSyncDelete(db, &keyobj);
-                    signalModifiedKey(NULL, db, &keyobj);
+                    if (dbSyncDelete(db, &keyobj)) {
+                        signalModifiedKey(NULL, db, &keyobj);
+                        notifyKeyspaceEvent(NOTIFY_GENERIC, "del", &keyobj, db->id);
+                    }
                     aaTtlMetaDelete(db, key, sdslen(key));
                     aaTombstoneRecord(db, key, sdslen(key), delete_hlc, deployment_id, flags);
                 }
@@ -13443,9 +14052,9 @@ int aaRdbLoadDbEpoch(rio *rdb, serverDb *db, int rdbflags, int is_v2) {
         }
         if (rdbflags & RDBFLAGS_AA_MERGE) {
             if (server.cluster_enabled) {
-                if (has_bmp) aaPurgeSupersededInSlots(db, eff_bmp, hlc_flush, flush_reg);
+                if (has_bmp) aaPurgeSupersededInSlots(db, eff_bmp, hlc_flush, flush_reg, 1);
             } else {
-                aaPurgeSupersededInSlots(db, NULL, hlc_flush, flush_reg);
+                aaPurgeSupersededInSlots(db, NULL, hlc_flush, flush_reg, 1);
             }
         }
     }
@@ -13470,7 +14079,7 @@ int aaRdbLoadDbEpoch(rio *rdb, serverDb *db, int rdbflags, int is_v2) {
         }
         if (shlc > 0 && s < CLUSTER_SLOTS && (!server.cluster_enabled || !has_bmp || aaSlotBitmapTest(eff_bmp, (int)s))) {
             if (aaSetSlotFlushMeta(db, (int)s, shlc, sreg, sepoch) && (rdbflags & RDBFLAGS_AA_MERGE)) {
-                aaPurgeSupersededInSlot(db, (int)s, shlc, sreg);
+                aaPurgeSupersededInSlot(db, (int)s, shlc, sreg, 1);
             }
         }
     }
@@ -13822,8 +14431,10 @@ int aaMergeRdbEntry(serverDb *db,
         if (cur != NULL) {
             robj keyobj;
             initStaticStringObject(keyobj, key);
-            dbSyncDelete(db, &keyobj);
-            signalModifiedKey(NULL, db, &keyobj);
+            if (dbSyncDelete(db, &keyobj)) {
+                signalModifiedKey(NULL, db, &keyobj);
+                notifyKeyspaceEvent(NOTIFY_GENERIC, "del", &keyobj, db->id);
+            }
         }
         aaTombstoneRecord(db, key, key_len, exp_hlc, exp_reg, 0);
         aaTtlMetaDelete(db, key, key_len);
@@ -13978,6 +14589,10 @@ int aaMergeRdbEntry(serverDb *db,
         aaTtlMetaDelete(db, key, key_len);
     }
     signalModifiedKey(NULL, db, &keyobj);
+    notifyKeyspaceEvent(NOTIFY_STRING, "set", &keyobj, db->id);
+    if (expiretime != -1) {
+        notifyKeyspaceEvent(NOTIFY_GENERIC, "expire", &keyobj, db->id);
+    }
     server.aa_lww_remote_won_total++;
     *valref = val;
     return 1;

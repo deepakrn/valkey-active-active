@@ -129,9 +129,37 @@ static void case_seed_peers_and_disconnect_cleanup(void) {
     printf("  PASS seed_peers_and_disconnect_cleanup\n");
 }
 
+static void case_seed_peers_ipv6_and_validation(void) {
+    reset_server();
+    char *saved_cluster_peers = server.aa_cluster_peers;
+    const char *u6 = "33333333-3333-4333-8333-333333333333";
+    char cfg[512];
+    snprintf(cfg, sizeof(cfg),
+             "[::1]:6380, [2001:db8::1]:6381:%s, [::1]:6380, [0:0:0:0:0:0:0:1]:6380, "
+             "::1:6380, [bad]:6380, [::1]6380, [fe80::1%%eth0]:6380, [::1, "
+             "127.0.0.1:6380:, 127.0.0.1:65536, 127.0.0.1:6380:not-a-uuid",
+             u6);
+    server.aa_cluster_peers = cfg;
+    aaSeedClusterPeersConfig();
+    server.aa_cluster_peers = saved_cluster_peers;
+
+    assert(listLength(server.aa_peer_links) == 2);
+    listNode *n1 = listFirst(server.aa_peer_links);
+    listNode *n2 = listNextNode(n1);
+    aaPeerLink *l1 = listNodeValue(n1);
+    aaPeerLink *l2 = listNodeValue(n2);
+    assert(strcmp(l1->host, "::1") == 0 && l1->port == 6380 && l1->has_peer_uuid == 0);
+    assert(strcmp(l2->host, "2001:db8::1") == 0 && l2->port == 6381 && l2->has_peer_uuid == 1);
+
+    aaFreeServerState();
+    assert(server.aa_peer_links == NULL);
+    printf("  PASS seed_peers_ipv6_and_validation\n");
+}
+
 int main(void) {
     case_retired_writer_and_known_peers();
     case_seed_peers_and_disconnect_cleanup();
-    printf("PASS test_peer_link_lifecycle (2/2 cases)\n");
+    case_seed_peers_ipv6_and_validation();
+    printf("PASS test_peer_link_lifecycle (3/3 cases)\n");
     return 0;
 }

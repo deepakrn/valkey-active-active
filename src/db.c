@@ -2116,6 +2116,7 @@ void deleteExpiredKeyAndPropagateWithDictIndex(serverDb *db, robj *keyobj, int d
     aaKeyMeta km_copy;
     int has_km = 0;
     uint64_t ttl_hlc = 0;
+    uint16_t ttl_deployment_id = 0;
     if (server.aa_enabled) {
         robj *v = dbFind(db, objectGetVal(keyobj));
         if (v) {
@@ -2125,7 +2126,7 @@ void deleteExpiredKeyAndPropagateWithDictIndex(serverDb *db, robj *keyobj, int d
                 has_km = 1;
             }
         }
-        aaTtlMetaFind(db, objectGetVal(keyobj), sdslen(objectGetVal(keyobj)), &ttl_hlc, NULL, NULL);
+        aaTtlMetaFind(db, objectGetVal(keyobj), sdslen(objectGetVal(keyobj)), &ttl_hlc, &ttl_deployment_id, NULL);
     }
     latencyStartMonitor(expire_latency);
     int deleted = dbGenericDeleteWithDictIndex(db, keyobj, server.lazyfree_lazy_expire, DB_FLAG_KEY_EXPIRED, dict_index);
@@ -2134,7 +2135,7 @@ void deleteExpiredKeyAndPropagateWithDictIndex(serverDb *db, robj *keyobj, int d
     latencyAddSampleIfNeeded("expire-del", expire_latency);
     latencyTraceIfNeeded(db, expire_del, expire_latency);
     if (server.aa_enabled) {
-        aaHandleExpiredKey(db, keyobj, has_km ? &km_copy : NULL, ttl_hlc);
+        aaHandleExpiredKey(db, keyobj, has_km ? &km_copy : NULL, ttl_hlc, ttl_deployment_id);
     }
     notifyKeyspaceEvent(NOTIFY_EXPIRED, "expired", keyobj, db->id);
     signalModifiedKey(NULL, db, keyobj);
